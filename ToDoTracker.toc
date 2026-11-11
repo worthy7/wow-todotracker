@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: ToDo Tracker
+## Notes: Quest objectives and task routing through MapWise
+## Author: FlowUp
+## Version: 0.1.0
+## SavedVariables: FlowUpPlannerDB
+## OptionalDeps: MapWise, QuestieDB, OneForAll, Questie, TomTom
+## X-WoW-Flavor: Forever
+
+QuestieSources.lua
+FlowUpPlanner.lua
