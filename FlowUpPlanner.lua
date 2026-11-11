@@ -10,7 +10,8 @@ local MUTED = { 0.62, 0.67, 0.71 }
 local sources = {
   { id = "quests", title = "Pending quest objectives", detail = "Route unfinished quest objectives through MapWise." },
   { id = "turnIns", title = "Completed quest turn-ins", detail = "Route completed quests to their hand-in locations.", },
-  { id = "includeDungeons", title = "Include dungeons", detail = "Include dungeon quests in pending objectives and completed turn-ins." },
+  { id = "pvpQuests", title = "PvP quests", detail = "Route unfinished objectives and completed turn-ins tagged as PvP by QuestieDB." },
+  { id = "includeDungeons", title = "Include dungeons", detail = "Include dungeon quests across all quest sources." },
   { id = "flightPaths", title = "Untaken flight paths", detail = "Choose whether to route confirmed untaken paths, unconfirmed paths, or both.", master = true },
   { id = "flightPathsUndiscovered", title = "Undiscovered", detail = "Route only flight paths confirmed as not learned.", parent = "flightPaths", compact = true },
   { id = "flightPathsUnconfirmed", title = "Unconfirmed", detail = "Route flight masters whose path status has not been checked. These are not confirmed as untaken.", parent = "flightPaths", compact = true },
@@ -30,6 +31,7 @@ local sources = {
 local sourceDefaults = {
   quests = true,
   turnIns = true,
+  pvpQuests = true,
   flightPaths = false,
   skillUpgrades = false,
   classSkills = false,
@@ -169,8 +171,17 @@ local function SourceTitle(source)
   return title
 end
 
+local function QuestieDatabase()
+  local questieDB = type(_G) == "table" and _G.QuestieDB
+  if type(questieDB) == "table" then return questieDB end
+  local loader = type(_G) == "table" and _G.QuestieLoader
+  if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then return nil end
+  questieDB = loader:ImportModule("QuestieDB")
+  return type(questieDB) == "table" and questieDB or nil
+end
+
 local function DungeonQuestStatus(questID)
-  local questieDB = _G.QuestieDB
+  local questieDB = QuestieDatabase()
   local dungeonTagID = 81
   if type(questieDB) == "table" and type(questieDB.questTagIds) == "table"
     and Number(questieDB.questTagIds.DUNGEON) then
@@ -199,7 +210,33 @@ local function DungeonQuestStatus(questID)
   return nil, false
 end
 
-local function SelectedQuestIDs(includeDisabledSources)
+local function PvPQuestStatus(questID)
+  local questieDB = QuestieDatabase()
+  if type(questieDB) ~= "table" then return nil end
+  if type(questieDB.GetQuestTagInfo) == "function" then
+    local tagOK, tagID, tagName = pcall(questieDB.GetQuestTagInfo, questID)
+    if tagOK and (tagID ~= nil or tagName ~= nil) then
+      local pvpTagID = tonumber(type(questieDB.questTagIds) == "table"
+        and questieDB.questTagIds.PVP) or 41
+      if tonumber(tagID) == pvpTagID
+        or type(tagName) == "string" and tagName:lower() == "pvp" then
+        return true
+      end
+      return false
+    end
+  end
+  if type(questieDB.IsPvPQuest) == "function" then
+    local ok, isPvP = pcall(questieDB.IsPvPQuest, questID)
+    if ok and type(isPvP) == "boolean" then return isPvP end
+  end
+  return nil
+end
+
+local function HasQuestSources()
+  return db.sources.quests == true or db.sources.turnIns == true or db.sources.pvpQuests == true
+end
+
+local function SelectedQuestIDs(includeDisabledSources, pvpOnly)
   local api = MapWiseAPI
   local targets = type(api) == "table" and api.QuestTargets
   if type(targets) ~= "table" or type(targets.List) ~= "function" then
@@ -215,11 +252,26 @@ local function SelectedQuestIDs(includeDisabledSources)
   local objectiveIDs, turnInIDs = {}, {}
   local playerLevel = type(UnitLevel) == "function" and UnitLevel("player") or nil
   local gap = db and db.questLevelGap or DEFAULT_QUEST_LEVEL_GAP
-  local excluded, excludedDungeons, dungeonUnknown = 0, 0, 0
+  local excluded, excludedDungeons, dungeonUnknown, pvpUnclassified = 0, 0, 0, 0
   for _, quest in ipairs(questRows) do
-    local selected = type(quest) == "table" and type(quest.id) == "number"
-      and (quest.complete == false and (includeDisabledSources or db.sources.quests)
-        or quest.complete == true and (includeDisabledSources or db.sources.turnIns))
+    local selected = false
+    if type(quest) == "table" and type(quest.id) == "number"
+      and (quest.complete == false or quest.complete == true) then
+      local isPvP = PvPQuestStatus(quest.id)
+      if isPvP == nil and pvpOnly ~= true then pvpUnclassified = pvpUnclassified + 1 end
+      local groupMatches = pvpOnly == nil
+        or (pvpOnly == true and isPvP == true)
+        or (pvpOnly == false and isPvP ~= true)
+      local sourceEnabled
+      if isPvP == true then
+        sourceEnabled = includeDisabledSources or db.sources.pvpQuests
+      elseif quest.complete == false then
+        sourceEnabled = includeDisabledSources or db.sources.quests
+      else
+        sourceEnabled = includeDisabledSources or db.sources.turnIns
+      end
+      selected = groupMatches and sourceEnabled
+    end
     if selected then
       local isDungeon, classified = false, true
       if db.includeDungeons == false then
@@ -239,10 +291,10 @@ local function SelectedQuestIDs(includeDisabledSources)
     end
   end
   return objectiveIDs, turnInIDs, nil, meta.ready ~= true and meta.count > 0,
-    excluded, excludedDungeons, dungeonUnknown
+    excluded, excludedDungeons, dungeonUnknown, pvpUnclassified
 end
 
-local function QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown)
+local function QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified)
   local notes = {}
   if excluded > 0 then
     notes[#notes + 1] = string.format("%d quests excluded by the level filter.", excluded)
@@ -253,6 +305,10 @@ local function QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown)
   if dungeonUnknown > 0 then
     notes[#notes + 1] = string.format(
       "Dungeon classification was unavailable for %d quests; those quests were kept.", dungeonUnknown)
+  end
+  if pvpUnclassified > 0 then
+    notes[#notes + 1] = string.format(
+      "PvP tags were unavailable for %d quests; they cannot be assigned to the PvP Quests source.", pvpUnclassified)
   end
   return table.concat(notes, " ")
 end
@@ -266,7 +322,7 @@ local function SkillSourcesEnabled()
 end
 
 local function HasRouteSources()
-  return db.sources.quests == true or db.sources.turnIns == true
+  return HasQuestSources()
     or db.sources.flightPaths == true or SkillSourcesEnabled()
 end
 
@@ -604,7 +660,7 @@ end
 
 -- Questie builds ObjectiveData in native quest-log row order and includes target IDs.
 local function QuestieObjectiveDataFor(questID)
-  local questieDB = type(_G) == "table" and _G.QuestieDB
+  local questieDB = QuestieDatabase()
   if type(questieDB) ~= "table" or type(questieDB.GetQuest) ~= "function" then return end
   local quest = questieDB.GetQuest(questID)
   return type(quest) == "table" and type(quest.ObjectiveData) == "table"
@@ -1673,8 +1729,10 @@ local function EnumerateSourceTaskCounts(progress)
   local counts, warnings = {}, {}
   local details = {}
   local api = MapWiseAPI
-  local objectiveIDs, turnInIDs, questError = SelectedQuestIDs(true)
-  if objectiveIDs then
+  local objectiveIDs, turnInIDs, questError, _, _, _, _, pvpUnclassified =
+    SelectedQuestIDs(true, false)
+  local pvpObjectiveIDs, pvpTurnInIDs, pvpQuestError = SelectedQuestIDs(true, true)
+  if objectiveIDs and pvpObjectiveIDs then
     counts.turnIns = #turnInIDs
     local questStops, _, collectError, questUnmapped =
       CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
@@ -1684,9 +1742,29 @@ local function EnumerateSourceTaskCounts(progress)
     else
       warnings.quests = collectError
     end
+    local pvpStops, _, pvpCollectError, pvpUnmapped =
+      CollectQuestStops(api, pvpObjectiveIDs, pvpTurnInIDs, progress)
+    if pvpStops then
+      counts.pvpQuests = #pvpTurnInIDs + CountStopsOfKind(pvpStops, "objective")
+        + CountUnmappedSource(pvpUnmapped, "Quest objectives")
+      details.pvpQuests = {
+        objectives = CountStopsOfKind(pvpStops, "objective")
+          + CountUnmappedSource(pvpUnmapped, "Quest objectives"),
+        turnIns = #pvpTurnInIDs,
+      }
+    else
+      warnings.pvpQuests = pvpCollectError
+    end
+    if pvpUnclassified > 0 then
+      local tagWarning = string.format(
+        "QuestieDB could not classify PvP tags for %d quests.", pvpUnclassified)
+      warnings.pvpQuests = warnings.pvpQuests
+        and (warnings.pvpQuests .. " " .. tagWarning) or tagWarning
+    end
   else
     warnings.quests = questError
     warnings.turnIns = questError
+    warnings.pvpQuests = pvpQuestError or questError
   end
 
   local _, _, flightWarning, _, flightDataAvailable, flightStatusDetails =
@@ -2825,22 +2903,36 @@ local function BuildRouteNow()
     return
   end
 
-  local objectiveIDs, turnInIDs, partial, excluded, excludedDungeons, dungeonUnknown =
-    {}, {}, false, 0, 0, 0
-  if db.sources.quests or db.sources.turnIns then
-    local reason
-    objectiveIDs, turnInIDs, reason, partial, excluded, excludedDungeons, dungeonUnknown = SelectedQuestIDs()
-    if not objectiveIDs then
-      SetNoRouteStatus(reason)
+  local objectiveIDs, turnInIDs, pvpObjectiveIDs, pvpTurnInIDs = {}, {}, {}, {}
+  local partial, excluded, excludedDungeons, dungeonUnknown, pvpUnclassified =
+    false, 0, 0, 0, 0
+  if HasQuestSources() then
+    local reason, pvpReason
+    local regularPartial, regularExcluded, regularExcludedDungeons, regularDungeonUnknown
+    objectiveIDs, turnInIDs, reason, regularPartial, regularExcluded,
+      regularExcludedDungeons, regularDungeonUnknown, pvpUnclassified = SelectedQuestIDs(false, false)
+    pvpObjectiveIDs, pvpTurnInIDs, pvpReason, partial, excluded,
+      excludedDungeons, dungeonUnknown = SelectedQuestIDs(false, true)
+    if not objectiveIDs or not pvpObjectiveIDs then
+      SetNoRouteStatus(reason or pvpReason)
       return
     end
-    if #objectiveIDs == 0 and #turnInIDs == 0 and partial and not SkillSourcesEnabled() then
+    partial = partial or regularPartial
+    excluded = excluded + (regularExcluded or 0)
+    excludedDungeons = excludedDungeons + (regularExcludedDungeons or 0)
+    dungeonUnknown = dungeonUnknown + (regularDungeonUnknown or 0)
+    local questObjectiveCount = #objectiveIDs + #pvpObjectiveIDs
+    local questTurnInCount = #turnInIDs + #pvpTurnInIDs
+    if questObjectiveCount == 0 and questTurnInCount == 0 and partial
+      and not SkillSourcesEnabled() and not db.sources.flightPaths then
       SetNoRouteStatus("MapWise could not identify quest IDs. Expand collapsed quest-log sections and try again.")
       return
     end
-    if #objectiveIDs == 0 and #turnInIDs == 0 and (excluded > 0 or excludedDungeons > 0)
-      and not SkillSourcesEnabled() then
-      SetNoRouteStatus("No eligible quests. " .. QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown))
+    if questObjectiveCount == 0 and questTurnInCount == 0
+      and (excluded > 0 or excludedDungeons > 0) and not SkillSourcesEnabled()
+      and not db.sources.flightPaths then
+      SetNoRouteStatus("No eligible quests. "
+        .. QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified))
       return
     end
   end
@@ -2860,6 +2952,15 @@ local function BuildRouteNow()
     return
   end
   for _, row in ipairs(questUnmapped or {}) do unmappedRows[#unmappedRows + 1] = row end
+  local pvpStops, pvpMissing, pvpReason, pvpUnmapped =
+    CollectQuestStops(api, pvpObjectiveIDs, pvpTurnInIDs)
+  if not pvpStops then
+    SetNoRouteStatus(pvpReason)
+    return
+  end
+  for _, stop in ipairs(pvpStops) do stops[#stops + 1] = stop end
+  missing = missing + pvpMissing
+  for _, row in ipairs(pvpUnmapped or {}) do unmappedRows[#unmappedRows + 1] = row end
   local flightStops, flightMissing, flightWarning, flightUnmapped = CollectFlightPathStops(api)
   for _, stop in ipairs(flightStops) do stops[#stops + 1] = stop end
   missing = missing + flightMissing
@@ -2898,9 +2999,9 @@ local function BuildRouteNow()
         "No routeable tasks. %d tasks could not be mapped. Expand Unmapped Tasks for details.",
         unmappedCount)
     else
-      message = "No unfinished quest objectives, hand-ins, untaken flight paths, or available skill upgrades were found."
+      message = "No unfinished quest objectives, PvP quests, hand-ins, untaken flight paths, or available skill upgrades were found."
     end
-    local filterSummary = QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown)
+    local filterSummary = QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified)
     if filterSummary ~= "" then message = message .. " " .. filterSummary end
     if displayWarning and displayWarning ~= "" then message = message .. " " .. displayWarning end
     SetStatus(message)
@@ -2946,7 +3047,7 @@ local function BuildRouteNow()
   if unmappedCount > 0 then
     message = message .. string.format(" %d tasks could not be mapped. Expand Unmapped Tasks for details.", unmappedCount)
   end
-  local filterSummary = QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown)
+  local filterSummary = QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified)
   if filterSummary ~= "" then message = message .. " " .. filterSummary end
   if skillWarning then message = message .. " " .. skillWarning end
   if flightWarning then message = message .. " " .. flightWarning end
@@ -3076,7 +3177,7 @@ local function CycleQuestObjectiveFallback()
   db.questObjectiveFallback = QUEST_OBJECTIVE_FALLBACKS[nextIndex].id
   InvalidateSourceTaskCounts()
   RenderOpenWindows()
-  if autoRouteEnabled and (db.sources.quests or db.sources.turnIns) then
+  if autoRouteEnabled and HasQuestSources() then
     SetStatus("Quest fallback changed. Updating the route...")
     ScheduleRouteRefresh()
   else
@@ -3094,7 +3195,7 @@ local function ApplyQuestLevelGap(edit)
   if changed then InvalidateSourceTaskCounts() end
   UpdateHeader()
   if changed then RenderOpenWindows() end
-  if changed and autoRouteEnabled and (db.sources.quests or db.sources.turnIns) then
+  if changed and autoRouteEnabled and HasQuestSources() then
     SetStatus("Level filter changed. Updating the route...")
     ScheduleRouteRefresh()
   end
@@ -3176,12 +3277,14 @@ end
 
 local function UpdateHeader()
   if not frame then return end
-  local objectiveIDs, turnInIDs, reason, partial, excluded, excludedDungeons, dungeonUnknown = SelectedQuestIDs()
+  local objectiveIDs, turnInIDs, reason, partial, excluded, excludedDungeons, dungeonUnknown,
+    pvpUnclassified = SelectedQuestIDs()
   frame.progress:SetText(objectiveIDs
     and string.format("%d objectives · %d turn-ins%s", #objectiveIDs, #turnInIDs,
       (excluded > 0 and string.format(" · %d too high", excluded) or "")
         .. (excludedDungeons > 0 and string.format(" · %d dungeons excluded", excludedDungeons) or "")
         .. (dungeonUnknown > 0 and string.format(" · %d dungeon checks unavailable", dungeonUnknown) or "")
+        .. (pvpUnclassified > 0 and string.format(" · %d PvP tags unavailable", pvpUnclassified) or "")
         .. (partial and " · partial" or ""))
     or reason)
 end
@@ -3192,10 +3295,10 @@ local function ToggleSource(source)
     db.includeDungeons = not db.includeDungeons
     InvalidateSourceTaskCounts()
     UpdateHeader()
-    if autoRouteEnabled and (db.sources.quests or db.sources.turnIns) then
+    if autoRouteEnabled and HasQuestSources() then
       SetStatus("Dungeon filter changed. Updating the route...")
       ScheduleRouteRefresh()
-    elseif db.sources.quests or db.sources.turnIns then
+    elseif HasQuestSources() then
       SetStatus("Dungeon filter changed. Build the route again to apply it.")
     else
       SetStatus("Dungeon filter changed; it only affects quest tasks.")
@@ -4255,7 +4358,7 @@ local function AutoBuildReadiness()
     return false, false, "MapWise route data is not ready."
   end
 
-  if db.sources.quests or db.sources.turnIns then
+  if HasQuestSources() then
     local questsOK, objectives, _, reason = pcall(SelectedQuestIDs)
     if not questsOK then return false, false, "Quest log lookup failed: " .. tostring(objectives) end
     if type(objectives) ~= "table" then
