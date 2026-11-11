@@ -9,4 +9,5 @@
 
 QuestieSources.lua
 BookSources.lua
+WalkRouteRefinement.lua
 FlowUpPlanner.lua

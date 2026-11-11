@@ -113,7 +113,7 @@ local ToggleSettingsWindow
 local rows = {}
 local routeGapRows = {}
 local routeStartGapRow
-local routeFlightRows = {}
+local routeTravelRows = {}
 local sourceRows = {}
 local routeSteps = {}
 local activeStepIndex
@@ -529,6 +529,9 @@ local function ShouldRefreshRouteForEvent(event)
   if eventType == "quest" then
     return HasQuestSources() or (ToDo.SourceModes.IsEnabled("availableQuests")
       and ToDo.SourceModes.HasAvailableQuestCategories())
+      or (event == "QUEST_TURNED_IN"
+        and ToDo.SourceModes.IsEnabled("books")
+        and db and db.sources and db.sources.bookTurnIns == true)
   end
   if eventType == "skill" then
     return SkillSourcesEnabled()
@@ -2870,7 +2873,6 @@ StartSourceTaskCountRefresh = function()
     end
   end
 
-  frame.routeBuildResume = resume
   if C_Timer and type(C_Timer.After) == "function" then
     C_Timer.After(0, resume)
   else
@@ -3111,7 +3113,7 @@ local function BuildTravelTimeModel(planner)
     end
   end
 
-  local accessCache, profileCache, routeCostCache = {}, {}, {}
+  local accessCache, profileCache, routeCostCache, routeCostCacheByWalkingOverride = {}, {}, {}, {}
   local function AccessCosts(point)
     local cached = accessCache[point]
     if cached then return cached end
@@ -3142,12 +3144,21 @@ local function BuildTravelTimeModel(planner)
     profileCache[point] = profile
     return profile
   end
-  local function TravelTime(a, b)
+  local function TravelTime(a, b, walkingOverride)
     if a == b then return 0 end
-    local row = routeCostCache[a]
+    local activeRouteCostCache = routeCostCache
+    if walkingOverride then
+      activeRouteCostCache = routeCostCacheByWalkingOverride[walkingOverride]
+      if not activeRouteCostCache then
+        activeRouteCostCache = {}
+        routeCostCacheByWalkingOverride[walkingOverride] = activeRouteCostCache
+      end
+    end
+    local row = activeRouteCostCache[a]
     if row and row[b] ~= nil then return row[b] end
 
-    local best = WalkTimeBetween(a, b)
+    local best = walkingOverride and walkingOverride(a, b) or WalkTimeBetween(a, b)
+    if not Number(best) then best = WalkTimeBetween(a, b) end
     local profile, access = TravelProfile(a), AccessCosts(b)
     for hub = 1, #hubs do
       local toHub, fromHub = profile[hub], access[hub]
@@ -3159,12 +3170,12 @@ local function BuildTravelTimeModel(planner)
     end
     best = best or UNREACHABLE_TRAVEL_TIME
     row = row or {}
-    routeCostCache[a] = row
+    activeRouteCostCache[a] = row
     row[b] = best
     return best
   end
 
-  return TravelTime
+  return TravelTime, nil, WalkTimeBetween
 end
 
 local function ClosestPoint(stop, current, travelTime)
@@ -3246,16 +3257,38 @@ local function RefineStopPoints(stops, start, travelTime)
   return changed
 end
 
-local function OrderStops(stops, current, planner)
-  YieldRouteBuild("Building the transport-aware travel-time model...")
+local function OrderStops(stops, current, planner, travelTimeOverride, walkingTimeOverride,
+    skipProgress, skipHearthstone)
+  if not skipProgress then
+    YieldRouteBuild("Building the transport-aware travel-time model...")
+  end
   if not HasWorldPoint(current) then
     return nil, false, nil,
       "MapWise did not provide valid world coordinates for the current player position."
   end
-  local travelTime, modelError = BuildTravelTimeModel(planner)
+  local travelTime, modelError, walkingTime
+  if travelTimeOverride ~= nil then
+    if type(travelTimeOverride) ~= "function" then
+      return nil, false, nil, "The supplied travel-time model is invalid."
+    end
+    travelTime = travelTimeOverride
+    walkingTime = walkingTimeOverride
+  else
+    travelTime, modelError, walkingTime = BuildTravelTimeModel(planner)
+  end
   if not travelTime then
     return nil, false, nil,
       modelError or "MapWise could not build the transport-aware travel-time model."
+  end
+  if walkingTimeOverride then
+    if type(walkingTimeOverride) ~= "function" then
+      return nil, false, nil, "The supplied walking-time model is invalid."
+    end
+    local baselineTravelTime = travelTime
+    travelTime = function(from, to)
+      return baselineTravelTime(from, to, walkingTimeOverride)
+    end
+    walkingTime = walkingTimeOverride
   end
 
   local origin = current
@@ -3322,6 +3355,9 @@ local function OrderStops(stops, current, planner)
     previous = stop.point
   end
 
+  if skipHearthstone then
+    return ordered, improved, travelTime, nil, walkingTime
+  end
   local bindPoint = db and db.hearthstoneDestination
   local hearthstoneReady, hearthstoneReason = false, nil
   if not HasWorldPoint(bindPoint) then
@@ -3412,7 +3448,153 @@ local function OrderStops(stops, current, planner)
     RouteBuildLog("Hearthstone routing", "Skipped: " .. tostring(
       hearthstoneReason or "no route stops are available"))
   end
-  return ordered, improved, travelTime
+  return ordered, improved, travelTime, nil, walkingTime
+end
+
+local function StartBackgroundWalkRefinement(stops, origin, planner, baselineTravelTime,
+    baselineWalkingTime, settings, generation)
+  local refinement = ToDo.WalkRouteRefinement
+  if type(refinement) ~= "table" or type(refinement.StartBackground) ~= "function"
+    or type(refinement.NormalizeSettings) ~= "function" then
+    local reason = "The background refinement module is unavailable."
+    RouteBuildLog("Experimental MapWise walk refinement", "Skipped: " .. reason)
+    return false, reason
+  end
+
+  settings = refinement.NormalizeSettings(settings)
+  local reorderFailures, lastReorderError = 0, nil
+  local routeUpdates, orderChanges = 0, 0
+  local function updateRoute(walkingTimeModel, stats)
+    if generation ~= routeRefreshGeneration then return false end
+    local currentRoute = routeSteps
+    if type(currentRoute) ~= "table" or #currentRoute < 2 then return true end
+
+    local currentActiveIndex = activeStepIndex
+    local pinnedCount = Number(currentActiveIndex)
+      and math.floor(currentActiveIndex) or 1
+    pinnedCount = math.max(1, math.min(#currentRoute, pinnedCount))
+    local startPoint = currentRoute[pinnedCount] and currentRoute[pinnedCount].point
+    if not HasWorldPoint(startPoint) then
+      reorderFailures = reorderFailures + 1
+      lastReorderError = "the active route step has no valid world coordinates"
+      return false
+    end
+
+    local remaining, originalStops = {}, {}
+    for index = pinnedCount + 1, #currentRoute do
+      local stop = currentRoute[index]
+      local copy = {}
+      for key, value in pairs(stop) do copy[key] = value end
+      copy.points = { stop.point }
+      remaining[#remaining + 1] = copy
+      originalStops[copy] = stop
+    end
+    if #remaining == 0 then return true end
+
+    -- TravelTime caches by override identity, so each refined snapshot needs a fresh wrapper.
+    local currentWalkingModel = function(from, to)
+      return walkingTimeModel(from, to)
+    end
+    local ordered, _, refinedTravelTime, orderingError = OrderStops(
+      remaining, startPoint, planner, baselineTravelTime, currentWalkingModel, true, true)
+    if generation ~= routeRefreshGeneration or activeStepIndex ~= currentActiveIndex
+      or routeSteps ~= currentRoute then
+      return false
+    end
+    if not ordered then
+      reorderFailures = reorderFailures + 1
+      lastReorderError = orderingError
+      return false
+    end
+
+    local refinedRoute = {}
+    for index = 1, pinnedCount do refinedRoute[index] = currentRoute[index] end
+    for _, stop in ipairs(ordered) do
+      refinedRoute[#refinedRoute + 1] = originalStops[stop]
+    end
+    local orderChanged = false
+    for index, stop in ipairs(refinedRoute) do
+      if currentRoute[index] ~= stop then
+        orderChanged = true
+        break
+      end
+    end
+
+    routeSteps = refinedRoute
+    routeTravelTime = refinedTravelTime
+    routeUpdates = routeUpdates + 1
+    if orderChanged then
+      orderChanges = orderChanges + 1
+      if frame then frame:Render() end
+    end
+    SetStatus(string.format(
+      "MapWise refined %d of %d walking edges; route order %s.",
+      stats.refinedPairs, stats.candidates,
+      orderChanged and "updated" or "unchanged"))
+    return true
+  end
+
+  local function report(completed, total)
+    if generation == routeRefreshGeneration then
+      SetStatus(string.format(
+        "Route is ready; MapWise is refining walking edges (%d/%d queries)...",
+        completed, total))
+    end
+  end
+
+  local function finish(success, _, stats, failure)
+    if generation ~= routeRefreshGeneration then return end
+    if not success then
+      RouteBuildLog("Experimental MapWise walk refinement",
+        "Background worker failed: " .. tostring(failure))
+      SetStatus("Route is ready, but background MapWise refinement failed. See the ToDo Tracker log.")
+      return
+    end
+
+    if stats then
+      local outcome = string.format(
+        "Finished: %d/%d edge candidates refined; %d new queries, %d cached paths, %d failed queries, %d cached failures; %d incremental route passes (%d order changes).",
+        stats.refinedPairs, stats.candidates, stats.queries, stats.cacheHits,
+        stats.failedQueries, stats.cachedFailures, routeUpdates, orderChanges)
+      if failure then outcome = outcome .. " " .. tostring(failure) end
+      if reorderFailures > 0 then
+        outcome = outcome .. string.format(
+          " %d re-optimizations failed; last error: %s.",
+          reorderFailures, tostring(lastReorderError))
+      end
+      RouteBuildLog("Experimental MapWise walk refinement", outcome)
+      if stats.refinedPairs > 0 then
+        SetStatus(string.format(
+          "MapWise walking refinement complete: %d of %d edges refined; %d route updates (%d order changes).",
+          stats.refinedPairs, stats.candidates, routeUpdates, orderChanges))
+      else
+        SetStatus("Route is ready; MapWise did not refine any walking edges. See the ToDo Tracker log.")
+      end
+    else
+      RouteBuildLog("Experimental MapWise walk refinement",
+        "Background worker finished without refinement statistics.")
+    end
+  end
+
+  local started, reason = refinement.StartBackground(
+    stops, origin, baselineWalkingTime, settings, report, updateRoute, finish)
+  if not started then
+    RouteBuildLog("Experimental MapWise walk refinement",
+      "Skipped: " .. tostring(reason))
+    return false, reason
+  end
+  RouteBuildLog("Experimental MapWise walk refinement", string.format(
+    "Started in background for %d stops (edge range %d-%d yd, cluster radius %d yd, query cap %d).",
+    #stops, settings.minDistance, settings.maxDistance,
+    settings.clusterRadius, settings.maxQueries))
+  return true
+end
+
+local function CancelBackgroundWalkRefinement()
+  local refinement = ToDo.WalkRouteRefinement
+  if type(refinement) == "table" and type(refinement.CancelBackground) == "function" then
+    refinement.CancelBackground()
+  end
 end
 
 local function DurationText(seconds)
@@ -4507,13 +4689,14 @@ local function BuildRouteNow(forceRebuild)
     return "failed"
   end
   YieldRouteBuild(string.format("Optimizing order for %d route stops...", #stops))
-  local usedTwoOpt, orderingError
-  routeSteps, usedTwoOpt, routeTravelTime, orderingError =
+  local usedTwoOpt, orderingError, routeWalkingTime
+  routeSteps, usedTwoOpt, routeTravelTime, orderingError, routeWalkingTime =
     OrderStops(stops, playerPoint, planner)
   if not routeSteps then
     SetNoRouteStatus("Route ordering failed: " .. tostring(orderingError))
     return "failed"
   end
+  local refinementSettings = db and db.experimentalWalkRefinement
   frame:Render()
   YieldRouteBuild("Activating route displays for the first task...")
   local started, message = RouteToStep(1)
@@ -4550,6 +4733,17 @@ local function BuildRouteNow(forceRebuild)
   if flightWarning then message = message .. " " .. flightWarning end
   if availableQuestWarning then message = message .. " " .. availableQuestWarning end
   if optionalStopsWarning then message = message .. " " .. optionalStopsWarning end
+  if refinementSettings and refinementSettings.enabled == true then
+    local started, refinementError = StartBackgroundWalkRefinement(
+      routeSteps, playerPoint, planner, routeTravelTime, routeWalkingTime,
+      refinementSettings, routeRefreshGeneration)
+    if started then
+      message = message .. " Experimental MapWise walking refinement is running in the background."
+    else
+      message = message .. " Experimental MapWise walking refinement was skipped: "
+        .. tostring(refinementError)
+    end
+  end
   SetStatus(message)
   return "rebuilt"
 end
@@ -4558,6 +4752,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger)
   if forceRebuild == nil then forceRebuild = fromRefresh ~= true end
   trigger = type(trigger) == "string" and trigger ~= "" and trigger
     or fromRefresh == true and "Automatic refresh" or "Manual build"
+  CancelBackgroundWalkRefinement()
   if frame.buildingRoute then
     if fromRefresh then
       frame.routeRefreshPending = true
@@ -4596,6 +4791,10 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger)
 
   local worker = coroutine.create(function() return BuildRouteNow(forceRebuild == true) end)
   local function finish(success, result)
+    if ToDo.WalkRouteRefinement
+      and type(ToDo.WalkRouteRefinement.FinishRouteBuild) == "function" then
+      ToDo.WalkRouteRefinement.FinishRouteBuild()
+    end
     frame.buildingRoute = false
     frame.routeBuildResume = nil
     frame.routeBuildPausedForCombat = nil
@@ -4668,6 +4867,10 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger)
       return
     end
     frame.routeBuildPausedForCombat = nil
+    if ToDo.WalkRouteRefinement
+      and type(ToDo.WalkRouteRefinement.BeforeRouteBuildResume) == "function" then
+      ToDo.WalkRouteRefinement.BeforeRouteBuildResume()
+    end
     local ok, result = coroutine.resume(worker)
     if not ok then
       finish(false, result)
@@ -4680,6 +4883,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger)
     end
   end
 
+  frame.routeBuildResume = resume
   if C_Timer and type(C_Timer.After) == "function" then
     C_Timer.After(0, resume)
   else
@@ -4689,6 +4893,7 @@ end
 
 local function ScheduleRouteRefresh(forceRebuild, trigger)
   trigger = type(trigger) == "string" and trigger or "Automatic refresh"
+  CancelBackgroundWalkRefinement()
   routeRefreshGeneration = routeRefreshGeneration + 1
   local generation = routeRefreshGeneration
   local function refresh()
@@ -4774,6 +4979,45 @@ ToDo.AvailableQuest.ApplyRadius = function(edit)
     elseif autoRouteEnabled then
       SetStatus("Optional-task radius saved. Build a route with optional sources to apply it.")
     end
+  end
+end
+
+ToDo.WalkRouteRefinement.ApplySettings = function(widget)
+  if not db or not widget then return end
+  if frame and frame.buildingRoute then
+    RenderSettings()
+    return
+  end
+
+  local current = ToDo.WalkRouteRefinement.NormalizeSettings(db.experimentalWalkRefinement)
+  local updated = {}
+  for key, value in pairs(current) do updated[key] = value end
+  local key = widget.settingKey
+  if key == "enabled" then
+    updated.enabled = widget:GetChecked() == true
+  elseif key and current[key] ~= nil then
+    local value = tonumber(widget:GetText())
+    if Number(value) then updated[key] = value end
+  else
+    return
+  end
+
+  local normalized = ToDo.WalkRouteRefinement.NormalizeSettings(updated)
+  local changed = false
+  for setting, value in pairs(normalized) do
+    if current[setting] ~= value then changed = true end
+  end
+  db.experimentalWalkRefinement = normalized
+  if key ~= "enabled" then widget:SetText(tostring(normalized[key])) end
+  if type(widget.ClearFocus) == "function" then widget:ClearFocus() end
+  if not changed then return end
+
+  RenderOpenWindows()
+  if autoRouteEnabled and HasRouteSources() then
+    SetStatus("Experimental walking settings changed. Updating the route...")
+    ScheduleRouteRefresh(false, "Experimental walking settings changed")
+  else
+    SetStatus("Experimental walking settings saved. Build a route to apply them.")
   end
 end
 
@@ -5351,7 +5595,7 @@ local function NewRouteGapRow(parent)
   return row
 end
 
-local function NewFlightTaskRow(parent)
+local function NewTravelTaskRow(parent)
   local row = CreateFrame("Frame", nil, parent)
   row:SetHeight(38)
   row.bg = row:CreateTexture(nil, "BACKGROUND")
@@ -5360,7 +5604,6 @@ local function NewFlightTaskRow(parent)
   row.kindIcon = row:CreateTexture(nil, "ARTWORK")
   row.kindIcon:SetSize(14, 14)
   row.kindIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -6)
-  row.kindIcon:SetTexture("Interface\\MINIMAP\\TRACKING\\FlightMaster")
   row.category = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   row.category:SetPoint("TOPLEFT", row.kindIcon, "TOPRIGHT", 5, -1)
   row.category:SetText("TRAVEL TASK")
@@ -5371,15 +5614,16 @@ local function NewFlightTaskRow(parent)
   row.navButton:SetText("Nav")
   row.navButton:SetScript("OnClick", function(self)
     if frame.buildingRoute then return end
-    local flightRow = self:GetParent()
-    local leg = flightRow.leg
+    local travelRow = self:GetParent()
+    local leg = travelRow.leg
     if type(leg) ~= "table" or type(leg.a) ~= "table" then
-      SetStatus("This flight instruction has no usable boarding point.")
+      SetStatus("This travel instruction has no usable boarding point.")
       return
     end
-    local masterName = StepLocation({ point = leg.a })
-    local title = "Flight master at " .. masterName
-    local routed, message = RouteToStep(flightRow.stepIndex, leg.a, title)
+    local boardingName = StepLocation({ point = leg.a })
+    local title = leg.k == "boat" and "Boat dock at " .. boardingName
+      or "Flight master at " .. boardingName
+    local routed, message = RouteToStep(travelRow.stepIndex, leg.a, title)
     if not routed then
       SetStatus(message)
       return
@@ -5387,10 +5631,11 @@ local function NewFlightTaskRow(parent)
     SetStatus("Navigation target updated to " .. title .. ". " .. tostring(message))
   end)
   row.navButton:SetScript("OnEnter", function(self)
-    local flightRow = self:GetParent()
-    local leg = flightRow.leg
+    local travelRow = self:GetParent()
+    local leg = travelRow.leg
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Navigate to the boarding flight master", 1, 1, 1)
+    GameTooltip:AddLine(leg and leg.k == "boat"
+      and "Navigate to the boat dock" or "Navigate to the boarding flight master", 1, 1, 1)
     if type(leg) == "table" and type(leg.a) == "table" then
       GameTooltip:AddLine(StepLocation({ point = leg.a }), ACCENT[1], ACCENT[2], ACCENT[3], true)
     end
@@ -5698,6 +5943,41 @@ RenderSettings = function()
   for index = #blacklistedQuestIDs + 1, #settingsFrame.availableQuestBlacklistRows do
     settingsFrame.availableQuestBlacklistRows[index]:Hide()
   end
+  local refinementSettings = db.experimentalWalkRefinement
+  settingsFrame.walkRefinementHeading:ClearAllPoints()
+  settingsFrame.walkRefinementHeading:SetPoint("TOPLEFT",
+    settingsFrame.sourceContent, "TOPLEFT", 4, -sourceY)
+  settingsFrame.walkRefinementHeading:SetWidth(sourceWidth - 8)
+  settingsFrame.walkRefinementHeading:SetText("EXPERIMENTAL")
+  sourceY = sourceY + 19
+  settingsFrame.walkRefinementToggle:ClearAllPoints()
+  settingsFrame.walkRefinementToggle:SetPoint("TOPLEFT",
+    settingsFrame.sourceContent, "TOPLEFT", 0, -sourceY - 2)
+  settingsFrame.walkRefinementToggle.label:ClearAllPoints()
+  settingsFrame.walkRefinementToggle.label:SetPoint("LEFT",
+    settingsFrame.walkRefinementToggle, "RIGHT", 1, 0)
+  settingsFrame.walkRefinementToggle:SetChecked(refinementSettings.enabled == true)
+  if frame.buildingRoute then settingsFrame.walkRefinementToggle:Disable()
+  else settingsFrame.walkRefinementToggle:Enable() end
+  sourceY = sourceY + 27
+  settingsFrame.walkRefinementDescription:ClearAllPoints()
+  settingsFrame.walkRefinementDescription:SetPoint("TOPLEFT",
+    settingsFrame.sourceContent, "TOPLEFT", 5, -sourceY)
+  settingsFrame.walkRefinementDescription:SetWidth(sourceWidth - 10)
+  settingsFrame.walkRefinementDescription:SetHeight(32)
+  sourceY = sourceY + 37
+  for _, key in ipairs({ "minDistance", "maxDistance", "clusterRadius", "maxQueries" }) do
+    local input = settingsFrame.walkRefinementInputs[key]
+    input.label:ClearAllPoints()
+    input.label:SetPoint("LEFT", settingsFrame.sourceContent, "TOPLEFT", 5, -sourceY - 9)
+    input:SetPoint("RIGHT", settingsFrame.sourceContent, "TOPRIGHT", -5, -sourceY - 1)
+    if not input:HasFocus() then
+      input:SetText(tostring(refinementSettings[key]))
+    end
+    if frame.buildingRoute then input:Disable() else input:Enable() end
+    sourceY = sourceY + 23
+  end
+  sourceY = sourceY + 6
   settingsFrame.sourceContent:SetHeight(math.max(sourceY, 1))
   if settingsFrame.sourceScroll.UpdateScrollChildRect then
     settingsFrame.sourceScroll:UpdateScrollChildRect()
@@ -5822,18 +6102,20 @@ local function Render()
   frame.routeHeading:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -78)
   local activeStep = activeStepIndex and routeSteps[activeStepIndex]
   local activeBreakdown = activeStep and ToDo.ActiveRouteBreakdown(activeStepIndex, activeStep)
-  local activeFlightLegs = {}
+  local activeTravelLegs = {}
   if activeBreakdown and not activeBreakdown.pending and not activeBreakdown.error then
     for _, leg in ipairs(activeBreakdown.legs or {}) do
-      if leg.k == "flight" and type(leg.a) == "table" and type(leg.b) == "table" then
-        activeFlightLegs[#activeFlightLegs + 1] = {
+      if (leg.k == "flight" or leg.k == "boat" and not leg.onboard)
+        and type(leg.a) == "table" and type(leg.b) == "table" then
+        activeTravelLegs[#activeTravelLegs + 1] = {
           leg = leg,
-          unavailable = ToDo.FlightLegUnavailable(leg, activeBreakdown.route),
+          unavailable = leg.k == "flight"
+            and ToDo.FlightLegUnavailable(leg, activeBreakdown.route) or false,
         }
       end
     end
   end
-  frame.routeHeading:SetText(string.format("ROUTE TASKS (%d)", #routeSteps + #activeFlightLegs))
+  frame.routeHeading:SetText(string.format("ROUTE TASKS (%d)", #routeSteps + #activeTravelLegs))
   frame.scroll:ClearAllPoints()
   frame.scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -96)
   frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, 42)
@@ -5919,39 +6201,45 @@ local function Render()
   for index = 1, #routeSteps do
     if not rows[index] then rows[index] = NewTaskRow(frame.content) end
   end
-  local usedFlightRows = 0
+  local usedTravelRows = 0
   for index, step in ipairs(routeSteps) do
-    if index == activeStepIndex and activeBreakdown and #activeFlightLegs > 0 then
-      for _, leg in ipairs(activeFlightLegs) do
-        usedFlightRows = usedFlightRows + 1
-        local flightRow = routeFlightRows[usedFlightRows]
-        if not flightRow then
-          flightRow = NewFlightTaskRow(frame.content)
-          routeFlightRows[usedFlightRows] = flightRow
+    if index == activeStepIndex and activeBreakdown and #activeTravelLegs > 0 then
+      for _, leg in ipairs(activeTravelLegs) do
+        usedTravelRows = usedTravelRows + 1
+        local travelRow = routeTravelRows[usedTravelRows]
+        if not travelRow then
+          travelRow = NewTravelTaskRow(frame.content)
+          routeTravelRows[usedTravelRows] = travelRow
         end
-        local flight = leg.leg
-        flightRow.stepIndex = index
-        flightRow.leg = flight
-        flightRow.unavailable = leg.unavailable
-        flightRow.navButton:SetEnabled(not frame.buildingRoute)
-        flightRow:ClearAllPoints()
-        flightRow:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -y)
-        flightRow:SetSize(width, 38)
-        flightRow.category:SetText(leg.unavailable and "FLIGHT UNAVAILABLE" or "TRAVEL TASK")
-        SetColor(flightRow.category, leg.unavailable and { 1, 0.65, 0.3 } or ACCENT)
-        flightRow.title:SetText((leg.unavailable and "Unavailable flight to " or "Take flight to ")
-          .. StepLocation({ point = flight.b }))
-        local flightDetails = leg.unavailable
+        local travel = leg.leg
+        local isBoat = travel.k == "boat"
+        travelRow.stepIndex = index
+        travelRow.leg = travel
+        travelRow.unavailable = leg.unavailable
+        travelRow.kindIcon:SetTexture(isBoat and "Interface\\Icons\\INV_Misc_Boat_01"
+          or "Interface\\MINIMAP\\TRACKING\\FlightMaster")
+        travelRow.navButton:SetEnabled(not frame.buildingRoute)
+        travelRow:ClearAllPoints()
+        travelRow:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -y)
+        travelRow:SetSize(width, 38)
+        travelRow.category:SetText(leg.unavailable and "FLIGHT UNAVAILABLE"
+          or isBoat and "BOAT TASK" or "TRAVEL TASK")
+        SetColor(travelRow.category, leg.unavailable and { 1, 0.65, 0.3 } or ACCENT)
+        travelRow.title:SetText((leg.unavailable and "Unavailable flight to "
+          or isBoat and "Take boat to " or "Take flight to ")
+          .. StepLocation({ point = travel.b }))
+        local travelDetails = leg.unavailable
           and { "Not available on the last taxi map." }
-          or { "Board at " .. StepLocation({ point = flight.a }) }
-        local flightDuration = not leg.unavailable and DurationText(flight.s)
-        if flightDuration then flightDetails[#flightDetails + 1] = "~" .. flightDuration end
-        if not leg.unavailable and Number(flight.wait) and flight.wait > 0 then
-          local waitDuration = DurationText(flight.wait)
-          if waitDuration then flightDetails[#flightDetails + 1] = "wait " .. waitDuration end
+          or { "Board at " .. StepLocation({ point = travel.a }) }
+        local travelDuration = not leg.unavailable
+          and DurationText(isBoat and travel.ride or travel.s)
+        if travelDuration then travelDetails[#travelDetails + 1] = "~" .. travelDuration end
+        if not leg.unavailable and Number(travel.wait) and travel.wait > 0 then
+          local waitDuration = DurationText(travel.wait)
+          if waitDuration then travelDetails[#travelDetails + 1] = "wait " .. waitDuration end
         end
-        flightRow.detail:SetText(table.concat(flightDetails, " · "))
-        flightRow:Show()
+        travelRow.detail:SetText(table.concat(travelDetails, " · "))
+        travelRow:Show()
         y = y + 42
       end
     end
@@ -6038,12 +6326,12 @@ local function Render()
         breakdownLines[1] = "MapWise: " .. tostring(breakdown.error)
       else
         for _, leg in ipairs(breakdown.legs or {}) do
-          if leg.k ~= "flight" then
+          if leg.k ~= "flight" and leg.k ~= "boat" then
             breakdownLines[#breakdownLines + 1] =
               RouteLegText(leg, #breakdownLines + 1)
           end
         end
-        if #breakdownLines == 0 and #activeFlightLegs == 0 then
+        if #breakdownLines == 0 and #activeTravelLegs == 0 then
           breakdownLines[1] = "MapWise returned no route steps for this leg."
         end
       end
@@ -6107,7 +6395,7 @@ local function Render()
       y = y + gapHeight + 4
     end
   end
-  for index = usedFlightRows + 1, #routeFlightRows do routeFlightRows[index]:Hide() end
+  for index = usedTravelRows + 1, #routeTravelRows do routeTravelRows[index]:Hide() end
   for index = #routeSteps + 1, #rows do rows[index]:Hide() end
   local usedGapRows = math.max(0, #routeSteps - 1)
   for index = usedGapRows + 1, #routeGapRows do routeGapRows[index]:Hide() end
@@ -6442,6 +6730,76 @@ CreateSettingsWindow = function()
   settingsFrame.availableQuestBlacklistEmpty:SetWordWrap(true)
   SetColor(settingsFrame.availableQuestBlacklistEmpty, MUTED)
   settingsFrame.availableQuestBlacklistRows = {}
+
+  settingsFrame.walkRefinementHeading =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  SetColor(settingsFrame.walkRefinementHeading, ACCENT)
+  settingsFrame.walkRefinementToggle =
+    CreateFrame("CheckButton", nil, settingsFrame.sourceContent, "UICheckButtonTemplate")
+  settingsFrame.walkRefinementToggle:SetSize(22, 22)
+  settingsFrame.walkRefinementToggle.settingKey = "enabled"
+  settingsFrame.walkRefinementToggle.label =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  settingsFrame.walkRefinementToggle.label:SetText("Refine estimates with MapWise walking paths")
+  SetColor(settingsFrame.walkRefinementToggle.label, TEXT)
+  if settingsFrame.walkRefinementToggle.SetHitRectInsets then
+    settingsFrame.walkRefinementToggle:SetHitRectInsets(0, -300, 0, 0)
+  end
+  settingsFrame.walkRefinementToggle:SetScript("OnClick", function(self)
+    if frame.buildingRoute then
+      self:SetChecked(db.experimentalWalkRefinement.enabled == true)
+      return
+    end
+    ToDo.WalkRouteRefinement.ApplySettings(self)
+  end)
+  settingsFrame.walkRefinementToggle:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Experimental MapWise walking refinement", 1, 1, 1)
+    GameTooltip:AddLine("Uses isolated, walking-only MapWise calculations to refine optimizer edge costs. It does not update MapWise's displayed route or navigation.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  settingsFrame.walkRefinementToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  settingsFrame.walkRefinementDescription =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  settingsFrame.walkRefinementDescription:SetJustifyH("LEFT")
+  settingsFrame.walkRefinementDescription:SetWordWrap(true)
+  settingsFrame.walkRefinementDescription:SetText(
+    "Clusters nearby task points and caches eligible walking estimates for later route builds.")
+  SetColor(settingsFrame.walkRefinementDescription, MUTED)
+  settingsFrame.walkRefinementInputs = {}
+  for _, setting in ipairs({
+    { key = "minDistance", label = "Minimum edge distance (yd)", tooltip = "Skip edges shorter than this direct distance in yards." },
+    { key = "maxDistance", label = "Maximum edge distance (yd)", tooltip = "Skip edges longer than this direct distance in yards." },
+    { key = "clusterRadius", label = "Cluster radius (yd)", tooltip = "Group nearby task points within this radius and query between representative points." },
+    { key = "maxQueries", label = "Maximum queries per build", tooltip = "Bound the number of new MapWise walking calculations in one route build." },
+  }) do
+    local key, label, tooltip = setting.key, setting.label, setting.tooltip
+    local input = CreateFrame("EditBox", nil, settingsFrame.sourceContent, "InputBoxTemplate")
+    input:SetSize(52, 18)
+    input:SetAutoFocus(false)
+    input:SetNumeric(true)
+    input:SetMaxLetters(5)
+    input.settingKey = key
+    input.label = settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY",
+      "GameFontHighlightSmall")
+    input.label:SetText(label)
+    SetColor(input.label, TEXT)
+    input:SetScript("OnEnterPressed", ToDo.WalkRouteRefinement.ApplySettings)
+    input:SetScript("OnEditFocusLost", ToDo.WalkRouteRefinement.ApplySettings)
+    input:SetScript("OnEscapePressed", function(edit)
+      edit:SetText(tostring(db.experimentalWalkRefinement[edit.settingKey]))
+      edit:ClearFocus()
+    end)
+    input:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine(label, 1, 1, 1)
+      GameTooltip:AddLine(tooltip, 0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    input:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    settingsFrame.walkRefinementInputs[key] = input
+  end
 
   settingsFrame.routeButton = CreateFrame("Button", nil, settingsFrame, "UIPanelButtonTemplate")
   settingsFrame.routeButton:SetSize(160, 28)
@@ -6780,6 +7138,8 @@ addonLoaded:SetScript("OnEvent", function(_, event, ...)
     db.routeDisplays = type(db.routeDisplays) == "table" and db.routeDisplays or {}
     db.availableQuestBlacklist = type(db.availableQuestBlacklist) == "table"
       and db.availableQuestBlacklist or {}
+    db.experimentalWalkRefinement = ToDo.WalkRouteRefinement.NormalizeSettings(
+      db.experimentalWalkRefinement)
     if type(db.openOnLogin) ~= "boolean" then db.openOnLogin = true end
     for id, enabled in pairs(routeDisplayDefaults) do
       if type(db.routeDisplays[id]) ~= "boolean" then db.routeDisplays[id] = enabled end
@@ -6877,6 +7237,10 @@ addonLoaded:SetScript("OnEvent", function(_, event, ...)
         elseif trigger then
           RouteBuildLog(trigger, "Route not rebuilt (automatic updates are off)")
         end
+      end
+      local refinement = ToDo.WalkRouteRefinement
+      if type(refinement) == "table" and type(refinement.ResumeBackground) == "function" then
+        refinement.ResumeBackground()
       end
     end
     if event == "PLAYER_ENTERING_WORLD" and not autoOpenOnLoginHandled then
