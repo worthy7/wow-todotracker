@@ -1,20 +1,32 @@
 local ADDON, ToDo = ...
 ToDo = ToDo or {}
+ToDo.SourceModes = ToDo.SourceModes or {}
+ToDo.SourceModes.OFF = "off"
+ToDo.SourceModes.REQUIRED = "required"
+ToDo.SourceModes.OPTIONAL = "optional"
 
-local MIN_WIDTH, MIN_HEIGHT = 500, 420
+local MIN_WIDTH, MIN_HEIGHT = 340, 420
 local MAX_WIDTH, MAX_HEIGHT = 620, 820
 local SETTINGS_WIDTH, SETTINGS_HEIGHT = 390, 640
+local ROUTE_REFRESH_DEBOUNCE = 2
 local ACCENT = { 0.56, 0.74, 0.72 }
 local TEXT = { 0.93, 0.94, 0.95 }
 local MUTED = { 0.62, 0.67, 0.71 }
+ToDo.AvailableQuest = ToDo.AvailableQuest or {}
+ToDo.AvailableQuest.DEFAULT_RADIUS = 500
+ToDo.AvailableQuest.MAX_RADIUS = 5000
 local sources = {
   { id = "quests", title = "Pending quest objectives", detail = "Route unfinished quest objectives through MapWise." },
+  { id = "availableQuests", title = "Available quests", detail = "Choose which Questie starter types to include, then route them as required tasks or nearby optional tasks. Available quests do not expand the optional search area. Ignore an individual quest to blacklist it until removed in Settings." },
+  { id = "availableQuestNPC", title = "NPCs", detail = "Include quests offered directly by NPC quest givers.", parent = "availableQuests", compact = true },
+  { id = "availableQuestMobDrops", title = "Mob drops", detail = "Include quests started by items dropped by NPCs.", parent = "availableQuests", compact = true },
+  { id = "availableQuestOther", title = "Other starters", detail = "Include game objects, items from objects, and faction-available item vendors.", parent = "availableQuests", compact = true },
   { id = "turnIns", title = "Completed quest turn-ins", detail = "Route completed quests to their hand-in locations.", },
   { id = "pvpQuests", title = "PvP quests", detail = "Route unfinished objectives and completed turn-ins tagged as PvP by QuestieDB." },
   { id = "includeDungeons", title = "Include dungeons", detail = "Include dungeon quests across all quest sources." },
-  { id = "flightPaths", title = "Untaken flight paths", detail = "Choose whether to route confirmed untaken paths, unconfirmed paths, or both.", master = true },
-  { id = "flightPathsUndiscovered", title = "Undiscovered", detail = "Route only flight paths confirmed as not learned.", parent = "flightPaths", compact = true },
-  { id = "flightPathsUnconfirmed", title = "Unconfirmed", detail = "Route flight masters whose path status has not been checked. These are not confirmed as untaken.", parent = "flightPaths", compact = true },
+  { id = "flightPaths", title = "Untaken flight paths", detail = "Configure undiscovered and unconfirmed flight paths independently.", group = true },
+  { id = "flightPathsUndiscovered", title = "Undiscovered", detail = "Route flight paths confirmed as not learned.", parent = "flightPaths", compact = true, master = true },
+  { id = "flightPathsUnconfirmed", title = "Unconfirmed", detail = "Route flight masters whose path status has not been checked. These are not confirmed as untaken.", parent = "flightPaths", compact = true, master = true },
   { id = "skillUpgrades", title = "Skill upgrades", detail = "Choose class skills and profession cap unlocks or recipes.", master = true },
   { id = "classSkills", title = "Class skills", detail = "Spells your class can currently learn at a trainer.", parent = "skillUpgrades" },
   { id = "firstAidSkill", title = "First Aid", mode = "skill", detail = "Find the next First Aid skill-cap unlock.", parent = "skillUpgrades", compact = true },
@@ -27,13 +39,24 @@ local sources = {
   { id = "profession1Recipes", detail = "Find unlearned recipes sold for your first selected profession.", parent = "skillUpgrades", professionSlot = 1, mode = "recipes", compact = true },
   { id = "profession2Skill", detail = "Find the next skill-cap unlock for your second selected profession.", parent = "skillUpgrades", professionSlot = 2, mode = "skill", compact = true },
   { id = "profession2Recipes", detail = "Find unlearned recipes sold for your second selected profession.", parent = "skillUpgrades", professionSlot = 2, mode = "recipes", compact = true },
+  { id = "books", title = "Books", detail = "Route missing library books and batch their individual turn-ins at your faction's librarian.", master = true },
+  { id = "bookPickups", title = "Pick up books", detail = "Route each missing library book from OneForAll's book catalog.", parent = "books", compact = true },
+  { id = "bookTurnIns", title = "Turn in books", detail = "Turn in carried books and books planned for pickup. The grouped librarian stop follows all planned book pickups.", parent = "books", compact = true },
 }
 local sourceDefaults = {
-  quests = true,
-  turnIns = true,
-  pvpQuests = true,
-  flightPaths = false,
-  skillUpgrades = false,
+  quests = "required",
+  availableQuests = "off",
+  availableQuestNPC = true,
+  availableQuestMobDrops = true,
+  availableQuestOther = true,
+  turnIns = "required",
+  pvpQuests = "required",
+  flightPathsUndiscovered = "off",
+  flightPathsUnconfirmed = "off",
+  skillUpgrades = "off",
+  books = "off",
+  bookPickups = false,
+  bookTurnIns = false,
   classSkills = false,
   firstAidSkill = false,
   firstAidRecipes = false,
@@ -54,32 +77,26 @@ local routeDisplayDefaults = {
   mapWiseRoute = true,
   tomTomArrow = false,
 }
-local legacySkillSources = {
-  sharedProfessions = {
-    "firstAidSkill", "firstAidRecipes", "cookingSkill", "cookingRecipes", "fishingSkill", "fishingRecipes",
-  },
-  profession1 = { "profession1Skill", "profession1Recipes" },
-  profession2 = { "profession2Skill", "profession2Recipes" },
-}
 local routeRefreshEvents = {
-  QUEST_WATCH_UPDATE = true,
-  QUEST_ACCEPTED = true,
-  QUEST_REMOVED = true,
-  QUEST_TURNED_IN = true,
-  PLAYER_REGEN_ENABLED = true,
-  PLAYER_LEVEL_UP = true,
-  SPELLS_CHANGED = true,
-  SKILL_LINES_CHANGED = true,
-  TRADE_SKILL_UPDATE = true,
-  TRAINER_SHOW = true,
-  TRAINER_UPDATE = true,
-  TAXIMAP_OPENED = true,
-  TAXI_NODE_STATUS_CHANGED = true,
-  MAP_EXPLORATION_UPDATED = true,
-  PLAYER_ENTERING_WORLD = true,
-  ZONE_CHANGED_NEW_AREA = true,
+  QUEST_WATCH_UPDATE = "quest",
+  QUEST_ACCEPTED = "quest",
+  QUEST_REMOVED = "quest",
+  QUEST_TURNED_IN = "quest",
+  PLAYER_LEVEL_UP = "level",
+  SPELLS_CHANGED = "skill",
+  SKILL_LINES_CHANGED = "skill",
+  TRADE_SKILL_UPDATE = "skill",
+  TRAINER_SHOW = "trainer",
+  TRAINER_UPDATE = "trainer",
+  TAXIMAP_OPENED = "taxi",
+  TAXI_NODE_STATUS_CHANGED = "taxi",
+  MAP_EXPLORATION_UPDATED = "flightPaths",
+  PLAYER_ENTERING_WORLD = "location",
+  ZONE_CHANGED_NEW_AREA = "location",
+  HEARTHSTONE_BOUND = "hearthstone",
 }
 local DEFAULT_QUEST_LEVEL_GAP = 2
+local DEFAULT_AVAILABLE_QUEST_LEVEL_GAP = 5
 local MAX_QUEST_LEVEL_GAP = 60
 local QUEST_OBJECTIVE_FALLBACKS = {
   { id = "all", label = "All alternatives", categories = { "auctionHouse", "farming", "crafting" } },
@@ -96,9 +113,11 @@ local ToggleSettingsWindow
 local rows = {}
 local routeGapRows = {}
 local routeStartGapRow
+local routeFlightRows = {}
 local sourceRows = {}
 local routeSteps = {}
 local activeStepIndex
+local routeTravelTime
 local routeBreakdown
 local routeBreakdownGeneration = 0
 local sourceTaskCountDetails = {}
@@ -110,12 +129,12 @@ local mapwiseRouteOwned = false
 local mapwiseRouteGoal
 local mapwiseRouteActiveRoute
 local db
+local diagnosticChatFrame
 local autoRouteEnabled = false
 local routeRefreshGeneration = 0
 local taxiCaptureGeneration = 0
 local autoOpenOnLoginHandled = false
 local routeStartGapElapsed = 0
-local activeFlightPathDebugLines
 local sourceTaskCounts = {}
 local sourceTaskCountWarnings = {}
 local sourceTaskCountsDirty = true
@@ -130,14 +149,160 @@ local function Number(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
+ToDo.SourceModes.Get = function(id)
+  local mode = db and db.sources and db.sources[id]
+  if mode == ToDo.SourceModes.REQUIRED or mode == ToDo.SourceModes.OPTIONAL then return mode end
+  return ToDo.SourceModes.OFF
+end
+ToDo.SourceModes.IsEnabled = function(id)
+  return ToDo.SourceModes.Get(id) ~= ToDo.SourceModes.OFF
+end
+ToDo.SourceModes.IsRequired = function(id)
+  return ToDo.SourceModes.Get(id) == ToDo.SourceModes.REQUIRED
+end
+local function FlightPathsEnabled()
+  return ToDo.SourceModes.IsEnabled("flightPathsUndiscovered")
+    or ToDo.SourceModes.IsEnabled("flightPathsUnconfirmed")
+end
+local function SourceGroupEnabled(id)
+  return id == "flightPaths" or ToDo.SourceModes.IsEnabled(id)
+end
+local function FlightPathSourceID(stop)
+  if stop.flightPathStatus == "undiscovered" then return "flightPathsUndiscovered" end
+  if stop.flightPathStatus == "unconfirmed" then return "flightPathsUnconfirmed" end
+end
+ToDo.SourceModes.HasAvailableQuestCategories = function()
+  return db and db.sources and (db.sources.availableQuestNPC == true
+    or db.sources.availableQuestMobDrops == true or db.sources.availableQuestOther == true) or false
+end
+ToDo.AvailableQuest.SelectedCategories = function()
+  local selected = db and db.sources or {}
+  return {
+    npc = selected.availableQuestNPC == true,
+    mobDrops = selected.availableQuestMobDrops == true,
+    other = selected.availableQuestOther == true,
+  }
+end
+ToDo.SourceModes.Next = function(id)
+  local mode = ToDo.SourceModes.Get(id)
+  if mode == ToDo.SourceModes.OFF then return ToDo.SourceModes.REQUIRED end
+  if mode == ToDo.SourceModes.REQUIRED then return ToDo.SourceModes.OPTIONAL end
+  return ToDo.SourceModes.OFF
+end
+ToDo.SourceModes.AddStop = function(requiredStops, optionalStops, stop, id)
+  if ToDo.SourceModes.IsRequired(id) then
+    requiredStops[#requiredStops + 1] = stop
+  elseif ToDo.SourceModes.Get(id) == ToDo.SourceModes.OPTIONAL then
+    optionalStops[#optionalStops + 1] = stop
+  end
+end
+ToDo.SourceModes.HasOptional = function()
+  for _, id in ipairs({ "quests", "turnIns", "pvpQuests" }) do
+    if ToDo.SourceModes.Get(id) == ToDo.SourceModes.OPTIONAL then return true end
+  end
+  if ToDo.SourceModes.Get("availableQuests") == ToDo.SourceModes.OPTIONAL
+    and ToDo.SourceModes.HasAvailableQuestCategories() then return true end
+  if ToDo.SourceModes.Get("flightPathsUndiscovered") == ToDo.SourceModes.OPTIONAL
+    or ToDo.SourceModes.Get("flightPathsUnconfirmed") == ToDo.SourceModes.OPTIONAL then
+    return true
+  end
+  if ToDo.SourceModes.Get("skillUpgrades") == ToDo.SourceModes.OPTIONAL then
+    for _, source in ipairs(sources) do
+      if source.parent == "skillUpgrades" and db.sources[source.id] then return true end
+    end
+  end
+  if ToDo.SourceModes.Get("books") == ToDo.SourceModes.OPTIONAL
+    and (db.sources.bookPickups or db.sources.bookTurnIns) then return true end
+  return false
+end
+ToDo.SourceModes.FilterOptional = function(optionalStops, requiredStops, api)
+  local planner = type(api) == "table" and api.RoutePlanner
+  if type(planner) ~= "table" or type(planner.Distance) ~= "function" then
+    return {}, 0, "MapWise distance calculation is unavailable for optional tasks."
+  end
+  local function hasWorldPoint(point)
+    return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
+  end
+  local anchors = {}
+  local function addAnchor(point)
+    if not hasWorldPoint(point) then return false end
+    for _, anchor in ipairs(anchors) do
+      if point.c == anchor.c and point.x == anchor.x and point.y == anchor.y then
+        return true
+      end
+    end
+    anchors[#anchors + 1] = point
+    return true
+  end
+  for _, stop in ipairs(requiredStops or {}) do
+    if hasWorldPoint(stop.point) then
+      addAnchor(stop.point)
+    else
+      for _, point in ipairs(stop.points or {}) do
+        addAnchor(point)
+      end
+    end
+  end
+  local playerWarning
+  if type(planner.Player) == "function" then
+    local ok, point = pcall(planner.Player, planner)
+    if ok and addAnchor(point) then
+      playerWarning = nil
+    elseif not ok then
+      playerWarning = "Could not read the player location for optional tasks: " .. tostring(point)
+    else
+      playerWarning = "MapWise did not provide a usable player location for optional tasks."
+    end
+  else
+    playerWarning = "MapWise player location is unavailable for optional tasks."
+  end
+  if #anchors == 0 then
+    return {}, 0, playerWarning or "No required task or player location is available to anchor optional tasks."
+  end
+
+  local radius = db.optionalTaskRadius
+  local filtered = {}
+  for _, stop in ipairs(optionalStops or {}) do
+    local candidates = stop.points
+    if type(candidates) ~= "table" then candidates = { stop.point } end
+    local nearby = {}
+    for _, point in ipairs(candidates) do
+      if hasWorldPoint(point) then
+        for _, anchor in ipairs(anchors) do
+          if point.c == anchor.c then
+            local ok, distance = pcall(planner.Distance, point, anchor)
+            if ok and Number(distance) and distance <= radius then
+              nearby[#nearby + 1] = point
+              break
+            end
+          end
+        end
+      end
+    end
+    if #nearby > 0 then
+      local filteredStop = {}
+      for key, value in pairs(stop) do filteredStop[key] = value end
+      filteredStop.points = nearby
+      filtered[#filtered + 1] = filteredStop
+    end
+  end
+  return filtered, #anchors, playerWarning
+end
+
 local function SetColor(region, color)
   region:SetTextColor(color[1], color[2], color[3])
 end
 
-local function NormalizeQuestLevelGap(value)
+local function NormalizeQuestLevelGap(value, defaultValue)
   value = tonumber(value)
-  if not Number(value) then return DEFAULT_QUEST_LEVEL_GAP end
+  if not Number(value) then return defaultValue or DEFAULT_QUEST_LEVEL_GAP end
   return math.max(0, math.min(MAX_QUEST_LEVEL_GAP, math.floor(value)))
+end
+
+ToDo.AvailableQuest.NormalizeRadius = function(value)
+  value = tonumber(value)
+  if not Number(value) then return ToDo.AvailableQuest.DEFAULT_RADIUS end
+  return math.max(0, math.min(ToDo.AvailableQuest.MAX_RADIUS, math.floor(value)))
 end
 
 local function NormalizeQuestObjectiveFallback(value)
@@ -178,6 +343,20 @@ local function QuestieDatabase()
   if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then return nil end
   questieDB = loader:ImportModule("QuestieDB")
   return type(questieDB) == "table" and questieDB or nil
+end
+
+ToDo.AvailableQuest.QuestieModules = function()
+  local loader = type(_G) == "table" and _G.QuestieLoader
+  if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then
+    return nil, nil, nil
+  end
+  local availableOK, available = pcall(loader.ImportModule, loader, "AvailableQuests")
+  local zoneOK, zoneDB = pcall(loader.ImportModule, loader, "ZoneDB")
+  if not availableOK or type(available) ~= "table"
+    or not zoneOK or type(zoneDB) ~= "table" then
+    return nil, nil, nil
+  end
+  return available, zoneDB, QuestieDatabase()
 end
 
 local function DungeonQuestStatus(questID)
@@ -233,7 +412,8 @@ local function PvPQuestStatus(questID)
 end
 
 local function HasQuestSources()
-  return db.sources.quests == true or db.sources.turnIns == true or db.sources.pvpQuests == true
+  return ToDo.SourceModes.IsEnabled("quests") or ToDo.SourceModes.IsEnabled("turnIns")
+    or ToDo.SourceModes.IsEnabled("pvpQuests")
 end
 
 local function SelectedQuestIDs(includeDisabledSources, pvpOnly)
@@ -264,11 +444,11 @@ local function SelectedQuestIDs(includeDisabledSources, pvpOnly)
         or (pvpOnly == false and isPvP ~= true)
       local sourceEnabled
       if isPvP == true then
-        sourceEnabled = includeDisabledSources or db.sources.pvpQuests
+        sourceEnabled = includeDisabledSources or ToDo.SourceModes.IsEnabled("pvpQuests")
       elseif quest.complete == false then
-        sourceEnabled = includeDisabledSources or db.sources.quests
+        sourceEnabled = includeDisabledSources or ToDo.SourceModes.IsEnabled("quests")
       else
-        sourceEnabled = includeDisabledSources or db.sources.turnIns
+        sourceEnabled = includeDisabledSources or ToDo.SourceModes.IsEnabled("turnIns")
       end
       selected = groupMatches and sourceEnabled
     end
@@ -314,16 +494,61 @@ local function QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pv
 end
 
 local function SkillSourcesEnabled()
-  if db.sources.skillUpgrades ~= true then return false end
+  if not ToDo.SourceModes.IsEnabled("skillUpgrades") then return false end
   for _, source in ipairs(sources) do
     if source.parent == "skillUpgrades" and db.sources[source.id] == true then return true end
   end
   return false
 end
 
+local function QuestieReadyForSelectedSources()
+  if not HasQuestSources()
+    and not (ToDo.SourceModes.IsEnabled("availableQuests")
+      and ToDo.SourceModes.HasAvailableQuestCategories())
+    and not SkillSourcesEnabled() then
+    return true
+  end
+  local questie = type(_G) == "table" and _G.Questie
+  local questieAPI = type(questie) == "table" and questie.API
+  return type(questieAPI) ~= "table" or type(questieAPI.isReady) ~= "boolean"
+    or questieAPI.isReady
+end
+
 local function HasRouteSources()
   return HasQuestSources()
-    or db.sources.flightPaths == true or SkillSourcesEnabled()
+    or ToDo.SourceModes.IsEnabled("availableQuests")
+      and ToDo.SourceModes.HasAvailableQuestCategories()
+    or FlightPathsEnabled()
+    or SkillSourcesEnabled()
+    or ToDo.SourceModes.IsEnabled("books")
+      and (db.sources.bookPickups or db.sources.bookTurnIns)
+end
+
+local function ShouldRefreshRouteForEvent(event)
+  local eventType = routeRefreshEvents[event]
+  if eventType == "quest" then
+    return HasQuestSources() or (ToDo.SourceModes.IsEnabled("availableQuests")
+      and ToDo.SourceModes.HasAvailableQuestCategories())
+  end
+  if eventType == "skill" then
+    return SkillSourcesEnabled()
+  end
+  if eventType == "level" then
+    return HasQuestSources()
+      or (ToDo.SourceModes.IsEnabled("availableQuests")
+        and ToDo.SourceModes.HasAvailableQuestCategories())
+      or SkillSourcesEnabled()
+  end
+  if eventType == "flightPaths" then
+    return FlightPathsEnabled()
+  end
+  if eventType == "location" then
+    return HasRouteSources()
+  end
+  if eventType == "hearthstone" then
+    return HasRouteSources()
+  end
+  return false
 end
 
 local function SetStatus(message)
@@ -408,8 +633,11 @@ end
 local function TaskSourceLabel(step)
   local labels = {
     objective = "QUEST OBJECTIVE",
+    availableQuest = "AVAILABLE QUEST",
     turnin = "QUEST COMPLETION",
     flightPath = "FLIGHT PATH",
+    bookPickup = "BOOK PICKUP",
+    bookTurnIn = "BOOK TURN-IN",
     classSkill = "CLASS SKILL",
     professionSkill = "PROFESSION SKILL",
     professionRecipe = "PROFESSION RECIPE",
@@ -425,9 +653,12 @@ end
 
 local function TaskSourceIcon(step)
   local icons = {
-    objective = "Interface\\GossipFrame\\AvailableQuestIcon",
+    objective = "Interface\\Icons\\INV_Misc_Map_01",
+    availableQuest = "Interface\\GossipFrame\\AvailableQuestIcon",
     turnin = "Interface\\GossipFrame\\ActiveQuestIcon",
     flightPath = "Interface\\MINIMAP\\TRACKING\\FlightMaster",
+    bookPickup = "Interface\\Icons\\INV_Misc_Book_09",
+    bookTurnIn = "Interface\\Icons\\INV_Misc_Book_09",
     classSkill = "Interface\\GossipFrame\\TrainerGossipIcon",
     professionSkill = "Interface\\GossipFrame\\TrainerGossipIcon",
     professionRecipe = "Interface\\Icons\\INV_Scroll_05",
@@ -439,116 +670,6 @@ local function TaskSourceIcon(step)
     fishingRecipe = "Interface\\Icons\\Trade_Fishing",
   }
   return icons[step.kind]
-end
-
-local function QuestLogEntryIndex(questID)
-  local questLog = C_QuestLog
-  if type(questLog) == "table" and type(questLog.GetLogIndexForQuestID) == "function" then
-    local ok, index = pcall(questLog.GetLogIndexForQuestID, questID)
-    if ok and Number(index) and index > 0 then return math.floor(index) end
-  end
-  if type(questLog) == "table" and type(questLog.GetNumQuestLogEntries) == "function"
-    and type(questLog.GetInfo) == "function" then
-    local ok, count = pcall(questLog.GetNumQuestLogEntries)
-    if ok and Number(count) then
-      for index = 1, count do
-        local infoOK, info = pcall(questLog.GetInfo, index)
-        if infoOK and type(info) == "table" then
-          local fieldsOK, foundID, isHeader = pcall(function()
-            return info.questID, info.isHeader
-          end)
-          if fieldsOK and isHeader ~= true and Number(foundID) and foundID == questID then return index end
-        end
-      end
-    end
-  end
-  if type(GetNumQuestLogEntries) == "function" and type(GetQuestLogTitle) == "function" then
-    local ok, count = pcall(GetNumQuestLogEntries)
-    if ok and Number(count) then
-      for index = 1, count do
-        local entryOK, _, _, _, isHeader, _, _, _, foundID = pcall(GetQuestLogTitle, index)
-        if entryOK and isHeader ~= true and Number(foundID) and foundID == questID then return index end
-      end
-    end
-  end
-end
-
-local function QuestLogIsVisible()
-  local function isVisible(panel)
-    if panel and type(panel.IsShown) == "function" then
-      local ok, shown = pcall(panel.IsShown, panel)
-      return ok and shown == true
-    end
-    return false
-  end
-  return isVisible(QuestLogFrame) or isVisible(QuestMapFrame)
-end
-
-local function OpenQuestInLog(step)
-  if step.questStart then
-    if type(QuestMapFrame_OpenToQuestDetails) == "function" then
-      local opened, openError = pcall(QuestMapFrame_OpenToQuestDetails, step.questID)
-      if opened then return true end
-      return false, "Could not open quest details: " .. tostring(openError)
-    end
-    return false, "This skill-unlock quest is not accepted; visit its listed starter to view it."
-  end
-  local index = QuestLogEntryIndex(step.questID)
-  if not index then
-    return false, "Quest is no longer in the quest log: " .. tostring(step.questTitle)
-  end
-  if QuestLogFrame and type(QuestLog_SetSelection) == "function"
-    and type(ShowUIPanel) == "function" then
-    local opened, openError = pcall(ShowUIPanel, QuestLogFrame)
-    if not opened then return false, "Could not open the quest log: " .. tostring(openError) end
-    local selected, selectError = pcall(QuestLog_SetSelection, index)
-    if not selected then return false, "Could not select the quest: " .. tostring(selectError) end
-    if type(QuestLog_Update) == "function" then pcall(QuestLog_Update) end
-    return true
-  end
-  if type(QuestMapFrame_OpenToQuestDetails) == "function" then
-    local opened, openError = pcall(QuestMapFrame_OpenToQuestDetails, step.questID)
-    if opened then return true end
-    if type(C_QuestLog) ~= "table" or type(C_QuestLog.SetSelectedQuest) ~= "function" then
-      return false, "Could not open quest details: " .. tostring(openError)
-    end
-  end
-  if type(C_QuestLog) == "table" and type(C_QuestLog.SetSelectedQuest) == "function" then
-    local selected, selectError = pcall(C_QuestLog.SetSelectedQuest, step.questID)
-    if not selected then return false, "Could not select the quest: " .. tostring(selectError) end
-    if not QuestLogIsVisible() and type(ToggleQuestLog) == "function" then
-      local opened, openError = pcall(ToggleQuestLog)
-      if not opened then return false, "Could not open the quest log: " .. tostring(openError) end
-    end
-    return true
-  end
-  if type(SelectQuestLogEntry) == "function" then
-    local selected, selectError = pcall(SelectQuestLogEntry, index)
-    if not selected then return false, "Could not select the quest: " .. tostring(selectError) end
-    if not QuestLogIsVisible() and type(ToggleQuestLog) == "function" then
-      local opened, openError = pcall(ToggleQuestLog)
-      if not opened then return false, "Could not open the quest log: " .. tostring(openError) end
-    end
-    return true
-  end
-  return false, "This client has no supported way to open a quest in the quest log."
-end
-
-local function InspectTask(step)
-  if Number(step.questID) then
-    local opened, message = OpenQuestInLog(step)
-    if not opened then return false, message end
-    local objective = step.objectiveText and (": " .. tostring(step.objectiveText)) or ""
-    return true, "Opened " .. tostring(step.questTitle) .. objective
-  end
-  local details = {}
-  for _, detail in ipairs(step.details or {}) do
-    if type(detail) == "string" and detail ~= "" then details[#details + 1] = detail end
-  end
-  local summary = tostring(step.questTitle)
-  if step.objectiveText then summary = summary .. ": " .. tostring(step.objectiveText) end
-  if #details > 0 then summary = summary .. " — " .. table.concat(details, "; ") end
-  return true, summary .. ". The route remains on its first task."
 end
 
 local function QuestObjectiveDetails(objective, fallback)
@@ -882,6 +1003,26 @@ local function CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
         if type(goal) == "table" and not objectiveFinished and not itemSatisfied
           and objective then
           unresolvedGoals = unresolvedGoals + 1
+          local mobTargetName
+          if goal.kind == "npc" then
+            local objectiveDataIndex = tonumber(objective.index) or objectiveIndex
+            local objectiveData = type(questieObjectiveData) == "table"
+              and questieObjectiveData[objectiveDataIndex]
+            local objectiveType = type(objectiveData) == "table"
+              and type(objectiveData.Type) == "string" and objectiveData.Type:lower() or ""
+            local objectiveKind = NormalizeObjectiveLabel(objective.kind)
+            local isMobObjective = objectiveType == "monster" or objectiveType == "killcredit"
+              or objectiveKind == "monster" or objectiveKind == "kill"
+              or objectiveKind == "killcredit"
+            if isMobObjective then
+              local recordName = type(goal.record) == "table" and goal.record.name
+              if NameMatchesObjective(recordName, objective.text) then
+                mobTargetName = recordName
+              elseif NameMatchesObjective(goal.label, objective.text) then
+                mobTargetName = goal.label
+              end
+            end
+          end
           local fallback = goal.label or (goal.record and goal.record.name)
           local label, progressText = QuestObjectiveDetails(objective, fallback)
           if goal.kind == "item" and itemRequired and itemCount
@@ -915,28 +1056,53 @@ local function CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
             trackerPoints, trackerReason = questieSources.TrackerObjectivePoints(
               api, questID, objective.index or objectiveIndex, label)
           end
+          local questieMobDropPoints = itemSources and itemSources.questieMobDropPoints or {}
+          local questieMobDropKnown = itemSources
+            and itemSources.questieMobDropKnown == true
+          local fallbackMobPoints = itemSources and itemSources.farmingPoints or {}
           local points
-          if #(trackerPoints or {}) > 0 then
+          if #questieMobDropPoints > 0 then
+            points = questieMobDropPoints
+            objectiveDetails[#objectiveDetails + 1] =
+              "Using QuestieDB mob-drop locations; Auction House and crafting alternatives are skipped."
+          elseif questieMobDropKnown and #fallbackMobPoints > 0 then
+            points = fallbackMobPoints
+            objectiveDetails[#objectiveDetails + 1] =
+              "QuestieDB identifies this as a mob-drop item; using available mob locations."
+          elseif #(trackerPoints or {}) > 0 then
             points = trackerPoints
             objectiveDetails[#objectiveDetails + 1] = trackerReason
               or "Using Questie's tracker map markers for this objective."
           else
             points = mapWisePoints
           end
-          if itemSources and mapWisePointCount > 0 and #(trackerPoints or {}) == 0 then
+          if not questieMobDropKnown and itemSources and mapWisePointCount > 0
+            and #(trackerPoints or {}) == 0 then
             objectiveDetails[#objectiveDetails + 1] =
               "MapWise objective coordinates and item-source markers are included as route alternatives."
           end
-          for _, category in ipairs(fallbackOption.categories) do
-            local pointField = category == "auctionHouse" and "auctionHousePoints"
-              or category == "farming" and "farmingPoints" or "craftingPoints"
-            for _, point in ipairs(itemSources and itemSources[pointField] or {}) do
-              points[#points + 1] = point
+          if questieMobDropKnown and #questieMobDropPoints == 0 then
+            if #fallbackMobPoints == 0 then
+              objectiveDetails[#objectiveDetails + 1] =
+                "QuestieDB lists mob drops but no routable mob coordinates were found; Auction House and crafting alternatives are skipped."
             end
             local details = itemSources and itemSources.fallbackDetails
-              and itemSources.fallbackDetails[category]
+              and itemSources.fallbackDetails.farming
             for _, detail in ipairs(type(details) == "table" and details or {}) do
               objectiveDetails[#objectiveDetails + 1] = detail
+            end
+          elseif not questieMobDropKnown then
+            for _, category in ipairs(fallbackOption.categories) do
+              local pointField = category == "auctionHouse" and "auctionHousePoints"
+                or category == "farming" and "farmingPoints" or "craftingPoints"
+              for _, point in ipairs(itemSources and itemSources[pointField] or {}) do
+                points[#points + 1] = point
+              end
+              local details = itemSources and itemSources.fallbackDetails
+                and itemSources.fallbackDetails[category]
+              for _, detail in ipairs(type(details) == "table" and details or {}) do
+                objectiveDetails[#objectiveDetails + 1] = detail
+              end
             end
           end
           if #points > 0 then
@@ -945,6 +1111,7 @@ local function CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
               questID = questID,
               questTitle = snapshot.title or ("Quest #" .. questID),
               objectiveText = label,
+              mobTargetName = mobTargetName,
               progressText = progressText,
               details = #objectiveDetails > 0 and objectiveDetails or nil,
               points = points,
@@ -989,11 +1156,23 @@ local function CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
             end
             if objectiveIndex and not targetSatisfied then
               local label, progressText = QuestObjectiveDetails(objective, target.label)
+              local objectiveDataIndex = tonumber(objective.index) or objectiveIndex
+              local objectiveData = type(questieObjectiveData) == "table"
+                and questieObjectiveData[objectiveDataIndex]
+              local objectiveType = type(objectiveData) == "table"
+                and type(objectiveData.Type) == "string" and objectiveData.Type:lower() or ""
+              local objectiveKind = NormalizeObjectiveLabel(objective.kind)
+              local isMobObjective = objectiveType == "monster" or objectiveType == "killcredit"
+                or objectiveKind == "monster" or objectiveKind == "kill"
+                or objectiveKind == "killcredit"
+              local mobTargetName = isMobObjective
+                and NameMatchesObjective(target.label, objective.text) and target.label or nil
               stops[#stops + 1] = {
                 kind = "objective",
                 questID = questID,
                 questTitle = snapshot.title or ("Quest #" .. questID),
                 objectiveText = label,
+                mobTargetName = mobTargetName,
                 progressText = progressText,
                 points = { target.point },
               }
@@ -1052,11 +1231,30 @@ local function CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
 
   for turnInIndex, questID in ipairs(turnInIDs) do
     local snapshot = targets:Snapshot(questID, "turnin")
+    local turnInPlan = targets:Plan(questID)
+    local targetNamesByID = {}
+    local turnInRecords = type(turnInPlan) == "table"
+      and type(turnInPlan.turnIns) == "table" and turnInPlan.turnIns or {}
+    for _, record in ipairs(turnInRecords) do
+      if type(record) == "table" and record.id ~= nil
+        and type(record.name) == "string" and record.name ~= "" then
+        targetNamesByID[tostring(record.id)] = record.name
+      end
+    end
     local points = {}
+    local targetName
     if type(snapshot) == "table" and snapshot.onQuest == true and snapshot.complete == true then
       for _, target in ipairs(snapshot.targets or {}) do
         if target.role == "turnin" and target.point then
           points[#points + 1] = target.point
+          local recordID = target.point.recordID
+          if target.source == "database" and recordID ~= nil then
+            local npcName = targetNamesByID[tostring(recordID)]
+            if npcName then
+              target.point.targetName = npcName
+              targetName = targetName or npcName
+            end
+          end
         end
       end
     end
@@ -1066,6 +1264,7 @@ local function CollectQuestStops(api, objectiveIDs, turnInIDs, progress)
         questID = questID,
         questTitle = snapshot.title or ("Quest #" .. questID),
         objectiveText = "Quest hand-in",
+        targetName = targetName,
         points = points,
       }
     else
@@ -1167,25 +1366,66 @@ local function FlightPathLog(event, fields)
   end
   local log = db.flightPathLog
   log[#log + 1] = line
-  if activeFlightPathDebugLines then
-    activeFlightPathDebugLines[#activeFlightPathDebugLines + 1] = line
-  end
   while #log > MAX_FLIGHT_PATH_LOG_ENTRIES do
     table.remove(log, 1)
   end
 end
 
+local function RouteBuildLog(trigger, outcome)
+  if not db then return end
+  db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
+  local labels = {
+    PLAYER_ENTERING_WORLD = "World entered or reloaded",
+    ZONE_CHANGED_NEW_AREA = "Area changed",
+    QUEST_WATCH_UPDATE = "Quest progress changed",
+    QUEST_ACCEPTED = "Quest accepted",
+    QUEST_REMOVED = "Quest removed",
+    QUEST_TURNED_IN = "Quest turned in",
+    PLAYER_LEVEL_UP = "Player leveled up",
+    SPELLS_CHANGED = "Spells changed",
+    SKILL_LINES_CHANGED = "Skill lines changed",
+    TRADE_SKILL_UPDATE = "Trade skill changed",
+    TRAINER_SHOW = "Trainer opened",
+    TRAINER_UPDATE = "Trainer updated",
+    TAXIMAP_OPENED = "Flight map opened",
+    TAXI_NODE_STATUS_CHANGED = "Flight path status changed",
+    MAP_EXPLORATION_UPDATED = "Map exploration changed",
+    BAG_UPDATE_DELAYED = "Bag contents changed",
+    ["Quest objectives and turn-ins"] = "Quest objectives and turn-ins",
+    ["PvP quests"] = "PvP quests",
+    ["Flight paths"] = "Flight paths",
+    ["Skill upgrades"] = "Skill upgrades",
+    ["Available quests"] = "Available quests",
+    ["Optional task filtering"] = "Optional task filtering",
+  }
+  local event = labels[trigger] or tostring(trigger or "Unknown event")
+    :gsub("_", " "):gsub("%-", " "):lower()
+    :gsub("(%a)([%w]*)", function(first, rest) return first:upper() .. rest end)
+  local line = date("%Y-%m-%d %H:%M:%S") .. " | " .. event .. " | " .. tostring(outcome)
+  local log = db.routeBuildLog
+  log[#log + 1] = line
+  while #log > MAX_FLIGHT_PATH_LOG_ENTRIES do
+    table.remove(log, 1)
+  end
+  if diagnosticChatFrame and type(diagnosticChatFrame.AddMessage) == "function" then
+    diagnosticChatFrame:AddMessage("|cff66ccffToDoTracker|r " .. line)
+  end
+end
+
+local function RouteSourceStart(source)
+  RouteBuildLog(source, "Recalculating")
+  return debugprofilestop and debugprofilestop() or GetTime() * 1000
+end
+
+local function RouteSourceFinish(source, startedAt, result)
+  local finishedAt = debugprofilestop and debugprofilestop() or GetTime() * 1000
+  RouteBuildLog(source, string.format("Finished in %.0f ms (%s)",
+    math.max(0, finishedAt - startedAt), tostring(result)))
+end
+
 local function FlightPathLogSample(samples, value, limit)
   if #samples >= (limit or 12) then return end
   samples[#samples + 1] = tostring(value)
-end
-
-local function PrintFlightPathDebug(lines, trigger)
-  if not (DEFAULT_CHAT_FRAME and type(DEFAULT_CHAT_FRAME.AddMessage) == "function") then return end
-  DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker taxi diagnostics (" .. tostring(trigger) .. "):")
-  for _, line in ipairs(lines) do
-    DEFAULT_CHAT_FRAME:AddMessage("ToDo debug: " .. tostring(line))
-  end
 end
 
 local function FlightPathMapExplored(profile, nodeID)
@@ -1496,7 +1736,7 @@ local function FlightPathScanCount(profile)
 end
 
 local function CollectFlightPathStops(api, includeDisabled, includeAllStatuses)
-  if not includeDisabled and not db.sources.flightPaths then
+  if not includeDisabled and not FlightPathsEnabled() then
     FlightPathLog("flightpath-build-skipped", { reason = "source disabled" })
     return {}, 0, nil, {}
   end
@@ -1524,8 +1764,10 @@ local function CollectFlightPathStops(api, includeDisabled, includeAllStatuses)
     return {}, 0, "Could not determine the player's faction for flight-path filtering.", {}, false
   end
   local isPvPRealm = RealmIsPvP()
-  local includeUndiscovered = includeAllStatuses or db.sources.flightPathsUndiscovered == true
-  local includeUnconfirmed = includeAllStatuses or db.sources.flightPathsUnconfirmed == true
+  local includeUndiscovered = includeAllStatuses
+    or ToDo.SourceModes.IsEnabled("flightPathsUndiscovered")
+  local includeUnconfirmed = includeAllStatuses
+    or ToDo.SourceModes.IsEnabled("flightPathsUnconfirmed")
   local stops, missing, unmapped, warnings = {}, 0, {}, {}
   local candidateCount, eligibleCount = 0, 0
   local unknownCount, discoveredCount, notDiscoveredCount, assumedVisitedCount = 0, 0, 0, 0
@@ -1665,9 +1907,11 @@ local function CaptureFlightPathDialog()
     if ok and type(result) == "table" then data = result end
   end
   local profile = FlightPathProfile()
-  local _, _, _, _, _, _, mapExploredNodes = UpdateFlightPathStatusFromWorldMaps(profile)
+  local _, _, nativeStatusChanged, _, _, _, mapExploredNodes =
+    UpdateFlightPathStatusFromWorldMaps(profile)
   local _, maps, snapshots = CaptureTaxiMapSnapshot(profile, data)
-  local changed = ApplyTaxiMapSnapshots(profile, data)
+  local appliedStatusChanged = ApplyTaxiMapSnapshots(profile, data)
+  local changed = nativeStatusChanged or appliedStatusChanged
   FlightPathLog("taxi-capture", {
     mapWiseData = type(data) == "table" and type(data.nodes) == "table",
     maps = maps, snapshots = snapshots, statusChanged = changed,
@@ -1683,6 +1927,598 @@ local function CollectSkillStops(api, progress, sourceDB)
   end
   return questieSources.CollectSkillStops(api, sourceDB or db,
     type(progress) == "function" and progress or YieldRouteBuild)
+end
+
+ToDo.AvailableQuest.CollectStops = function(api, baseStops, progress, requiredMode,
+  includeDiagnostics, selectedCategories, profileLabel)
+  local profiling = type(profileLabel) == "string" and profileLabel ~= ""
+  local function profileClock()
+    return debugprofilestop and debugprofilestop() or GetTime() * 1000
+  end
+  local function reportProfile(phase, elapsed, details)
+    if not profiling then return end
+    RouteBuildLog(profileLabel .. " / " .. phase,
+      string.format("Finished in %.0f ms (%s)", math.max(0, elapsed), tostring(details)))
+  end
+  local totalProfileStartedAt = profiling and profileClock() or nil
+  local function categoryEnabled(category)
+    return type(selectedCategories) ~= "table" or selectedCategories[category] == true
+  end
+  local function hasWorldPoint(point)
+    return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
+  end
+  local stats = {
+    routeable = 0,
+    anchorCount = 0,
+    located = 0,
+    unlocated = 0,
+    withoutStarter = 0,
+    candidateCount = 0,
+    categoryCounts = { npc = 0, mobDrops = 0, other = 0 },
+    levelGap = db.availableQuestLevelGap,
+    excludedByLevel = 0,
+    locationsChecked = false,
+    radius = db.optionalTaskRadius,
+    requiredMode = requiredMode == true,
+    diagnostics = includeDiagnostics and {} or nil,
+    diagnosticsOmitted = 0,
+    mode = requiredMode and "Required" or "Optional-distance preview",
+  }
+  local function addDiagnostic(diagnostic)
+    if not stats.diagnostics then return end
+    if #stats.diagnostics < 200 then
+      stats.diagnostics[#stats.diagnostics + 1] = diagnostic
+    else
+      stats.diagnosticsOmitted = stats.diagnosticsOmitted + 1
+    end
+  end
+  local function addReason(diagnostic, reason)
+    if diagnostic and #diagnostic.reasons < 6 then
+      diagnostic.reasons[#diagnostic.reasons + 1] = reason
+    end
+  end
+  local planner = type(api) == "table" and api.RoutePlanner
+  if type(planner) ~= "table" or type(planner.World) ~= "function"
+    or type(planner.Distance) ~= "function" then
+    return {}, stats,
+      "MapWise world coordinates are unavailable for nearby quest checks."
+  end
+
+  local anchorPoints = {}
+  local function addAnchor(point, label)
+    if not hasWorldPoint(point) then return false end
+    for _, anchor in ipairs(anchorPoints) do
+      if point.c == anchor.point.c and point.x == anchor.point.x and point.y == anchor.point.y then
+        return true
+      end
+    end
+    anchorPoints[#anchorPoints + 1] = {
+      point = point,
+      label = label or point.n or "selected task",
+    }
+    return true
+  end
+  for _, stop in ipairs(baseStops or {}) do
+    if hasWorldPoint(stop.point) then
+      addAnchor(stop.point, stop.questTitle)
+    else
+      for _, point in ipairs(stop.points or {}) do
+        addAnchor(point, stop.questTitle)
+      end
+    end
+  end
+  local playerWarning
+  if not requiredMode then
+    if type(planner.Player) == "function" then
+      local ok, point = pcall(planner.Player, planner)
+      if ok and addAnchor(point, "your current position") then
+        playerWarning = nil
+      elseif not ok then
+        playerWarning = "Could not read the player location for available-quest proximity checks: "
+          .. tostring(point)
+      else
+        playerWarning = "MapWise did not provide a usable player location for available-quest proximity checks."
+      end
+    else
+      playerWarning = "MapWise player location is unavailable for available-quest proximity checks."
+    end
+  end
+  stats.anchorCount = #anchorPoints
+
+  local distanceSquaredFunction = type(planner.DistanceSquared) == "function"
+    and planner.DistanceSquared
+  local anchorsByMap, anchorGridByMap, noAnchors = {}, {}, {}
+  local proximityGridSize = math.max(stats.radius, 1)
+  local radiusSquared = stats.radius * stats.radius
+  for _, anchor in ipairs(anchorPoints) do
+    local point = anchor.point
+    local mapAnchors = anchorsByMap[point.c]
+    if not mapAnchors then
+      mapAnchors = {}
+      anchorsByMap[point.c] = mapAnchors
+    end
+    mapAnchors[#mapAnchors + 1] = anchor
+    if not requiredMode then
+      local mapGrid = anchorGridByMap[point.c]
+      if not mapGrid then
+        mapGrid = {}
+        anchorGridByMap[point.c] = mapGrid
+      end
+      local cellX, cellY = math.floor(point.x / proximityGridSize),
+        math.floor(point.y / proximityGridSize)
+      local column = mapGrid[cellX]
+      if not column then
+        column = {}
+        mapGrid[cellX] = column
+      end
+      local cell = column[cellY]
+      if not cell then
+        cell = {}
+        column[cellY] = cell
+      end
+      cell[#cell + 1] = anchor
+    end
+  end
+
+  local availableModule, zoneDB, questieDB = ToDo.AvailableQuest.QuestieModules()
+  -- Use Questie's filtered set so its prerequisite, level, and availability rules stay authoritative.
+  local availableIDs = type(availableModule) == "table" and availableModule.__availableQuests
+  if type(availableIDs) ~= "table" or type(zoneDB) ~= "table"
+    or type(questieDB) ~= "table" or type(questieDB.GetQuest) ~= "function"
+    or type(questieDB.GetNPC) ~= "function" or type(questieDB.GetObject) ~= "function"
+    or type(questieDB.GetItem) ~= "function" then
+    return {}, stats, "Questie's available-quest starter data is unavailable."
+  end
+
+  local passRunning = false
+  if type(availableModule.__getPassState) == "function" then
+    local ok, running = pcall(availableModule.__getPassState)
+    passRunning = ok and running == true
+  end
+
+  local candidateListStartedAt = profiling and profileClock() or nil
+  local candidateListMs = 0
+  local questIDs = {}
+  for questID, available in pairs(availableIDs) do
+    questID = tonumber(questID)
+    if available == true and Number(questID) and questID > 0
+      and not (db and type(db.availableQuestBlacklist) == "table"
+        and db.availableQuestBlacklist[math.floor(questID)]) then
+      questIDs[#questIDs + 1] = math.floor(questID)
+    end
+  end
+  table.sort(questIDs)
+  if candidateListStartedAt then
+    candidateListMs = profileClock() - candidateListStartedAt
+  end
+  stats.candidateCount = #questIDs
+  reportProfile("Candidate ID scan and sort", candidateListMs,
+    string.format("%d candidate quests", #questIDs))
+  if #anchorPoints == 0 and not requiredMode then
+    return {}, stats, playerWarning or "No required task or player location is available to anchor optional quests."
+  end
+
+  local playerFaction = type(UnitFactionGroup) == "function" and UnitFactionGroup("player")
+  local function addWorldPoint(points, category, areaID, x, y, starterName, diagnostic,
+    sourceLabel, targetName)
+    local rawAreaID, rawX, rawY = areaID, x, y
+    areaID, x, y = tonumber(areaID), tonumber(x), tonumber(y)
+    if not areaID or not Number(x) or not Number(y)
+      or x < 0 or x > 100 or y < 0 or y > 100 then
+      addReason(diagnostic, string.format("%s: invalid spawn area=%s x=%s y=%s",
+        sourceLabel, tostring(rawAreaID), tostring(rawX), tostring(rawY)))
+      return
+    end
+    if type(zoneDB.GetUiMapIdByAreaId) ~= "function" then
+      addReason(diagnostic, string.format(
+        "%s: no area-to-map lookup for area %s at %.2f,%.2f",
+        sourceLabel, tostring(areaID), x / 100, y / 100))
+      return
+    end
+    local mapOK, mapID = pcall(zoneDB.GetUiMapIdByAreaId, zoneDB, areaID)
+    mapID = mapOK and tonumber(mapID)
+    if not Number(mapID) then
+      local parentAreaID
+      if type(C_Map) == "table" and type(C_Map.GetMapInfo) == "function" then
+        local infoOK, info = pcall(C_Map.GetMapInfo, areaID)
+        if infoOK and type(info) == "table" then parentAreaID = tonumber(info.parentMapID) end
+      end
+      if not Number(parentAreaID) and type(zoneDB.GetParentZoneId) == "function" then
+        local parentOK, parent = pcall(zoneDB.GetParentZoneId, zoneDB, areaID)
+        if parentOK then parentAreaID = tonumber(parent) end
+      end
+      if Number(parentAreaID) then
+        local parentMapOK, parentMapID =
+          pcall(zoneDB.GetUiMapIdByAreaId, zoneDB, parentAreaID)
+        mapID = parentMapOK and tonumber(parentMapID)
+      end
+    end
+    if not Number(mapID) then
+      addReason(diagnostic, string.format(
+        "%s: no UI map mapping for area %s at %.2f,%.2f",
+        sourceLabel, tostring(areaID), x / 100, y / 100))
+      return
+    end
+    local ok, point = pcall(planner.World, planner, mapID, x / 100, y / 100, starterName)
+    if ok and hasWorldPoint(point) then
+      if type(targetName) == "string" and targetName ~= "" then
+        point.targetName = targetName
+      end
+      points[#points + 1] = {
+        point = point,
+        starterName = starterName or "Quest giver",
+        targetName = targetName,
+        category = category,
+      }
+    else
+      addReason(diagnostic, string.format("%s: MapWise rejected map %s at %.2f,%.2f%s",
+        sourceLabel, tostring(mapID), x / 100, y / 100,
+        ok and "" or " (" .. tostring(point) .. ")"))
+    end
+  end
+  local function addStarterSpawns(points, starter, directNPC, diagnostic, sourceLabel,
+    category, isNPC)
+    if type(starter) ~= "table" then return end
+    if directNPC then
+      if playerFaction == "Alliance" and starter.friendlyToFaction == "H" then
+        addReason(diagnostic, sourceLabel .. ": excluded by faction")
+        return
+      end
+      if playerFaction == "Horde" and starter.friendlyToFaction == "A" then
+        addReason(diagnostic, sourceLabel .. ": excluded by faction")
+        return
+      end
+    end
+    local spawns = starter.spawns
+    if type(spawns) ~= "table" then
+      addReason(diagnostic, sourceLabel .. ": starter record has no spawn table")
+      return
+    end
+    local starterName = type(starter.name) == "string" and starter.name ~= ""
+      and starter.name or "Quest giver"
+    local targetName = isNPC and type(starter.name) == "string"
+      and starter.name ~= "" and starter.name or nil
+    local hadCoordinates = false
+    for areaID, coordinates in pairs(spawns) do
+      if type(coordinates) == "table" then
+        for _, coordinate in pairs(coordinates) do
+          if type(coordinate) == "table" and (coordinate[1] == -1 or coordinate[2] == -1) then
+            hadCoordinates = true
+            if type(zoneDB.GetDungeonLocation) == "function" then
+              local ok, locations = pcall(zoneDB.GetDungeonLocation, zoneDB, tonumber(areaID))
+              if ok and type(locations) == "table" then
+                for _, location in ipairs(locations) do
+                  if type(location) == "table" then
+                    addWorldPoint(points, category, location[1], location[2], location[3], starterName,
+                      diagnostic, sourceLabel, targetName)
+                  end
+                end
+                if #locations == 0 then
+                  addReason(diagnostic, string.format("%s: no dungeon locations for area %s",
+                    sourceLabel, tostring(areaID)))
+                end
+              else
+                addReason(diagnostic, string.format("%s: dungeon locations unavailable for area %s",
+                  sourceLabel, tostring(areaID)))
+              end
+            else
+              addReason(diagnostic, sourceLabel .. ": ZoneDB has no dungeon-location lookup")
+            end
+          elseif type(coordinate) == "table" then
+            hadCoordinates = true
+            addWorldPoint(points, category, areaID, coordinate[1], coordinate[2], starterName,
+              diagnostic, sourceLabel, targetName)
+          end
+        end
+      end
+    end
+    if not hadCoordinates then
+      addReason(diagnostic, sourceLabel .. ": starter record has no coordinates")
+    end
+  end
+
+  local function getRecord(method, id)
+    if type(id) ~= "number" or id <= 0 then return nil, false end
+    local ok, record = pcall(method, questieDB, id)
+    return ok and type(record) == "table" and record or nil, not ok or type(record) ~= "table"
+  end
+
+  local function getQuest(id)
+    local ok, record = pcall(questieDB.GetQuest, id)
+    return ok and type(record) == "table" and record or nil, not ok or type(record) ~= "table"
+  end
+
+  local starterResolutionMs, proximitySearchMs, checkpointWaitMs = 0, 0, 0
+  local candidatePointCount, distanceCheckCount, checkpointCount = 0, 0, 0
+  local function checkpoint(index)
+    if index % 24 ~= 0 then return end
+    if type(progress) == "function" then
+      progress()
+    else
+      local waitStartedAt = profiling and profileClock() or nil
+      YieldRouteBuild("Finding nearby available quests...")
+      if waitStartedAt then
+        checkpointWaitMs = checkpointWaitMs + profileClock() - waitStartedAt
+        checkpointCount = checkpointCount + 1
+      end
+    end
+  end
+
+  local stops, missingRecords = {}, 0
+  local playerLevel = type(UnitLevel) == "function" and UnitLevel("player") or nil
+  for index, questID in ipairs(questIDs) do
+    local questStartedAt = profiling and profileClock() or nil
+    local quest, questMissing = getQuest(questID)
+    local questLevel = quest and tonumber(quest.level)
+    if quest and stats.levelGap > 0 and Number(playerLevel) and Number(questLevel)
+      and questLevel - playerLevel >= stats.levelGap then
+      stats.excludedByLevel = stats.excludedByLevel + 1
+      quest, questMissing = nil, false
+    end
+    local diagnostic = includeDiagnostics and {
+      questID = questID,
+      sources = {},
+      reasons = {},
+    } or nil
+    local function addSource(source)
+      if diagnostic and #diagnostic.sources < 12 then
+        diagnostic.sources[#diagnostic.sources + 1] = source
+      end
+    end
+    if quest then
+      local points, hadStarter, missingRecord = {}, false, false
+      local starts = type(quest.Starts) == "table" and quest.Starts or {}
+      if diagnostic then diagnostic.questTitle = quest.name end
+      local function addNPC(id, direct, sourceType, category)
+        hadStarter = true
+        local sourceLabel = string.format("%s NPC #%s", sourceType, tostring(id))
+        addSource(sourceLabel)
+        local numericID = tonumber(id)
+        if not Number(numericID) or numericID <= 0 then
+          addReason(diagnostic, sourceLabel .. ": invalid NPC ID")
+          return
+        end
+        local npc, failed = getRecord(questieDB.GetNPC, numericID)
+        if failed then
+          missingRecord = true
+          addReason(diagnostic, sourceLabel .. ": QuestieDB record unavailable")
+        end
+        if npc then addStarterSpawns(points, npc, direct, diagnostic, sourceLabel, category, true) end
+      end
+      local function addObject(id, sourceType, category)
+        hadStarter = true
+        local sourceLabel = string.format("%s object #%s", sourceType, tostring(id))
+        addSource(sourceLabel)
+        local numericID = tonumber(id)
+        if not Number(numericID) or numericID <= 0 then
+          addReason(diagnostic, sourceLabel .. ": invalid object ID")
+          return
+        end
+        local object, failed = getRecord(questieDB.GetObject, numericID)
+        if failed then
+          missingRecord = true
+          addReason(diagnostic, sourceLabel .. ": QuestieDB record unavailable")
+        end
+        if object then addStarterSpawns(points, object, false, diagnostic, sourceLabel, category, false) end
+      end
+
+      for _, npcID in pairs(type(starts.NPC) == "table" and starts.NPC or {}) do
+        addNPC(npcID, true, "direct", "npc")
+      end
+      for _, objectID in pairs(type(starts.GameObject) == "table" and starts.GameObject or {}) do
+        addObject(objectID, "direct", "other")
+      end
+      for _, itemID in pairs(type(starts.Item) == "table" and starts.Item or {}) do
+        hadStarter = true
+        local itemSource = "starter item #" .. tostring(itemID)
+        addSource(itemSource)
+        local numericID = tonumber(itemID)
+        if not Number(numericID) or numericID <= 0 then
+          addReason(diagnostic, itemSource .. ": invalid item ID")
+        else
+          local item, failed = getRecord(questieDB.GetItem, numericID)
+          if failed then
+            missingRecord = true
+            addReason(diagnostic, itemSource .. ": QuestieDB record unavailable")
+          end
+          if item then
+            local hasDropSources = false
+            for _, npcID in pairs(type(item.npcDrops) == "table" and item.npcDrops or {}) do
+              hasDropSources = true
+              addNPC(npcID, false, itemSource .. " drop", "mobDrops")
+            end
+            for _, objectID in pairs(type(item.objectDrops) == "table" and item.objectDrops or {}) do
+              hasDropSources = true
+              addObject(objectID, itemSource .. " drop", "other")
+            end
+            local hasVendorSources = false
+            for _, itemSourceData in pairs(type(item.Sources) == "table" and item.Sources or {}) do
+              if type(itemSourceData) == "table" and itemSourceData.Vendor == true then
+                hasVendorSources = true
+                addNPC(itemSourceData.Id, false, itemSource .. " vendor", "other")
+              end
+            end
+            if not hasDropSources and not hasVendorSources then
+              addReason(diagnostic, itemSource .. ": no NPC/object drop or faction-available vendor sources in QuestieDB")
+            end
+          end
+        end
+      end
+
+      if missingRecord then missingRecords = missingRecords + 1 end
+      if hadStarter then
+        if #points > 0 then stats.located = stats.located + 1
+        else stats.unlocated = stats.unlocated + 1 end
+      else
+        stats.withoutStarter = stats.withoutStarter + 1
+        addReason(diagnostic, "Questie quest record has no NPC, object, or item starters")
+      end
+
+      if questStartedAt then
+        starterResolutionMs = starterResolutionMs + profileClock() - questStartedAt
+        questStartedAt = nil
+      end
+      local bestPoint, bestStarter, bestAnchor, bestDistanceSquared, bestTargetName
+      local categoryBest, selectedFallback, selectedPointCount = {}, nil, 0
+      local proximityStartedAt = profiling and profileClock() or nil
+      for _, candidate in ipairs(points) do
+        if profiling then candidatePointCount = candidatePointCount + 1 end
+        local category = candidate.category
+        if stats.categoryCounts[category] ~= nil then
+          local categoryEntry = categoryBest[category]
+          if not categoryEntry then
+            categoryEntry = { fallback = candidate }
+            categoryBest[category] = categoryEntry
+          end
+          if categoryEnabled(category) then
+            selectedPointCount = selectedPointCount + 1
+            if not selectedFallback then selectedFallback = candidate end
+          end
+        end
+        local candidateAnchors = anchorsByMap[candidate.point.c] or noAnchors
+        if not requiredMode then
+          candidateAnchors = {}
+          local mapGrid = anchorGridByMap[candidate.point.c]
+          if mapGrid then
+            local cellX, cellY = math.floor(candidate.point.x / proximityGridSize),
+              math.floor(candidate.point.y / proximityGridSize)
+            for offsetX = -1, 1 do
+              local column = mapGrid[cellX + offsetX]
+              if column then
+                for offsetY = -1, 1 do
+                  local cell = column[cellY + offsetY]
+                  if cell then
+                    for _, anchor in ipairs(cell) do
+                      candidateAnchors[#candidateAnchors + 1] = anchor
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+        for _, anchor in ipairs(candidateAnchors) do
+          if profiling then distanceCheckCount = distanceCheckCount + 1 end
+          local ok, distanceSquared
+          if distanceSquaredFunction then
+            ok, distanceSquared = pcall(distanceSquaredFunction, candidate.point, anchor.point)
+          else
+            ok, distanceSquared = pcall(planner.Distance, candidate.point, anchor.point)
+            if ok and Number(distanceSquared) then
+              distanceSquared = distanceSquared * distanceSquared
+            end
+          end
+          if not ok then
+            addReason(diagnostic, "MapWise distance calculation failed: " .. tostring(distanceSquared))
+          elseif not Number(distanceSquared) or distanceSquared < 0 then
+            addReason(diagnostic, "MapWise returned an invalid distance")
+          elseif requiredMode or distanceSquared <= radiusSquared then
+            local categoryEntry = categoryBest[category]
+            if categoryEntry
+              and (not categoryEntry.distanceSquared
+                or distanceSquared < categoryEntry.distanceSquared) then
+              categoryEntry.point = candidate
+              categoryEntry.distanceSquared = distanceSquared
+            end
+            if categoryEnabled(category)
+              and (not bestDistanceSquared or distanceSquared < bestDistanceSquared) then
+              bestPoint, bestStarter, bestAnchor, bestDistanceSquared, bestTargetName =
+                candidate.point, candidate.starterName, anchor.label, distanceSquared,
+                candidate.targetName
+            end
+          end
+        end
+      end
+      if proximityStartedAt then
+        proximitySearchMs = proximitySearchMs + profileClock() - proximityStartedAt
+      end
+      for category, categoryEntry in pairs(categoryBest) do
+        if requiredMode and not categoryEntry.point then
+          categoryEntry.point = categoryEntry.fallback
+        end
+        if categoryEntry.point then
+          stats.categoryCounts[category] = stats.categoryCounts[category] + 1
+        end
+      end
+      if requiredMode and not bestPoint and selectedFallback then
+        bestPoint, bestStarter, bestTargetName =
+          selectedFallback.point, selectedFallback.starterName, selectedFallback.targetName
+      end
+
+      if bestPoint then
+        local questTitle = type(quest.name) == "string" and quest.name ~= ""
+          and quest.name or ("Quest #" .. tostring(questID))
+        local questDetails = { "Quest giver: " .. bestStarter }
+        if not requiredMode then
+          questDetails[#questDetails + 1] = string.format(
+            "Within %.0f yd of %s", math.sqrt(bestDistanceSquared), bestAnchor)
+        end
+        stops[#stops + 1] = {
+          kind = "availableQuest",
+          questID = questID,
+          questTitle = questTitle,
+          objectiveText = "Pick up this quest",
+          targetName = bestTargetName,
+          points = { bestPoint },
+          details = questDetails,
+        }
+      end
+
+      if diagnostic then
+        if not hadStarter then
+          diagnostic.status = "NO_STARTER_RECORDS"
+        elseif #points == 0 then
+          diagnostic.status = missingRecord and "STARTER_RECORD_MISSING" or "NO_USABLE_COORDINATES"
+        elseif selectedPointCount == 0 then
+          diagnostic.status = "STARTER_CATEGORIES_FILTERED"
+          addReason(diagnostic, "All starter categories with usable coordinates are disabled.")
+        elseif bestPoint and missingRecord then
+          diagnostic.status = "PARTIAL_STARTER_DATA"
+        end
+        if diagnostic.status then addDiagnostic(diagnostic) end
+      end
+    elseif questMissing then
+      missingRecords = missingRecords + 1
+      if diagnostic then
+        addReason(diagnostic, "QuestieDB quest record unavailable")
+        diagnostic.status = "QUEST_RECORD_MISSING"
+        addDiagnostic(diagnostic)
+      end
+    end
+    if questStartedAt then
+      starterResolutionMs = starterResolutionMs + profileClock() - questStartedAt
+    end
+    checkpoint(index)
+  end
+
+  if profiling then
+    local totalElapsed = profileClock() - totalProfileStartedAt
+    local otherElapsed = totalElapsed - candidateListMs - starterResolutionMs
+      - proximitySearchMs - checkpointWaitMs
+    reportProfile("Starter lookups and coordinate conversion", starterResolutionMs,
+      string.format("%d candidate quests", #questIDs))
+    reportProfile("Anchor proximity checks", proximitySearchMs,
+      string.format("%d starter points, %d distance calls, %d anchors",
+        candidatePointCount, distanceCheckCount, #anchorPoints))
+    reportProfile("Coroutine checkpoint waits", checkpointWaitMs,
+      string.format("%d yields", checkpointCount))
+    reportProfile("Other setup and loop overhead", otherElapsed, "remaining collector time")
+  end
+
+  stats.locationsChecked = true
+  stats.routeable = #stops
+  stats.missingRecords = missingRecords
+  stats.diagnosticCount = stats.diagnostics and #stats.diagnostics or nil
+  local warnings = {}
+  if missingRecords > 0 then
+    warnings[#warnings + 1] = string.format(
+      "Questie could not load starter records for %d available quests.", missingRecords)
+  end
+  if passRunning then
+    warnings[#warnings + 1] = "Questie is refreshing its available-quest list; this count may be incomplete."
+  end
+  if playerWarning then warnings[#warnings + 1] = playerWarning end
+  return stops, stats, #warnings > 0 and table.concat(warnings, " ") or nil
 end
 
 local function CountStopsOfKind(stops, kind)
@@ -1728,6 +2564,7 @@ end
 local function EnumerateSourceTaskCounts(progress)
   local counts, warnings = {}, {}
   local details = {}
+  local anchorStops, optionalSourceStops, anchorWarnings = {}, {}, {}
   local api = MapWiseAPI
   local objectiveIDs, turnInIDs, questError, _, _, _, _, pvpUnclassified =
     SelectedQuestIDs(true, false)
@@ -1739,14 +2576,24 @@ local function EnumerateSourceTaskCounts(progress)
     if questStops then
       counts.quests = CountStopsOfKind(questStops, "objective")
         + CountUnmappedSource(questUnmapped, "Quest objectives")
+      for _, stop in ipairs(questStops) do
+        ToDo.SourceModes.AddStop(anchorStops, optionalSourceStops, stop,
+          stop.kind == "objective" and "quests" or "turnIns")
+      end
     else
       warnings.quests = collectError
+      if ToDo.SourceModes.IsEnabled("quests") or ToDo.SourceModes.IsEnabled("turnIns") then
+        anchorWarnings[#anchorWarnings + 1] = collectError or "Selected quest tasks could not be used as proximity anchors."
+      end
     end
     local pvpStops, _, pvpCollectError, pvpUnmapped =
       CollectQuestStops(api, pvpObjectiveIDs, pvpTurnInIDs, progress)
     if pvpStops then
       counts.pvpQuests = #pvpTurnInIDs + CountStopsOfKind(pvpStops, "objective")
         + CountUnmappedSource(pvpUnmapped, "Quest objectives")
+      for _, stop in ipairs(pvpStops) do
+        ToDo.SourceModes.AddStop(anchorStops, optionalSourceStops, stop, "pvpQuests")
+      end
       details.pvpQuests = {
         objectives = CountStopsOfKind(pvpStops, "objective")
           + CountUnmappedSource(pvpUnmapped, "Quest objectives"),
@@ -1754,6 +2601,10 @@ local function EnumerateSourceTaskCounts(progress)
       }
     else
       warnings.pvpQuests = pvpCollectError
+      if ToDo.SourceModes.IsEnabled("pvpQuests") then
+        anchorWarnings[#anchorWarnings + 1] = pvpCollectError
+          or "Selected PvP quest tasks could not be used as proximity anchors."
+      end
     end
     if pvpUnclassified > 0 then
       local tagWarning = string.format(
@@ -1765,17 +2616,35 @@ local function EnumerateSourceTaskCounts(progress)
     warnings.quests = questError
     warnings.turnIns = questError
     warnings.pvpQuests = pvpQuestError or questError
+    if ToDo.SourceModes.IsEnabled("quests") or ToDo.SourceModes.IsEnabled("turnIns")
+      or ToDo.SourceModes.IsEnabled("pvpQuests") then
+      anchorWarnings[#anchorWarnings + 1] = questError or pvpQuestError
+        or "Selected quest tasks could not be used as proximity anchors."
+    end
   end
 
-  local _, _, flightWarning, _, flightDataAvailable, flightStatusDetails =
+  local flightStops, _, flightWarning, _, flightDataAvailable, flightStatusDetails =
     CollectFlightPathStops(api, true, true)
   if flightDataAvailable then
     counts.flightPathsUndiscovered = flightStatusDetails.undiscovered
     counts.flightPathsUnconfirmed = flightStatusDetails.unchecked
     counts.flightPaths =
-      (db.sources.flightPathsUndiscovered and counts.flightPathsUndiscovered or 0)
-      + (db.sources.flightPathsUnconfirmed and counts.flightPathsUnconfirmed or 0)
+      (ToDo.SourceModes.IsEnabled("flightPathsUndiscovered")
+        and counts.flightPathsUndiscovered or 0)
+      + (ToDo.SourceModes.IsEnabled("flightPathsUnconfirmed")
+        and counts.flightPathsUnconfirmed or 0)
     details.flightPaths = flightStatusDetails
+    if FlightPathsEnabled() then
+      for _, stop in ipairs(flightStops) do
+        local sourceID = FlightPathSourceID(stop)
+        if sourceID then
+          ToDo.SourceModes.AddStop(anchorStops, optionalSourceStops, stop, sourceID)
+        end
+      end
+    end
+  elseif FlightPathsEnabled() then
+    anchorWarnings[#anchorWarnings + 1] =
+      flightWarning or "Selected flight-path tasks could not be used as proximity anchors."
   end
   if flightWarning then warnings.flightPaths = flightWarning end
 
@@ -1794,7 +2663,140 @@ local function EnumerateSourceTaskCounts(progress)
     end
   end
   if skillWarning then warnings.skillUpgrades = skillWarning end
+
+  local bookSources = ToDo.BookSources
+  if type(bookSources) == "table" and type(bookSources.CollectStops) == "function" then
+    local bookPickups, bookTurnIn, bookStats, bookWarning =
+      bookSources.CollectStops(api, true, true)
+    if type(bookStats) == "table" then
+      local pickupCount = #bookPickups
+      local turnInCount = bookTurnIn and #(bookTurnIn.bookTasks or {}) or 0
+      details.bookPickups = {
+        routeable = pickupCount,
+        unmapped = bookStats.pickupUnmapped or 0,
+      }
+      details.bookTurnIns = {
+        routeable = turnInCount,
+        unmapped = bookStats.turnInUnmapped or 0,
+        batched = turnInCount > 0,
+      }
+      details.books = {
+        routeable = pickupCount + turnInCount,
+        unmapped = (bookStats.pickupUnmapped or 0) + (bookStats.turnInUnmapped or 0),
+        banked = bookStats.banked or 0,
+        ambiguous = bookStats.ambiguous or 0,
+      }
+      if bookStats.dataAvailable ~= false then
+        counts.bookPickups = pickupCount + (bookStats.pickupUnmapped or 0)
+        counts.bookTurnIns = turnInCount + (bookStats.turnInUnmapped or 0)
+        counts.books = counts.bookPickups + counts.bookTurnIns
+      end
+      if ToDo.SourceModes.IsEnabled("books")
+        and (db.sources.bookPickups or db.sources.bookTurnIns) then
+        for _, stop in ipairs(bookPickups) do
+          ToDo.SourceModes.AddStop(anchorStops, optionalSourceStops, stop, "books")
+        end
+        if bookTurnIn then
+          ToDo.SourceModes.AddStop(anchorStops, optionalSourceStops, bookTurnIn, "books")
+        end
+        if bookWarning then anchorWarnings[#anchorWarnings + 1] = bookWarning end
+      end
+      if bookWarning then warnings.books = bookWarning end
+    else
+      warnings.books = bookWarning or "OneForAll returned invalid book source data."
+      if ToDo.SourceModes.IsEnabled("books") then
+        anchorWarnings[#anchorWarnings + 1] = warnings.books
+      end
+    end
+  else
+    warnings.books = "ToDo Tracker's OneForAll book source is unavailable."
+    if ToDo.SourceModes.IsEnabled("books") then
+      anchorWarnings[#anchorWarnings + 1] = warnings.books
+    end
+  end
+
+  if ToDo.SourceModes.IsEnabled("skillUpgrades") then
+    local selectedSkillStops, _, selectedSkillWarning = CollectSkillStops(api, progress)
+    if selectedSkillStops then
+      for _, stop in ipairs(selectedSkillStops) do
+        ToDo.SourceModes.AddStop(anchorStops, optionalSourceStops, stop, "skillUpgrades")
+      end
+    elseif selectedSkillWarning then
+      anchorWarnings[#anchorWarnings + 1] = selectedSkillWarning
+    end
+  end
+
+  local availableStops, availableDetails, availableWarning =
+    ToDo.AvailableQuest.CollectStops(api, anchorStops, progress,
+      ToDo.SourceModes.IsRequired("availableQuests"),
+      ToDo.AvailableQuest.diagnosticsRequested == true,
+      ToDo.AvailableQuest.SelectedCategories())
+  counts.availableQuests = #availableStops
+  details.availableQuests = availableDetails
+  local categoryCounts = availableDetails.categoryCounts or {}
+  counts.availableQuestNPC = categoryCounts.npc or 0
+  counts.availableQuestMobDrops = categoryCounts.mobDrops or 0
+  counts.availableQuestOther = categoryCounts.other or 0
+  details.availableQuestNPC = { routeable = counts.availableQuestNPC }
+  details.availableQuestMobDrops = { routeable = counts.availableQuestMobDrops }
+  details.availableQuestOther = { routeable = counts.availableQuestOther }
+  if availableWarning then anchorWarnings[#anchorWarnings + 1] = availableWarning end
+  if #anchorWarnings > 0 then warnings.availableQuests = table.concat(anchorWarnings, " ") end
   return counts, warnings, details
+end
+
+ToDo.AvailableQuest.FormatDiagnostics = function(details, warning)
+  local function clean(value)
+    return (tostring(value or "?"):gsub("[%c|]", " "))
+  end
+  local lines = {
+    "ToDo Tracker - Available Quest Diagnostics",
+  }
+  if type(details) ~= "table" then
+    lines[#lines + 1] = "No completed available-quest scan is available."
+    if warning then lines[#lines + 1] = "Warning: " .. clean(warning) end
+    return table.concat(lines, "\n")
+  end
+
+  lines[#lines + 1] = string.format("Mode: %s | candidates: %d | routeable: %d",
+    clean(details.mode), details.candidateCount or 0, details.routeable or 0)
+  lines[#lines + 1] = string.format("ToDo level cutoff: +%d | excluded: %d",
+    details.levelGap or 0, details.excludedByLevel or 0)
+  local categoryCounts = details.categoryCounts or {}
+  lines[#lines + 1] = string.format(
+    "Starter types (may overlap): NPC %d | mob drops %d | other %d",
+    categoryCounts.npc or 0, categoryCounts.mobDrops or 0, categoryCounts.other or 0)
+  lines[#lines + 1] = string.format("Anchors: %d | optional radius: %d yd",
+    details.anchorCount or 0, details.radius or 0)
+  lines[#lines + 1] = string.format("With coordinates: %d | no usable coordinates: %d",
+    details.located or 0, details.unlocated or 0)
+  lines[#lines + 1] = string.format("No starter records: %d | record failures: %d",
+    details.withoutStarter or 0, details.missingRecords or 0)
+  if warning then lines[#lines + 1] = "Warning: " .. clean(warning) end
+  if not details.diagnostics then
+    lines[#lines + 1] = "Per-quest details were not requested for this scan."
+    return table.concat(lines, "\n")
+  end
+  if not details.locationsChecked then
+    lines[#lines + 1] = "Starter coordinate checks did not complete."
+  elseif #details.diagnostics == 0 then
+    lines[#lines + 1] = "No candidates with missing or unusable starter data were found."
+  end
+  for _, diagnostic in ipairs(details.diagnostics) do
+    lines[#lines + 1] = string.format("Quest #%s | %s | %s",
+      clean(diagnostic.questID), clean(diagnostic.status), clean(diagnostic.questTitle))
+    for _, source in ipairs(diagnostic.sources or {}) do
+      lines[#lines + 1] = "  Starter: " .. clean(source)
+    end
+    for _, reason in ipairs(diagnostic.reasons or {}) do
+      lines[#lines + 1] = "  - " .. clean(reason)
+    end
+  end
+  if (details.diagnosticsOmitted or 0) > 0 then
+    lines[#lines + 1] = string.format(
+      "... %d additional diagnostic entries omitted (limit: 200).", details.diagnosticsOmitted)
+  end
+  return table.concat(lines, "\n")
 end
 
 InvalidateSourceTaskCounts = function()
@@ -1807,7 +2809,9 @@ InvalidateSourceTaskCounts = function()
 end
 
 StartSourceTaskCountRefresh = function()
+  local diagnosticsWindow = ToDo.AvailableQuest.diagnosticsWindow
   local windowOpen = (frame and frame:IsShown()) or (settingsFrame and settingsFrame:IsShown())
+    or (diagnosticsWindow and diagnosticsWindow:IsShown())
   if not db or not windowOpen or (frame and frame.buildingRoute)
     or not sourceTaskCountsDirty or sourceTaskCountRefreshRunning then
     return
@@ -1822,10 +2826,13 @@ StartSourceTaskCountRefresh = function()
 
   local function resume()
     if generation ~= sourceTaskCountGeneration then return end
+    local diagnosticsWindow = ToDo.AvailableQuest.diagnosticsWindow
     local windowVisible = (frame and frame:IsShown()) or (settingsFrame and settingsFrame:IsShown())
+      or (diagnosticsWindow and diagnosticsWindow:IsShown())
     if not windowVisible then
       sourceTaskCountsDirty = true
       sourceTaskCountRefreshRunning = false
+      ToDo.AvailableQuest.diagnosticsRequested = false
       return
     end
     if frame and frame.buildingRoute then
@@ -1839,6 +2846,11 @@ StartSourceTaskCountRefresh = function()
       sourceTaskCountWarnings = { all = "Could not enumerate task-source counts: " .. tostring(counts) }
       sourceTaskCountDetails = {}
       sourceTaskCountRefreshRunning = false
+      if ToDo.AvailableQuest.diagnosticsRequested then
+        ToDo.AvailableQuest.diagnosticsRequested = false
+        ToDo.AvailableQuest.UpdateDiagnosticsWindow(
+          "Available quest diagnostics failed: " .. tostring(counts))
+      end
       FlightPathLog("source-count-refresh-failed", { error = tostring(counts) })
       RenderOpenWindows()
     elseif coroutine.status(worker) == "dead" then
@@ -1846,6 +2858,10 @@ StartSourceTaskCountRefresh = function()
       sourceTaskCountWarnings = warnings or {}
       sourceTaskCountDetails = details or {}
       sourceTaskCountRefreshRunning = false
+      if ToDo.AvailableQuest.diagnosticsRequested then
+        ToDo.AvailableQuest.diagnosticsRequested = false
+        ToDo.AvailableQuest.UpdateDiagnosticsWindow()
+      end
       RenderOpenWindows()
     elseif C_Timer and type(C_Timer.After) == "function" then
       C_Timer.After(0, resume)
@@ -1854,6 +2870,7 @@ StartSourceTaskCountRefresh = function()
     end
   end
 
+  frame.routeBuildResume = resume
   if C_Timer and type(C_Timer.After) == "function" then
     C_Timer.After(0, resume)
   else
@@ -1861,38 +2878,72 @@ StartSourceTaskCountRefresh = function()
   end
 end
 
-local CROSS_CONTINENT_COST = 1000000
 local UNREACHABLE_TRAVEL_TIME = 1000000000
 local TWO_OPT_STOP_LIMIT = 160
 local TWO_OPT_MAX_PASSES = 6
-
-local function EstimateDistance(a, b, planner)
-  if not a or not b then return 0 end
-  if a.c ~= b.c then return CROSS_CONTINENT_COST end
-  local distance = planner.Distance(a, b)
-  return Number(distance) and distance or CROSS_CONTINENT_COST
-end
 
 local function HasWorldPoint(point)
   return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
 end
 
 local function BuildTravelTimeModel(planner)
-  if type(planner.Data) ~= "function" or type(planner.Character) ~= "function"
-    or type(planner.Movement) ~= "function" or type(planner.WalkTime) ~= "function" then
-    return nil
+  local missingFunctions = {}
+  for _, name in ipairs({ "Data", "Character", "Movement", "WalkTime", "Distance" }) do
+    if type(planner[name]) ~= "function" then
+      missingFunctions[#missingFunctions + 1] = name
+    end
+  end
+  if #missingFunctions > 0 then
+    return nil, "MapWise RoutePlanner is missing required travel-time functions: "
+      .. table.concat(missingFunctions, ", ") .. "."
   end
 
-  local data = planner:Data()
-  local character = planner:Character()
-  local movement = planner:Movement()
-  if type(data) ~= "table" or type(data.nodes) ~= "table"
-    or type(character) ~= "table" or type(character.known) ~= "table"
-    or type(movement) ~= "table" then
-    return nil
+  local dataOK, data = pcall(planner.Data, planner)
+  if not dataOK then
+    return nil, "MapWise RoutePlanner:Data() failed: " .. tostring(data)
+  elseif type(data) ~= "table" then
+    return nil, "MapWise RoutePlanner:Data() did not return a data table."
+  elseif type(data.nodes) ~= "table" then
+    return nil, "MapWise route data is missing its nodes table."
   end
 
-  local faction = type(UnitFactionGroup) == "function" and UnitFactionGroup("player") == "Horde" and "H" or "A"
+  local characterOK, character = pcall(planner.Character, planner)
+  if not characterOK then
+    return nil, "MapWise RoutePlanner:Character() failed: " .. tostring(character)
+  elseif type(character) ~= "table" then
+    return nil, "MapWise RoutePlanner:Character() did not return character data."
+  elseif type(character.known) ~= "table" then
+    return nil, "MapWise character data is missing its known-flight-path table."
+  end
+
+  local movementOK, movement = pcall(planner.Movement, planner)
+  if not movementOK then
+    return nil, "MapWise RoutePlanner:Movement() failed: " .. tostring(movement)
+  elseif type(movement) ~= "table" then
+    return nil, "MapWise RoutePlanner:Movement() did not return movement options."
+  end
+  local hasMovementSpeed = false
+  for _, option in ipairs(movement) do
+    if type(option) == "table" and Number(option.speed) and option.speed > 0 then
+      hasMovementSpeed = true
+      break
+    end
+  end
+  if not hasMovementSpeed then
+    return nil, "MapWise returned no usable movement speeds for walking estimates."
+  end
+
+  if type(UnitFactionGroup) ~= "function" then
+    return nil, "The player faction is unavailable for filtering travel hubs."
+  end
+  local factionOK, playerFaction = pcall(UnitFactionGroup, "player")
+  if not factionOK then
+    return nil, "Could not read the player faction: " .. tostring(playerFaction)
+  elseif playerFaction ~= "Alliance" and playerFaction ~= "Horde" then
+    return nil, "MapWise did not return a valid player faction for travel estimates."
+  end
+
+  local faction = playerFaction == "Horde" and "H" or "A"
   local hubs, hubByKey, taxiByID, transitEdges = {}, {}, {}, {}
   local function AddHub(key, point)
     if not HasWorldPoint(point) then return nil end
@@ -1912,8 +2963,11 @@ local function BuildTravelTimeModel(planner)
     return type(point.f) ~= "string" or point.f:find(faction, 1, true) ~= nil
   end
 
+  local flightPathProfile = FlightPathProfile()
   for id, point in pairs(data.nodes) do
-    if point.z and IsFactionAllowed(point) and character.known[id] == true then
+    local knowledge = flightPathProfile.nodes[tostring(id)]
+    if point.z and IsFactionAllowed(point) and character.known[id] == true
+      and not (type(knowledge) == "table" and knowledge.status == "notDiscovered") then
       taxiByID[id] = AddHub("taxi:" .. tostring(id), point)
     end
   end
@@ -2194,10 +3248,14 @@ end
 
 local function OrderStops(stops, current, planner)
   YieldRouteBuild("Building the transport-aware travel-time model...")
-  local travelTime = HasWorldPoint(current) and BuildTravelTimeModel(planner) or nil
-  local usedTravelTime = travelTime ~= nil
+  if not HasWorldPoint(current) then
+    return nil, false, nil,
+      "MapWise did not provide valid world coordinates for the current player position."
+  end
+  local travelTime, modelError = BuildTravelTimeModel(planner)
   if not travelTime then
-    travelTime = function(a, b) return EstimateDistance(a, b, planner) end
+    return nil, false, nil,
+      modelError or "MapWise could not build the transport-aware travel-time model."
   end
 
   local origin = current
@@ -2222,7 +3280,139 @@ local function OrderStops(stops, current, planner)
     improved = ImproveOrder(ordered, origin, travelTime) or improved
     if not RefineStopPoints(ordered, origin, travelTime) then break end
   end
-  return ordered, improved, usedTravelTime
+  local lastBookPickup, bookTurnInIndex
+  for index, stop in ipairs(ordered) do
+    if stop.kind == "bookPickup" then lastBookPickup = index
+    elseif stop.kind == "bookTurnIn" then bookTurnInIndex = index end
+  end
+  if lastBookPickup and bookTurnInIndex then
+    local bookTurnIn = table.remove(ordered, bookTurnInIndex)
+    if bookTurnInIndex < lastBookPickup then lastBookPickup = lastBookPickup - 1 end
+    local bestIndex, bestCost
+    -- Preserve the dependency: all planned book pickups must precede the librarian stop.
+    for index = lastBookPickup + 1, #ordered + 1 do
+      local before = ordered[index - 1]
+      local after = ordered[index]
+      local cost = travelTime(before.point, bookTurnIn.point)
+        + (after and travelTime(bookTurnIn.point, after.point) or 0)
+        - (after and travelTime(before.point, after.point) or 0)
+      if not bestCost or cost < bestCost then
+        bestIndex, bestCost = index, cost
+      end
+    end
+    table.insert(ordered, bestIndex, bookTurnIn)
+  end
+
+  local previous = origin
+  local routeCost = 0
+  for _, stop in ipairs(ordered) do
+    local estimatedSeconds = travelTime(previous, stop.point)
+    if not Number(estimatedSeconds) or estimatedSeconds >= UNREACHABLE_TRAVEL_TIME then
+      local fromName = type(previous.n) == "string" and previous.n
+        or string.format("continent %s (%.0f, %.0f)",
+          tostring(previous.c), previous.x, previous.y)
+      local toName = type(stop.point.n) == "string" and stop.point.n
+        or string.format("continent %s (%.0f, %.0f)",
+          tostring(stop.point.c), stop.point.x, stop.point.y)
+      return nil, false, nil, string.format(
+        "The travel-time model found no walking or known-transit connection from %s to %s. Check discovered flight paths and MapWise transport data.",
+        fromName, toName)
+    end
+    routeCost = routeCost + estimatedSeconds
+    previous = stop.point
+  end
+
+  local bindPoint = db and db.hearthstoneDestination
+  local hearthstoneReady, hearthstoneReason = false, nil
+  if not HasWorldPoint(bindPoint) then
+    hearthstoneReason = "bind destination not recorded; bind once to save its location"
+  elseif type(GetItemCount) ~= "function" then
+    hearthstoneReason = "item inventory API is unavailable"
+  else
+    local countOK, count = pcall(GetItemCount, 6948)
+    if not countOK then
+      hearthstoneReason = "item inventory lookup failed: " .. tostring(count)
+    elseif not Number(count) or count < 1 then
+      hearthstoneReason = "Hearthstone is not in the player's bags"
+    else
+      local cooldownFunction = type(C_Item) == "table" and C_Item.GetItemCooldown
+      if type(cooldownFunction) ~= "function" then cooldownFunction = GetItemCooldown end
+      if type(cooldownFunction) ~= "function" then
+        hearthstoneReason = "item cooldown API is unavailable"
+      else
+        local cooldownOK, start, duration, enabled = pcall(cooldownFunction, 6948)
+        if not cooldownOK then
+          hearthstoneReason = "item cooldown lookup failed: " .. tostring(start)
+        else
+          if type(start) == "table" then
+            local cooldown = start
+            start = cooldown.startTime or cooldown.start
+            duration = cooldown.duration
+            enabled = cooldown.isEnabled
+            if enabled == nil then enabled = cooldown.enable end
+          end
+          if not Number(start) or not Number(duration) or enabled == nil then
+            hearthstoneReason = "item cooldown API returned incomplete data"
+          elseif enabled == 0 or enabled == false then
+            hearthstoneReason = "Hearthstone is disabled"
+          elseif duration > 0 then
+            if type(GetTime) ~= "function" then
+              hearthstoneReason = "game time API is unavailable for cooldown checks"
+            else
+              local timeOK, now = pcall(GetTime)
+              if not timeOK or not Number(now) then
+                hearthstoneReason = "game time lookup failed: " .. tostring(now)
+              elseif start + duration > now then
+                hearthstoneReason = "Hearthstone is on cooldown"
+              else
+                hearthstoneReady = true
+              end
+            end
+          else
+            hearthstoneReady = true
+          end
+        end
+      end
+    end
+  end
+
+  if hearthstoneReady and #ordered > 0 then
+    local bestCost, bestPrefix
+    local prefixCost = 0
+    for prefixCount = 0, #ordered - 1 do
+      if prefixCount > 0 then
+        local before = prefixCount == 1 and origin or ordered[prefixCount - 1].point
+        prefixCost = prefixCost + travelTime(before, ordered[prefixCount].point)
+      end
+      local nextIndex = prefixCount + 1
+      local candidateCost = prefixCost + 10
+        + travelTime(bindPoint, ordered[nextIndex].point)
+      local routePoint = ordered[nextIndex].point
+      for index = nextIndex + 1, #ordered do
+        candidateCost = candidateCost + travelTime(routePoint, ordered[index].point)
+        routePoint = ordered[index].point
+      end
+      if not bestCost or candidateCost < bestCost then
+        bestCost, bestPrefix = candidateCost, prefixCount
+      end
+    end
+    if bestCost and bestCost < routeCost then
+      ordered[bestPrefix + 1].hearthstoneBefore = true
+      local after = bestPrefix > 0 and tostring(ordered[bestPrefix].questTitle)
+        or "the route start"
+      RouteBuildLog("Hearthstone routing", string.format(
+        "Included one use after %s to %s (estimated %d seconds saved).",
+        after, tostring(bindPoint.n or "your bind location"),
+        math.floor(routeCost - bestCost + 0.5)))
+    else
+      RouteBuildLog("Hearthstone routing",
+        "Ready, but one use would not improve the estimated route.")
+    end
+  else
+    RouteBuildLog("Hearthstone routing", "Skipped: " .. tostring(
+      hearthstoneReason or "no route stops are available"))
+  end
+  return ordered, improved, travelTime
 end
 
 local function DurationText(seconds)
@@ -2257,6 +3447,50 @@ local function RouteLegText(leg, index)
   end
   if leg.estimated or leg.directionOnly or leg.direct then line = line .. " (estimated)" end
   return line
+end
+
+ToDo.ActiveRouteBreakdown = function(index, step)
+  if index ~= activeStepIndex or not db or not db.routeDisplays
+    or db.routeDisplays.mapWiseRoute ~= true
+    or not routeBreakdown or routeBreakdown.index ~= index
+    or routeBreakdown.point ~= step.point then
+    return
+  end
+  local api = MapWiseAPI
+  local routeUI = type(api) == "table" and api.RouteUI
+  if type(routeUI) ~= "table" or routeUI.goal ~= step.point then return end
+  return routeBreakdown
+end
+
+ToDo.FlightLegUnavailable = function(itineraryLeg, route)
+  if type(itineraryLeg) ~= "table" then return false end
+  local rawLegs = type(route) == "table" and route.legs
+  if type(rawLegs) ~= "table" or not Number(itineraryLeg.first)
+    or not Number(itineraryLeg.last) then return false end
+  local profile = FlightPathProfile()
+  local stateEnum = type(Enum) == "table" and Enum.FlightPathState
+  local unreachableState = type(stateEnum) == "table" and stateEnum.Unreachable or 2
+  for index = itineraryLeg.first, itineraryLeg.last do
+    local leg = rawLegs[index]
+    if type(leg) == "table" and leg.k == "flight"
+      and leg.fromTaxi ~= nil and leg.toTaxi ~= nil then
+      local destinationKnowledge = profile.nodes[tostring(leg.toTaxi)]
+      if type(destinationKnowledge) == "table"
+        and destinationKnowledge.status == "notDiscovered" then
+        return true
+      end
+      for _, continentData in pairs(profile.continents) do
+        local masters = type(continentData) == "table" and continentData.masters
+        local snapshot = type(masters) == "table"
+          and (masters[tostring(leg.fromTaxi)] or masters[leg.fromTaxi])
+        local states = type(snapshot) == "table" and snapshot.states
+        local state = type(states) == "table"
+          and (states[tostring(leg.toTaxi)] or states[leg.toTaxi])
+        if state == unreachableState then return true end
+      end
+    end
+  end
+  return false
 end
 
 local function IsAccessible(value)
@@ -2632,7 +3866,11 @@ local function StartRouteBreakdown(index, point)
       local calculatedRoute = routeUI.activeRoute
       local legs = routeUI:Itinerary(calculatedRoute)
       if type(legs) == "table" then
-        routeBreakdown = { index = index, point = point, legs = legs }
+        routeBreakdown = {
+          index = index, point = point, legs = legs,
+          seconds = Number(calculatedRoute.seconds) and calculatedRoute.seconds or nil,
+          route = calculatedRoute,
+        }
         frame:Render()
         if mapwiseRouteOwned and mapwiseRouteGoal == point then
           mapwiseRouteActiveRoute = calculatedRoute
@@ -2749,29 +3987,42 @@ end
 
 local function SetNoRouteStatus(message)
   message = tostring(message or "The route could not be built.")
+  routeSteps = {}
+  activeStepIndex = nil
+  routeTravelTime = nil
+  routeBreakdownGeneration = routeBreakdownGeneration + 1
+  routeBreakdown = nil
   local _, displayWarning = ClearToDoRouteDisplays()
   if displayWarning and displayWarning ~= "" then message = message .. " " .. displayWarning end
   SetStatus(message)
 end
 
-local function RouteToFirstStep()
-  local step = routeSteps[1]
-  if not step then return false, "The route has no first task." end
-  activeStepIndex = 1
+local function RouteToStep(index, navigationPoint, navigationTitle)
+  if not Number(index) or index < 1 or index > #routeSteps or index ~= math.floor(index) then
+    return false, "The selected task is no longer in the route."
+  end
+  local step = routeSteps[index]
+  if not step then return false, "The selected task is no longer in the route." end
+  local targetPoint = navigationPoint or step.point
+  if not HasWorldPoint(targetPoint) then
+    return false, "The selected navigation point has no valid MapWise world coordinates."
+  end
+  activeStepIndex = index
   local api = MapWiseAPI
   local routeUI = type(api) == "table" and api.RouteUI
   routeBreakdownGeneration = routeBreakdownGeneration + 1
   routeBreakdown = nil
   local useMapWise = db and db.routeDisplays and db.routeDisplays.mapWiseRoute == true
   local sameMapWiseRoute = useMapWise and type(routeUI) == "table"
-    and SameWorldPoint(routeUI.goal, step.point) and (routeUI.activeRoute or routeUI.loading)
+    and SameWorldPoint(routeUI.goal, targetPoint) and (routeUI.activeRoute or routeUI.loading)
   local stopMessage
   if mapwiseRouteOwned and (not useMapWise or not sameMapWiseRoute) then
     local _, warning = StopOwnedMapWiseRoute()
     stopMessage = warning
   end
   if sameMapWiseRoute then
-    step.point = routeUI.goal
+    targetPoint = routeUI.goal
+    if not navigationPoint then step.point = routeUI.goal end
   end
 
   local nativeEnabled = db and db.routeDisplays and db.routeDisplays.blizzardWaypoint == true
@@ -2797,7 +4048,7 @@ local function RouteToFirstStep()
       local applied, warning = SetMapWiseNativeWaypoint(ownedRoute, true)
       if not applied then nativeMessage = warning end
     elseif not (sameMapWiseRoute and mapwiseRouteOwned and mapwiseRouteActiveRoute) then
-      local waypointState, warning = PlaceImmediateWaypoint(step.point)
+      local waypointState, warning = PlaceImmediateWaypoint(targetPoint)
       immediateWaypointHandoff = waypointState or immediateWaypointHandoff
       nativeMessage = nativeMessage or warning
       if not waypointState and not nativeMessage then
@@ -2821,7 +4072,15 @@ local function RouteToFirstStep()
 
   local tomTomMessage
   if tomTomEnabled then
-    local added, warning = AddTomTomWaypoint(step)
+    local navigationStep = step
+    if navigationPoint then
+      navigationStep = {
+        point = targetPoint,
+        questTitle = navigationTitle or "Flight master",
+        objectiveText = "Board flight here",
+      }
+    end
+    local added, warning = AddTomTomWaypoint(navigationStep)
     if not added then tomTomMessage = warning end
   else
     local removed, warning = RemoveTomTomWaypoint()
@@ -2836,19 +4095,19 @@ local function RouteToFirstStep()
       if mapwiseRouteOwned and type(routeUI.activeRoute) == "table" then
         mapwiseRouteActiveRoute = routeUI.activeRoute
       end
-      StartRouteBreakdown(1, step.point)
+      StartRouteBreakdown(index, targetPoint)
       mapWiseMessage = "Keeping the existing MapWise route."
     else
       local modernUI = type(api) == "table" and api.ModernUI
       if type(modernUI) == "table" and type(modernUI.Activate) == "function" then
         modernUI:Activate("route")
       end
-      if routeUI:RouteTo(step.point, true) then
+      if routeUI:RouteTo(targetPoint, true) then
         mapwiseRouteOwned = true
         mapwiseRouteGoal = routeUI.goal
         mapwiseRouteActiveRoute = nil
-        StartRouteBreakdown(1, step.point)
-        mapWiseMessage = "MapWise is routing to step 1."
+        StartRouteBreakdown(index, targetPoint)
+        mapWiseMessage = string.format("MapWise is routing to step %d.", index)
       else
         mapWiseMessage = "MapWise could not start routing to this objective."
       end
@@ -2882,25 +4141,22 @@ local function ToggleRouteDisplay(id, enabled)
     RenderOpenWindows()
     return
   end
-  local _, message = RouteToFirstStep()
+  local _, message = RouteToStep(activeStepIndex or 1)
   SetStatus("Route display updated. " .. tostring(message))
   RenderOpenWindows()
 end
 
 local BuildRoute
 
-local function BuildRouteNow()
+local function BuildRouteNow(forceRebuild)
+  local previousRouteSteps = routeSteps
   routeRefreshGeneration = routeRefreshGeneration + 1
   autoRouteEnabled = HasRouteSources()
-  routeSteps = {}
-  activeStepIndex = nil
-  routeBreakdownGeneration = routeBreakdownGeneration + 1
-  routeBreakdown = nil
   unmappedGroups = {}
   if frame then frame:Render() end
   if not HasRouteSources() then
     SetNoRouteStatus("Enable a task source before building a route.")
-    return
+    return "cleared-no-sources"
   end
 
   local objectiveIDs, turnInIDs, pvpObjectiveIDs, pvpTurnInIDs = {}, {}, {}, {}
@@ -2915,7 +4171,7 @@ local function BuildRouteNow()
       excludedDungeons, dungeonUnknown = SelectedQuestIDs(false, true)
     if not objectiveIDs or not pvpObjectiveIDs then
       SetNoRouteStatus(reason or pvpReason)
-      return
+      return "failed"
     end
     partial = partial or regularPartial
     excluded = excluded + (regularExcluded or 0)
@@ -2924,16 +4180,24 @@ local function BuildRouteNow()
     local questObjectiveCount = #objectiveIDs + #pvpObjectiveIDs
     local questTurnInCount = #turnInIDs + #pvpTurnInIDs
     if questObjectiveCount == 0 and questTurnInCount == 0 and partial
-      and not SkillSourcesEnabled() and not db.sources.flightPaths then
+      and not SkillSourcesEnabled() and not FlightPathsEnabled()
+      and not (ToDo.SourceModes.IsEnabled("availableQuests")
+        and ToDo.SourceModes.HasAvailableQuestCategories())
+      and not (ToDo.SourceModes.IsEnabled("books")
+        and (db.sources.bookPickups or db.sources.bookTurnIns)) then
       SetNoRouteStatus("MapWise could not identify quest IDs. Expand collapsed quest-log sections and try again.")
-      return
+      return "failed"
     end
     if questObjectiveCount == 0 and questTurnInCount == 0
       and (excluded > 0 or excludedDungeons > 0) and not SkillSourcesEnabled()
-      and not db.sources.flightPaths then
+      and not FlightPathsEnabled()
+      and not (ToDo.SourceModes.IsEnabled("availableQuests")
+        and ToDo.SourceModes.HasAvailableQuestCategories())
+      and not (ToDo.SourceModes.IsEnabled("books")
+        and (db.sources.bookPickups or db.sources.bookTurnIns)) then
       SetNoRouteStatus("No eligible quests. "
         .. QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified))
-      return
+      return "cleared"
     end
   end
 
@@ -2942,38 +4206,161 @@ local function BuildRouteNow()
   if type(planner) ~= "table" or type(planner.Distance) ~= "function"
     or type(planner.Player) ~= "function" then
     SetNoRouteStatus("MapWise route planning is unavailable.")
-    return
+    return "failed"
   end
 
   local unmappedRows = {}
-  local stops, missing, reason, questUnmapped = CollectQuestStops(api, objectiveIDs, turnInIDs)
-  if not stops then
+  local stops, optionalStops = {}, {}
+  local sourceStartedAt
+  sourceStartedAt = nil
+  if ToDo.SourceModes.IsEnabled("quests") or ToDo.SourceModes.IsEnabled("turnIns") then
+    sourceStartedAt = RouteSourceStart("Quest objectives and turn-ins")
+  end
+  local questStops, missing, reason, questUnmapped = CollectQuestStops(api, objectiveIDs, turnInIDs)
+  if sourceStartedAt then
+    RouteSourceFinish("Quest objectives and turn-ins", sourceStartedAt,
+      questStops and string.format("%d stops", #questStops) or "failed")
+  end
+  if not questStops then
     SetNoRouteStatus(reason)
-    return
+    return "failed"
   end
   for _, row in ipairs(questUnmapped or {}) do unmappedRows[#unmappedRows + 1] = row end
+  for _, stop in ipairs(questStops) do
+    ToDo.SourceModes.AddStop(stops, optionalStops, stop,
+      stop.kind == "objective" and "quests" or "turnIns")
+  end
+  sourceStartedAt = nil
+  if ToDo.SourceModes.IsEnabled("pvpQuests") then
+    sourceStartedAt = RouteSourceStart("PvP quests")
+  end
   local pvpStops, pvpMissing, pvpReason, pvpUnmapped =
     CollectQuestStops(api, pvpObjectiveIDs, pvpTurnInIDs)
+  if sourceStartedAt then
+    RouteSourceFinish("PvP quests", sourceStartedAt,
+      pvpStops and string.format("%d stops", #pvpStops) or "failed")
+  end
   if not pvpStops then
     SetNoRouteStatus(pvpReason)
-    return
+    return "failed"
   end
-  for _, stop in ipairs(pvpStops) do stops[#stops + 1] = stop end
+  for _, stop in ipairs(pvpStops) do
+    ToDo.SourceModes.AddStop(stops, optionalStops, stop, "pvpQuests")
+  end
   missing = missing + pvpMissing
   for _, row in ipairs(pvpUnmapped or {}) do unmappedRows[#unmappedRows + 1] = row end
+  sourceStartedAt = nil
+  if FlightPathsEnabled() then
+    sourceStartedAt = RouteSourceStart("Flight paths")
+  end
   local flightStops, flightMissing, flightWarning, flightUnmapped = CollectFlightPathStops(api)
-  for _, stop in ipairs(flightStops) do stops[#stops + 1] = stop end
+  if sourceStartedAt then
+    RouteSourceFinish("Flight paths", sourceStartedAt,
+      string.format("%d stops", #(flightStops or {})))
+  end
+  for _, stop in ipairs(flightStops) do
+    local sourceID = FlightPathSourceID(stop)
+    if sourceID then ToDo.SourceModes.AddStop(stops, optionalStops, stop, sourceID) end
+  end
   missing = missing + flightMissing
   for _, row in ipairs(flightUnmapped or {}) do unmappedRows[#unmappedRows + 1] = row end
   if flightWarning then
     AddUnmapped(unmappedRows, "Flight paths", "Flight-path source", flightWarning)
   end
+  sourceStartedAt = nil
+  if SkillSourcesEnabled() then
+    sourceStartedAt = RouteSourceStart("Skill upgrades")
+  end
   local skillStops, skillMissing, skillWarning, skillUnmapped = CollectSkillStops(api)
-  for _, stop in ipairs(skillStops) do stops[#stops + 1] = stop end
+  if sourceStartedAt then
+    RouteSourceFinish("Skill upgrades", sourceStartedAt,
+      string.format("%d stops", #(skillStops or {})))
+  end
+  for _, stop in ipairs(skillStops) do
+    ToDo.SourceModes.AddStop(stops, optionalStops, stop, "skillUpgrades")
+  end
   missing = missing + skillMissing
   for _, row in ipairs(skillUnmapped or {}) do unmappedRows[#unmappedRows + 1] = row end
   if skillWarning and #(skillUnmapped or {}) == 0 then
     AddUnmapped(unmappedRows, "Skill tasks", "Skill source", skillWarning)
+  end
+  local bookTurnIn, bookWarning
+  if ToDo.SourceModes.IsEnabled("books")
+    and (db.sources.bookPickups or db.sources.bookTurnIns) then
+    local bookSources = ToDo.BookSources
+    if type(bookSources) == "table" and type(bookSources.CollectStops) == "function" then
+      sourceStartedAt = RouteSourceStart("Books")
+      local bookPickups, turnIn, _, warning, bookUnmapped = bookSources.CollectStops(api,
+        db.sources.bookPickups == true, db.sources.bookTurnIns == true)
+      RouteSourceFinish("Books", sourceStartedAt,
+        string.format("%d pickup stops, %d turn-in tasks", #(bookPickups or {}),
+          turnIn and #(turnIn.bookTasks or {}) or 0))
+      bookTurnIn, bookWarning = turnIn, warning
+      for _, row in ipairs(bookUnmapped or {}) do
+        AddUnmapped(unmappedRows, row.source or "Books",
+          row.title or "Library book", row.reason or "The book task could not be mapped.")
+      end
+      if db.sources.bookPickups then
+        for _, stop in ipairs(bookPickups or {}) do
+          ToDo.SourceModes.AddStop(stops, optionalStops, stop, "books")
+        end
+      end
+      if bookTurnIn then
+        ToDo.SourceModes.AddStop(stops, optionalStops, bookTurnIn, "books")
+      end
+    else
+      bookWarning = "ToDo Tracker's OneForAll book source is unavailable."
+      AddUnmapped(unmappedRows, "Books", "Book source", bookWarning)
+    end
+  end
+  local availableQuestWarning
+  if ToDo.SourceModes.IsEnabled("availableQuests")
+    and ToDo.SourceModes.HasAvailableQuestCategories() then
+    sourceStartedAt = RouteSourceStart("Available quests")
+    local availableStops, _, warning = ToDo.AvailableQuest.CollectStops(api, stops, nil,
+      ToDo.SourceModes.IsRequired("availableQuests"),
+      false, ToDo.AvailableQuest.SelectedCategories(), "Available quests")
+    RouteSourceFinish("Available quests", sourceStartedAt,
+      string.format("%d stops", #(availableStops or {})))
+    for _, stop in ipairs(availableStops) do
+      ToDo.SourceModes.AddStop(stops, optionalStops, stop, "availableQuests")
+    end
+    availableQuestWarning = warning
+    if warning then
+      AddUnmapped(unmappedRows, "Available quests", "Available quest source", warning)
+    end
+  end
+  local optionalStopsWarning
+  if #optionalStops > 0 then
+    sourceStartedAt = RouteSourceStart("Optional task filtering")
+    local nearbyOptionalStops, _, warning =
+      ToDo.SourceModes.FilterOptional(optionalStops, stops, api)
+    RouteSourceFinish("Optional task filtering", sourceStartedAt,
+      string.format("%d of %d stops retained", #nearbyOptionalStops, #optionalStops))
+    for _, stop in ipairs(nearbyOptionalStops) do stops[#stops + 1] = stop end
+    optionalStopsWarning = warning
+  end
+  if bookTurnIn then
+    local turnInIndex
+    for index, stop in ipairs(stops) do
+      if stop == bookTurnIn then turnInIndex = index; break end
+    end
+    if not turnInIndex then
+      for _, stop in ipairs(stops) do
+        if stop.kind == "bookPickup" then
+          stops[#stops + 1] = bookTurnIn
+          turnInIndex = #stops
+          break
+        end
+      end
+    end
+    if turnInIndex then
+      local bookSources = ToDo.BookSources
+      local finalized = type(bookSources) == "table"
+        and type(bookSources.FinalizeTurnIn) == "function"
+        and bookSources.FinalizeTurnIn(bookTurnIn, stops)
+      if not finalized then table.remove(stops, turnInIndex) end
+    end
   end
   for index = #unmappedRows + 1, missing do
     AddUnmapped(unmappedRows, "Other tasks", "Unmapped source task",
@@ -2981,14 +4368,116 @@ local function BuildRouteNow()
   end
   unmappedGroups = GroupUnmappedRows(unmappedRows)
   local unmappedCount = CountUnmappedRows(unmappedGroups)
+  local previousBookOrderInvalid = false
+  local sawPreviousBookTurnIn = false
+  for _, step in ipairs(previousRouteSteps) do
+    if step.kind == "bookTurnIn" then
+      sawPreviousBookTurnIn = true
+    elseif step.kind == "bookPickup" and sawPreviousBookTurnIn then
+      previousBookOrderInvalid = true
+      break
+    end
+  end
+  if not forceRebuild and not previousBookOrderInvalid
+    and #previousRouteSteps > 0 and #stops == #previousRouteSteps then
+    local function routeItemKey(stop)
+      local fields = {
+        tostring(stop.kind or ""),
+        tostring(stop.sourceKind or ""),
+        tostring(stop.questID or ""),
+        tostring(stop.questID and "" or stop.questTitle or ""),
+        tostring(stop.objectiveText or ""),
+        tostring(stop.mobTargetName or ""),
+        tostring(stop.targetName or ""),
+        tostring(stop.flightPathStatus or ""),
+        tostring(stop.bookItemID or ""),
+        tostring(stop.bookQuestID or ""),
+        tostring(stop.bookName or ""),
+        tostring(stop.librarianName or ""),
+      }
+      local pointKeys, bookKeys = {}, {}
+      for _, point in ipairs(stop.points or {}) do
+        if type(point) == "table" then
+          pointKeys[#pointKeys + 1] = table.concat({
+            tostring(point.c or ""), tostring(point.x or ""), tostring(point.y or ""),
+            tostring(point.n or ""), tostring(point.questID or ""), tostring(point.id or ""),
+          }, ":")
+        else
+          pointKeys[#pointKeys + 1] = tostring(point)
+        end
+      end
+      table.sort(pointKeys)
+      fields[#fields + 1] = table.concat(pointKeys, ",")
+      for _, book in ipairs(stop.bookTasks or {}) do
+        if type(book) == "table" then
+          bookKeys[#bookKeys + 1] = table.concat({
+            tostring(book.itemID or ""), tostring(book.questID or ""),
+            tostring(book.name or ""), tostring(book.held == true),
+          }, ":")
+        else
+          bookKeys[#bookKeys + 1] = tostring(book)
+        end
+      end
+      table.sort(bookKeys)
+      fields[#fields + 1] = table.concat(bookKeys, ",")
+      return table.concat(fields, "\31")
+    end
+
+    local previousKeys, candidateKeys, candidatesByKey = {}, {}, {}
+    for _, step in ipairs(previousRouteSteps) do
+      previousKeys[#previousKeys + 1] = routeItemKey(step)
+    end
+    for _, stop in ipairs(stops) do
+      local key = routeItemKey(stop)
+      candidateKeys[#candidateKeys + 1] = key
+      local matches = candidatesByKey[key]
+      if not matches then
+        matches = {}
+        candidatesByKey[key] = matches
+      end
+      matches[#matches + 1] = stop
+    end
+    table.sort(previousKeys)
+    table.sort(candidateKeys)
+    local unchanged = true
+    for index, key in ipairs(previousKeys) do
+      if key ~= candidateKeys[index] then
+        unchanged = false
+        break
+      end
+    end
+    if unchanged then
+      local refreshedSteps = {}
+      for _, previousStep in ipairs(previousRouteSteps) do
+        local matches = candidatesByKey[routeItemKey(previousStep)]
+        local refreshedStep = matches and table.remove(matches, 1)
+        if refreshedStep then
+          refreshedStep.point = previousStep.point
+          refreshedSteps[#refreshedSteps + 1] = refreshedStep
+        end
+      end
+      routeSteps = refreshedSteps
+      if frame then frame:Render() end
+      SetStatus("Route items are unchanged. Keeping the current route.")
+      return "unchanged"
+    end
+  end
+  routeSteps = {}
+  activeStepIndex = nil
+  routeTravelTime = nil
+  routeBreakdownGeneration = routeBreakdownGeneration + 1
+  routeBreakdown = nil
   if #stops == 0 then
     if frame then frame:Render() end
     local _, displayWarning = ClearToDoRouteDisplays()
     local message
-    if skillWarning or flightWarning then
+    if skillWarning or flightWarning or availableQuestWarning or optionalStopsWarning or bookWarning then
       local warnings = {}
       if skillWarning then warnings[#warnings + 1] = skillWarning end
       if flightWarning then warnings[#warnings + 1] = flightWarning end
+      if availableQuestWarning then warnings[#warnings + 1] = availableQuestWarning end
+      if optionalStopsWarning then warnings[#warnings + 1] = optionalStopsWarning end
+      if bookWarning then warnings[#warnings + 1] = bookWarning end
       if unmappedCount > 0 then
         warnings[#warnings + 1] = string.format(
           "%d tasks could not be mapped. Expand Unmapped Tasks for details.", unmappedCount)
@@ -2999,47 +4488,54 @@ local function BuildRouteNow()
         "No routeable tasks. %d tasks could not be mapped. Expand Unmapped Tasks for details.",
         unmappedCount)
     else
-      message = "No unfinished quest objectives, PvP quests, hand-ins, untaken flight paths, or available skill upgrades were found."
+      message = "No selected required tasks or in-range optional tasks were found."
     end
     local filterSummary = QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified)
     if filterSummary ~= "" then message = message .. " " .. filterSummary end
     if displayWarning and displayWarning ~= "" then message = message .. " " .. displayWarning end
     SetStatus(message)
-    return
+    return "cleared"
   end
 
   local playerPositionOK, playerPoint = pcall(planner.Player, planner)
-  if not playerPositionOK or not HasWorldPoint(playerPoint) then playerPoint = nil end
+  if not playerPositionOK then
+    SetNoRouteStatus("Route ordering requires MapWise player coordinates, but Player() failed: "
+      .. tostring(playerPoint))
+    return "failed"
+  elseif not HasWorldPoint(playerPoint) then
+    SetNoRouteStatus("Route ordering requires valid MapWise world coordinates for the current player position.")
+    return "failed"
+  end
   YieldRouteBuild(string.format("Optimizing order for %d route stops...", #stops))
-  local usedTwoOpt, usedTravelTime
-  routeSteps, usedTwoOpt, usedTravelTime = OrderStops(stops, playerPoint, planner)
+  local usedTwoOpt, orderingError
+  routeSteps, usedTwoOpt, routeTravelTime, orderingError =
+    OrderStops(stops, playerPoint, planner)
+  if not routeSteps then
+    SetNoRouteStatus("Route ordering failed: " .. tostring(orderingError))
+    return "failed"
+  end
   frame:Render()
   YieldRouteBuild("Activating route displays for the first task...")
-  local started, message = RouteToFirstStep()
-  local objectiveCount, turnInCount, flightCount, skillCount = 0, 0, 0, 0
+  local started, message = RouteToStep(1)
+  local objectiveCount, turnInCount, flightCount, availableQuestCount, skillCount = 0, 0, 0, 0, 0
+  local bookPickupCount, bookTurnInCount = 0, 0
   for _, step in ipairs(routeSteps) do
     if step.kind == "turnin" then turnInCount = turnInCount + 1
     elseif step.kind == "objective" then objectiveCount = objectiveCount + 1
     elseif step.kind == "flightPath" then flightCount = flightCount + 1
+    elseif step.kind == "availableQuest" then availableQuestCount = availableQuestCount + 1
+    elseif step.kind == "bookPickup" then bookPickupCount = bookPickupCount + 1
+    elseif step.kind == "bookTurnIn" then bookTurnInCount = bookTurnInCount + #(step.bookTasks or {})
     else skillCount = skillCount + 1 end
   end
   if not started then message = message .. " The ordered objective list is still available below." end
-  if not playerPoint then
-    message = message .. " MapWise has no current player position; the route starts from the first task."
-  end
   if started then
-    local ordering
-    if usedTravelTime then
-      ordering = usedTwoOpt and "2-opt improved the estimated travel-time order."
-        or #routeSteps > TWO_OPT_STOP_LIMIT and "Large list; using greedy travel-time order without 2-opt."
-        or "Using greedy travel-time order."
-    else
-      ordering = usedTwoOpt and "2-opt improved the straight-line order."
-        or #routeSteps > TWO_OPT_STOP_LIMIT and "Large list; using proximity order without 2-opt."
-        or "Using proximity order."
-    end
-    message = string.format("Built %d steps (%d objectives, %d turn-ins, %d flight paths, %d skill tasks). %s %s Click a step to route to it.",
-      #routeSteps, objectiveCount, turnInCount, flightCount, skillCount, ordering, message)
+    local ordering = usedTwoOpt and "2-opt improved the estimated travel-time order."
+      or #routeSteps > TWO_OPT_STOP_LIMIT and "Large list; using greedy travel-time order without 2-opt."
+      or "Using greedy travel-time order."
+    message = string.format("Built %d steps (%d objectives, %d turn-ins, %d flight paths, %d available quests, %d book pickups, %d book turn-ins, %d skill tasks). %s %s Use Nav to route to a task.",
+      #routeSteps, objectiveCount, turnInCount, flightCount, availableQuestCount,
+      bookPickupCount, bookTurnInCount, skillCount, ordering, message)
   end
   if partial then
     message = message .. " Some quests may be omitted; expand collapsed quest-log sections."
@@ -3050,25 +4546,46 @@ local function BuildRouteNow()
   local filterSummary = QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown, pvpUnclassified)
   if filterSummary ~= "" then message = message .. " " .. filterSummary end
   if skillWarning then message = message .. " " .. skillWarning end
+  if bookWarning then message = message .. " " .. bookWarning end
   if flightWarning then message = message .. " " .. flightWarning end
+  if availableQuestWarning then message = message .. " " .. availableQuestWarning end
+  if optionalStopsWarning then message = message .. " " .. optionalStopsWarning end
   SetStatus(message)
+  return "rebuilt"
 end
 
-BuildRoute = function(fromRefresh)
+BuildRoute = function(fromRefresh, forceRebuild, trigger)
+  if forceRebuild == nil then forceRebuild = fromRefresh ~= true end
+  trigger = type(trigger) == "string" and trigger ~= "" and trigger
+    or fromRefresh == true and "Automatic refresh" or "Manual build"
   if frame.buildingRoute then
     if fromRefresh then
       frame.routeRefreshPending = true
-      FlightPathLog("route-build-queued", { reason = "build already active" })
+      if forceRebuild then frame.routeRefreshPendingForce = true end
+      frame.routeRefreshPendingTrigger = trigger
     end
     return
   end
 
+  if type(InCombatLockdown) == "function" and InCombatLockdown() then
+    frame.routeBuildPendingForCombat = true
+    if fromRefresh ~= true then
+      frame.routeBuildPendingManual = true
+    elseif forceRebuild then
+      frame.routeBuildPendingForce = true
+    end
+    frame.routeBuildPendingTrigger = trigger
+    SetStatus("Route rebuild queued until combat ends.")
+    return
+  end
+
+  if not QuestieReadyForSelectedSources() then
+    SetStatus("Questie is still initializing. Build the route again once Questie is ready.")
+    RouteBuildLog(trigger, "Route not rebuilt (Questie is still initializing)")
+    return
+  end
+
   InvalidateSourceTaskCounts()
-  FlightPathLog("route-build-start", {
-    automatic = fromRefresh == true,
-    flightPathsEnabled = db and db.sources and db.sources.flightPaths == true,
-    autoRouteEnabled = autoRouteEnabled,
-  })
   frame.buildingRoute = true
   if settingsFrame and settingsFrame.routeButton then
     settingsFrame.routeButton:Disable()
@@ -3077,9 +4594,11 @@ BuildRoute = function(fromRefresh)
   RenderOpenWindows()
   SetStatus("Reading quest log and preparing route...")
 
-  local worker = coroutine.create(BuildRouteNow)
-  local function finish(success, err)
+  local worker = coroutine.create(function() return BuildRouteNow(forceRebuild == true) end)
+  local function finish(success, result)
     frame.buildingRoute = false
+    frame.routeBuildResume = nil
+    frame.routeBuildPausedForCombat = nil
     if settingsFrame and settingsFrame.routeButton then
       settingsFrame.routeButton:Enable()
       settingsFrame.routeButton:SetText("Build route")
@@ -3087,15 +4606,15 @@ BuildRoute = function(fromRefresh)
     if not success then
       routeSteps = {}
       activeStepIndex = nil
+      routeTravelTime = nil
       unmappedGroups = {}
       local _, displayWarning = ClearToDoRouteDisplays()
-      local errorText = tostring(err)
+      local errorText = tostring(result)
       local failureStatus = "Route build failed: " .. errorText
       if displayWarning and displayWarning ~= "" then
         failureStatus = failureStatus .. " " .. displayWarning
       end
       SetStatus(failureStatus)
-      FlightPathLog("route-build-failed", { error = errorText })
       local message = errorText
       if type(debug) == "table" and type(debug.traceback) == "function" then
         message = debug.traceback(worker, message)
@@ -3105,37 +4624,55 @@ BuildRoute = function(fromRefresh)
       elseif DEFAULT_CHAT_FRAME then
         DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker: " .. message)
       end
+      RouteBuildLog(trigger, "Route not rebuilt (build error)")
+    elseif result == "unchanged" then
+      RouteBuildLog(trigger, "Route unchanged (same tasks)")
+    elseif result == "cleared-no-sources" then
+      RouteBuildLog(trigger, "Route cleared (no task sources enabled)")
+    elseif result == "cleared" then
+      RouteBuildLog(trigger, "Route cleared (no eligible tasks)")
+    elseif result == "failed" then
+      RouteBuildLog(trigger, "Route not rebuilt (route data unavailable)")
+    else
+      RouteBuildLog(trigger, "Route rebuilt")
     end
-    FlightPathLog("route-build-finished", {
-      success = success,
-      steps = #routeSteps,
-      status = frame.status and frame.status:GetText() or "",
-      error = not success and err or nil,
-    })
     RenderOpenWindows()
 
     local refreshPending = frame.routeRefreshPending
+    local refreshPendingForce = frame.routeRefreshPendingForce == true
+    local refreshPendingTrigger = frame.routeRefreshPendingTrigger
     frame.routeRefreshPending = nil
+    frame.routeRefreshPendingForce = nil
+    frame.routeRefreshPendingTrigger = nil
     if refreshPending and autoRouteEnabled and db and HasRouteSources() then
       local refresh = function()
         if autoRouteEnabled and db and HasRouteSources() then
-          BuildRoute(true)
+          BuildRoute(true, refreshPendingForce, refreshPendingTrigger)
         end
       end
       if C_Timer and type(C_Timer.After) == "function" then
-        C_Timer.After(0.45, refresh)
+        C_Timer.After(ROUTE_REFRESH_DEBOUNCE, refresh)
       else
         refresh()
       end
+    elseif refreshPending then
+      RouteBuildLog(refreshPendingTrigger or "Automatic refresh",
+        "Route not rebuilt (automatic updates are off)")
     end
   end
 
   local function resume()
-    local ok, err = coroutine.resume(worker)
+    if type(InCombatLockdown) == "function" and InCombatLockdown() then
+      frame.routeBuildPausedForCombat = true
+      SetStatus("Route rebuild paused until combat ends.")
+      return
+    end
+    frame.routeBuildPausedForCombat = nil
+    local ok, result = coroutine.resume(worker)
     if not ok then
-      finish(false, err)
+      finish(false, result)
     elseif coroutine.status(worker) == "dead" then
-      finish(true)
+      finish(true, result)
     elseif C_Timer and type(C_Timer.After) == "function" then
       C_Timer.After(0, resume)
     else
@@ -3150,15 +4687,23 @@ BuildRoute = function(fromRefresh)
   end
 end
 
-local function ScheduleRouteRefresh()
+local function ScheduleRouteRefresh(forceRebuild, trigger)
+  trigger = type(trigger) == "string" and trigger or "Automatic refresh"
   routeRefreshGeneration = routeRefreshGeneration + 1
   local generation = routeRefreshGeneration
   local function refresh()
-    if generation ~= routeRefreshGeneration then return end
-    if autoRouteEnabled and db and HasRouteSources() then BuildRoute(true) end
+    if generation ~= routeRefreshGeneration then
+      RouteBuildLog(trigger, "Route not rebuilt (superseded by a later event)")
+      return
+    end
+    if autoRouteEnabled and db and HasRouteSources() then
+      BuildRoute(true, forceRebuild, trigger)
+    else
+      RouteBuildLog(trigger, "Route not rebuilt (automatic updates are off)")
+    end
   end
   if C_Timer and type(C_Timer.After) == "function" then
-    C_Timer.After(0.45, refresh)
+    C_Timer.After(ROUTE_REFRESH_DEBOUNCE, refresh)
   else
     refresh()
   end
@@ -3179,25 +4724,56 @@ local function CycleQuestObjectiveFallback()
   RenderOpenWindows()
   if autoRouteEnabled and HasQuestSources() then
     SetStatus("Quest fallback changed. Updating the route...")
-    ScheduleRouteRefresh()
+    ScheduleRouteRefresh(false, "Quest objective fallback changed")
   else
     SetStatus("Quest fallback changed. Build the route again to apply it.")
   end
 end
 
-local function ApplyQuestLevelGap(edit)
+local function ApplyQuestLevelGap(edit, settingKey)
+  settingKey = settingKey or "questLevelGap"
+  local defaultValue = settingKey == "availableQuestLevelGap"
+    and DEFAULT_AVAILABLE_QUEST_LEVEL_GAP or DEFAULT_QUEST_LEVEL_GAP
   local parsed = tonumber(edit:GetText())
-  local value = Number(parsed) and NormalizeQuestLevelGap(parsed) or db.questLevelGap
-  local changed = value ~= db.questLevelGap
-  db.questLevelGap = value
+  local current = db[settingKey]
+  local value = Number(parsed) and NormalizeQuestLevelGap(parsed, defaultValue) or current
+  local changed = value ~= current
+  db[settingKey] = value
   edit:SetText(tostring(value))
   edit:ClearFocus()
   if changed then InvalidateSourceTaskCounts() end
   UpdateHeader()
   if changed then RenderOpenWindows() end
-  if changed and autoRouteEnabled and HasQuestSources() then
+  local affectedSourceEnabled
+  if settingKey == "availableQuestLevelGap" then
+    affectedSourceEnabled = ToDo.SourceModes.IsEnabled("availableQuests")
+      and ToDo.SourceModes.HasAvailableQuestCategories()
+  else
+    affectedSourceEnabled = HasQuestSources()
+  end
+  if changed and autoRouteEnabled and affectedSourceEnabled then
     SetStatus("Level filter changed. Updating the route...")
-    ScheduleRouteRefresh()
+    ScheduleRouteRefresh(false, "Quest level filter changed")
+  end
+end
+
+ToDo.AvailableQuest.ApplyRadius = function(edit)
+  local parsed = tonumber(edit:GetText())
+  local value = Number(parsed) and ToDo.AvailableQuest.NormalizeRadius(parsed) or db.optionalTaskRadius
+  local changed = value ~= db.optionalTaskRadius
+  db.optionalTaskRadius = value
+  edit:SetText(tostring(value))
+  edit:ClearFocus()
+  if changed then
+    InvalidateSourceTaskCounts()
+    UpdateHeader()
+    RenderOpenWindows()
+    if autoRouteEnabled and ToDo.SourceModes.HasOptional() then
+      SetStatus("Optional-task radius changed. Updating the route...")
+      ScheduleRouteRefresh(false, "Optional-task radius changed")
+    elseif autoRouteEnabled then
+      SetStatus("Optional-task radius saved. Build a route with optional sources to apply it.")
+    end
   end
 end
 
@@ -3291,13 +4867,14 @@ end
 
 local function ToggleSource(source)
   if frame and frame.buildingRoute then return end
+  if source.group then return end
   if source.id == "includeDungeons" then
     db.includeDungeons = not db.includeDungeons
     InvalidateSourceTaskCounts()
     UpdateHeader()
     if autoRouteEnabled and HasQuestSources() then
       SetStatus("Dungeon filter changed. Updating the route...")
-      ScheduleRouteRefresh()
+      ScheduleRouteRefresh(false, "Dungeon filter changed")
     elseif HasQuestSources() then
       SetStatus("Dungeon filter changed. Build the route again to apply it.")
     else
@@ -3306,10 +4883,14 @@ local function ToggleSource(source)
     RenderOpenWindows()
     return
   end
-  if source.parent and not db.sources[source.parent] then return end
-  db.sources[source.id] = not db.sources[source.id]
+  if source.parent and not SourceGroupEnabled(source.parent) then return end
+  if source.master or not source.parent then
+    db.sources[source.id] = ToDo.SourceModes.Next(source.id)
+  else
+    db.sources[source.id] = not db.sources[source.id]
+  end
   InvalidateSourceTaskCounts()
-  if source.id == "skillUpgrades" and db.sources.skillUpgrades then
+  if source.id == "skillUpgrades" and ToDo.SourceModes.IsEnabled("skillUpgrades") then
     local selected = false
     for _, child in ipairs(sources) do
       if child.parent == "skillUpgrades" and db.sources[child.id] then selected = true end
@@ -3320,12 +4901,20 @@ local function ToggleSource(source)
       end
     end
   end
-  if source.id == "flightPaths" and db.sources.flightPaths
-    and not db.sources.flightPathsUndiscovered and not db.sources.flightPathsUnconfirmed then
-    db.sources.flightPathsUndiscovered = true
+  if source.id == "availableQuests" and ToDo.SourceModes.IsEnabled("availableQuests")
+    and not ToDo.SourceModes.HasAvailableQuestCategories() then
+    db.sources.availableQuestNPC = true
+    db.sources.availableQuestMobDrops = true
+    db.sources.availableQuestOther = true
+  end
+  if source.id == "books" and ToDo.SourceModes.IsEnabled("books")
+    and not db.sources.bookPickups and not db.sources.bookTurnIns then
+    db.sources.bookPickups = true
+    db.sources.bookTurnIns = true
   end
   routeSteps = {}
   activeStepIndex = nil
+  routeTravelTime = nil
   routeBreakdownGeneration = routeBreakdownGeneration + 1
   routeBreakdown = nil
   unmappedGroups = {}
@@ -3350,11 +4939,19 @@ local function NewSourceRow(parent, source)
   row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   row.label:SetJustifyH("LEFT")
   row.label:SetWordWrap(false)
+  row.modeLabel = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  row.modeLabel:SetJustifyH("RIGHT")
   row:SetScript("OnClick", function() ToggleSource(source) end)
   row:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:AddLine(SourceTitle(source), 1, 1, 1)
     GameTooltip:AddLine(source.detail, 0.75, 0.8, 0.82, true)
+    if not source.group
+      and (source.master or not source.parent and source.id ~= "includeDungeons") then
+      GameTooltip:AddLine("Click to cycle: Off → Required → Optional.", ACCENT[1], ACCENT[2], ACCENT[3], true)
+      GameTooltip:AddLine("Optional tasks are included within the shared distance of your position or any required task. Optional tasks do not expand the range.",
+        0.75, 0.8, 0.82, true)
+    end
     if source.id == "skillUpgrades" or source.parent == "skillUpgrades" then
       local countDetail = sourceTaskCountDetails[source.id]
       if countDetail then
@@ -3367,9 +4964,151 @@ local function NewSourceRow(parent, source)
         end
       end
     end
+    if source.id == "books" or source.parent == "books" then
+      local countDetail = sourceTaskCountDetails[source.id]
+      if countDetail then
+        GameTooltip:AddLine(string.format(
+          "%d routeable; %d unmapped.", countDetail.routeable, countDetail.unmapped),
+          ACCENT[1], ACCENT[2], ACCENT[3], true)
+        if source.id == "bookTurnIns" and countDetail.batched then
+          GameTooltip:AddLine("Each book remains a separate turn-in task, grouped into one librarian stop after the planned pickups.",
+            0.75, 0.8, 0.82, true)
+        end
+        if countDetail.banked and countDetail.banked > 0 then
+          GameTooltip:AddLine(string.format(
+            "%d owned books in the bank are omitted until moved to your bags.", countDetail.banked),
+            0.75, 0.8, 0.82, true)
+        end
+        if countDetail.ambiguous and countDetail.ambiguous > 0 then
+          GameTooltip:AddLine(string.format(
+            "%d books have unverified quest-completion flags and were omitted.", countDetail.ambiguous),
+            1, 0.72, 0.45, true)
+        end
+        if countDetail.unmapped > 0 then
+          GameTooltip:AddLine("Unmapped book tasks are listed under Unmapped Tasks in the route panel.",
+            0.75, 0.8, 0.82, true)
+        end
+      end
+    end
+    if source.parent == "availableQuests" then
+      local countDetail = sourceTaskCountDetails[source.id]
+      if countDetail then
+        GameTooltip:AddLine(string.format("%d routeable quests from this starter type.",
+          countDetail.routeable or 0), ACCENT[1], ACCENT[2], ACCENT[3], true)
+      end
+    end
+    if source.id == "availableQuests" then
+      local availableDetail = sourceTaskCountDetails.availableQuests
+      if availableDetail then
+        GameTooltip:AddLine(string.format(
+          "%d routeable; Questie lists %d candidates.",
+          availableDetail.routeable, availableDetail.candidateCount),
+          ACCENT[1], ACCENT[2], ACCENT[3], true)
+        local categoryCounts = availableDetail.categoryCounts or {}
+        GameTooltip:AddLine(string.format(
+          "Starter types: NPC %d | mob drops %d | other %d (may overlap).",
+          categoryCounts.npc or 0, categoryCounts.mobDrops or 0,
+          categoryCounts.other or 0), 0.75, 0.8, 0.82, true)
+        GameTooltip:AddLine(string.format(
+          "ToDo cutoff: +%d levels; excluded %d candidates (0 disables).",
+          availableDetail.levelGap or db.availableQuestLevelGap,
+          availableDetail.excludedByLevel or 0), 0.75, 0.8, 0.82, true)
+        if ToDo.SourceModes.IsRequired("availableQuests") then
+          GameTooltip:AddLine("Required mode includes eligible starter locations regardless of optional distance.",
+            0.75, 0.8, 0.82, true)
+        else
+          GameTooltip:AddLine(string.format(
+            "Checked %d locations within %d yd of required tasks or your position.",
+            availableDetail.anchorCount, availableDetail.radius),
+            0.75, 0.8, 0.82, true)
+        end
+        if availableDetail.locationsChecked and availableDetail.located > 0 then
+          GameTooltip:AddLine(string.format(
+            "Starter coordinates resolved for %d quests.", availableDetail.located),
+            0.75, 0.8, 0.82, true)
+        end
+        if availableDetail.unlocated > 0 then
+          GameTooltip:AddLine(string.format(
+            "%d available quests had no usable starter coordinates.", availableDetail.unlocated),
+            0.75, 0.8, 0.82, true)
+        end
+        if availableDetail.withoutStarter > 0 then
+          GameTooltip:AddLine(string.format(
+            "%d candidates had no NPC, object, or item starter records.", availableDetail.withoutStarter),
+            0.75, 0.8, 0.82, true)
+        end
+        if availableDetail.missingRecords and availableDetail.missingRecords > 0 then
+          GameTooltip:AddLine(string.format(
+            "Questie failed to load starter data for %d candidates.", availableDetail.missingRecords),
+            1, 0.72, 0.45, true)
+        end
+      end
+      GameTooltip:AddLine("Each quest is added once, at its nearest eligible giver.",
+        0.75, 0.8, 0.82, true)
+      local questie = type(_G) == "table" and _G.Questie
+      local profile = type(questie) == "table" and type(questie.db) == "table"
+        and type(questie.db.profile) == "table" and questie.db.profile
+      if profile then
+        local style = profile.lowLevelStyle
+        local playerLevel = type(UnitLevel) == "function" and UnitLevel("player") or nil
+        local levelMode, lowLevelMode, levelRange
+        if questie.LOWLEVEL_NONE ~= nil and style == questie.LOWLEVEL_NONE then
+          levelMode, lowLevelMode = "XP-granting quests only", "excluded"
+          if Number(playerLevel) and type(GetQuestGreenRange) == "function" then
+            local ok, greenRange = pcall(GetQuestGreenRange, "player")
+            if ok and Number(greenRange) then
+              levelRange = string.format("%d–%d (XP range)",
+                math.max(1, playerLevel - greenRange), playerLevel)
+            end
+          end
+        elseif questie.LOWLEVEL_ALL ~= nil and style == questie.LOWLEVEL_ALL then
+          levelMode, lowLevelMode = "all low-level quests", "included"
+          levelRange = "no lower-level cutoff"
+        elseif questie.LOWLEVEL_OFFSET ~= nil and style == questie.LOWLEVEL_OFFSET then
+          local offset = tonumber(profile.manualLevelOffset)
+          levelMode = "player-level offset"
+          lowLevelMode = Number(offset) and string.format("included to %d levels below player", offset)
+            or "controlled by offset"
+          if Number(playerLevel) and Number(offset) then
+            levelRange = string.format("%d–%d (offset %d)",
+              math.max(1, playerLevel - offset), playerLevel, offset)
+          end
+        elseif questie.LOWLEVEL_RANGE ~= nil and style == questie.LOWLEVEL_RANGE then
+          local minimum, maximum = tonumber(profile.minLevelFilter), tonumber(profile.maxLevelFilter)
+          levelMode, lowLevelMode = "custom level range", "included within range"
+          if Number(minimum) and Number(maximum) then
+            levelRange = string.format("%d–%d", minimum, maximum)
+          end
+        else
+          levelMode = "unknown (" .. tostring(style or "unset") .. ")"
+          lowLevelMode = "unknown"
+        end
+        GameTooltip:AddLine("Questie level filter: " .. levelMode .. ".", 0.75, 0.8, 0.82, true)
+        if levelRange then
+          GameTooltip:AddLine("Quest level range: " .. levelRange .. ".", 0.75, 0.8, 0.82, true)
+        end
+        GameTooltip:AddLine("Low-level/no-XP quests: " .. lowLevelMode .. ".",
+          0.75, 0.8, 0.82, true)
+        local function setting(value)
+          return value == true and "On" or value == false and "Off" or "Unknown"
+        end
+        GameTooltip:AddLine(string.format(
+          "Repeatable %s | Dungeon %s | Raid %s | PvP %s | AQ War Effort %s",
+          setting(profile.showRepeatableQuests), setting(profile.showDungeonQuests),
+          setting(profile.showRaidQuests), setting(profile.showPvPQuests),
+          setting(profile.showAQWarEffortQuests)), 0.75, 0.8, 0.82, true)
+      else
+        GameTooltip:AddLine("Current Questie filter settings are unavailable.", 1, 0.72, 0.45, true)
+      end
+      GameTooltip:AddLine("Questie's available-quest and low-level filters apply. Change these in Questie Options > General > Quest Level Options.",
+        0.75, 0.8, 0.82, true)
+    end
     local countWarning = sourceTaskCountWarnings[source.id] or sourceTaskCountWarnings.all
     if not countWarning and source.parent == "skillUpgrades" then
       countWarning = sourceTaskCountWarnings.skillUpgrades
+    end
+    if not countWarning and source.parent == "books" then
+      countWarning = sourceTaskCountWarnings.books
     end
     if countWarning then
       GameTooltip:AddLine("Task count note: " .. tostring(countWarning), 1, 0.72, 0.45, true)
@@ -3416,7 +5155,9 @@ local function NewSourceRow(parent, source)
   end)
   row:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-  if source.id == "quests" then
+  if source.id == "quests" or source.id == "availableQuests" then
+    local settingKey = source.id == "quests" and "questLevelGap" or "availableQuestLevelGap"
+    row.levelGapKey = settingKey
     row.levelGapLabel = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.levelGapLabel:SetPoint("TOPLEFT", row, "TOPLEFT", 7, -30)
     row.levelGapLabel:SetText("Exclude at +")
@@ -3427,17 +5168,27 @@ local function NewSourceRow(parent, source)
     row.levelGapInput:SetAutoFocus(false)
     row.levelGapInput:SetNumeric(true)
     row.levelGapInput:SetMaxLetters(2)
-    row.levelGapInput:SetText(tostring(db.questLevelGap))
-    row.levelGapInput:SetScript("OnEnterPressed", ApplyQuestLevelGap)
-    row.levelGapInput:SetScript("OnEditFocusLost", ApplyQuestLevelGap)
+    row.levelGapInput:SetText(tostring(db[settingKey]))
+    row.levelGapInput:SetScript("OnEnterPressed", function(edit)
+      ApplyQuestLevelGap(edit, settingKey)
+    end)
+    row.levelGapInput:SetScript("OnEditFocusLost", function(edit)
+      ApplyQuestLevelGap(edit, settingKey)
+    end)
     row.levelGapInput:SetScript("OnEscapePressed", function(edit)
-      edit:SetText(tostring(db.questLevelGap))
+      edit:SetText(tostring(db[settingKey]))
       edit:ClearFocus()
     end)
     row.levelGapInput:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_TOP")
-      GameTooltip:AddLine("Quest level cutoff")
-      GameTooltip:AddLine("Excludes quests at least this many levels above you. Set 0 to disable.", 1, 1, 1, true)
+      if source.id == "availableQuests" then
+        GameTooltip:AddLine("Available quest level cutoff")
+        GameTooltip:AddLine("Further filters Questie's available quest list. Excludes quests at least this many levels above you; set 0 to disable. Default: 5.",
+          1, 1, 1, true)
+      else
+        GameTooltip:AddLine("Quest level cutoff")
+        GameTooltip:AddLine("Excludes quests at least this many levels above you. Set 0 to disable.", 1, 1, 1, true)
+      end
       GameTooltip:Show()
     end)
     row.levelGapInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -3449,16 +5200,19 @@ local function NewSourceRow(parent, source)
   return row
 end
 
+local function StepTargetName(step)
+  if type(step) ~= "table" then return nil end
+  local pointTargetName = type(step.point) == "table" and step.point.targetName
+  return pointTargetName or step.mobTargetName or step.targetName or step.librarianName
+end
+
 local function NewTaskRow(parent)
-  local row = CreateFrame("Button", nil, parent)
+  local row = CreateFrame("Frame", nil, parent)
+  row:EnableMouse(false)
   row:SetHeight(58)
   row.bg = row:CreateTexture(nil, "BACKGROUND")
   row.bg:SetAllPoints()
   row.bg:SetColorTexture(0.07, 0.09, 0.12, 0.72)
-  row.highlight = row:CreateTexture(nil, "HIGHLIGHT")
-  row.highlight:SetAllPoints()
-  row.highlight:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.12)
-  row:SetHighlightTexture(row.highlight)
   row.category = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   row.category:SetJustifyH("LEFT")
   row.kindIcon = row:CreateTexture(nil, "ARTWORK")
@@ -3474,11 +5228,91 @@ local function NewTaskRow(parent)
   row.breakdown:SetJustifyH("LEFT")
   row.breakdown:SetJustifyV("TOP")
   row.breakdown:SetWordWrap(true)
-  row:SetScript("OnClick", function(self)
+  row.navButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+  row.navButton:SetSize(42, 18)
+  row.navButton:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -5)
+  row.navButton:SetText("Nav")
+  row.navButton:SetScript("OnClick", function(self)
     if frame.buildingRoute then return end
-    local _, message = InspectTask(self.step)
-    SetStatus(message)
+    local taskRow = self:GetParent()
+    local routed, message = RouteToStep(taskRow.stepIndex)
+    if not routed then
+      SetStatus(message)
+      return
+    end
+    SetStatus(string.format("Navigation target updated to step %d: %s. %s",
+      taskRow.stepIndex, tostring(taskRow.step.questTitle or "Task"), tostring(message)))
   end)
+  row.navButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Navigate to this task", 1, 1, 1)
+    GameTooltip:AddLine("Updates the enabled route displays to this task.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  row.navButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  row.targetButton = CreateFrame("Button", nil, row, "SecureActionButtonTemplate")
+  row.targetButton:SetSize(48, 18)
+  row.targetButton:SetPoint("RIGHT", row.navButton, "LEFT", -4, 0)
+  row.targetButton:RegisterForClicks("LeftButtonUp")
+  row.targetButton.bg = row.targetButton:CreateTexture(nil, "BACKGROUND")
+  row.targetButton.bg:SetAllPoints(row.targetButton)
+  row.targetButton.bg:SetColorTexture(0.12, 0.18, 0.24, 0.95)
+  row.targetButton.highlight = row.targetButton:CreateTexture(nil, "HIGHLIGHT")
+  row.targetButton.highlight:SetAllPoints(row.targetButton)
+  row.targetButton.highlight:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.2)
+  row.targetButton:SetHighlightTexture(row.targetButton.highlight)
+  row.targetButton.label = row.targetButton:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  row.targetButton.label:SetAllPoints(row.targetButton)
+  row.targetButton.label:SetJustifyH("CENTER")
+  row.targetButton.label:SetText("Target")
+  row.targetButton:SetScript("PostClick", function(self)
+    local taskRow = self:GetParent()
+    local targetName = StepTargetName(taskRow.step)
+    SetStatus("Target action issued for " .. tostring(targetName) .. ".")
+  end)
+  row.targetButton:SetScript("OnEnter", function(self)
+    local taskRow = self:GetParent()
+    local targetName = StepTargetName(taskRow.step)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Target NPC by name", 1, 1, 1)
+    GameTooltip:AddLine(tostring(targetName or ""), ACCENT[1], ACCENT[2], ACCENT[3], true)
+    GameTooltip:AddLine("Click to target this NPC.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  row.targetButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  row.targetButton:Hide()
+  row.blacklistButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+  row.blacklistButton:SetSize(64, 18)
+  row.blacklistButton:SetText("Ignore")
+  row.blacklistButton:SetScript("OnClick", function(self)
+    if frame.buildingRoute or not db then return end
+    local step = self:GetParent().step
+    local questID = type(step) == "table" and tonumber(step.questID)
+    if type(step) ~= "table" or step.kind ~= "availableQuest"
+      or not Number(questID) or questID <= 0 then
+      SetStatus("This available quest has no valid ID to blacklist.")
+      return
+    end
+    questID = math.floor(questID)
+    local title = type(step.questTitle) == "string" and step.questTitle ~= ""
+      and step.questTitle or ("Quest #" .. tostring(questID))
+    db.availableQuestBlacklist = type(db.availableQuestBlacklist) == "table"
+      and db.availableQuestBlacklist or {}
+    db.availableQuestBlacklist[questID] = title
+    InvalidateSourceTaskCounts()
+    BuildRoute(false, nil, "Available quest blacklisted")
+  end)
+  row.blacklistButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Ignore this available quest", 1, 1, 1)
+    GameTooltip:AddLine("It will stay blacklisted until removed in Settings.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  row.blacklistButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  row.blacklistButton:Hide()
   return row
 end
 
@@ -3487,6 +5321,27 @@ local function NewRouteGapRow(parent)
   row.bg = row:CreateTexture(nil, "BACKGROUND")
   row.bg:SetAllPoints()
   row.bg:SetColorTexture(0.045, 0.06, 0.08, 0.55)
+  row.useHearthstone = CreateFrame("Button", nil, row, "SecureActionButtonTemplate")
+  row.useHearthstone:SetSize(104, 18)
+  row.useHearthstone:SetPoint("RIGHT", row, "RIGHT", -8, -1)
+  row.useHearthstone:RegisterForClicks("LeftButtonUp")
+  if not InCombatLockdown() then
+    row.useHearthstone:SetAttribute("type", "item")
+    row.useHearthstone:SetAttribute("item", "item:6948")
+    row.useHearthstone.hearthstoneAction = true
+  end
+  row.useHearthstone.bg = row.useHearthstone:CreateTexture(nil, "BACKGROUND")
+  row.useHearthstone.bg:SetAllPoints()
+  row.useHearthstone.bg:SetColorTexture(0.12, 0.18, 0.24, 0.95)
+  row.useHearthstone.label = row.useHearthstone:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  row.useHearthstone.label:SetAllPoints()
+  row.useHearthstone.label:SetJustifyH("CENTER")
+  row.useHearthstone.label:SetText("Use Hearthstone")
+  row.useHearthstone:SetScript("PostClick", function()
+    SetStatus("Hearthstone used. The route will update after the cast succeeds.")
+  end)
+  row.useHearthstone:Hide()
   row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   row.label:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -3)
   row.label:SetPoint("RIGHT", row, "RIGHT", -8, 0)
@@ -3496,132 +5351,157 @@ local function NewRouteGapRow(parent)
   return row
 end
 
-local function RoutePointZone(point)
-  if type(point) ~= "table" then return end
-  local zoneID = tonumber(point.zone)
-  if zoneID and C_Map and type(C_Map.GetMapInfo) == "function" then
-    local ok, info = pcall(C_Map.GetMapInfo, zoneID)
-    if ok and type(info) == "table" and type(info.name) == "string" and info.name ~= "" then
-      return info.name
+local function NewFlightTaskRow(parent)
+  local row = CreateFrame("Frame", nil, parent)
+  row:SetHeight(38)
+  row.bg = row:CreateTexture(nil, "BACKGROUND")
+  row.bg:SetAllPoints()
+  row.bg:SetColorTexture(0.06, 0.1, 0.14, 0.78)
+  row.kindIcon = row:CreateTexture(nil, "ARTWORK")
+  row.kindIcon:SetSize(14, 14)
+  row.kindIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -6)
+  row.kindIcon:SetTexture("Interface\\MINIMAP\\TRACKING\\FlightMaster")
+  row.category = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  row.category:SetPoint("TOPLEFT", row.kindIcon, "TOPRIGHT", 5, -1)
+  row.category:SetText("TRAVEL TASK")
+  SetColor(row.category, ACCENT)
+  row.navButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+  row.navButton:SetSize(42, 18)
+  row.navButton:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -3)
+  row.navButton:SetText("Nav")
+  row.navButton:SetScript("OnClick", function(self)
+    if frame.buildingRoute then return end
+    local flightRow = self:GetParent()
+    local leg = flightRow.leg
+    if type(leg) ~= "table" or type(leg.a) ~= "table" then
+      SetStatus("This flight instruction has no usable boarding point.")
+      return
+    end
+    local masterName = StepLocation({ point = leg.a })
+    local title = "Flight master at " .. masterName
+    local routed, message = RouteToStep(flightRow.stepIndex, leg.a, title)
+    if not routed then
+      SetStatus(message)
+      return
+    end
+    SetStatus("Navigation target updated to " .. title .. ". " .. tostring(message))
+  end)
+  row.navButton:SetScript("OnEnter", function(self)
+    local flightRow = self:GetParent()
+    local leg = flightRow.leg
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Navigate to the boarding flight master", 1, 1, 1)
+    if type(leg) == "table" and type(leg.a) == "table" then
+      GameTooltip:AddLine(StepLocation({ point = leg.a }), ACCENT[1], ACCENT[2], ACCENT[3], true)
+    end
+    GameTooltip:AddLine("Updates the enabled route displays to this location.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  row.navButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  row.title = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  row.title:SetPoint("LEFT", row.category, "RIGHT", 6, 0)
+  row.title:SetPoint("RIGHT", row.navButton, "LEFT", -4, 0)
+  row.title:SetHeight(14)
+  row.title:SetJustifyH("LEFT")
+  row.detail = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  row.detail:SetPoint("TOPLEFT", row.category, "BOTTOMLEFT", 0, -2)
+  row.detail:SetPoint("RIGHT", row.navButton, "LEFT", -4, 0)
+  row.detail:SetHeight(14)
+  row.detail:SetJustifyH("LEFT")
+  SetColor(row.detail, MUTED)
+  return row
+end
+
+ToDo.RouteTravelSeconds = function(from, to, planner, transportAware)
+  if transportAware and type(routeTravelTime) == "function" then
+    local ok, seconds = pcall(routeTravelTime, from, to)
+    if ok and Number(seconds) and seconds >= 0 and seconds < UNREACHABLE_TRAVEL_TIME then
+      return seconds
     end
   end
-  local api = MapWiseAPI
-  local routeUI = type(api) == "table" and api.RouteUI
-  if type(routeUI) == "table" and type(routeUI.PointLabel) == "function" then
-    local label = routeUI:PointLabel(point)
-    local zone = type(label) == "string" and label:match("^.- · (.+)$")
-    if zone and zone ~= "" and not tonumber(zone) then return zone end
+
+  if not HasWorldPoint(from) or not HasWorldPoint(to) or from.c ~= to.c
+    or type(planner) ~= "table" or type(planner.Movement) ~= "function"
+    or type(planner.WalkTime) ~= "function" or type(planner.Distance) ~= "function" then
+    return
   end
-  if type(point.zone) == "string" and point.zone ~= "" and not tonumber(point.zone) then
-    return point.zone
-  end
+  local distanceOK, distance = pcall(planner.Distance, from, to)
+  if not distanceOK or not Number(distance) or distance < 0 then return end
+  local movementOK, movement = pcall(planner.Movement, planner)
+  if not movementOK or type(movement) ~= "table" then return end
+  local ok, seconds = pcall(planner.WalkTime, planner, distance, movement)
+  return ok and Number(seconds) and seconds >= 0 and seconds or nil
 end
 
-local function RoutePointDungeonName(point)
-  local mapID = tonumber(type(point) == "table" and point.zone)
-  if not mapID or not C_Map or type(C_Map.GetMapInfo) ~= "function" then return end
-  local dungeonType = Enum and Enum.UIMapType and Enum.UIMapType.Dungeon or 4
-  for _ = 1, 8 do
-    local ok, info = pcall(C_Map.GetMapInfo, mapID)
-    if not ok or type(info) ~= "table" then return end
-    if info.mapType == dungeonType then
-      return type(info.name) == "string" and info.name ~= "" and info.name or "Dungeon"
-    end
-    mapID = tonumber(info.parentMapID)
-    if not mapID then return end
-  end
+ToDo.RouteGapSummary = function(distance, seconds)
+  local distanceText = Number(distance) and distance >= 0
+    and string.format("%.0f yd", math.floor(distance + 0.5)) or "— yd"
+  local duration = DurationText(seconds)
+  return distanceText .. " · " .. (duration and ("~" .. duration) or "time unavailable"), 1
 end
 
-local function RouteStepDungeon(step)
-  local name = RoutePointDungeonName(step.point)
-  if name then return true, name end
-  local isDungeon = Number(step.questID) and DungeonQuestStatus(step.questID)
-  if isDungeon then return true, "Dungeon" end
-  return false
-end
-
-local function RouteGapText(current, nextStep)
-  local lines = {}
-  local currentZone, nextZone = RoutePointZone(current.point), RoutePointZone(nextStep.point)
-  local currentIsDungeon = RouteStepDungeon(current)
-  local nextIsDungeon, nextDungeonName = RouteStepDungeon(nextStep)
-  local dungeonTransition = currentIsDungeon ~= nextIsDungeon
-  if dungeonTransition then
-    lines[#lines + 1] = "Next zone: " .. (nextIsDungeon and nextDungeonName
-      or nextZone or "the next zone")
-  elseif nextZone and (not currentZone or currentZone:lower() ~= nextZone:lower()) then
-    lines[#lines + 1] = "Next zone: " .. nextZone
-  end
-
-  local from, to = current.point, nextStep.point
-  if from.c ~= to.c then
-    lines[#lines + 1] = "Distance: another continent; travel depends on available transport."
-  else
-    local planner = type(MapWiseAPI) == "table" and MapWiseAPI.RoutePlanner
-    local distance
-    if type(planner) == "table" and type(planner.Distance) == "function" then
+ToDo.RouteGapText = function(current, nextStep)
+  local from = nextStep.hearthstoneBefore and db and db.hearthstoneDestination
+    or current.point
+  local to = nextStep.point
+  local planner = type(MapWiseAPI) == "table" and MapWiseAPI.RoutePlanner
+  local distance
+  if nextStep.hearthstoneBefore and HasWorldPoint(from) then
+    if HasWorldPoint(to) and from.c == to.c and type(planner) == "table"
+      and type(planner.Distance) == "function" then
       local ok, value = pcall(planner.Distance, from, to)
-      if ok and Number(value) then distance = value end
+      if ok and Number(value) and value >= 0 then distance = value end
     end
-    lines[#lines + 1] = distance
-      and string.format("Approx. direct distance to next task: %.0f yd", math.floor(distance + 0.5))
-      or "Distance to next task is unavailable."
+    local summary, lines = ToDo.RouteGapSummary(distance,
+      ToDo.RouteTravelSeconds(from, to, planner, true))
+    return "Use Hearthstone to " .. tostring(from.n or "your bind location")
+      .. " · then " .. summary, lines + 1
   end
-  return table.concat(lines, "\n"), #lines
+  if HasWorldPoint(from) and HasWorldPoint(to) and from.c == to.c
+    and type(planner) == "table" and type(planner.Distance) == "function" then
+    local ok, value = pcall(planner.Distance, from, to)
+    if ok and Number(value) and value >= 0 then distance = value end
+  end
+  return ToDo.RouteGapSummary(distance, ToDo.RouteTravelSeconds(from, to, planner, true))
 end
 
-local function RouteStartGapText(nextStep)
+ToDo.RouteStartGapText = function(nextStep)
   local api = MapWiseAPI
   local planner = type(api) == "table" and api.RoutePlanner
+  if nextStep.hearthstoneBefore and db and HasWorldPoint(db.hearthstoneDestination) then
+    return ToDo.RouteGapText({ point = db.hearthstoneDestination }, nextStep)
+  end
   local playerPoint
   if type(planner) == "table" and type(planner.Player) == "function" then
     local ok, point = pcall(planner.Player, planner)
     if ok and HasWorldPoint(point) then playerPoint = point end
   end
 
-  local mapID = tonumber(playerPoint and playerPoint.zone)
-  if not mapID and C_Map and type(C_Map.GetBestMapForUnit) == "function" then
-    local ok, result = pcall(C_Map.GetBestMapForUnit, "player")
-    if ok and Number(result) then mapID = result end
+  local distance
+  if HasWorldPoint(playerPoint) and HasWorldPoint(nextStep.point)
+    and playerPoint.c == nextStep.point.c
+    and type(planner) == "table" and type(planner.Distance) == "function" then
+    local ok, value = pcall(planner.Distance, playerPoint, nextStep.point)
+    if ok and Number(value) and value >= 0 then distance = value end
   end
-  local currentPoint = playerPoint or (mapID and { zone = tostring(mapID) })
-  local lines = {}
-  if currentPoint then
-    local currentZone, nextZone = RoutePointZone(currentPoint), RoutePointZone(nextStep.point)
-    local currentIsDungeon = RoutePointDungeonName(currentPoint) ~= nil
-    local nextIsDungeon, nextDungeonName = RouteStepDungeon(nextStep)
-    local zoneChanged = currentZone and nextZone
-      and currentZone:lower() ~= nextZone:lower()
-    if zoneChanged or currentIsDungeon ~= nextIsDungeon then
-      local destination = nextIsDungeon
-        and (nextDungeonName or RoutePointDungeonName(nextStep.point) or nextZone or "Dungeon")
-        or nextZone
-      if destination then lines[#lines + 1] = "Next zone: " .. destination end
-    end
+  local seconds
+  local currentBreakdown = activeStepIndex and ToDo.ActiveRouteBreakdown(activeStepIndex, nextStep)
+    and Number(routeBreakdown.seconds) and routeBreakdown
+  if currentBreakdown then
+    seconds = currentBreakdown.seconds
+  elseif playerPoint then
+    seconds = ToDo.RouteTravelSeconds(playerPoint, nextStep.point, planner, false)
   end
-
-  if HasWorldPoint(playerPoint) and HasWorldPoint(nextStep.point) then
-    if playerPoint.c ~= nextStep.point.c then
-      lines[#lines + 1] = "Distance to first task: another continent; travel depends on available transport."
-    else
-      local distance
-      if type(planner) == "table" and type(planner.Distance) == "function" then
-        local ok, value = pcall(planner.Distance, playerPoint, nextStep.point)
-        if ok and Number(value) then distance = value end
-      end
-      lines[#lines + 1] = distance
-        and string.format("Approx. direct distance to first task: %.0f yd", math.floor(distance + 0.5))
-        or "Distance to first task is unavailable."
-    end
-  else
-    lines[#lines + 1] = "Distance to first task is unavailable."
-  end
-  return table.concat(lines, "\n"), #lines
+  return ToDo.RouteGapSummary(distance, seconds)
 end
 
 RenderSettings = function()
   if not settingsFrame then return end
   StartSourceTaskCountRefresh()
+  if ToDo.AvailableQuest.UpdateDiagnosticsWindow then
+    ToDo.AvailableQuest.UpdateDiagnosticsWindow()
+  end
   for id, toggle in pairs(settingsFrame.routeDisplayToggles or {}) do
     toggle:SetChecked(db and db.routeDisplays and db.routeDisplays[id] == true)
     if frame.buildingRoute then toggle:Disable() else toggle:Enable() end
@@ -3646,11 +5526,17 @@ RenderSettings = function()
       row = NewSourceRow(settingsFrame.sourceContent, source)
       sourceRows[source.id] = row
     end
-    local rowHeight = source.id == "quests" and 52 or source.compact and 21 or 26
-    local locked = source.parent and not db.sources[source.parent]
-    local selected
+    local rowHeight = (source.id == "quests" or source.id == "availableQuests")
+      and 52 or source.compact and 21 or 26
+    local locked = source.parent and not SourceGroupEnabled(source.parent)
+    local selected, mode
     if source.id == "includeDungeons" then
       selected = db.includeDungeons == true
+    elseif source.group then
+      selected = false
+    elseif source.master or not source.parent then
+      mode = ToDo.SourceModes.Get(source.id)
+      selected = mode ~= ToDo.SourceModes.OFF
     else
       selected = db.sources[source.id] == true
     end
@@ -3661,16 +5547,37 @@ RenderSettings = function()
     row:SetAlpha(locked and 0.55 or 1)
     row.check:ClearAllPoints()
     row.check:SetPoint("TOPLEFT", row, "TOPLEFT", source.parent and 15 or 5, -7)
-    row.check:SetTexture(selected and "Interface\\Buttons\\UI-CheckBox-Check"
-      or "Interface\\Buttons\\UI-CheckBox-Up")
-    row.check:SetAlpha(locked and 0.55 or 1)
+    if source.group then
+      row.check:Hide()
+    else
+      row.check:SetTexture(selected and "Interface\\Buttons\\UI-CheckBox-Check"
+        or "Interface\\Buttons\\UI-CheckBox-Up")
+      row.check:SetAlpha(locked and 0.55 or mode == ToDo.SourceModes.OPTIONAL and 0.65 or 1)
+      row.check:Show()
+    end
+    if mode then
+      row.modeLabel:ClearAllPoints()
+      row.modeLabel:SetPoint("RIGHT", row, "RIGHT", -7, 0)
+      row.modeLabel:SetWidth(58)
+      row.modeLabel:SetText(mode:upper())
+      SetColor(row.modeLabel, mode == ToDo.SourceModes.REQUIRED and ACCENT
+        or mode == ToDo.SourceModes.OPTIONAL and TEXT or MUTED)
+      if locked then row.modeLabel:SetAlpha(0.55) else row.modeLabel:SetAlpha(1) end
+      row.modeLabel:Show()
+    else
+      row.modeLabel:Hide()
+    end
     row.label:ClearAllPoints()
     row.label:SetPoint("LEFT", row.check, "RIGHT", 5, 0)
-    row.label:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    row.label:SetPoint("RIGHT", row, "RIGHT", mode and -70 or -4, 0)
     local count = sourceTaskCounts[source.id]
     local countWarning = sourceTaskCountWarnings[source.id] or sourceTaskCountWarnings.all
     if not countWarning and source.parent == "skillUpgrades" then
       countWarning = sourceTaskCountWarnings.skillUpgrades
+    elseif not countWarning and source.parent == "books" then
+      countWarning = sourceTaskCountWarnings.books
+    elseif not countWarning and source.parent == "availableQuests" then
+      countWarning = sourceTaskCountWarnings.availableQuests
     end
     local countSuffix = ""
     if source.id ~= "includeDungeons" then
@@ -3681,6 +5588,9 @@ RenderSettings = function()
     row.label:SetText(SourceTitle(source) .. countSuffix)
     SetColor(row.label, locked and MUTED or (selected and ACCENT or TEXT))
     row.bg:SetColorTexture(0.07, 0.09, 0.12, source.parent and 0.35 or 0.55)
+    if row.levelGapInput and not row.levelGapInput:HasFocus() then
+      row.levelGapInput:SetText(tostring(db[row.levelGapKey]))
+    end
     sourceY = sourceY + rowHeight + 2
   end
   local fallbackOption = QuestObjectiveFallbackOption()
@@ -3693,6 +5603,101 @@ RenderSettings = function()
   settingsFrame.questFallbackButton:SetSize(sourceWidth, 24)
   settingsFrame.questFallbackButton:SetText(fallbackOption.label)
   sourceY = sourceY + 52
+  settingsFrame.optionalRadiusHeading:ClearAllPoints()
+  settingsFrame.optionalRadiusHeading:SetPoint("TOPLEFT", settingsFrame.sourceContent, "TOPLEFT", 4, -sourceY - 5)
+  settingsFrame.optionalRadiusHeading:SetWidth(sourceWidth - 8)
+  settingsFrame.optionalRadiusHeading:SetText("OPTIONAL TASK DISTANCE")
+  settingsFrame.optionalRadiusLabel:ClearAllPoints()
+  settingsFrame.optionalRadiusLabel:SetPoint("TOPLEFT", settingsFrame.sourceContent, "TOPLEFT", 5, -sourceY - 25)
+  settingsFrame.optionalRadiusLabel:SetText("Include optional tasks within")
+  settingsFrame.optionalRadiusInput:ClearAllPoints()
+  settingsFrame.optionalRadiusInput:SetPoint("LEFT", settingsFrame.optionalRadiusLabel, "RIGHT", 6, 0)
+  if not settingsFrame.optionalRadiusInput:HasFocus() then
+    settingsFrame.optionalRadiusInput:SetText(tostring(db.optionalTaskRadius))
+  end
+  if frame.buildingRoute then settingsFrame.optionalRadiusInput:Disable()
+  else settingsFrame.optionalRadiusInput:Enable() end
+  settingsFrame.optionalRadiusSuffix:ClearAllPoints()
+  settingsFrame.optionalRadiusSuffix:SetPoint("LEFT", settingsFrame.optionalRadiusInput, "RIGHT", 4, 0)
+  sourceY = sourceY + 54
+  settingsFrame.availableQuestDebugButton:ClearAllPoints()
+  settingsFrame.availableQuestDebugButton:SetPoint("TOPLEFT",
+    settingsFrame.sourceContent, "TOPLEFT", 0, -sourceY)
+  settingsFrame.availableQuestDebugButton:SetSize(sourceWidth, 24)
+  settingsFrame.availableQuestDebugButton:SetText(sourceTaskCountRefreshRunning
+    and ToDo.AvailableQuest.diagnosticsRequested
+    and "Collecting available quest diagnostics..." or "Show available quest diagnostics")
+  if frame.buildingRoute or sourceTaskCountRefreshRunning then
+    settingsFrame.availableQuestDebugButton:Disable()
+  else settingsFrame.availableQuestDebugButton:Enable() end
+  sourceY = sourceY + 32
+  local blacklistedQuestIDs = {}
+  for questID in pairs(db.availableQuestBlacklist) do
+    questID = tonumber(questID)
+    if Number(questID) and questID > 0 then
+      blacklistedQuestIDs[#blacklistedQuestIDs + 1] = math.floor(questID)
+    end
+  end
+  table.sort(blacklistedQuestIDs)
+  settingsFrame.availableQuestBlacklistHeading:ClearAllPoints()
+  settingsFrame.availableQuestBlacklistHeading:SetPoint("TOPLEFT",
+    settingsFrame.sourceContent, "TOPLEFT", 4, -sourceY)
+  settingsFrame.availableQuestBlacklistHeading:SetWidth(sourceWidth - 8)
+  settingsFrame.availableQuestBlacklistHeading:SetText(string.format(
+    "AVAILABLE QUEST BLACKLIST (%d)", #blacklistedQuestIDs))
+  settingsFrame.availableQuestBlacklistHeading:Show()
+  sourceY = sourceY + 20
+  if #blacklistedQuestIDs == 0 then
+    settingsFrame.availableQuestBlacklistEmpty:ClearAllPoints()
+    settingsFrame.availableQuestBlacklistEmpty:SetPoint("TOPLEFT",
+      settingsFrame.sourceContent, "TOPLEFT", 4, -sourceY)
+    settingsFrame.availableQuestBlacklistEmpty:SetWidth(sourceWidth - 8)
+    settingsFrame.availableQuestBlacklistEmpty:SetText(
+      "None. Use Ignore on an available-quest task to add one.")
+    settingsFrame.availableQuestBlacklistEmpty:Show()
+    sourceY = sourceY + 28
+  else
+    settingsFrame.availableQuestBlacklistEmpty:Hide()
+    for index, questID in ipairs(blacklistedQuestIDs) do
+      local row = settingsFrame.availableQuestBlacklistRows[index]
+      if not row then
+        row = CreateFrame("Frame", nil, settingsFrame.sourceContent)
+        row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        row.label:SetJustifyH("LEFT")
+        row.label:SetWordWrap(false)
+        row.removeButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+        row.removeButton:SetSize(58, 20)
+        row.removeButton:SetText("Remove")
+        row.removeButton:SetScript("OnClick", function(self)
+          if frame.buildingRoute or not db then return end
+          local entry = self:GetParent()
+          if not Number(entry.questID) then return end
+          db.availableQuestBlacklist[entry.questID] = nil
+          InvalidateSourceTaskCounts()
+          BuildRoute(false, nil, "Available quest blacklist changed")
+        end)
+        settingsFrame.availableQuestBlacklistRows[index] = row
+      end
+      row.questID = questID
+      row:ClearAllPoints()
+      row:SetPoint("TOPLEFT", settingsFrame.sourceContent, "TOPLEFT", 0, -sourceY)
+      row:SetSize(sourceWidth, 22)
+      row.removeButton:ClearAllPoints()
+      row.removeButton:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+      row.removeButton:SetEnabled(not frame.buildingRoute)
+      row.label:ClearAllPoints()
+      row.label:SetPoint("LEFT", row, "LEFT", 4, 0)
+      row.label:SetPoint("RIGHT", row.removeButton, "LEFT", -4, 0)
+      local title = db.availableQuestBlacklist[questID]
+      if type(title) ~= "string" or title == "" then title = "Quest #" .. tostring(questID) end
+      row.label:SetText(string.format("%s (#%d)", title, questID))
+      row:Show()
+      sourceY = sourceY + 24
+    end
+  end
+  for index = #blacklistedQuestIDs + 1, #settingsFrame.availableQuestBlacklistRows do
+    settingsFrame.availableQuestBlacklistRows[index]:Hide()
+  end
   settingsFrame.sourceContent:SetHeight(math.max(sourceY, 1))
   if settingsFrame.sourceScroll.UpdateScrollChildRect then
     settingsFrame.sourceScroll:UpdateScrollChildRect()
@@ -3702,13 +5707,133 @@ RenderSettings = function()
   settingsFrame.routeButton:SetWidth(sourceWidth)
 end
 
+ToDo.AvailableQuest.UpdateDiagnosticsWindow = function(text)
+  local window = ToDo.AvailableQuest.diagnosticsWindow
+  if not window or not window:IsShown() then return end
+  if not text then
+    if sourceTaskCountRefreshRunning and ToDo.AvailableQuest.diagnosticsRequested then
+      text = "Collecting available quest diagnostics..."
+    else
+      local details = sourceTaskCountDetails.availableQuests
+      if not details or not details.diagnostics then
+        if window.lastText then return end
+      end
+      text = ToDo.AvailableQuest.FormatDiagnostics(details,
+        sourceTaskCountWarnings.availableQuests or sourceTaskCountWarnings.all)
+    end
+  end
+  if window.lastText == text then return end
+  window.lastText = text
+  window.editBox:SetText(text)
+  local width = math.max(200, window.scroll:GetWidth() - 12)
+  window.content:SetWidth(width)
+  window.editBox:SetWidth(width)
+  local estimatedLines = 0
+  local charsPerLine = math.max(40, math.floor(width / 7))
+  for line in text:gmatch("[^\n]+") do
+    estimatedLines = estimatedLines + math.max(1, math.ceil(#line / charsPerLine))
+  end
+  local measuredHeight = window.editBox.GetStringHeight and window.editBox:GetStringHeight() or 0
+  local textHeight = math.max(estimatedLines * 16,
+    Number(measuredHeight) and measuredHeight or 0)
+  window.editBox:SetHeight(math.max(window.scroll:GetHeight(),
+    textHeight + 16))
+  window.content:SetHeight(window.editBox:GetHeight())
+  if window.scroll.UpdateScrollChildRect then window.scroll:UpdateScrollChildRect() end
+end
+
+ToDo.AvailableQuest.OpenDiagnostics = function(initialText)
+  local window = ToDo.AvailableQuest.diagnosticsWindow
+  if not window then
+    local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
+    window = CreateFrame("Frame", "ToDoTrackerAvailableQuestDiagnostics", UIParent, template)
+    window:SetSize(720, 520)
+    window:SetPoint("CENTER")
+    window:SetFrameStrata("DIALOG")
+    window:SetClampedToScreen(true)
+    window:SetMovable(true)
+    window:EnableMouse(true)
+    CreateBackdrop(window)
+    window.header = CreateFrame("Frame", nil, window)
+    window.header:SetPoint("TOPLEFT", window, "TOPLEFT", 8, -8)
+    window.header:SetPoint("TOPRIGHT", window, "TOPRIGHT", -8, -8)
+    window.header:SetHeight(38)
+    window.header:EnableMouse(true)
+    window.header:RegisterForDrag("LeftButton")
+    window.header:SetScript("OnDragStart", function() window:StartMoving() end)
+    window.header:SetScript("OnDragStop", function() window:StopMovingOrSizing() end)
+    window.header.bg = window.header:CreateTexture(nil, "BACKGROUND")
+    window.header.bg:SetAllPoints()
+    window.header.bg:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.1)
+    window.title = window:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    window.title:SetPoint("LEFT", window.header, "LEFT", 12, 0)
+    window.title:SetText("Available Quest Diagnostics")
+    SetColor(window.title, ACCENT)
+    window.close = CreateFrame("Button", nil, window, "UIPanelCloseButton")
+    window.close:SetPoint("TOPRIGHT", window, "TOPRIGHT", -3, -3)
+    window.help = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    window.help:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -52)
+    window.help:SetText("Select All, then press Ctrl+C to copy the log.")
+    SetColor(window.help, MUTED)
+    window.selectAll = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+    window.selectAll:SetSize(88, 22)
+    window.selectAll:SetPoint("TOPRIGHT", window, "TOPRIGHT", -14, -48)
+    window.selectAll:SetText("Select All")
+    window.scroll = CreateFrame("ScrollFrame", nil, window, "UIPanelScrollFrameTemplate")
+    window.scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 12, -78)
+    window.scroll:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -30, 12)
+    window.content = CreateFrame("Frame", nil, window.scroll)
+    window.content:SetSize(640, 400)
+    window.scroll:SetScrollChild(window.content)
+    window.editBox = CreateFrame("EditBox", nil, window.content)
+    window.editBox:SetMultiLine(true)
+    window.editBox:SetAutoFocus(false)
+    window.editBox:SetFontObject(ChatFontNormal)
+    window.editBox:SetMaxLetters(0)
+    window.editBox:SetJustifyH("LEFT")
+    window.editBox:SetJustifyV("TOP")
+    window.editBox:SetTextInsets(6, 6, 6, 6)
+    window.editBox:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, 0)
+    window.editBox:SetScript("OnEscapePressed", function(editBox) editBox:ClearFocus() end)
+    window.editBox:SetScript("OnTextChanged", function(editBox, userInput)
+      if userInput then
+        editBox:SetText(window.lastText)
+        editBox:HighlightText()
+      end
+    end)
+    window.editBox:SetScript("OnEditFocusGained", function(editBox) editBox:HighlightText() end)
+    window.editBox:SetScript("OnMouseUp", function(editBox) editBox:HighlightText() end)
+    window.selectAll:SetScript("OnClick", function()
+      window.editBox:SetFocus()
+      window.editBox:HighlightText()
+    end)
+    ToDo.AvailableQuest.diagnosticsWindow = window
+  end
+  window:Show()
+  window:Raise()
+  ToDo.AvailableQuest.UpdateDiagnosticsWindow(initialText)
+end
+
 local function Render()
   if not frame then return end
   UpdateHeader()
   StartSourceTaskCountRefresh()
   frame.routeHeading:ClearAllPoints()
   frame.routeHeading:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -78)
-  frame.routeHeading:SetText(string.format("ROUTE TASKS (%d)", #routeSteps))
+  local activeStep = activeStepIndex and routeSteps[activeStepIndex]
+  local activeBreakdown = activeStep and ToDo.ActiveRouteBreakdown(activeStepIndex, activeStep)
+  local activeFlightLegs = {}
+  if activeBreakdown and not activeBreakdown.pending and not activeBreakdown.error then
+    for _, leg in ipairs(activeBreakdown.legs or {}) do
+      if leg.k == "flight" and type(leg.a) == "table" and type(leg.b) == "table" then
+        activeFlightLegs[#activeFlightLegs + 1] = {
+          leg = leg,
+          unavailable = ToDo.FlightLegUnavailable(leg, activeBreakdown.route),
+        }
+      end
+    end
+  end
+  frame.routeHeading:SetText(string.format("ROUTE TASKS (%d)", #routeSteps + #activeFlightLegs))
   frame.scroll:ClearAllPoints()
   frame.scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -96)
   frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, 42)
@@ -3761,7 +5886,8 @@ local function Render()
     frame.unmappedBody:Hide()
   end
   local startGapText, startGapLines
-  if #routeSteps > 0 then startGapText, startGapLines = RouteStartGapText(routeSteps[1]) end
+  local nextStep = routeSteps[activeStepIndex] or routeSteps[1]
+  if nextStep then startGapText, startGapLines = ToDo.RouteStartGapText(nextStep) end
   if startGapText then
     if not routeStartGapRow then routeStartGapRow = NewRouteGapRow(frame.content) end
     local gapHeight = math.max(20, startGapLines * 14 + 6)
@@ -3769,6 +5895,22 @@ local function Render()
     routeStartGapRow:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -y)
     routeStartGapRow:SetSize(width, gapHeight)
     routeStartGapRow.label:SetText(startGapText)
+    if not InCombatLockdown() then
+      local useHearthstone = nextStep and nextStep.hearthstoneBefore
+        and not frame.buildingRoute
+      local button = routeStartGapRow.useHearthstone
+      if not button.hearthstoneAction then
+        button:SetAttribute("type", "item")
+        button:SetAttribute("item", "item:6948")
+        button.hearthstoneAction = true
+      end
+      routeStartGapRow.label:ClearAllPoints()
+      routeStartGapRow.label:SetPoint("TOPLEFT", routeStartGapRow, "TOPLEFT", 12, -3)
+      routeStartGapRow.label:SetPoint("RIGHT",
+        useHearthstone and button or routeStartGapRow,
+        useHearthstone and "LEFT" or "RIGHT", useHearthstone and -6 or -8, 0)
+      if useHearthstone then button:Show() else button:Hide() end
+    end
     routeStartGapRow:Show()
     y = y + gapHeight + 4
   elseif routeStartGapRow then
@@ -3777,9 +5919,73 @@ local function Render()
   for index = 1, #routeSteps do
     if not rows[index] then rows[index] = NewTaskRow(frame.content) end
   end
+  local usedFlightRows = 0
   for index, step in ipairs(routeSteps) do
+    if index == activeStepIndex and activeBreakdown and #activeFlightLegs > 0 then
+      for _, leg in ipairs(activeFlightLegs) do
+        usedFlightRows = usedFlightRows + 1
+        local flightRow = routeFlightRows[usedFlightRows]
+        if not flightRow then
+          flightRow = NewFlightTaskRow(frame.content)
+          routeFlightRows[usedFlightRows] = flightRow
+        end
+        local flight = leg.leg
+        flightRow.stepIndex = index
+        flightRow.leg = flight
+        flightRow.unavailable = leg.unavailable
+        flightRow.navButton:SetEnabled(not frame.buildingRoute)
+        flightRow:ClearAllPoints()
+        flightRow:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -y)
+        flightRow:SetSize(width, 38)
+        flightRow.category:SetText(leg.unavailable and "FLIGHT UNAVAILABLE" or "TRAVEL TASK")
+        SetColor(flightRow.category, leg.unavailable and { 1, 0.65, 0.3 } or ACCENT)
+        flightRow.title:SetText((leg.unavailable and "Unavailable flight to " or "Take flight to ")
+          .. StepLocation({ point = flight.b }))
+        local flightDetails = leg.unavailable
+          and { "Not available on the last taxi map." }
+          or { "Board at " .. StepLocation({ point = flight.a }) }
+        local flightDuration = not leg.unavailable and DurationText(flight.s)
+        if flightDuration then flightDetails[#flightDetails + 1] = "~" .. flightDuration end
+        if not leg.unavailable and Number(flight.wait) and flight.wait > 0 then
+          local waitDuration = DurationText(flight.wait)
+          if waitDuration then flightDetails[#flightDetails + 1] = "wait " .. waitDuration end
+        end
+        flightRow.detail:SetText(table.concat(flightDetails, " · "))
+        flightRow:Show()
+        y = y + 42
+      end
+    end
     local row = rows[index]
     row.step = step
+    row.stepIndex = index
+    local targetName = StepTargetName(step)
+    if frame.buildingRoute then targetName = nil end
+    if type(targetName) ~= "string" or targetName == "" or targetName:find("[;\r\n]") then
+      targetName = nil
+    end
+    if not InCombatLockdown() then
+      local targetButton = row.targetButton
+      if targetButton.targetName ~= targetName or targetButton.targetAction ~= true then
+        if targetName then
+          targetButton:SetAttribute("type", "target")
+          targetButton:SetAttribute("unit", targetName)
+        else
+          targetButton:SetAttribute("type", nil)
+          targetButton:SetAttribute("unit", nil)
+        end
+        targetButton:SetAttribute("macrotext", nil)
+        targetButton.targetName = targetName
+        targetButton.targetAction = targetName and true or nil
+      end
+      if targetName then
+        targetButton:Show()
+      else
+        targetButton:Hide()
+      end
+    end
+    local targetButtonVisible = row.targetButton:IsShown()
+    row.navButton:SetEnabled(not frame.buildingRoute)
+    local actionButtonTextOffset = targetButtonVisible and -104 or -52
     row:ClearAllPoints()
     row:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -y)
     local routeUI = type(MapWiseAPI) == "table" and MapWiseAPI.RouteUI
@@ -3799,11 +6005,12 @@ local function Render()
     end
     row.category:ClearAllPoints()
     row.category:SetPoint("TOPLEFT", row, "TOPLEFT", icon and 27 or 10, -6)
+    row.category:SetPoint("RIGHT", row, "RIGHT", actionButtonTextOffset, 0)
     row.category:SetText(TaskSourceLabel(step))
     SetColor(row.category, ACCENT)
     row.title:ClearAllPoints()
     row.title:SetPoint("TOPLEFT", row.category, "BOTTOMLEFT", 0, -1)
-    row.title:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    row.title:SetPoint("RIGHT", row, "RIGHT", actionButtonTextOffset, 0)
     row.title:SetHeight(28)
     row.title:SetText(tostring(step.questTitle))
     SetColor(row.title, active and ACCENT or TEXT)
@@ -3823,18 +6030,20 @@ local function Render()
     row.detail:SetText(table.concat(detailLines, "\n"))
     SetColor(row.detail, MUTED)
     local breakdownLines = {}
-    local breakdown = routeBreakdown and routeBreakdown.index == index
-      and routeBreakdown.point == step.point and active and routeBreakdown
+    local breakdown = index == activeStepIndex and activeBreakdown
     if breakdown then
       if breakdown.pending then
         breakdownLines[1] = "Calculating MapWise route..."
       elseif breakdown.error then
         breakdownLines[1] = "MapWise: " .. tostring(breakdown.error)
       else
-        for legIndex, leg in ipairs(breakdown.legs or {}) do
-          breakdownLines[#breakdownLines + 1] = RouteLegText(leg, legIndex)
+        for _, leg in ipairs(breakdown.legs or {}) do
+          if leg.k ~= "flight" then
+            breakdownLines[#breakdownLines + 1] =
+              RouteLegText(leg, #breakdownLines + 1)
+          end
         end
-        if #breakdownLines == 0 then
+        if #breakdownLines == 0 and #activeFlightLegs == 0 then
           breakdownLines[1] = "MapWise returned no route steps for this leg."
         end
       end
@@ -3851,7 +6060,18 @@ local function Render()
     end
     local rowHeight = math.max(94, 54 + row.detail:GetHeight())
       + (#breakdownLines > 0 and 4 or 0) + #breakdownLines * 16
+    local blacklistButtonVisible = step.kind == "availableQuest"
+      and Number(step.questID) and step.questID > 0
+    if blacklistButtonVisible then rowHeight = rowHeight + 24 end
     row:SetSize(width, rowHeight)
+    row.blacklistButton:SetEnabled(not frame.buildingRoute)
+    if blacklistButtonVisible then
+      row.blacklistButton:ClearAllPoints()
+      row.blacklistButton:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -6, 4)
+      row.blacklistButton:Show()
+    else
+      row.blacklistButton:Hide()
+    end
     row.bg:SetColorTexture(active and 0.1 or 0.07, active and 0.18 or 0.09,
       active and 0.18 or 0.12, active and 0.82 or 0.72)
     row:Show()
@@ -3862,16 +6082,32 @@ local function Render()
         gap = NewRouteGapRow(frame.content)
         routeGapRows[index] = gap
       end
-      local text, lineCount = RouteGapText(step, routeSteps[index + 1])
+      local text, lineCount = ToDo.RouteGapText(step, routeSteps[index + 1])
       local gapHeight = math.max(20, lineCount * 14 + 6)
       gap:ClearAllPoints()
       gap:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -y)
       gap:SetSize(width, gapHeight)
       gap.label:SetText(text)
+      if not InCombatLockdown() then
+        local useHearthstone = routeSteps[index + 1].hearthstoneBefore
+          and not frame.buildingRoute
+        local button = gap.useHearthstone
+        if not button.hearthstoneAction then
+          button:SetAttribute("type", "item")
+          button:SetAttribute("item", "item:6948")
+          button.hearthstoneAction = true
+        end
+        gap.label:ClearAllPoints()
+        gap.label:SetPoint("TOPLEFT", gap, "TOPLEFT", 12, -3)
+        gap.label:SetPoint("RIGHT", useHearthstone and button or gap,
+          useHearthstone and "LEFT" or "RIGHT", useHearthstone and -6 or -8, 0)
+        if useHearthstone then button:Show() else button:Hide() end
+      end
       gap:Show()
       y = y + gapHeight + 4
     end
   end
+  for index = usedFlightRows + 1, #routeFlightRows do routeFlightRows[index]:Hide() end
   for index = #routeSteps + 1, #rows do rows[index]:Hide() end
   local usedGapRows = math.max(0, #routeSteps - 1)
   for index = usedGapRows + 1, #routeGapRows do routeGapRows[index]:Hide() end
@@ -4007,7 +6243,9 @@ local function CreateWindow()
     routeStartGapElapsed = 0
     if not routeStartGapRow or not routeStartGapRow:IsShown() then return end
 
-    local text, lineCount = RouteStartGapText(routeSteps[1])
+    local nextStep = routeSteps[activeStepIndex] or routeSteps[1]
+    if not nextStep then return end
+    local text, lineCount = ToDo.RouteStartGapText(nextStep)
     if not text then return end
     routeStartGapRow.label:SetText(text)
     local gapHeight = math.max(20, lineCount * 14 + 6)
@@ -4138,10 +6376,72 @@ CreateSettingsWindow = function()
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:AddLine("Quest item source alternatives", 1, 1, 1)
     GameTooltip:AddLine("Click to cycle extra item sources considered alongside Questie and MapWise markers.", 0.75, 0.8, 0.82, true)
-    GameTooltip:AddLine("All alternatives includes Auction Houses, known mob drops, and crafting options. Existing markers are always retained.", 0.75, 0.8, 0.82, true)
+    GameTooltip:AddLine("All alternatives includes Auction Houses, known mob drops, and crafting options.", 0.75, 0.8, 0.82, true)
+    GameTooltip:AddLine("When QuestieDB lists a quest-item mob drop, mob locations take priority; Auction House and crafting alternatives are skipped.", 0.75, 0.8, 0.82, true)
     GameTooltip:Show()
   end)
   settingsFrame.questFallbackButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  settingsFrame.optionalRadiusHeading =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  SetColor(settingsFrame.optionalRadiusHeading, ACCENT)
+  settingsFrame.optionalRadiusLabel =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  SetColor(settingsFrame.optionalRadiusLabel, MUTED)
+  settingsFrame.optionalRadiusInput = CreateFrame("EditBox", nil, settingsFrame.sourceContent,
+    "InputBoxTemplate")
+  settingsFrame.optionalRadiusInput:SetSize(42, 18)
+  settingsFrame.optionalRadiusInput:SetAutoFocus(false)
+  settingsFrame.optionalRadiusInput:SetNumeric(true)
+  settingsFrame.optionalRadiusInput:SetMaxLetters(4)
+  settingsFrame.optionalRadiusInput:SetScript("OnEnterPressed", ToDo.AvailableQuest.ApplyRadius)
+  settingsFrame.optionalRadiusInput:SetScript("OnEditFocusLost", ToDo.AvailableQuest.ApplyRadius)
+  settingsFrame.optionalRadiusInput:SetScript("OnEscapePressed", function(edit)
+    edit:SetText(tostring(db.optionalTaskRadius))
+    edit:ClearFocus()
+  end)
+  settingsFrame.optionalRadiusInput:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Optional task distance")
+    GameTooltip:AddLine("Optional tasks must be within this many yards of your current position or any required task. Optional tasks do not expand the range. Range: 0-5000 yd.",
+      1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  settingsFrame.optionalRadiusInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  settingsFrame.optionalRadiusSuffix =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  settingsFrame.optionalRadiusSuffix:SetText("yards")
+  SetColor(settingsFrame.optionalRadiusSuffix, MUTED)
+
+  settingsFrame.availableQuestDebugButton =
+    CreateFrame("Button", nil, settingsFrame.sourceContent, "UIPanelButtonTemplate")
+  settingsFrame.availableQuestDebugButton:SetScript("OnClick", function()
+    if frame.buildingRoute or sourceTaskCountRefreshRunning then return end
+    InvalidateSourceTaskCounts()
+    ToDo.AvailableQuest.diagnosticsRequested = true
+    ToDo.AvailableQuest.OpenDiagnostics("Collecting available quest diagnostics...")
+    SetStatus("Collecting available quest diagnostics...")
+    StartSourceTaskCountRefresh()
+    RenderOpenWindows()
+  end)
+  settingsFrame.availableQuestDebugButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Available quest diagnostics", 1, 1, 1)
+    GameTooltip:AddLine("Collects a copyable log of Questie starter records and why their coordinates could not be used.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  settingsFrame.availableQuestDebugButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  settingsFrame.availableQuestBlacklistHeading =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  SetColor(settingsFrame.availableQuestBlacklistHeading, ACCENT)
+  settingsFrame.availableQuestBlacklistEmpty =
+    settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  settingsFrame.availableQuestBlacklistEmpty:SetJustifyH("LEFT")
+  settingsFrame.availableQuestBlacklistEmpty:SetWordWrap(true)
+  SetColor(settingsFrame.availableQuestBlacklistEmpty, MUTED)
+  settingsFrame.availableQuestBlacklistRows = {}
 
   settingsFrame.routeButton = CreateFrame("Button", nil, settingsFrame, "UIPanelButtonTemplate")
   settingsFrame.routeButton:SetSize(160, 28)
@@ -4149,7 +6449,7 @@ CreateSettingsWindow = function()
   settingsFrame.routeButton:SetScript("OnClick", function()
     frame:Show()
     frame:Raise()
-    BuildRoute(false)
+    BuildRoute(false, nil, "Manual build")
   end)
   settingsFrame.status = settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   settingsFrame.status:SetPoint("BOTTOMLEFT", settingsFrame, "BOTTOMLEFT", 14, 8)
@@ -4256,26 +6556,63 @@ SLASH_TODOTRACKER1 = "/todotracker"
 SLASH_TODOTRACKER2 = "/todo"
 SLASH_TODOTRACKER3 = "/flowplanner"
 SLASH_TODOTRACKER4 = "/flowtasks"
+local function OpenRouteLogChat()
+  local chatFrame = diagnosticChatFrame
+  if not chatFrame and type(FCF_GetChatWindowInfo) == "function" then
+    for index = 1, tonumber(NUM_CHAT_WINDOWS) or 10 do
+      local windowName = FCF_GetChatWindowInfo(index)
+      if windowName == "ToDoTracker Log" then
+        chatFrame = _G["ChatFrame" .. index]
+        break
+      end
+    end
+  end
+  if not chatFrame and type(FCF_OpenNewWindow) == "function"
+    and (type(FCF_CanOpenNewWindow) ~= "function" or FCF_CanOpenNewWindow()) then
+    chatFrame = FCF_OpenNewWindow("ToDoTracker Log")
+  end
+  diagnosticChatFrame = chatFrame
+  if not chatFrame or type(chatFrame.AddMessage) ~= "function" then
+    DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker: could not open the diagnostics chat window.")
+    return false
+  end
+  if type(ChatFrame_RemoveAllMessageGroups) == "function" then
+    ChatFrame_RemoveAllMessageGroups(chatFrame)
+  end
+  if type(ChatFrame_RemoveAllChannels) == "function" then
+    ChatFrame_RemoveAllChannels(chatFrame)
+  end
+  if type(FCF_SelectDockFrame) == "function" then
+    FCF_SelectDockFrame(chatFrame)
+  end
+  local log = db and db.routeBuildLog or {}
+  if #log == 0 then
+    chatFrame:AddMessage("ToDoTracker route log: no rebuild events yet.")
+  else
+    chatFrame:AddMessage(string.format(
+      "ToDoTracker route log: latest %d of %d events:", math.min(15, #log), #log))
+    for index = math.max(1, #log - 14), #log do
+      chatFrame:AddMessage("|cff66ccffToDoTracker|r " .. tostring(log[index]))
+    end
+  end
+  return true
+end
+
 SlashCmdList.TODOTRACKER = function(message)
   local command = type(message) == "string" and message:lower():match("^%s*(.-)%s*$") or ""
   if command == "log clear" then
     if db then
-      db.flightPathLog = {}
-      FlightPathLog("diagnostics-cleared")
-      DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker: flight-path log cleared.")
+      db.routeBuildLog = {}
+      if diagnosticChatFrame and type(diagnosticChatFrame.Clear) == "function" then
+        diagnosticChatFrame:Clear()
+      end
+      DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker: route rebuild log cleared.")
     end
     return
   end
-  if command == "log" then
-    local log = db and db.flightPathLog or {}
-    if #log == 0 then
-      DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker: no flight-path diagnostics yet.")
-    else
-      DEFAULT_CHAT_FRAME:AddMessage(string.format(
-        "ToDo Tracker: showing the latest %d of %d diagnostic entries:", math.min(15, #log), #log))
-      for index = math.max(1, #log - 14), #log do
-        DEFAULT_CHAT_FRAME:AddMessage("ToDo Tracker: " .. tostring(log[index]))
-      end
+  if command == "log" or command == "log open" then
+    if OpenRouteLogChat() then
+      DEFAULT_CHAT_FRAME:AddMessage("Route rebuild events are shown in the ToDoTracker Log tab.")
     end
     DEFAULT_CHAT_FRAME:AddMessage("Saved to WTF\\Account\\<account>\\SavedVariables\\ToDoTracker.lua after /reload or logout.")
     return
@@ -4294,46 +6631,50 @@ local addonLoaded = CreateFrame("Frame")
 addonLoaded:RegisterEvent("ADDON_LOADED")
 for _, event in ipairs({
   "QUEST_LOG_UPDATE", "QUEST_POI_UPDATE", "QUEST_WATCH_UPDATE",
-  "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN", "PLAYER_REGEN_ENABLED",
+  "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN",
   "PLAYER_LEVEL_UP", "SPELLS_CHANGED", "SKILL_LINES_CHANGED", "TRADE_SKILL_UPDATE",
-  "TRAINER_SHOW", "TRAINER_UPDATE", "TAXIMAP_OPENED", "TAXI_NODE_STATUS_CHANGED", "PLAYER_ENTERING_WORLD",
-  "MAP_EXPLORATION_UPDATED", "ZONE_CHANGED_NEW_AREA",
+  "TRAINER_SHOW", "TRAINER_UPDATE", "TAXIMAP_OPENED", "TAXI_NODE_STATUS_CHANGED",
+  "BAG_UPDATE_DELAYED", "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED",
+  "MAP_EXPLORATION_UPDATED", "ZONE_CHANGED_NEW_AREA", "HEARTHSTONE_BOUND",
+  "UNIT_SPELLCAST_SUCCEEDED",
 }) do
   pcall(addonLoaded.RegisterEvent, addonLoaded, event)
 end
 
-local function ScheduleTaxiDialogCapture(trigger)
+ToDo.ScheduleTaxiDialogCapture = function(trigger)
   taxiCaptureGeneration = taxiCaptureGeneration + 1
   local generation = taxiCaptureGeneration
   FlightPathLog("taxi-event", {
     name = trigger,
-    flightPathsEnabled = db and db.sources and db.sources.flightPaths == true,
+    flightPathsEnabled = db and db.sources and FlightPathsEnabled(),
     autoRouteEnabled = autoRouteEnabled,
   })
   local function capture(delay)
     if generation ~= taxiCaptureGeneration or not db then return end
-    local debugLines = {}
-    activeFlightPathDebugLines = debugLines
     local changed, mapWiseData, snapshots = CaptureFlightPathDialog()
     FlightPathLog("taxi-capture-attempt", {
       trigger = trigger, delay = delay, statusChanged = changed,
       mapWiseData = mapWiseData, snapshots = snapshots,
     })
-    InvalidateSourceTaskCounts()
-    UpdateHeader()
-    RenderOpenWindows()
-    if autoRouteEnabled and HasRouteSources() then
-      if frame then SetStatus("Flight-master data captured. Updating the route...") end
-      FlightPathLog("auto-refresh-requested", { trigger = trigger })
-      ScheduleRouteRefresh()
+    if changed then
+      InvalidateSourceTaskCounts()
+      UpdateHeader()
+      RenderOpenWindows()
+      if autoRouteEnabled and HasRouteSources() then
+        if frame then SetStatus("Flight-master data captured. Updating the route...") end
+        ScheduleRouteRefresh(true, trigger)
+      else
+        FlightPathLog("auto-refresh-skipped", {
+          trigger = trigger,
+          reason = autoRouteEnabled and "no route sources enabled" or "auto route is not active",
+        })
+      end
     else
       FlightPathLog("auto-refresh-skipped", {
         trigger = trigger,
-        reason = autoRouteEnabled and "no route sources enabled" or "auto route is not active",
+        reason = "flight-path data did not change",
       })
     end
-    activeFlightPathDebugLines = nil
-    if delay == 0.6 or delay == 0 then PrintFlightPathDebug(debugLines, trigger) end
   end
   if C_Timer and type(C_Timer.After) == "function" then
     C_Timer.After(0.15, function() capture(0.15) end)
@@ -4345,7 +6686,11 @@ end
 
 local MAX_AUTO_BUILD_READINESS_ATTEMPTS = 30
 
-local function AutoBuildReadiness()
+ToDo.AutoBuildReadiness = function()
+  if not QuestieReadyForSelectedSources() then
+    return false, false, "Questie is still initializing."
+  end
+
   local api = MapWiseAPI
   local planner = type(api) == "table" and api.RoutePlanner
   if type(planner) ~= "table" or type(planner.Data) ~= "function"
@@ -4373,7 +6718,7 @@ local function AutoBuildReadiness()
   return true, true
 end
 
-local function StartAutoBuildOnLogin()
+ToDo.StartAutoBuildOnLogin = function()
   if not db or not db.openOnLogin then return end
   if not frame then CreateWindow() end
   frame:Show()
@@ -4383,14 +6728,14 @@ local function StartAutoBuildOnLogin()
   local function tryBuild()
     if not db or not db.openOnLogin or not frame or not frame:IsShown() then return end
     attempt = attempt + 1
-    local coreReady, playerReady, reason = AutoBuildReadiness()
+    local coreReady, playerReady, reason = ToDo.AutoBuildReadiness()
     if coreReady and (playerReady or attempt >= MAX_AUTO_BUILD_READINESS_ATTEMPTS
       or not (C_Timer and type(C_Timer.After) == "function")) then
       if not playerReady then
         FlightPathLog("auto-route-position-timeout", { attempts = attempt, reason = reason })
       end
       if not frame.buildingRoute and (not autoRouteEnabled or #routeSteps == 0) then
-        BuildRoute(false)
+        BuildRoute(false, nil, "Login auto-build")
       end
       return
     end
@@ -4408,6 +6753,17 @@ local function StartAutoBuildOnLogin()
     end
   end
 
+  local questie = type(_G) == "table" and _G.Questie
+  local questieAPI = type(questie) == "table" and questie.API
+  if not QuestieReadyForSelectedSources() and type(questieAPI) == "table"
+    and type(questieAPI.RegisterOnReady) == "function" then
+    questieAPI.RegisterOnReady(function()
+      if not db or not db.openOnLogin or not frame or not frame:IsShown() then return end
+      attempt = 0
+      tryBuild()
+    end)
+  end
+
   if C_Timer and type(C_Timer.After) == "function" then
     C_Timer.After(0.5, tryBuild)
   else
@@ -4415,66 +6771,145 @@ local function StartAutoBuildOnLogin()
   end
 end
 
-addonLoaded:SetScript("OnEvent", function(_, event, name)
+addonLoaded:SetScript("OnEvent", function(_, event, ...)
+  local name, castGUID, spellID = ...
   if event == "ADDON_LOADED" and name == ADDON then
     FlowUpPlannerDB = type(FlowUpPlannerDB) == "table" and FlowUpPlannerDB or {}
     db = FlowUpPlannerDB
     db.sources = type(db.sources) == "table" and db.sources or {}
     db.routeDisplays = type(db.routeDisplays) == "table" and db.routeDisplays or {}
+    db.availableQuestBlacklist = type(db.availableQuestBlacklist) == "table"
+      and db.availableQuestBlacklist or {}
     if type(db.openOnLogin) ~= "boolean" then db.openOnLogin = true end
     for id, enabled in pairs(routeDisplayDefaults) do
       if type(db.routeDisplays[id]) ~= "boolean" then db.routeDisplays[id] = enabled end
     end
     db.questLevelGap = NormalizeQuestLevelGap(db.questLevelGap)
+    db.availableQuestLevelGap = NormalizeQuestLevelGap(
+      db.availableQuestLevelGap, DEFAULT_AVAILABLE_QUEST_LEVEL_GAP)
+    db.optionalTaskRadius = ToDo.AvailableQuest.NormalizeRadius(db.optionalTaskRadius)
     if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
     db.questObjectiveFallback = NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
-    for oldID, newIDs in pairs(legacySkillSources) do
-      if db.sources[oldID] == true then
-        for _, newID in ipairs(newIDs) do
-          if type(db.sources[newID]) ~= "boolean" then db.sources[newID] = true end
-        end
+    local legacyFlightPathMode = db.sources.flightPaths
+    if legacyFlightPathMode ~= ToDo.SourceModes.REQUIRED
+      and legacyFlightPathMode ~= ToDo.SourceModes.OPTIONAL then
+      legacyFlightPathMode = ToDo.SourceModes.OFF
+    end
+    for _, id in ipairs({ "flightPathsUndiscovered", "flightPathsUnconfirmed" }) do
+      if type(db.sources[id]) == "boolean" then
+        db.sources[id] = db.sources[id] and legacyFlightPathMode or ToDo.SourceModes.OFF
       end
-      db.sources[oldID] = nil
     end
-    for id, enabled in pairs(sourceDefaults) do
-      if type(db.sources[id]) ~= "boolean" then db.sources[id] = enabled end
+    db.sources.flightPaths = nil
+    for id, default in pairs(sourceDefaults) do
+      if type(default) == "string" then
+        local mode = db.sources[id]
+        if mode ~= ToDo.SourceModes.OFF and mode ~= ToDo.SourceModes.REQUIRED
+          and mode ~= ToDo.SourceModes.OPTIONAL then
+          db.sources[id] = default
+        end
+      elseif type(db.sources[id]) ~= "boolean" then
+        db.sources[id] = default
+      end
     end
-    if type(db.sources.flightPathsUndiscovered) ~= "boolean" then
-      db.sources.flightPathsUndiscovered = db.sources.flightPaths == true
-    end
-    if type(db.sources.flightPathsUnconfirmed) ~= "boolean" then
-      db.sources.flightPathsUnconfirmed = false
-    end
+    db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
+    RouteBuildLog("Addon loaded", "Route not rebuilt")
     FlightPathLog("addon-loaded", {
-      flightPathsEnabled = db.sources.flightPaths == true,
+      flightPathsEnabled = FlightPathsEnabled(),
       retainedEntries = db.flightPathLog and #db.flightPathLog or 0,
     })
     CreateLauncher()
+    if C_Timer and type(C_Timer.After) == "function" then
+      C_Timer.After(1, OpenRouteLogChat)
+    else
+      OpenRouteLogChat()
+    end
     addonLoaded:UnregisterEvent("ADDON_LOADED")
   elseif event ~= "ADDON_LOADED" then
+    local hearthstoneUsed = event == "UNIT_SPELLCAST_SUCCEEDED"
+      and name == "player" and tonumber(spellID) == 8690
+    if event == "HEARTHSTONE_BOUND" then
+      local bindName
+      if type(GetBindLocation) == "function" then
+        local bindOK, value = pcall(GetBindLocation)
+        if bindOK and type(value) == "string" and value ~= "" then bindName = value end
+      end
+      local api = MapWiseAPI
+      local planner = type(api) == "table" and api.RoutePlanner
+      local positionOK, point = false, nil
+      local failure
+      if type(planner) == "table" and type(planner.Player) == "function" then
+        positionOK, point = pcall(planner.Player, planner)
+      else
+        failure = "MapWise player coordinates are unavailable."
+      end
+      if positionOK and HasWorldPoint(point) and db then
+        db.hearthstoneDestination = {
+          c = point.c, x = point.x, y = point.y,
+          n = bindName or point.n or "Hearthstone bind",
+        }
+        RouteBuildLog(event, "Recorded destination: "
+          .. tostring(db.hearthstoneDestination.n) .. ".")
+      else
+        if positionOK then
+          failure = "MapWise did not return valid world coordinates."
+        elseif not failure then
+          failure = "MapWise player lookup failed: " .. tostring(point)
+        end
+        RouteBuildLog(event, "Destination was not recorded: " .. tostring(failure))
+      end
+    end
+    if event == "PLAYER_REGEN_ENABLED" and frame then
+      if frame.routeBuildPausedForCombat and type(frame.routeBuildResume) == "function" then
+        frame.routeBuildResume()
+      end
+      if frame.routeBuildPendingForCombat then
+        local forceRebuild = frame.routeBuildPendingForce == true
+        local trigger = frame.routeBuildPendingTrigger
+        frame.routeBuildPendingForCombat = nil
+        frame.routeBuildPendingForce = nil
+        frame.routeBuildPendingTrigger = nil
+        if frame.routeBuildPendingManual then
+          frame.routeBuildPendingManual = nil
+          BuildRoute(false, nil, trigger or "Manual build")
+        elseif autoRouteEnabled and db and HasRouteSources() then
+          BuildRoute(true, forceRebuild, trigger)
+        elseif trigger then
+          RouteBuildLog(trigger, "Route not rebuilt (automatic updates are off)")
+        end
+      end
+    end
     if event == "PLAYER_ENTERING_WORLD" and not autoOpenOnLoginHandled then
       autoOpenOnLoginHandled = true
       if db and db.openOnLogin then
-        StartAutoBuildOnLogin()
+        ToDo.StartAutoBuildOnLogin()
       end
     end
     if event == "TAXIMAP_OPENED" or event == "TAXI_NODE_STATUS_CHANGED" then
-      ScheduleTaxiDialogCapture(event)
+      ToDo.ScheduleTaxiDialogCapture(event)
     end
 
-    if routeRefreshEvents[event] and event ~= "TAXIMAP_OPENED" and event ~= "TAXI_NODE_STATUS_CHANGED" then
+    local taskDataChanged = (routeRefreshEvents[event] ~= "hearthstone"
+      and routeRefreshEvents[event]) or event == "BAG_UPDATE_DELAYED"
+    local bookInventoryRouteChanged = event == "BAG_UPDATE_DELAYED"
+      and ToDo.SourceModes.IsEnabled("books")
+      and (db.sources.bookPickups or db.sources.bookTurnIns)
+    if taskDataChanged and event ~= "TAXIMAP_OPENED" and event ~= "TAXI_NODE_STATUS_CHANGED" then
       InvalidateSourceTaskCounts()
     end
 
     if frame then UpdateHeader() end
-    if routeRefreshEvents[event] and event ~= "TAXIMAP_OPENED" and event ~= "TAXI_NODE_STATUS_CHANGED" then
+    if taskDataChanged and event ~= "TAXIMAP_OPENED" and event ~= "TAXI_NODE_STATUS_CHANGED" then
       RenderOpenWindows()
     end
     if frame then
-      if routeRefreshEvents[event] and event ~= "TAXIMAP_OPENED" and event ~= "TAXI_NODE_STATUS_CHANGED"
+      if (ShouldRefreshRouteForEvent(event) or bookInventoryRouteChanged or hearthstoneUsed)
         and autoRouteEnabled and HasRouteSources() then
-        SetStatus("Task progress changed. Updating the route...")
-        ScheduleRouteRefresh()
+        SetStatus(hearthstoneUsed
+          and "Hearthstone used. Updating the route..."
+          or "Task progress changed. Updating the route...")
+        ScheduleRouteRefresh(routeRefreshEvents[event] == "location",
+          hearthstoneUsed and "Hearthstone used" or event)
       end
       if event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" then
         local function recordTrainerReview()
@@ -4483,9 +6918,9 @@ addonLoaded:SetScript("OnEvent", function(_, event, name)
             and sources.MarkTrainerReview(db) then
             InvalidateSourceTaskCounts()
             RenderOpenWindows()
-            if autoRouteEnabled and HasRouteSources() then
+            if autoRouteEnabled and SkillSourcesEnabled() then
               SetStatus("Trainer checked. Updating remaining tasks...")
-              ScheduleRouteRefresh()
+              ScheduleRouteRefresh(false, event)
             end
           end
         end

@@ -205,6 +205,9 @@ local function npcPoints(lib, routePlanner, areaMap, info, includeHostile)
         if number(x) and number(y) and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
           local point = routePlanner:World(mapID, x / 100, y / 100, info.name)
           if point then
+            if type(info.name) == "string" and info.name ~= "" then
+              point.targetName = info.name
+            end
             local key = pointKey(point)
             if not seen[key] then seen[key] = true; points[#points + 1] = point end
           end
@@ -1024,6 +1027,8 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     auctionHousePoints = {},
     farmingPoints = {},
     craftingPoints = {},
+    questieMobDropPoints = {},
+    questieMobDropKnown = false,
     details = {},
     fallbackDetails = { auctionHouse = {}, farming = {}, crafting = {} },
   }
@@ -1037,6 +1042,7 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     farming = {},
     crafting = {},
   }
+  local questieDropSeen = {}
   local function addPoint(category, point)
     if category == "auctionHouse" then
       addUniquePoint(result.auctionHousePoints, categorySeen.auctionHouse, point)
@@ -1050,6 +1056,31 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   local function addDetail(category, text)
     result.fallbackDetails[category][#result.fallbackDetails[category] + 1] = text
   end
+  local route = api and api.RoutePlanner
+  if lib and type(lib.Item.GetAll) == "function" then
+    local itemFields = lib.Item.GetAll(itemID, { "npcDrops" })
+    local npcDrops = type(itemFields) == "table" and itemFields[1]
+    for _, npcID in pairs(type(npcDrops) == "table" and npcDrops or {}) do
+      if number(tonumber(npcID)) then
+        result.questieMobDropKnown = true
+        if areaMap and type(lib.Npc.GetAll) == "function"
+          and type(route) == "table" and type(route.World) == "function" then
+          local npc = npcInfo(lib, npcID)
+          for _, point in ipairs(npc and npcPoints(lib, route, areaMap, npc, true) or {}) do
+            addUniquePoint(result.questieMobDropPoints, questieDropSeen, point)
+          end
+        end
+      end
+    end
+  end
+  if #result.questieMobDropPoints > 0 then
+    result.details[1] = "QuestieDB mob-drop locations take priority for this quest item."
+    return result
+  end
+  if result.questieMobDropKnown then
+    result.details[1] = "QuestieDB lists mob drops, but no Questie mob coordinates are available."
+  end
+
   local selectedCategories = { auctionHouse = false, farming = false, crafting = false }
   if type(categories) == "table" then
     for _, category in ipairs(categories) do
@@ -1057,6 +1088,11 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     end
   else
     for category in pairs(selectedCategories) do selectedCategories[category] = true end
+  end
+  if result.questieMobDropKnown then
+    selectedCategories.auctionHouse = false
+    selectedCategories.farming = true
+    selectedCategories.crafting = false
   end
   if selectedCategories.auctionHouse then
     local auctionable, auctionabilityConfirmed = itemAuctionable(lib, itemID)
@@ -1231,36 +1267,68 @@ local function collectQuestieSkillStops(api, db, progress)
   local selected = selectedProfessions(db, professionStates)
   local stops, missing, warnings, unmapped = {}, 0, {}, {}
   local _, checks = trainerCheckState(db)
-  local playerLevel = UnitLevel and UnitLevel("player") or nil
 
   if db.sources.classSkills then
     local localizedClass, classToken, classID = playerClass()
     classID = tonumber(classID)
     local className = CLASS_NAMES[classID]
-    local classKey = "class:" .. tostring(classID)
-    local signature = tostring(playerLevel or 0)
-    if className and checks[classKey] ~= signature then
-      local points = {}
-      for _, npc in ipairs(trainers) do
-        if classMatches(npc.title, className, localizedClass) and friendlyToPlayer(npc) then
-          for _, point in ipairs(npcPoints(lib, route, areaMap, npc)) do
-            points[#points + 1] = point
+    local classLabel = className or localizedClass or classToken or "Class"
+    local oneForAll = type(_G) == "table" and _G.OneForAll
+    if type(oneForAll) ~= "table" or type(oneForAll.TrainerSpellsDue) ~= "function" then
+      local warning = "OneForAll class-trainer spell data is unavailable; enable OneForAll to list individual missing class skills."
+      warnings[#warnings + 1] = warning
+      missing = missing + 1
+      addUnmapped(unmapped, "Class skills", classLabel .. " trainer spells", warning, "classSkill")
+    else
+      local ok, dueCount, dueSpells = pcall(oneForAll.TrainerSpellsDue)
+      if not ok or not number(dueCount) or type(dueSpells) ~= "table" or dueCount ~= #dueSpells then
+        local warning = "OneForAll returned an invalid current class-trainer spell list."
+        if not ok then warning = "OneForAll could not provide the current class-trainer spell list: " .. tostring(dueCount) end
+        warnings[#warnings + 1] = warning
+        missing = missing + 1
+        addUnmapped(unmapped, "Class skills", classLabel .. " trainer spells", warning, "classSkill")
+      elseif #dueSpells > 0 then
+        local points, seen = {}, {}
+        for _, npc in ipairs(trainers) do
+          if className and classMatches(npc.title, className, localizedClass) and friendlyToPlayer(npc) then
+            for _, point in ipairs(npcPoints(lib, route, areaMap, npc)) do
+              addUniquePoint(points, seen, point)
+            end
           end
         end
-      end
-      if #points > 0 then
-        stops[#stops + 1] = {
-          kind = "classSkill", sourceKind = "classSkill",
-          questTitle = (className or classToken or "Class") .. " trainer",
-          objectiveText = "Check for class skills available at your level",
-          details = { "QuestieDB located your class trainer; the trainer window shows what can be learned." },
-          points = points,
-        }
-      else
-        missing = missing + 1
-        local warning = "QuestieDB has no located class trainer for your class."
-        warnings[#warnings + 1] = warning
-        addUnmapped(unmapped, "Class skills", className .. " trainer", warning, "classSkill")
+        local noTrainerWarning
+        for _, spell in ipairs(dueSpells) do
+          local spellLevel = type(spell) == "table" and tonumber(spell[1])
+          local spellID = type(spell) == "table" and tonumber(spell[2])
+          local spellName = type(spell) == "table" and type(spell[3]) == "string" and spell[3]
+          local rank = type(spell) == "table" and tonumber(spell[4]) or 0
+          if not spellLevel or not spellID or not spellName or spellName == "" then
+            missing = missing + 1
+            addUnmapped(unmapped, "Class skills", "Class trainer spell",
+              "OneForAll returned an incomplete class-trainer spell record.", "classSkill")
+          elseif #points == 0 then
+            missing = missing + 1
+            noTrainerWarning = noTrainerWarning or "QuestieDB has no located class trainer for your class."
+            addUnmapped(unmapped, "Class skills", spellName,
+              noTrainerWarning, "classSkill")
+          else
+            local taskName = spellName .. (rank > 0 and (" (Rank " .. rank .. ")") or "")
+            local spellPoints = {}
+            for index, point in ipairs(points) do spellPoints[index] = point end
+            stops[#stops + 1] = {
+              kind = "classSkill", sourceKind = "classSkill",
+              questTitle = "Learn " .. taskName,
+              objectiveText = "Train at a class trainer",
+              details = {
+                string.format("Available at level %d.", spellLevel),
+                string.format("Class spell ID: %d.", spellID),
+                "Questie-listed friendly class trainers are route candidates; spell data does not identify a specific NPC.",
+              },
+              points = spellPoints,
+            }
+          end
+        end
+        if noTrainerWarning then warnings[#warnings + 1] = noTrainerWarning end
       end
     end
     if progress then progress("Checking QuestieDB class trainers...") end
@@ -1320,13 +1388,6 @@ local function markTrainerReview(db)
   local _, checks = trainerCheckState(db)
   local changed = false
   local level = UnitLevel and UnitLevel("player") or 0
-  local localizedClass, classToken, classID = playerClass()
-  classID = tonumber(classID)
-  if classID and classMatches(npc.title, CLASS_NAMES[classID], localizedClass) then
-    local classKey = "class:" .. tostring(classID)
-    local signature = tostring(level)
-    if checks[classKey] ~= signature then checks[classKey] = signature; changed = true end
-  end
   local states = currentProfessionStates()
   for profession in pairs(PROFESSION_DATA) do
     local state = states[profession] or { key = profession, name = profession, skill = 0, maxSkill = 0 }
