@@ -1,8 +1,18 @@
 local _, ToDo = ...
 ToDo = ToDo or {}
+if type(setfenv) == "function" and type(ToDo.Ports) == "table"
+  and type(ToDo.Ports.Environment) == "function" then
+  setfenv(1, ToDo.Ports.Environment())
+end
 
 local BookSources = {}
 ToDo.BookSources = BookSources
+
+-- OneForAll documents the faction librarians but does not expose a runtime location API.
+local defaultLibrarians = {
+  Alliance = { name = "Garion Wendell", mapID = 1453, x = 37.6, y = 80.8 },
+  Horde = { name = "Owen Thadd", mapID = 1458, x = 73.4, y = 33.0 },
+}
 
 local function number(value)
   return type(value) == "number" and value == value
@@ -37,12 +47,52 @@ local function displayName(oneForAll, book)
   return book.name or ("Book #" .. tostring(book.itemId or "?"))
 end
 
-local function bookState(oneForAll, book)
+local function integration(name)
+  local ports = ToDo.Ports
+  if type(ports) == "table" and type(ports.Get) == "function" then
+    return ports.Get(name)
+  end
+end
+
+local function projectedBookState(oneForAll, book, projection)
+  local projected = type(projection) == "table" and projection
+  if not projected then return nil end
+  local completed = type(projected.completedQuests) == "table"
+    and (projected.completedQuests[book.questId]
+      or projected.completedQuests[tostring(book.questId)])
+  local manual = type(projected.manualBooks) == "table"
+    and (projected.manualBooks[book.itemId] or projected.manualBooks[tostring(book.itemId)])
+  if manual then return "manual" end
+  local confirmed = type(projected.completedBooks) == "table"
+    and (projected.completedBooks[book.itemId]
+      or projected.completedBooks[tostring(book.itemId)])
+  if confirmed or completed then return "done" end
+  local bags = type(projected.bagItems) == "table" and projected.bagItems or {}
+  local bank = type(projected.bankItems) == "table" and projected.bankItems or {}
+  local bagCount = tonumber(bags[book.itemId] or bags[tostring(book.itemId)]) or 0
+  local bankCount = tonumber(bank[book.itemId] or bank[tostring(book.itemId)]) or 0
+  if bagCount > 0 then return "bag" end
+  if bankCount > 0 then return "bank" end
+  local oneForAllStateOK, oneForAllState =
+    pcall(oneForAll.GetBookState, oneForAll, book)
+  if not oneForAllStateOK then return nil, tostring(oneForAllState) end
+  if oneForAllState == "manual" or oneForAllState == "done"
+    or oneForAllState == "questflag" then
+    return oneForAllState
+  end
+  return "missing"
+end
+
+local function bookState(oneForAll, book, projection)
+  if projection then return projectedBookState(oneForAll, book, projection) end
   local stateOK, state = pcall(oneForAll.GetBookState, oneForAll, book)
   if not stateOK then return nil, tostring(state) end
 
-  local getItemCount = type(GetItemCount) == "function" and GetItemCount
-    or type(C_Item) == "table" and C_Item.GetItemCount
+  local wow = integration("wow")
+  local getItemCount = type(wow) == "table" and type(wow.GetItemCount) == "function"
+    and wow.GetItemCount
+    or type(wow) == "table" and type(wow.C_Item) == "table"
+      and wow.C_Item.GetItemCount
   if type(getItemCount) == "function" then
     local countOK, count = pcall(getItemCount, book.itemId, false)
     if not countOK then
@@ -65,6 +115,34 @@ local function bookState(oneForAll, book)
   return state
 end
 
+function BookSources.GetBookStates()
+  local oneForAll = integration("oneForAll")
+  if type(oneForAll) ~= "table" or type(oneForAll.BOOKS) ~= "table"
+    or type(oneForAll.GetBookState) ~= "function" then
+    return nil, "OneForAll book data is unavailable."
+  end
+
+  local rows, warnings = {}, {}
+  for _, book in ipairs(oneForAll.BOOKS) do
+    if type(book) == "table" and book.status ~= "not-in-forever" then
+      local name = displayName(oneForAll, book)
+      local state, stateError = bookState(oneForAll, book)
+      if not state then
+        stateError = stateError or "No book ownership state was returned."
+        warnings[#warnings + 1] = name .. ": " .. tostring(stateError)
+      end
+      rows[#rows + 1] = {
+        name = name,
+        state = state,
+        error = stateError,
+        itemID = book.itemId,
+        questID = book.questId,
+      }
+    end
+  end
+  return rows, #warnings > 0 and table.concat(warnings, " ") or nil
+end
+
 local function mapIDFor(oneForAll, zone)
   local mapIDs = oneForAll.MAP_IDS
   local mapID = type(mapIDs) == "table" and tonumber(mapIDs[zone])
@@ -76,25 +154,53 @@ local function mapIDFor(oneForAll, zone)
   end
 end
 
-local function makePoint(planner, oneForAll, zone, x, y, name)
-  if type(planner) ~= "table" or type(planner.World) ~= "function" then
-    return nil, "MapWise world-point routing is unavailable."
-  end
+local function zoneMinimumLevel(oneForAll, zone)
   local mapID = mapIDFor(oneForAll, zone)
+  local zoneLevels = oneForAll.ZONE_LEVELS
+  local range = type(zoneLevels) == "table" and mapID
+    and (zoneLevels[mapID] or zoneLevels[tostring(mapID)])
+  local minimum = type(range) == "table" and tonumber(range[1])
+  if number(minimum) and minimum >= 0 then return minimum end
+end
+
+local function currentPlayerLevel(projection)
+  local projectedLevel = type(projection) == "table" and tonumber(projection.level)
+  if number(projectedLevel) and projectedLevel > 0 then return projectedLevel end
+
+  local wow = integration("wow")
+  if type(wow) ~= "table" or type(wow.UnitLevel) ~= "function" then
+    return nil, "The client does not expose the player's level."
+  end
+  local ok, level = pcall(wow.UnitLevel, "player")
+  level = ok and tonumber(level)
+  if not number(level) or level <= 0 then
+    return nil, "The client's player level is unavailable."
+  end
+  return level
+end
+
+local function makePoint(oneForAll, zone, x, y, name, explicitMapID)
+  local geometry = ToDo.RouteGeometry
+  if type(geometry) ~= "table" or type(geometry.World) ~= "function" then
+    return nil, "ToDo Tracker world-coordinate conversion is unavailable."
+  end
+  local mapID = tonumber(explicitMapID)
+  if not number(mapID) or mapID <= 0 then mapID = mapIDFor(oneForAll, zone) end
   if not mapID then return nil, "OneForAll has no map ID for " .. tostring(zone) .. "." end
   x, y = tonumber(x), tonumber(y)
   if not number(x) or not number(y) or x < 0 or x > 100 or y < 0 or y > 100 then
     return nil, "The book location has invalid coordinates."
   end
-  local ok, point = pcall(planner.World, planner, mapID, x / 100, y / 100, name)
-  if not ok then return nil, "MapWise could not map this location: " .. tostring(point) end
+  local point, pointError = geometry.World(mapID, x / 100, y / 100, name)
+  if not point then return nil, pointError end
   if type(point) ~= "table" or not number(point.c) or not number(point.x) or not number(point.y) then
-    return nil, "MapWise did not return a usable world point."
+    return nil, "ToDo Tracker could not resolve the book location to a world point."
   end
   return point
 end
 
-function BookSources.CollectStops(api, includePickups, includeTurnIns)
+function BookSources.CollectStops(api, includePickups, includeTurnIns, projection,
+    onlySafeLevelZones)
   local pickupStops, unmapped, warnings, warningsSeen = {}, {}, {}, {}
   local stats = {
     dataAvailable = false,
@@ -104,13 +210,16 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns)
     ambiguous = 0,
     pickupCount = 0,
     turnInCount = 0,
+    safeZoneFiltered = 0,
+    safeZoneUnknownRanges = 0,
   }
   includePickups = includePickups == true
   includeTurnIns = includeTurnIns == true
+  onlySafeLevelZones = onlySafeLevelZones == true
   local unavailableSource = includePickups and "Book pickups"
     or includeTurnIns and "Book turn-ins" or "Book pickups"
 
-  local oneForAll = type(_G) == "table" and _G.OneForAll
+  local oneForAll = integration("oneForAll")
   if type(oneForAll) ~= "table" or type(oneForAll.BOOKS) ~= "table"
     or type(oneForAll.GetBookState) ~= "function" then
     local warning = "OneForAll book data is unavailable; enable OneForAll to route library books."
@@ -120,16 +229,19 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns)
   end
 
   stats.dataAvailable = true
-  local planner = type(api) == "table" and api.RoutePlanner
-  local candidates, candidateIDs = {}, {}
-  local function addCandidate(book, name, held)
-    if not includeTurnIns or candidateIDs[book.itemId] then return end
-    candidateIDs[book.itemId] = true
-    candidates[#candidates + 1] = {
+  local safePlayerLevel, safePlayerLevelError
+  if includePickups and onlySafeLevelZones then
+    safePlayerLevel, safePlayerLevelError = currentPlayerLevel(projection)
+  end
+  local heldBooks, heldBookIDs = {}, {}
+  local function addHeldBook(book, name)
+    if not includeTurnIns or heldBookIDs[book.itemId] then return end
+    heldBookIDs[book.itemId] = true
+    heldBooks[#heldBooks + 1] = {
       itemID = book.itemId,
       questID = book.questId,
       name = name,
-      held = held == true,
+      held = true,
     }
   end
 
@@ -140,7 +252,7 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns)
         addUnmapped(unmapped, stats, unavailableSource, name,
           "OneForAll returned a book without a valid item or quest ID.")
       else
-        local state, stateError = bookState(oneForAll, book)
+        local state, stateError = bookState(oneForAll, book, projection)
         if not state then
           addWarning(warnings, warningsSeen,
             "OneForAll could not read book ownership: " .. tostring(stateError))
@@ -148,43 +260,59 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns)
             "OneForAll could not determine whether this book is missing or owned.")
         elseif state == "missing" then
           if includePickups then
-            local point, pointError = makePoint(planner, oneForAll, book.zone,
-              book.x, book.y, book.subzone or book.zone or name)
-            if point then
-              local details = {
-                "Object: " .. tostring(book.container or "Unknown"),
-              }
-              if book.zone then
-                details[#details + 1] = string.format("Zone: %s (%.1f, %.1f)",
-                  tostring(book.zone), tonumber(book.x) or 0, tonumber(book.y) or 0)
+            local safeZone = true
+            if onlySafeLevelZones then
+              local minimumLevel = zoneMinimumLevel(oneForAll, book.zone)
+              if not safePlayerLevel then
+                safeZone = false
+              elseif not minimumLevel then
+                safeZone = false
+                stats.safeZoneUnknownRanges = stats.safeZoneUnknownRanges + 1
+              elseif safePlayerLevel < minimumLevel then
+                safeZone = false
               end
-              if book.note then details[#details + 1] = tostring(book.note) end
-              if book.status == "unknown" then
-                details[#details + 1] = "OneForAll marks this book location as unconfirmed."
-              elseif book.status == "reported" then
-                details[#details + 1] = "This book location is based on a player report."
+              if not safeZone then
+                stats.safeZoneFiltered = stats.safeZoneFiltered + 1
               end
-              pickupStops[#pickupStops + 1] = {
-                kind = "bookPickup",
-                sourceKind = "bookPickup",
-                questTitle = name,
-                objectiveText = "Pick up this book",
-                details = details,
-                points = { point },
-                bookItemID = tonumber(book.itemId),
-                bookQuestID = tonumber(book.questId),
-                bookName = name,
-              }
-              stats.pickupCount = stats.pickupCount + 1
-              addCandidate(book, name, false)
-            else
-              addUnmapped(unmapped, stats, "Book pickups", name, pointError)
-              addWarning(warnings, warningsSeen,
-                "Some missing books have no usable pickup coordinates; see Unmapped Tasks.")
+            end
+            if safeZone then
+              local point, pointError = makePoint(oneForAll, book.zone,
+                book.x, book.y, book.subzone or book.zone or name)
+              if point then
+                local details = {
+                  "Object: " .. tostring(book.container or "Unknown"),
+                }
+                if book.zone then
+                  details[#details + 1] = string.format("Zone: %s (%.1f, %.1f)",
+                    tostring(book.zone), tonumber(book.x) or 0, tonumber(book.y) or 0)
+                end
+                if book.note then details[#details + 1] = tostring(book.note) end
+                if book.status == "unknown" then
+                  details[#details + 1] = "OneForAll marks this book location as unconfirmed."
+                elseif book.status == "reported" then
+                  details[#details + 1] = "This book location is based on a player report."
+                end
+                pickupStops[#pickupStops + 1] = {
+                  kind = "bookPickup",
+                  sourceKind = "bookPickup",
+                  questTitle = name,
+                  objectiveText = "Pick up this book",
+                  details = details,
+                  points = { point },
+                  bookItemID = tonumber(book.itemId),
+                  bookQuestID = tonumber(book.questId),
+                  bookName = name,
+                }
+                stats.pickupCount = stats.pickupCount + 1
+              else
+                addUnmapped(unmapped, stats, "Book pickups", name, pointError)
+                addWarning(warnings, warningsSeen,
+                  "Some missing books have no usable pickup coordinates; see Unmapped Tasks.")
+              end
             end
           end
         elseif state == "bag" then
-          addCandidate(book, name, true)
+          addHeldBook(book, name)
         elseif state == "bank" then
           stats.banked = stats.banked + 1
         elseif state == "questflag" then
@@ -200,40 +328,71 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns)
   end
 
   local turnInStop
-  if includeTurnIns and #candidates > 0 then
-    local faction = type(UnitFactionGroup) == "function" and UnitFactionGroup("player")
+  if includeTurnIns and #heldBooks > 0 then
+    local wow = integration("wow")
+    local faction = type(wow) == "table" and type(wow.UnitFactionGroup) == "function"
+      and wow.UnitFactionGroup("player")
     local librarians = oneForAll.BOOK_LIBRARIANS
     local librarian = type(librarians) == "table" and librarians[faction]
+    local fallback = defaultLibrarians[faction]
+    if type(librarian) ~= "table" then librarian = fallback end
     if type(librarian) ~= "table" then
       local warning = "OneForAll has no turn-in location for the player's faction."
       addWarning(warnings, warningsSeen, warning)
-      for _, book in ipairs(candidates) do
+      for _, book in ipairs(heldBooks) do
         addUnmapped(unmapped, stats, "Book turn-ins", book.name, warning)
       end
     else
-      local point, pointError = makePoint(planner, oneForAll, librarian.zone,
-        librarian.x, librarian.y, librarian.name or "Library book turn-in")
+      local point, pointError = makePoint(oneForAll, librarian.zone,
+        librarian.x, librarian.y, librarian.name or "Library book turn-in", librarian.mapID)
+      if not point and librarian ~= fallback and type(fallback) == "table" then
+        point, pointError = makePoint(oneForAll, fallback.zone,
+          fallback.x, fallback.y, fallback.name, fallback.mapID)
+        if point then librarian = fallback end
+      end
       if not point then
         addWarning(warnings, warningsSeen,
-          "The faction librarian has no usable MapWise location; see Unmapped Tasks.")
-        for _, book in ipairs(candidates) do
+          "The faction librarian has no usable world location; see Unmapped Tasks.")
+        for _, book in ipairs(heldBooks) do
           addUnmapped(unmapped, stats, "Book turn-ins", book.name, pointError)
         end
       else
+        local title = string.format("Turn in %d library book%s",
+          #heldBooks, #heldBooks == 1 and "" or "s")
+        local details = {}
+        for _, book in ipairs(heldBooks) do
+          details[#details + 1] = "In your bags: " .. book.name
+        end
         turnInStop = {
           kind = "bookTurnIn",
           sourceKind = "bookTurnIn",
-          objectiveText = "Complete each book's separate turn-in at " .. tostring(librarian.name),
+          questTitle = title,
+          objectiveText = "Complete each carried book's separate turn-in at "
+            .. tostring(librarian.name),
+          details = details,
           points = { point },
-          bookCandidates = candidates,
-          bookTasks = candidates,
+          bookTasks = heldBooks,
           librarianName = librarian.name,
         }
-        stats.turnInCount = #candidates
+        stats.turnInCount = #heldBooks
       end
     end
   end
 
+  if stats.safeZoneFiltered > 0 then
+    local warning = string.format(
+      "%d book pickup%s excluded by the safe level-zone filter.",
+      stats.safeZoneFiltered, stats.safeZoneFiltered == 1 and "" or "s")
+    if safePlayerLevelError then
+      warning = warning .. " " .. tostring(safePlayerLevelError)
+    end
+    addWarning(warnings, warningsSeen, warning)
+  end
+  if stats.safeZoneUnknownRanges > 0 then
+    addWarning(warnings, warningsSeen, string.format(
+      "%d book zone%s have no level range and were hidden.",
+      stats.safeZoneUnknownRanges, stats.safeZoneUnknownRanges == 1 and "" or "s"))
+  end
   if stats.banked > 0 then
     addWarning(warnings, warningsSeen,
       string.format("%d owned book%s in the bank are omitted until moved to your bags.",
@@ -247,40 +406,4 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns)
 
   return pickupStops, turnInStop, stats,
     #warnings > 0 and table.concat(warnings, " ") or nil, unmapped
-end
-
-function BookSources.FinalizeTurnIn(stop, routeStops)
-  if type(stop) ~= "table" or stop.kind ~= "bookTurnIn" then return false end
-  local selectedPickupIDs = {}
-  for _, routeStop in ipairs(routeStops or {}) do
-    if routeStop.kind == "bookPickup" and routeStop.bookItemID then
-      selectedPickupIDs[routeStop.bookItemID] = true
-    end
-  end
-
-  local tasks, plannedPickupCount = {}, 0
-  for _, book in ipairs(stop.bookCandidates or {}) do
-    if book.held or selectedPickupIDs[book.itemID] then
-      tasks[#tasks + 1] = book
-      if not book.held then plannedPickupCount = plannedPickupCount + 1 end
-    end
-  end
-  if #tasks == 0 then return false end
-
-  stop.bookTasks = tasks
-  stop.questTitle = string.format("Turn in %d library book%s%s",
-    #tasks, #tasks == 1 and "" or "s",
-    plannedPickupCount > 0 and " after pickup" or "")
-  if plannedPickupCount > 0 then
-    stop.objectiveText = string.format(
-      "After picking up %d book%s, turn them in at %s",
-      plannedPickupCount, plannedPickupCount == 1 and "" or "s",
-      tostring(stop.librarianName or "the librarian"))
-  end
-  stop.details = {}
-  for _, book in ipairs(tasks) do
-    stop.details[#stop.details + 1] = (book.held and "In your bags: " or "After pickup: ")
-      .. book.name
-  end
-  return true
 end

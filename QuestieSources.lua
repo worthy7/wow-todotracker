@@ -1,5 +1,9 @@
 local _, ToDo = ...
 ToDo = ToDo or {}
+if type(setfenv) == "function" and type(ToDo.Ports) == "table"
+  and type(ToDo.Ports.Environment) == "function" then
+  setfenv(1, ToDo.Ports.Environment())
+end
 ToDo.QuestieSources = {}
 
 local Q = ToDo.QuestieSources
@@ -12,6 +16,73 @@ local auctioneerPointCache, auctioneerPointCacheBuilt
 local npcCache = {}
 local professionDefinitionsCache
 local skillUnlockQuestCache
+local questieDBSource
+
+local function port(name)
+  local ports = ToDo.Ports
+  if type(ports) == "table" and type(ports.Get) == "function" then
+    return ports.Get(name)
+  end
+end
+
+local function wow(projectedState)
+  local api = port("wow")
+  api = type(api) == "table" and api or _G
+  if type(projectedState) ~= "table" then return api end
+
+  local projected = setmetatable({}, { __index = api })
+  projected.UnitLevel = function() return projectedState.level end
+  projected.UnitFactionGroup = function() return projectedState.faction end
+  projected.GetItemCount = function(itemID, includeBank)
+    local bags = projectedState.bagItems or {}
+    local count = tonumber(bags[itemID] or bags[tostring(itemID)]) or 0
+    if includeBank then
+      local bank = projectedState.bankItems or {}
+      count = count + (tonumber(bank[itemID] or bank[tostring(itemID)]) or 0)
+    end
+    return count
+  end
+  projected.IsPlayerSpell = function(spellID)
+    return projectedState.knownSpells and projectedState.knownSpells[spellID] == true
+  end
+  projected.IsSpellKnown = projected.IsPlayerSpell
+  projected.GetProfessions = function()
+    local slots = projectedState.professionSlots or {}
+    return slots[1] and 1 or nil, slots[2] and 2 or nil
+  end
+  projected.GetProfessionInfo = function(index)
+    local slots = projectedState.professionSlots or {}
+    local profession = slots[index]
+    if type(profession) == "table" then
+      local name = profession.name or profession.profession
+      return name, nil, profession.skill or profession.value,
+        profession.maxSkill or profession.maxValue, nil, nil, profession.skillLine
+    end
+    local name = type(profession) == "string" and profession
+    if not name then return end
+    local state = projectedState.professions and projectedState.professions[name] or {}
+    return name, nil, state.skill or state.value, state.maxSkill or state.maxValue,
+      nil, nil, state.skillLine
+  end
+  return projected
+end
+
+local function worldPoint(mapID, x, y, name)
+  local geometry = ToDo.RouteGeometry
+  if type(geometry) ~= "table" or type(geometry.World) ~= "function" then return nil end
+  return geometry.World(mapID, x, y, name)
+end
+
+local function playerWorldPoint(projectedState)
+  local geometry = ToDo.RouteGeometry
+  if type(geometry) ~= "table" then return nil end
+  local position = projectedState and projectedState.position
+  if type(position) == "table" and number(position.mapID)
+    and number(position.x) and number(position.y) then
+    return geometry.World(position.mapID, position.x, position.y, "Your current position")
+  end
+  if type(geometry.Player) == "function" then return geometry.Player() end
+end
 
 local CLASS_NAMES = {
   [1] = "Warrior", [2] = "Paladin", [3] = "Hunter", [4] = "Rogue",
@@ -86,14 +157,30 @@ local function addUnmapped(rows, source, title, reason, sourceKind)
   }
 end
 
-local function playerClass()
-  if type(UnitClass) == "function" then return UnitClass("player") end
+local function playerClass(projectedState)
+  local api = wow(projectedState)
+  if type(projectedState) == "table" and type(projectedState.class) == "string" then
+    local className = projectedState.localizedClass or projectedState.class
+    local classID = tonumber(projectedState.classID)
+    if not classID then
+      for id, knownClassName in pairs(CLASS_NAMES) do
+        if knownClassName:lower() == projectedState.class:lower() then
+          classID = id
+          break
+        end
+      end
+    end
+    return className, projectedState.class, classID
+  end
+  if type(api.UnitClass) == "function" then return api.UnitClass("player") end
 end
 
 local function characterKey()
-  local guid = UnitGUID and UnitGUID("player")
+  local api = wow()
+  local guid = type(api.UnitGUID) == "function" and api.UnitGUID("player")
   if type(guid) == "string" and guid ~= "" then return guid end
-  local name, realm = UnitName and UnitName("player"), GetRealmName and GetRealmName()
+  local name = type(api.UnitName) == "function" and api.UnitName("player")
+  local realm = type(api.GetRealmName) == "function" and api.GetRealmName()
   if type(name) == "string" and type(realm) == "string" then return realm .. ":" .. name end
 end
 
@@ -106,7 +193,15 @@ local function trainerCheckState(db)
 end
 
 local function questieDB()
-  local lib = LibQuestieDB
+  local lib = port("questieDB")
+  if lib ~= questieDBSource then
+    questieDBSource = lib
+    trainerCache, trainerByName, areaMapCache, recipeItemCache = nil, nil, nil, nil
+    auctioneerPointCache, auctioneerPointCacheBuilt = nil, nil
+    npcCache = {}
+    professionDefinitionsCache = nil
+    skillUnlockQuestCache = nil
+  end
   if type(lib) ~= "table" or type(lib.Npc) ~= "table" or type(lib.Item) ~= "table" then
     return nil, "QuestieDB is unavailable. Enable the QuestieDB addon to discover trainer and recipe sources."
   end
@@ -176,13 +271,15 @@ local function hasTrainerTitle(title)
   return false
 end
 
-local function playerSide()
-  local faction = UnitFactionGroup and UnitFactionGroup("player")
+local function playerSide(projectedState)
+  local api = wow(projectedState)
+  local faction = type(api.UnitFactionGroup) == "function"
+    and api.UnitFactionGroup("player")
   return faction == "Alliance" and "A" or faction == "Horde" and "H" or nil
 end
 
-local function friendlyToPlayer(info)
-  local side = playerSide()
+local function friendlyToPlayer(info, projectedState)
+  local side = playerSide(projectedState)
   if not info.friendly then return false end
   if not side then return true end
   return info.friendly == "AH" or info.friendly:find(side, 1, true) ~= nil
@@ -192,8 +289,8 @@ local function pointKey(point)
   return string.format("%s:%.2f:%.2f", tostring(point.c), point.x, point.y)
 end
 
-local function npcPoints(lib, routePlanner, areaMap, info, includeHostile)
-  if not info or (not includeHostile and not friendlyToPlayer(info))
+local function npcPoints(lib, areaMap, info, includeHostile, projectedState)
+  if not info or (not includeHostile and not friendlyToPlayer(info, projectedState))
     or type(info.spawns) ~= "table" then return {} end
   local points, seen = {}, {}
   for area, spawns in pairs(info.spawns) do
@@ -203,7 +300,7 @@ local function npcPoints(lib, routePlanner, areaMap, info, includeHostile)
       for _, spawn in ipairs(spawns) do
         local x, y = type(spawn) == "table" and tonumber(spawn[1]), type(spawn) == "table" and tonumber(spawn[2])
         if number(x) and number(y) and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
-          local point = routePlanner:World(mapID, x / 100, y / 100, info.name)
+          local point = worldPoint(mapID, x / 100, y / 100, info.name)
           if point then
             if type(info.name) == "string" and info.name ~= "" then
               point.targetName = info.name
@@ -227,11 +324,12 @@ local function professionDefinitions()
     local spellName
     local spellID = info.spell
     if spellID then
-      if C_Spell and type(C_Spell.GetSpellName) == "function" then
-        local ok, value = pcall(C_Spell.GetSpellName, spellID)
+      local api = wow()
+      if type(api.C_Spell) == "table" and type(api.C_Spell.GetSpellName) == "function" then
+        local ok, value = pcall(api.C_Spell.GetSpellName, spellID)
         if ok and type(value) == "string" then spellName = value end
-      elseif type(GetSpellInfo) == "function" then
-        local ok, value = pcall(GetSpellInfo, spellID)
+      elseif type(api.GetSpellInfo) == "function" then
+        local ok, value = pcall(api.GetSpellInfo, spellID)
         if ok and type(value) == "string" then spellName = value end
       end
     end
@@ -278,8 +376,9 @@ local function currentProfessionKey(name, skillLine)
   end
 end
 
-local function currentProfessionStates()
+local function currentProfessionStates(projectedState)
   local result = {}
+  local api = wow(projectedState)
   local function add(name, skill, maxSkill, skillLine)
     local key = currentProfessionKey(name, skillLine)
     if key then
@@ -290,21 +389,43 @@ local function currentProfessionStates()
       }
     end
   end
-  if type(GetProfessions) == "function" and type(GetProfessionInfo) == "function" then
-    local indexes = { GetProfessions() }
+  if type(projectedState) == "table" then
+    for key, state in pairs(projectedState.professions or {}) do
+      if type(state) == "table" then
+        add(state.name or state.profession or key, state.skill or state.value,
+          state.maxSkill or state.maxValue, state.skillLine)
+      end
+    end
+    for slot = 1, 2 do
+      local selected = projectedState.professionSlots and projectedState.professionSlots[slot]
+      if type(selected) == "table" then
+        add(selected.name or selected.profession, selected.skill or selected.value,
+          selected.maxSkill or selected.maxValue, selected.skillLine)
+      elseif type(selected) == "string" then
+        local state = projectedState.professions and projectedState.professions[selected] or {}
+        add(selected, state.skill or state.value, state.maxSkill or state.maxValue,
+          state.skillLine)
+      end
+    end
+    return result
+  end
+  if type(api.GetProfessions) == "function" and type(api.GetProfessionInfo) == "function" then
+    local indexes = { api.GetProfessions() }
     for slot = 1, 6 do
       local index = indexes[slot]
       if type(index) == "number" then
-        local ok, name, _, skill, maxSkill, _, _, skillLine = pcall(GetProfessionInfo, index)
+        local ok, name, _, skill, maxSkill, _, _, skillLine =
+          pcall(api.GetProfessionInfo, index)
         if ok then add(name, skill, maxSkill, skillLine) end
       end
     end
   end
-  if type(GetNumSkillLines) == "function" and type(GetSkillLineInfo) == "function" then
-    local count = GetNumSkillLines()
+  if type(api.GetNumSkillLines) == "function" and type(api.GetSkillLineInfo) == "function" then
+    local count = api.GetNumSkillLines()
     if number(count) then
       for index = 1, count do
-        local ok, name, isHeader, _, skill, _, _, maxSkill = pcall(GetSkillLineInfo, index)
+        local ok, name, isHeader, _, skill, _, _, maxSkill =
+          pcall(api.GetSkillLineInfo, index)
         if ok and isHeader ~= true then add(name, skill, maxSkill) end
       end
     end
@@ -312,7 +433,8 @@ local function currentProfessionStates()
   return result
 end
 
-local function selectedProfessions(db, states)
+local function selectedProfessions(db, states, projectedState)
+  local api = wow(projectedState)
   local selected, byKey = {}, {}
   local function add(key, skillEnabled, recipesEnabled)
     if type(key) ~= "string" or not skillEnabled and not recipesEnabled then return end
@@ -338,14 +460,15 @@ local function selectedProfessions(db, states)
     add(key, db.sources[sources.skill], db.sources[sources.recipes])
   end
 
-  local indexes = type(GetProfessions) == "function" and { GetProfessions() } or {}
+  local indexes = type(api.GetProfessions) == "function" and { api.GetProfessions() } or {}
   for slot = 1, 2 do
     local skillEnabled = db.sources["profession" .. slot .. "Skill"] == true
     local recipesEnabled = db.sources["profession" .. slot .. "Recipes"] == true
     local index = indexes[slot]
     if (skillEnabled or recipesEnabled) and type(index) == "number"
-      and type(GetProfessionInfo) == "function" then
-      local ok, name, _, skill, maxSkill, _, _, skillLine = pcall(GetProfessionInfo, index)
+      and type(api.GetProfessionInfo) == "function" then
+      local ok, name, _, skill, maxSkill, _, _, skillLine =
+        pcall(api.GetProfessionInfo, index)
       if ok then
         local key = currentProfessionKey(name, skillLine)
         if key then
@@ -358,17 +481,18 @@ local function selectedProfessions(db, states)
   return selected
 end
 
-local function recipeLearned(spellID)
+local function recipeLearned(spellID, projectedState)
   if not number(spellID) then return false end
-  if type(IsPlayerSpell) == "function" then
-    local ok, learned = pcall(IsPlayerSpell, spellID)
+  local api = wow(projectedState)
+  if type(api.IsPlayerSpell) == "function" then
+    local ok, learned = pcall(api.IsPlayerSpell, spellID)
     if ok and learned then return true end
   end
-  if type(IsSpellKnown) == "function" then
-    local ok, learned = pcall(IsSpellKnown, spellID)
+  if type(api.IsSpellKnown) == "function" then
+    local ok, learned = pcall(api.IsSpellKnown, spellID)
     if ok and learned then return true end
   end
-  local trade = C_TradeSkillUI
+  local trade = api.C_TradeSkillUI
   if type(trade) == "table" and type(trade.GetRecipeInfo) == "function" then
     local ok, info = pcall(trade.GetRecipeInfo, spellID)
     if ok and type(info) == "table" and info.learned == true then return true end
@@ -407,8 +531,9 @@ end
 
 local function professionTrainerMatches(npc, spec)
   local text = table.concat({ npc.name or "", npc.title or "" }, " ")
-  local mask = LibQuestieDB and LibQuestieDB.Enum and LibQuestieDB.Enum.npcFlags
-    and LibQuestieDB.Enum.npcFlags.TRAINER or 16
+  local lib = port("questieDB")
+  local mask = type(lib) == "table" and lib.Enum and lib.Enum.npcFlags
+    and lib.Enum.npcFlags.TRAINER or 16
   return professionMatches(text, spec)
     and (hasFlag(npc.flags, mask) or hasTrainerTitle(npc.title) or hasTrainerTitle(npc.name))
 end
@@ -453,7 +578,8 @@ local function loadSkillUnlockQuests(lib, progress)
   return rows
 end
 
-local function professionSourceStops(api, lib, areaMap, selected, trainers, checks, progress)
+local function professionSourceStops(api, lib, areaMap, selected, trainers, checks, progress,
+    projectedState)
   if #selected == 0 then return {}, 0, nil, {} end
   local rows, errorMessage = loadRecipeItems(lib, progress)
   if not rows then
@@ -462,8 +588,8 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
     }
   end
   local stops, missing, warnings, unmapped = {}, 0, {}, {}
-  local route = api.RoutePlanner
-  local level = UnitLevel and UnitLevel("player") or nil
+  local game = wow(projectedState)
+  local level = type(game.UnitLevel) == "function" and game.UnitLevel("player") or nil
 
   for _, spec in ipairs(selected) do
     spec.nextTier = spec.skillEnabled and nextProfessionTier(spec.state, level) or nil
@@ -471,7 +597,7 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
   end
 
   for index, item in ipairs(rows) do
-    local owned = GetItemCount and GetItemCount(item.id) or 0
+    local owned = type(game.GetItemCount) == "function" and game.GetItemCount(item.id) or 0
     local levelOK = not number(item.requiredLevel) or not number(level) or level >= item.requiredLevel
     for _, spec in ipairs(selected) do
       local definition = spec.definition
@@ -482,12 +608,13 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
           if spec.skillEnabled and spec.nextTier and manualTier.cap == spec.nextTier.cap and levelOK then
             local points, seen = {}, {}
             if number(owned) and owned > 0 then
-              local player = route:Player()
+              local player = playerWorldPoint(projectedState)
               if player then points[1] = player end
             else
               for _, vendorID in ipairs(item.vendors) do
                 local npc = npcInfo(lib, vendorID)
-                for _, point in ipairs(npc and npcPoints(lib, route, areaMap, npc) or {}) do
+                for _, point in ipairs(npc and npcPoints(
+                    lib, areaMap, npc, false, projectedState) or {}) do
                   local key = pointKey(point)
                   if not seen[key] then seen[key] = true; points[#points + 1] = point end
                 end
@@ -511,7 +638,7 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
             else
               missing = missing + 1
               addUnmapped(unmapped, "Skill tasks", item.name or (spec.state.name .. " skill manual"),
-                number(owned) and owned > 0 and "Your manual is in inventory, but MapWise could not resolve your current position."
+                number(owned) and owned > 0 and "Your manual is in inventory, but ToDo Tracker could not resolve your current position."
                   or "QuestieDB did not provide a friendly vendor location for this skill manual.",
                 spec.skillKind)
             end
@@ -521,18 +648,20 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
           local points, seen = {}, {}
           for _, vendorID in ipairs(item.vendors) do
             local npc = npcInfo(lib, vendorID)
-            for _, point in ipairs(npc and npcPoints(lib, route, areaMap, npc) or {}) do
+            for _, point in ipairs(npc and npcPoints(
+                lib, areaMap, npc, false, projectedState) or {}) do
               local key = pointKey(point)
               if not seen[key] then seen[key] = true; points[#points + 1] = point end
             end
           end
           if #points > 0 then
             local spellName
-            if C_Spell and type(C_Spell.GetSpellName) == "function" then
-              local ok, value = pcall(C_Spell.GetSpellName, item.teachesSpell)
+            if type(game.C_Spell) == "table"
+              and type(game.C_Spell.GetSpellName) == "function" then
+              local ok, value = pcall(game.C_Spell.GetSpellName, item.teachesSpell)
               if ok then spellName = value end
-            elseif type(GetSpellInfo) == "function" then
-              local ok, value = pcall(GetSpellInfo, item.teachesSpell)
+            elseif type(game.GetSpellInfo) == "function" then
+              local ok, value = pcall(game.GetSpellInfo, item.teachesSpell)
               if ok then spellName = value end
             end
             stops[#stops + 1] = {
@@ -583,9 +712,10 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
             local hasFriendlyStarter, hasMappedStarter = false, false
             for _, npcID in ipairs(quest.npcIDs or {}) do
               local npc = npcInfo(lib, npcID)
-              if npc and professionTrainerMatches(npc, spec) and friendlyToPlayer(npc) then
+              if npc and professionTrainerMatches(npc, spec)
+                and friendlyToPlayer(npc, projectedState) then
                 hasFriendlyStarter = true
-                local npcLocations = npcPoints(lib, route, areaMap, npc)
+                local npcLocations = npcPoints(lib, areaMap, npc, false, projectedState)
                 if #npcLocations > 0 then hasMappedStarter = true end
                 for _, point in ipairs(npcLocations) do
                   local key = pointKey(point)
@@ -634,7 +764,8 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
     if spec.skillEnabled and spec.nextTier and not spec.skillTaskFound then
       local skill = spec.state.skill or 0
       local maxSkill = spec.state.maxSkill or 0
-      local level = UnitLevel and UnitLevel("player") or 0
+      local game = wow(projectedState)
+      local level = type(game.UnitLevel) == "function" and game.UnitLevel("player") or 0
       local signature = table.concat({
         tostring(skill), tostring(maxSkill), tostring(level), tostring(spec.nextTier.cap),
       }, ":")
@@ -642,8 +773,10 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
       if checks[checkKey] ~= signature then
         local points = {}
         for _, npc in ipairs(trainers) do
-          if trainerMatchesTier(npc, spec, spec.nextTier) and friendlyToPlayer(npc) then
-            for _, point in ipairs(npcPoints(lib, route, areaMap, npc)) do
+          if trainerMatchesTier(npc, spec, spec.nextTier)
+            and friendlyToPlayer(npc, projectedState) then
+            for _, point in ipairs(npcPoints(
+                lib, areaMap, npc, false, projectedState)) do
               points[#points + 1] = point
             end
           end
@@ -707,12 +840,155 @@ local function addUniquePoint(points, seen, point)
   points[#points + 1] = point
 end
 
-local function trackerObjectivePoints(api, questID, objectiveIndex, label)
-  local route = api and api.RoutePlanner
-  if type(route) ~= "table" or type(route.World) ~= "function" then
-    return {}, "MapWise cannot resolve Questie tracker locations."
+local function questExtraObjectivePoints(api, questID, objectiveText)
+  local lib, reason = questieDB()
+  if not lib then return {}, reason end
+  if type(lib.Quest) ~= "table" or type(lib.Quest.Get) ~= "function" then
+    return {}, "QuestieDB quest data is unavailable."
   end
-  local loader = type(_G) == "table" and _G.QuestieLoader
+  local extraObjectives = lib.Quest.Get(tonumber(questID), "extraObjectives")
+  if type(extraObjectives) ~= "table" then
+    return {}, "QuestieDB has no extra-objective references for this quest."
+  end
+
+  local provider = type(api) == "table" and api.Provider
+  local targets = type(api) == "table" and api.QuestTargets
+  if type(provider) ~= "table" or type(provider.Positions) ~= "function"
+    or type(targets) ~= "table" or type(targets.Point) ~= "function" then
+    return {}, "MapWise NPC positions are unavailable."
+  end
+
+  local points, seen, names, nameSeen = {}, {}, {}, {}
+  for _, extra in ipairs(extraObjectives) do
+    local references = type(extra) == "table" and extra[5]
+    for _, reference in ipairs(type(references) == "table" and references or {}) do
+      local npcID = type(reference) == "table" and reference[1] == "monster"
+        and tonumber(reference[2])
+      if number(npcID) then
+        local npc = npcInfo(lib, npcID)
+        local name = npc and type(npc.name) == "string" and npc.name or nil
+        if name and not nameSeen[name] then
+          names[#names + 1] = name
+          nameSeen[name] = true
+        end
+        local spawnPoints = provider:Positions("Npc", npcID)
+        for _, spawn in ipairs(type(spawnPoints) == "table" and spawnPoints or {}) do
+          local mapID = tonumber(spawn.zone)
+          local x, y = tonumber(spawn.x), tonumber(spawn.y)
+          if number(mapID) and number(x) and number(y) then
+            local label = name
+              or (type(objectiveText) == "string" and objectiveText ~= "" and objectiveText)
+              or "Quest objective target"
+            local point = targets:Point(mapID, x, y, label)
+            if point then
+              point.recordID = npcID
+              point.targetName = name
+              addUniquePoint(points, seen, point)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if #points == 0 then
+    return {}, "QuestieDB extra-objective mob references have no routeable MapWise spawn points."
+  end
+  return points, nil, names
+end
+
+local function questFinisherPoints(_, questID)
+  local lib, reason = questieDB()
+  if not lib then return {}, reason end
+  if type(lib.Quest) ~= "table" or type(lib.Quest.Get) ~= "function" then
+    return {}, "QuestieDB quest data is unavailable."
+  end
+  local finishers = lib.Quest.Get(tonumber(questID), "finishedBy")
+  local npcIDs = type(finishers) == "table" and finishers[1]
+  if type(npcIDs) ~= "table" or #npcIDs == 0 then
+    return {}, "QuestieDB has no NPC finisher records."
+  end
+
+  local areaMap, areaMapReason = questieAreaMap(lib)
+  if type(areaMap) ~= "table" then
+    return {}, areaMapReason or "QuestieDB area-to-map conversion is unavailable."
+  end
+  local support = type(lib.Support) == "table" and type(lib.Support.Get) == "function"
+    and lib.Support.Get("ZoneDB")
+  local zoneData = type(support) == "table" and support.private
+  local dungeons = type(zoneData) == "table" and zoneData.dungeons
+  if type(dungeons) ~= "table" then
+    return {}, "QuestieDB dungeon entrance data is unavailable."
+  end
+
+  local points, seen, names, nameSeen = {}, {}, {}, {}
+  local usedDungeonEntrance = false
+  local function addPoint(areaID, x, y, npcID, name)
+    areaID, x, y = tonumber(areaID), tonumber(x), tonumber(y)
+    local mapID = areaID and tonumber(areaMap[areaID] or areaMap[tostring(areaID)])
+    if not number(mapID) or not number(x) or not number(y)
+      or x < 0 or x > 100 or y < 0 or y > 100 then
+      return false
+    end
+    local point = worldPoint(mapID, x / 100, y / 100, name or "Quest finisher")
+    if not point then return false end
+    point.recordID = npcID
+    point.targetName = name
+    addUniquePoint(points, seen, point)
+    return true
+  end
+  local function dungeonLocations(areaID)
+    local dungeon = dungeons[areaID] or dungeons[tostring(areaID)]
+    if dungeon then return dungeon[4] end
+    for _, candidate in pairs(dungeons) do
+      for _, relatedAreaID in ipairs(
+        type(candidate) == "table" and candidate[2] or {}) do
+        if tonumber(relatedAreaID) == areaID then return candidate[4] end
+      end
+    end
+  end
+
+  for _, npcID in ipairs(npcIDs) do
+    npcID = tonumber(npcID)
+    local npc = npcInfo(lib, npcID)
+    local name = npc and type(npc.name) == "string" and npc.name or nil
+    if name and not nameSeen[name] then
+      names[#names + 1] = name
+      nameSeen[name] = true
+    end
+    for rawAreaID, spawns in pairs(type(npc) == "table" and npc.spawns or {}) do
+      local areaID = tonumber(rawAreaID)
+      for _, spawn in ipairs(type(spawns) == "table" and spawns or {}) do
+        local x, y = type(spawn) == "table" and tonumber(spawn[1]),
+          type(spawn) == "table" and tonumber(spawn[2])
+        if number(x) and number(y) then
+          if x == -1 or y == -1 then
+            for _, entrance in ipairs(dungeonLocations(areaID) or {}) do
+              if type(entrance) == "table"
+                and addPoint(entrance[1], entrance[2], entrance[3], npcID, name) then
+                usedDungeonEntrance = true
+              end
+            end
+          else
+            addPoint(areaID, x, y, npcID, name)
+          end
+        end
+      end
+    end
+  end
+
+  if #points == 0 then
+    return {}, "QuestieDB finisher NPCs have no routeable coordinates or known dungeon entrances."
+  end
+  return points, nil, names, usedDungeonEntrance
+end
+
+local function trackerObjectivePoints(api, questID, objectiveIndex, label)
+  if type(ToDo.RouteGeometry) ~= "table"
+    or type(ToDo.RouteGeometry.World) ~= "function" then
+    return {}, "ToDo Tracker cannot convert Questie tracker locations."
+  end
+  local loader = port("questie")
   if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then
     return {}, "Questie's tracker data is unavailable."
   end
@@ -751,12 +1027,34 @@ local function trackerObjectivePoints(api, questID, objectiveIndex, label)
   if type(zoneDB) ~= "table" or type(zoneDB.GetUiMapIdByAreaId) ~= "function" then
     return {}, "Questie's area-to-map conversion is unavailable."
   end
+  local game = wow()
   local phasing = loader:ImportModule("Phasing")
   local points, seen, unmappableAreas = {}, {}, {}
   local mapIDCache, usedDungeonEntrance = {}, false
   local function mapIDFor(areaID)
     if mapIDCache[areaID] == nil then
-      local mapID = zoneDB:GetUiMapIdByAreaId(areaID)
+      local mapOK, mapID = pcall(zoneDB.GetUiMapIdByAreaId, zoneDB, areaID)
+      mapID = mapOK and tonumber(mapID)
+      if not number(mapID) or mapID <= 0 then
+        local parentAreaID
+        local mapAPI = type(game) == "table" and game.C_Map
+        if type(mapAPI) == "table" and type(mapAPI.GetMapInfo) == "function" then
+          local infoOK, info = pcall(mapAPI.GetMapInfo, areaID)
+          if infoOK and type(info) == "table" then
+            parentAreaID = tonumber(info.parentMapID)
+          end
+        end
+        if (not number(parentAreaID) or parentAreaID <= 0)
+          and type(zoneDB.GetParentZoneId) == "function" then
+          local parentOK, parent = pcall(zoneDB.GetParentZoneId, zoneDB, areaID)
+          if parentOK then parentAreaID = tonumber(parent) end
+        end
+        if number(parentAreaID) and parentAreaID > 0 then
+          local parentMapOK, parentMapID =
+            pcall(zoneDB.GetUiMapIdByAreaId, zoneDB, parentAreaID)
+          mapID = parentMapOK and tonumber(parentMapID)
+        end
+      end
       mapIDCache[areaID] = number(mapID) and mapID > 0 and mapID or false
     end
     local mapID = mapIDCache[areaID]
@@ -772,7 +1070,7 @@ local function trackerObjectivePoints(api, questID, objectiveIndex, label)
     end
     local mapID = mapIDFor(areaID)
     if number(mapID) and mapID > 0 and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
-      local point = route:World(mapID, x / 100, y / 100, name or label)
+      local point = worldPoint(mapID, x / 100, y / 100, name or label)
       if point then
         addUniquePoint(points, seen, point)
         return true
@@ -828,9 +1126,9 @@ end
 
 local function collectAuctioneerPoints(api, lib, areaMap, progress)
   if auctioneerPointCacheBuilt then return auctioneerPointCache or {} end
-  local route = api and api.RoutePlanner
-  if type(route) ~= "table" or type(route.World) ~= "function" then
-    return {}, "MapWise cannot resolve auction-house locations."
+  if type(ToDo.RouteGeometry) ~= "table"
+    or type(ToDo.RouteGeometry.World) ~= "function" then
+    return {}, "ToDo Tracker cannot convert auction-house locations."
   end
   local ids = type(lib.Npc.GetAllIds) == "function" and lib.Npc.GetAllIds()
   if type(ids) ~= "table" then return {}, "QuestieDB could not enumerate auctioneer NPCs." end
@@ -840,7 +1138,7 @@ local function collectAuctioneerPoints(api, lib, areaMap, progress)
   for index, id in ipairs(ids) do
     local npc = npcInfo(lib, id)
     if npc and hasFlag(npc.flags, auctioneerMask) then
-      for _, point in ipairs(npcPoints(lib, route, areaMap, npc)) do
+      for _, point in ipairs(npcPoints(lib, areaMap, npc)) do
         addUniquePoint(points, seen, point)
       end
     end
@@ -857,14 +1155,16 @@ local function itemName(lib, itemID)
     local packed = lib.Item.GetAll(itemID, { "name" })
     if type(packed) == "table" and type(packed[1]) == "string" then return packed[1] end
   end
-  if type(GetItemInfo) == "function" then
-    local ok, name = pcall(GetItemInfo, itemID)
+  local api = wow()
+  if type(api.GetItemInfo) == "function" then
+    local ok, name = pcall(api.GetItemInfo, itemID)
     if ok and type(name) == "string" then return name end
   end
   return "Item #" .. tostring(itemID)
 end
 
 local function itemAuctionable(lib, itemID)
+  local api = wow()
   local itemClass, flags
   if lib and lib.Item and type(lib.Item.GetAll) == "function" then
     local packed = lib.Item.GetAll(itemID, { "class", "flags" })
@@ -873,15 +1173,15 @@ local function itemAuctionable(lib, itemID)
   local enum = lib and lib.Enum
   local questClass = enum and enum.itemClasses and enum.itemClasses.QUEST or 12
   if tonumber(itemClass) == tonumber(questClass) then return false end
-  local itemFlags = (enum and enum.itemFlags) or (Enum and Enum.ItemFlags)
+  local itemFlags = (enum and enum.itemFlags) or (api.Enum and api.Enum.ItemFlags)
   local questFlag = type(itemFlags) == "table"
     and (itemFlags.QUEST_ITEM or itemFlags.QuestItem)
   local noAuctionFlag = type(itemFlags) == "table"
     and (itemFlags.NO_AUCTION or itemFlags.NoAuction)
   if hasFlag(flags, questFlag) or hasFlag(flags, noAuctionFlag) then return false end
 
-  if type(GetItemInfo) == "function" then
-    local info = { pcall(GetItemInfo, itemID) }
+  if type(api.GetItemInfo) == "function" then
+    local info = { pcall(api.GetItemInfo, itemID) }
     if info[1] and info[2] then
       local clientClass = tonumber(info[13])
       local bindType = tonumber(info[15])
@@ -889,16 +1189,16 @@ local function itemAuctionable(lib, itemID)
       if bindType ~= nil then return true, true end
     end
   end
-  if C_Item and type(C_Item.RequestLoadItemDataByID) == "function" then
-    pcall(C_Item.RequestLoadItemDataByID, itemID)
+  if type(api.C_Item) == "table" and type(api.C_Item.RequestLoadItemDataByID) == "function" then
+    pcall(api.C_Item.RequestLoadItemDataByID, itemID)
   end
   return true, false
 end
 
-local function currentProfessionRecipe(itemID)
-  local states = currentProfessionStates()
+local function currentProfessionRecipe(itemID, projectedState)
+  local states = currentProfessionStates(projectedState)
   if not next(states) then return nil end
-  local oneForAll = type(_G) == "table" and _G.OneForAll
+  local oneForAll = port("oneForAll")
   local professionData = type(oneForAll) == "table"
     and (oneForAll.PROFESSION_RECIPES or oneForAll.PROFESSION_DATA)
   if type(professionData) ~= "table" then return nil end
@@ -935,7 +1235,7 @@ local function currentProfessionRecipe(itemID)
               if reagentID and count then reagents[reagentID] = count end
             end
           end
-          local known = recipeLearned(spellID)
+          local known = recipeLearned(spellID, projectedState)
           local skillMet = known or not requiredSkill
             or (number(state.skill) and state.skill >= requiredSkill)
           local candidate = {
@@ -962,6 +1262,7 @@ local function reagentSummary(lib, reagents)
   if type(reagents) ~= "table" then return nil, nil, false end
   local rows, missing = {}, {}
   local allOwned = true
+  local api = wow()
   local ids = {}
   for id in pairs(reagents) do
     local numericID = tonumber(id)
@@ -977,8 +1278,8 @@ local function reagentSummary(lib, reagents)
     end
     if required and required > 0 then
       local owned = 0
-      if type(GetItemCount) == "function" then
-        local ok, count = pcall(GetItemCount, id)
+      if type(api.GetItemCount) == "function" then
+        local ok, count = pcall(api.GetItemCount, id)
         if ok and number(count) then owned = count end
       end
       local name = itemName(lib, id)
@@ -1001,7 +1302,7 @@ local function recipeVendorPoints(api, lib, areaMap, itemID)
   if type(vendors) ~= "table" then return points end
   for _, vendorID in ipairs(vendors) do
     local npc = npcInfo(lib, vendorID)
-    for _, point in ipairs(npc and npcPoints(lib, api.RoutePlanner, areaMap, npc) or {}) do
+    for _, point in ipairs(npc and npcPoints(lib, areaMap, npc) or {}) do
       addUniquePoint(points, seen, point)
     end
   end
@@ -1013,7 +1314,7 @@ local function professionTrainerPoints(api, lib, areaMap, profession, state, pro
   local points, seen = {}, {}
   for _, npc in ipairs(trainers or {}) do
     if professionTrainerMatches(npc, { key = profession, state = state }) then
-      for _, point in ipairs(npcPoints(lib, api.RoutePlanner, areaMap, npc)) do
+      for _, point in ipairs(npcPoints(lib, areaMap, npc)) do
         addUniquePoint(points, seen, point)
       end
     end
@@ -1028,6 +1329,7 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     farmingPoints = {},
     craftingPoints = {},
     questieMobDropPoints = {},
+    questieMobDropNames = {},
     questieMobDropKnown = false,
     details = {},
     fallbackDetails = { auctionHouse = {}, farming = {}, crafting = {} },
@@ -1043,6 +1345,7 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     crafting = {},
   }
   local questieDropSeen = {}
+  local questieDropNameSeen = {}
   local function addPoint(category, point)
     if category == "auctionHouse" then
       addUniquePoint(result.auctionHousePoints, categorySeen.auctionHouse, point)
@@ -1056,23 +1359,28 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   local function addDetail(category, text)
     result.fallbackDetails[category][#result.fallbackDetails[category] + 1] = text
   end
-  local route = api and api.RoutePlanner
   if lib and type(lib.Item.GetAll) == "function" then
     local itemFields = lib.Item.GetAll(itemID, { "npcDrops" })
     local npcDrops = type(itemFields) == "table" and itemFields[1]
     for _, npcID in pairs(type(npcDrops) == "table" and npcDrops or {}) do
       if number(tonumber(npcID)) then
         result.questieMobDropKnown = true
-        if areaMap and type(lib.Npc.GetAll) == "function"
-          and type(route) == "table" and type(route.World) == "function" then
-          local npc = npcInfo(lib, npcID)
-          for _, point in ipairs(npc and npcPoints(lib, route, areaMap, npc, true) or {}) do
+        local canReadNPC = type(lib.Npc) == "table" and type(lib.Npc.GetAll) == "function"
+        local npc = canReadNPC and npcInfo(lib, npcID)
+        if type(npc) == "table" and type(npc.name) == "string" and npc.name ~= ""
+          and not questieDropNameSeen[npc.name] then
+          questieDropNameSeen[npc.name] = true
+          result.questieMobDropNames[#result.questieMobDropNames + 1] = npc.name
+        end
+        if areaMap and canReadNPC then
+          for _, point in ipairs(npc and npcPoints(lib, areaMap, npc, true) or {}) do
             addUniquePoint(result.questieMobDropPoints, questieDropSeen, point)
           end
         end
       end
     end
   end
+  table.sort(result.questieMobDropNames)
   if #result.questieMobDropPoints > 0 then
     result.details[1] = "QuestieDB mob-drop locations take priority for this quest item."
     return result
@@ -1123,15 +1431,15 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   end
 
   if selectedCategories.farming then
-    local oneForAll = type(_G) == "table" and _G.OneForAll
+    local oneForAll = port("oneForAll")
     local reagentSources = type(oneForAll) == "table" and oneForAll.REAGENT_SOURCES
     local reagentMobs = type(oneForAll) == "table" and oneForAll.REAGENT_MOBS
     local reagent = type(reagentSources) == "table" and reagentSources[itemID]
     local dropIDs = type(reagent) == "table" and reagent.d
     if type(dropIDs) == "table" and #dropIDs > 0 then
-      local route = api and api.RoutePlanner
       local dropCount = 0
-      if type(route) == "table" and type(route.World) == "function" then
+      if type(ToDo.RouteGeometry) == "table"
+        and type(ToDo.RouteGeometry.World) == "function" then
         for index, npcID in ipairs(dropIDs) do
           local mob = type(reagentMobs) == "table" and reagentMobs[npcID]
           local mapID = type(mob) == "table" and tonumber(mob[2])
@@ -1140,14 +1448,14 @@ local function itemObjectiveSources(api, itemID, progress, categories)
           local point
           if number(mapID) and mapID > 0 and number(x) and number(y)
             and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
-            point = route:World(mapID, x / 100, y / 100, mob[1])
+            point = worldPoint(mapID, x / 100, y / 100, mob[1])
           end
           if point then
             addPoint("farming", point)
             dropCount = dropCount + 1
           elseif lib and areaMap then
             local info = npcInfo(lib, npcID)
-            for _, fallbackPoint in ipairs(npcPoints(lib, route, areaMap, info, true)) do
+            for _, fallbackPoint in ipairs(npcPoints(lib, areaMap, info, true)) do
               addPoint("farming", fallbackPoint)
               dropCount = dropCount + 1
             end
@@ -1188,8 +1496,7 @@ local function itemObjectiveSources(api, itemID, progress, categories)
         if missing then
           addDetail("crafting", "Missing materials: " .. missing .. ".")
         elseif allOwned then
-          local route = api and api.RoutePlanner
-          local player = type(route) == "table" and type(route.Player) == "function" and route:Player()
+          local player = playerWorldPoint()
           if player then addPoint("crafting", player) end
           addDetail("crafting",
             "You know this recipe and have its materials in your bags; you can craft it now."
@@ -1236,7 +1543,7 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   return result
 end
 
-local function collectQuestieSkillStops(api, db, progress)
+local function collectQuestieSkillStops(api, db, progress, projectedState)
   local lib, errorMessage = questieDB()
   if not lib then
     return {}, 0, errorMessage, {
@@ -1255,32 +1562,54 @@ local function collectQuestieSkillStops(api, db, progress)
       { source = "Skill tasks", title = "Trainer locations", reason = trainerError },
     }
   end
-  local route = api.RoutePlanner
-  if type(route) ~= "table" or type(route.World) ~= "function" then
-    local reason = "MapWise route coordinate conversion is unavailable."
+  if type(ToDo.RouteGeometry) ~= "table"
+    or type(ToDo.RouteGeometry.World) ~= "function" then
+    local reason = "ToDo Tracker world-coordinate conversion is unavailable."
     return {}, 0, reason, {
-      { source = "Skill tasks", title = "MapWise coordinate conversion", reason = reason },
+      { source = "Skill tasks", title = "World-coordinate conversion", reason = reason },
     }
   end
 
-  local professionStates = currentProfessionStates()
-  local selected = selectedProfessions(db, professionStates)
+  local professionStates = currentProfessionStates(projectedState)
+  local selected = selectedProfessions(db, professionStates, projectedState)
   local stops, missing, warnings, unmapped = {}, 0, {}, {}
-  local _, checks = trainerCheckState(db)
+  local checks
+  if type(projectedState) == "table" then
+    checks = type(projectedState.trainerChecks) == "table"
+      and projectedState.trainerChecks or {}
+  else
+    local _
+    _, checks = trainerCheckState(db)
+  end
 
   if db.sources.classSkills then
-    local localizedClass, classToken, classID = playerClass()
+    local localizedClass, classToken, classID = playerClass(projectedState)
     classID = tonumber(classID)
     local className = CLASS_NAMES[classID]
     local classLabel = className or localizedClass or classToken or "Class"
-    local oneForAll = type(_G) == "table" and _G.OneForAll
-    if type(oneForAll) ~= "table" or type(oneForAll.TrainerSpellsDue) ~= "function" then
+    local oneForAll = port("oneForAll")
+    if type(projectedState) == "table"
+      and type(projectedState.classTrainerSpellsDue) ~= "table" then
+      local warning = "Projected class-skill state has no trainer-spell snapshot."
+      warnings[#warnings + 1] = warning
+      missing = missing + 1
+      addUnmapped(unmapped, "Class skills", classLabel .. " trainer spells",
+        warning, "classSkill")
+    elseif type(projectedState) ~= "table"
+      and (type(oneForAll) ~= "table" or type(oneForAll.TrainerSpellsDue) ~= "function") then
       local warning = "OneForAll class-trainer spell data is unavailable; enable OneForAll to list individual missing class skills."
       warnings[#warnings + 1] = warning
       missing = missing + 1
       addUnmapped(unmapped, "Class skills", classLabel .. " trainer spells", warning, "classSkill")
     else
-      local ok, dueCount, dueSpells = pcall(oneForAll.TrainerSpellsDue)
+      local ok, dueCount, dueSpells
+      if type(projectedState) == "table" then
+        dueSpells = projectedState.classTrainerSpellsDue
+        dueCount = #dueSpells
+        ok = true
+      else
+        ok, dueCount, dueSpells = pcall(oneForAll.TrainerSpellsDue)
+      end
       if not ok or not number(dueCount) or type(dueSpells) ~= "table" or dueCount ~= #dueSpells then
         local warning = "OneForAll returned an invalid current class-trainer spell list."
         if not ok then warning = "OneForAll could not provide the current class-trainer spell list: " .. tostring(dueCount) end
@@ -1290,8 +1619,10 @@ local function collectQuestieSkillStops(api, db, progress)
       elseif #dueSpells > 0 then
         local points, seen = {}, {}
         for _, npc in ipairs(trainers) do
-          if className and classMatches(npc.title, className, localizedClass) and friendlyToPlayer(npc) then
-            for _, point in ipairs(npcPoints(lib, route, areaMap, npc)) do
+          if className and classMatches(npc.title, className, localizedClass)
+            and friendlyToPlayer(npc, projectedState) then
+            for _, point in ipairs(npcPoints(
+                lib, areaMap, npc, false, projectedState)) do
               addUniquePoint(points, seen, point)
             end
           end
@@ -1342,7 +1673,8 @@ local function collectQuestieSkillStops(api, db, progress)
   end
 
   local professionStops, professionMissing, professionWarning, professionUnmapped =
-    professionSourceStops(api, lib, areaMap, selected, trainers, checks, progress)
+    professionSourceStops(api, lib, areaMap, selected, trainers, checks, progress,
+      projectedState)
   for _, stop in ipairs(professionStops) do stops[#stops + 1] = stop end
   missing = missing + professionMissing
   if professionWarning then warnings[#warnings + 1] = professionWarning end
@@ -1353,16 +1685,17 @@ end
 local function markTrainerReview(db)
   local lib = questieDB()
   if not lib then return false end
+  local api = wow()
   local id
   for _, unit in ipairs({ "target", "npc", "mouseover" }) do
-    local guid = UnitGUID and UnitGUID(unit)
+    local guid = type(api.UnitGUID) == "function" and api.UnitGUID(unit)
     if type(guid) == "string" then
       id = tonumber(guid:match("%-(%d+)%-[^%-]+$"))
       if id then break end
     end
   end
   if not id and trainerByName then
-    local targetName = lower(UnitName and UnitName("target"))
+    local targetName = lower(type(api.UnitName) == "function" and api.UnitName("target"))
     local matches = trainerByName[targetName]
     if type(matches) == "table" and #matches == 1 then id = matches[1].id end
   end
@@ -1372,11 +1705,12 @@ local function markTrainerReview(db)
   local mask = lib.Enum and lib.Enum.npcFlags and lib.Enum.npcFlags.TRAINER or 16
   if not (hasFlag(npc.flags, mask) or hasTrainerTitle(npc.title)) then return false end
 
-  local count = GetNumTrainerServices and GetNumTrainerServices()
-  if not number(count) or count <= 0 or type(GetTrainerServiceInfo) ~= "function" then return false end
+  local count = type(api.GetNumTrainerServices) == "function"
+    and api.GetNumTrainerServices()
+  if not number(count) or count <= 0 or type(api.GetTrainerServiceInfo) ~= "function" then return false end
   local hasService, hasAvailable, hasUnknown = false, false, false
   for index = 1, count do
-    local name, _, category = GetTrainerServiceInfo(index)
+    local name, _, category = api.GetTrainerServiceInfo(index)
     if name and category ~= "header" then
       hasService = true
       if category == "available" then hasAvailable = true
@@ -1387,7 +1721,7 @@ local function markTrainerReview(db)
 
   local _, checks = trainerCheckState(db)
   local changed = false
-  local level = UnitLevel and UnitLevel("player") or 0
+  local level = type(api.UnitLevel) == "function" and api.UnitLevel("player") or 0
   local states = currentProfessionStates()
   for profession in pairs(PROFESSION_DATA) do
     local state = states[profession] or { key = profession, name = profession, skill = 0, maxSkill = 0 }
@@ -1408,3 +1742,5 @@ Q.CollectSkillStops = collectQuestieSkillStops
 Q.MarkTrainerReview = markTrainerReview
 Q.ItemObjectiveSources = itemObjectiveSources
 Q.TrackerObjectivePoints = trackerObjectivePoints
+Q.QuestExtraObjectivePoints = questExtraObjectivePoints
+Q.QuestFinisherPoints = questFinisherPoints

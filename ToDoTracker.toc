@@ -1,13 +1,30 @@
 ## Interface: 16001
 ## Title: ToDo Tracker
-## Notes: Quest and nearby available-task routing through MapWise
+## Notes: Quest and nearby-task routing with local estimates and MapWise data
 ## Author: FlowUp
 ## Version: 0.1.0
 ## SavedVariables: FlowUpPlannerDB
-## OptionalDeps: MapWise, QuestieDB, OneForAll, Questie, TomTom
+## OptionalDeps: Blizzard_SharedXML, MapWise, QuestieDB, OneForAll, Questie, TomTom
 ## X-WoW-Flavor: Forever
 
+WoW\WoWClient.lua
+IntegrationPorts.lua
+AddonEventLog.lua
+TargetMacroSync.lua
+RouteGeometry.lua
+ActionState.lua
+FakeWoWState.lua
+SimulationState.lua
+QuestAvailability.lua
+RouteSimulation.lua
+QuestSelection.lua
+RouteEventPolicy.lua
+RouteEventDiagnostics.lua
+RouteBuildLifecycle.lua
+RouteRefreshCoordinator.lua
+RouteActionConfirmation.lua
 QuestieSources.lua
 BookSources.lua
 WalkRouteRefinement.lua
 FlowUpPlanner.lua
+TaskExplorer.lua

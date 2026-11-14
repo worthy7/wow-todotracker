@@ -1,0 +1,553 @@
+local Harness = dofile(TESTS_DIR .. "\\harness.lua")
+local ToDo = {}
+local fixtures = dofile(ADDON_DIR .. "\\WoW\\FakeWoWClient.lua")
+
+local PORT_NAMES = {
+  "wow",
+  "questie",
+  "questieDB",
+  "mapwise",
+  "oneForAll",
+}
+
+local function loadAddonChunk(fileName, ToDo)
+  if fileName == "SimulationState.lua" and type(ToDo.ActionState) ~= "table" then
+    loadAddonChunk("ActionState.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.RouteEventDiagnostics) ~= "table" then
+    loadAddonChunk("RouteEventDiagnostics.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.FakeWoWState) ~= "table" then
+    loadAddonChunk("FakeWoWState.lua", ToDo)
+  end
+  local path = ADDON_DIR .. "\\" .. fileName
+  local chunk, loadError = loadfile(path)
+  if not chunk then
+    error(
+      "required addon chunk '" .. fileName .. "' could not be loaded: "
+        .. tostring(loadError),
+      0
+    )
+  end
+
+  if fileName == "IntegrationPorts.lua" then
+    loadAddonChunk("WoW\\WoWClient.lua", ToDo)
+  end
+
+  -- WoW passes the addon name and namespace to every TOC chunk as (..., ToDo).
+  local result = chunk("ToDoTracker", ToDo)
+  if fileName == "ActionState.lua"
+    and type(fixtures.FakeWoWClient.ActionState) ~= "table" then
+    fixtures.FakeWoWClient.SetActionState(ToDo.ActionState)
+  end
+  if fileName == "IntegrationPorts.lua" then
+    loadAddonChunk("AddonEventLog.lua", ToDo)
+    loadAddonChunk("TargetMacroSync.lua", ToDo)
+    loadAddonChunk("RouteGeometry.lua", ToDo)
+  end
+  return result
+end
+
+loadAddonChunk("ActionState.lua", ToDo)
+loadAddonChunk("SimulationState.lua", ToDo)
+loadAddonChunk("FakeWoWState.lua", ToDo)
+
+local buildFakeWoWStateSpecs = dofile(TESTS_DIR .. "\\fakewow_state_spec.lua")
+buildFakeWoWStateSpecs(Harness, ToDo, fixtures)
+
+Harness.test("FakeWoWClient mutates state before emitting WoW-shaped events", function()
+  local client = fixtures.FakeWoWClient.new({
+    level = 12,
+    quests = {
+      [7001] = { active = true },
+    },
+    position = {
+      mapID = 10,
+      x = 0.1,
+      y = 0.2,
+      zone = "Old Zone",
+    },
+  })
+
+  local levelObserved = false
+  local positionObserved = false
+  local bagCountsObserved = {}
+  local questTurnInObserved = false
+
+  client:On("PLAYER_LEVEL_UP", function(eventName, newLevel)
+    Harness.assertEqual("PLAYER_LEVEL_UP", eventName)
+    Harness.assertEqual(13, newLevel)
+    Harness.assertEqual(newLevel, client.level)
+    levelObserved = true
+  end)
+
+  client:On("ZONE_CHANGED_NEW_AREA", function(eventName)
+    Harness.assertEqual("ZONE_CHANGED_NEW_AREA", eventName)
+    Harness.assertEqual("New Zone", client.position.zone)
+    Harness.assertEqual(11, client.position.mapID)
+    positionObserved = true
+  end)
+
+  client:On("BAG_UPDATE_DELAYED", function(eventName)
+    Harness.assertEqual("BAG_UPDATE_DELAYED", eventName)
+    bagCountsObserved[#bagCountsObserved + 1] = client:GetBagCount(7002)
+  end)
+
+  client:On("QUEST_TURNED_IN", function(eventName, questID)
+    Harness.assertEqual("QUEST_TURNED_IN", eventName)
+    Harness.assertEqual(7001, questID)
+    Harness.assertNil(client.quests[questID])
+    Harness.assertEqual(true, client.completedQuests[questID])
+    Harness.assertEqual(0, client:GetBagCount(7002))
+    questTurnInObserved = true
+  end)
+
+  client:LevelUp(13)
+  client:SetPosition(11, 0.3, 0.4, "New Zone")
+  client:PickUpBook(7002)
+  client:TurnInQuest(7001, 7002, 40, 5)
+
+  Harness.assertTrue(levelObserved)
+  Harness.assertTrue(positionObserved)
+  Harness.assertTrue(questTurnInObserved)
+  Harness.assertEqual(2, #bagCountsObserved)
+  Harness.assertEqual(1, bagCountsObserved[1])
+  Harness.assertEqual(0, bagCountsObserved[2])
+end)
+
+Harness.test("live WoW client snapshots stack counts across player bags", function()
+  local namespace = {}
+  loadAddonChunk("WoW\\WoWClient.lua", namespace)
+  local slots = { [0] = 1, [1] = 1, [2] = 1, [3] = 1, [4] = 1, [5] = 1 }
+  local items = {
+    [0] = { [1] = { itemID = 7001, stackCount = 2 } },
+    [2] = { [1] = { itemID = 7001, stackCount = 3 } },
+    [5] = { [1] = { itemID = 7002, stackCount = 1 } },
+  }
+  local client = namespace.WoWClient.CreateLive({
+    NUM_BAG_SLOTS = 4,
+    Enum = { BagIndex = { ReagentBag = 5 } },
+    C_Container = {
+      GetContainerNumSlots = function(bagID) return slots[bagID] or 0 end,
+      GetContainerItemInfo = function(bagID, slot)
+        return items[bagID] and items[bagID][slot]
+      end,
+    },
+  })
+
+  local counts = client:GetBagItemCounts()
+  Harness.assertEqual(5, counts[7001])
+  Harness.assertEqual(1, counts[7002])
+end)
+
+Harness.test("FakeWoWClient uses shared action transitions and event delivery", function()
+  local actionState = ToDo.ActionState
+  local initialState = actionState.Create({
+    level = 12,
+    faction = "Alliance",
+    activeQuests = { [7001] = { active = true } },
+    bagItems = { [7002] = 1 },
+  })
+  local action = {
+    type = "turnInQuest",
+    questID = 7001,
+    consumeItems = { { itemID = 7002, count = 1 } },
+    xpReward = 40,
+    moneyReward = 5,
+  }
+  local expectedState, expectedEvents = actionState.Reduce(initialState, action)
+  local client = fixtures.FakeWoWClient.new({
+    level = 12,
+    quests = { [7001] = { active = true } },
+    bags = { [7002] = 1 },
+  })
+  local listenedEvents = {}
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", client)
+  ToDo.Ports.RegisterEvents({
+    "BAG_UPDATE_DELAYED", "QUEST_TURNED_IN", "QUEST_LOG_UPDATE",
+  }, function(eventName)
+    listenedEvents[#listenedEvents + 1] = eventName
+  end)
+
+  client:TurnInQuest(7001, 7002, 40, 5)
+
+  Harness.assertEqual(actionState, ToDo.SimulationState)
+  Harness.assertEqual(actionState, fixtures.FakeWoWClient.ActionState)
+  Harness.assertNil(client.quests[7001])
+  Harness.assertEqual(expectedState.completedQuests[7001], client.completedQuests[7001])
+  Harness.assertEqual(expectedState.bagItems[7002], client.bags[7002])
+  Harness.assertEqual(#expectedEvents, #client.eventHistory)
+  Harness.assertEqual(#expectedEvents, #listenedEvents)
+  for index, expected in ipairs(expectedEvents) do
+    Harness.assertEqual(expected.name, client.eventHistory[index].event)
+    Harness.assertEqual(expected.name, listenedEvents[index])
+  end
+end)
+
+local integrationLoaded, integrationLoadError =
+  pcall(loadAddonChunk, "IntegrationPorts.lua", ToDo)
+
+local contractProblem
+if not integrationLoaded then
+  contractProblem =
+    "EXPECTED RED: required production module IntegrationPorts.lua is missing "
+    .. "or failed to load: " .. tostring(integrationLoadError)
+elseif type(ToDo.Ports) ~= "table" then
+  contractProblem = "EXPECTED RED: IntegrationPorts.lua must expose ToDo.Ports."
+else
+  for _, methodName in ipairs({ "Get", "Set", "Reset" }) do
+    if type(ToDo.Ports[methodName]) ~= "function" then
+      contractProblem =
+        "EXPECTED RED: ToDo.Ports." .. methodName .. " must be a function."
+      break
+    end
+  end
+end
+
+Harness.test(
+  "IntegrationPorts exposes the required test-port contract",
+  function()
+    if contractProblem then
+      error(contractProblem, 0)
+    end
+
+    local ports = ToDo.Ports
+    local injected = {}
+    ports.Reset()
+
+    for _, name in ipairs(PORT_NAMES) do
+      local endpoint = { testEndpoint = name }
+      injected[name] = endpoint
+      ports.Set(name, endpoint)
+      Harness.assertEqual(endpoint, ports.Get(name), "port " .. name)
+    end
+
+    ports.Reset()
+    for _, name in ipairs(PORT_NAMES) do
+      Harness.assertTrue(
+        ports.Get(name) ~= injected[name],
+        "Reset must discard the injected " .. name .. " endpoint"
+      )
+    end
+  end
+)
+
+Harness.test("IntegrationPorts registers WoW events through the client", function()
+  local client = fixtures.FakeWoWClient.new()
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", client)
+  local observed
+  ToDo.Ports.RegisterEvents({ "QUEST_TURNED_IN" }, function(eventName, questID)
+    observed = { eventName, questID }
+  end)
+
+  client:Emit("QUEST_TURNED_IN", 7101)
+  Harness.assertEqual("QUEST_TURNED_IN", observed[1])
+  Harness.assertEqual(7101, observed[2])
+end)
+
+Harness.test("live WoW client subscribes through the frame API", function()
+  local liveFrame = {
+    registered = {},
+  }
+  local taxiTrace = {}
+  function liveFrame:RegisterEvent(eventName)
+    self.registered[eventName] = true
+  end
+  function liveFrame:SetScript(scriptName, callback)
+    self[scriptName] = callback
+  end
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", ToDo.WoWClient.CreateLive({
+    CreateFrame = function(frameType)
+      Harness.assertEqual("Frame", frameType)
+      return liveFrame
+    end,
+    print = function(message)
+      taxiTrace[#taxiTrace + 1] = message
+    end,
+  }))
+
+  local received
+  local listener = function(eventName, value)
+    received = { eventName, value }
+  end
+  ToDo.Ports.Get("wow"):On("FAKE_CLIENT_EVENT", listener)
+  Harness.assertTrue(liveFrame.registered.FAKE_CLIENT_EVENT)
+  liveFrame.OnEvent(liveFrame, "FAKE_CLIENT_EVENT", 42)
+  Harness.assertEqual("FAKE_CLIENT_EVENT", received[1])
+  Harness.assertEqual(42, received[2])
+
+  ToDo.Ports.Off("FAKE_CLIENT_EVENT", listener)
+  liveFrame.OnEvent(liveFrame, "FAKE_CLIENT_EVENT", 43)
+  Harness.assertEqual(42, received[2])
+
+  local taxiListenerCalled = false
+  ToDo.Ports.Get("wow"):On("TAXIMAP_OPENED", function()
+    taxiListenerCalled = true
+  end)
+  Harness.assertTrue(liveFrame.registered.TAXIMAP_OPENED)
+  local isTaxiRegistered, taxiListenerCount =
+    ToDo.Ports.Get("wow"):GetEventRegistration("TAXIMAP_OPENED")
+  Harness.assertTrue(isTaxiRegistered)
+  Harness.assertEqual(1, taxiListenerCount)
+  liveFrame.OnEvent(liveFrame, "TAXIMAP_OPENED", 1)
+  Harness.assertTrue(taxiListenerCalled)
+  local taxiTraceText = table.concat(taxiTrace, "\n")
+  Harness.assertStringContains(taxiTraceText, "registered TAXIMAP_OPENED")
+  Harness.assertStringContains(taxiTraceText, "received TAXIMAP_OPENED listeners=1")
+  Harness.assertStringContains(taxiTraceText, "calling listener=1")
+  Harness.assertStringContains(taxiTraceText, "listener=1 returned")
+end)
+
+Harness.test("live WoW client reports event registration failures", function()
+  local liveFrame = {}
+  function liveFrame:RegisterEvent(eventName)
+    if eventName == "TAXIMAP_OPENED" then
+      error("event registration rejected: " .. eventName)
+    end
+  end
+  function liveFrame:SetScript() end
+  local client = ToDo.WoWClient.CreateLive({
+    CreateFrame = function() return liveFrame end,
+  })
+
+  local registeredResult, errorMessage =
+    client:On("TAXIMAP_OPENED", function() end)
+  Harness.assertFalse(registeredResult)
+  Harness.assertStringContains(errorMessage, "event registration rejected")
+  local registered, listenerCount, attempted, registrationError, lastAttempt =
+    client:GetEventRegistration("TAXIMAP_OPENED")
+  Harness.assertFalse(registered)
+  Harness.assertEqual(0, listenerCount)
+  Harness.assertTrue(attempted)
+  Harness.assertStringContains(registrationError, "event registration rejected")
+  Harness.assertEqual("TAXIMAP_OPENED", lastAttempt)
+end)
+
+Harness.test("IntegrationPorts continues registering after an unsupported event", function()
+  local previousWoW = ToDo.Ports.Get("wow")
+  local client = { registered = {} }
+  function client:On(eventName, listener)
+    if eventName == "UNSUPPORTED_EVENT" then
+      return false, "unknown event"
+    end
+    self.registered[eventName] = listener
+    return listener
+  end
+  ToDo.Ports.Set("wow", client)
+  local listener = function() end
+  local failures = ToDo.Ports.RegisterEvents({
+    "UNSUPPORTED_EVENT", "TAXIMAP_OPENED",
+  }, listener)
+  ToDo.Ports.Set("wow", previousWoW)
+
+  Harness.assertEqual(1, #failures)
+  Harness.assertEqual("UNSUPPORTED_EVENT", failures[1].eventName)
+  Harness.assertEqual("unknown event", failures[1].error)
+  Harness.assertEqual(listener, client.registered.TAXIMAP_OPENED)
+end)
+
+Harness.test("IntegrationPorts schedules against a deterministic fake timer", function()
+  local client = fixtures.FakeWoWClient.new()
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", client)
+
+  local fired = false
+  Harness.assertTrue(ToDo.Ports.After(2, function() fired = true end))
+  Harness.assertEqual(1, client:PendingTimerCount())
+  client:AdvanceTime(1.9)
+  Harness.assertFalse(fired)
+  client:AdvanceTime(0.1)
+  Harness.assertTrue(fired)
+  Harness.assertEqual(0, client:PendingTimerCount())
+end)
+
+Harness.test("IntegrationPorts exposes fake combat and clock state", function()
+  local client = fixtures.FakeWoWClient.new({ inCombat = true })
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", client)
+  Harness.assertTrue(ToDo.Ports.InCombat())
+  Harness.assertEqual(0, ToDo.Ports.NowMilliseconds())
+
+  client:AdvanceTime(1.25)
+  Harness.assertEqual(1250, ToDo.Ports.NowMilliseconds())
+  client:SetCombat(false)
+  Harness.assertFalse(ToDo.Ports.InCombat())
+end)
+
+Harness.test("IntegrationPorts treats numeric zero as out of combat", function()
+  local combatFlag = 0
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({
+    api = { InCombatLockdown = function() return combatFlag end },
+  }))
+
+  Harness.assertFalse(ToDo.Ports.InCombat())
+  combatFlag = 1
+  Harness.assertTrue(ToDo.Ports.InCombat())
+end)
+
+Harness.test("RouteGeometry converts and measures points through WoW map APIs", function()
+  local worldCalls = {}
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({
+    api = {
+      CreateVector2D = function(x, y) return { x = x, y = y } end,
+      C_Map = {
+      GetWorldPosFromMapPos = function(mapID, point)
+        worldCalls[#worldCalls + 1] = mapID
+        return 2, {
+          GetXY = function() return mapID + point.x, point.y * 10 end,
+        }
+      end,
+      GetBestMapForUnit = function(unit)
+        Harness.assertEqual("player", unit)
+        return 102
+      end,
+      GetPlayerMapPosition = function(mapID, unit)
+        Harness.assertEqual(102, mapID)
+        Harness.assertEqual("player", unit)
+        return { GetXY = function() return 0.25, 0.75 end }
+      end,
+      },
+    },
+  }))
+
+  local point = ToDo.RouteGeometry.World(101, 0.2, 0.3, "Quest target")
+  Harness.assertEqual(2, point.c)
+  Harness.assertEqual(101.2, point.x)
+  Harness.assertEqual(3, point.y)
+  Harness.assertEqual("101", point.zone)
+  Harness.assertEqual(0.2, point.mx)
+  Harness.assertEqual("Quest target", point.n)
+
+  local player = ToDo.RouteGeometry.Player()
+  Harness.assertEqual(2, player.c)
+  Harness.assertEqual(102.25, player.x)
+  Harness.assertEqual(7.5, player.y)
+  Harness.assertEqual(2, #worldCalls)
+  Harness.assertEqual(5, ToDo.RouteGeometry.Distance(
+    { c = 1, x = 0, y = 0 }, { c = 1, x = 3, y = 4 }))
+  local seconds = ToDo.RouteGeometry.WalkTime(10, {
+    { name = "Walk", speed = 2, cast = 0 },
+    { name = "Mount", speed = 10, cast = 2 },
+  })
+  Harness.assertEqual(3, seconds)
+  ToDo.Ports.Reset()
+end)
+
+Harness.test("integration environment resolves bare WoW and addon globals through ports", function()
+  local wow = fixtures.FakeWoWClient.new({
+    api = { UnitLevel = function() return 37 end },
+  })
+  local mapwise = { RoutePlanner = { identity = "fake-mapwise" } }
+  local questieDB = { identity = "fake-questiedb" }
+  local questie = {
+    ImportModule = function(_, name)
+      if name == "QuestieDB" then return questieDB end
+    end,
+  }
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", wow)
+  ToDo.Ports.Set("mapwise", mapwise)
+  ToDo.Ports.Set("questie", questie)
+  ToDo.Ports.Set("questieDB", questieDB)
+
+  local chunk = assert(loadstring(
+    "return UnitLevel('player'), MapWiseAPI, LibQuestieDB, QuestieDB, QuestieLoader, C_Timer"))
+  setfenv(chunk, ToDo.Ports.Environment())
+  local level, routedMap, libDB, moduleDB, loader, routedTimer = chunk()
+  Harness.assertEqual(37, level)
+  Harness.assertEqual(mapwise, routedMap)
+  Harness.assertEqual(questieDB, libDB)
+  Harness.assertEqual(questieDB, moduleDB)
+  Harness.assertEqual(questie, loader)
+  Harness.assertEqual(wow.C_Timer, routedTimer)
+end)
+
+local buildEventLogSpecs = dofile(TESTS_DIR .. "\\event_log_spec.lua")
+buildEventLogSpecs(Harness, ToDo, fixtures)
+
+local buildQuestSelectionSpecs = dofile(TESTS_DIR .. "\\quest_selection_spec.lua")
+buildQuestSelectionSpecs(Harness, loadAddonChunk)
+
+local buildRouteEventSpecs = dofile(TESTS_DIR .. "\\route_event_policy_spec.lua")
+buildRouteEventSpecs(Harness, loadAddonChunk)
+
+local buildRouteEventDiagnosticsSpecs =
+  dofile(TESTS_DIR .. "\\route_event_diagnostics_spec.lua")
+buildRouteEventDiagnosticsSpecs(Harness, loadAddonChunk)
+
+local buildBookSpecs = dofile(TESTS_DIR .. "\\book_sources_spec.lua")
+local bookSpecs = buildBookSpecs(
+  Harness,
+  fixtures,
+  ToDo,
+  loadAddonChunk,
+  PORT_NAMES
+)
+
+for _, spec in ipairs(bookSpecs) do
+  if contractProblem then
+    Harness.skip(
+      "BookSources: " .. spec.name,
+      "integration-port prerequisite is unavailable: " .. contractProblem
+    )
+  else
+    Harness.test("BookSources: " .. spec.name, spec.callback)
+  end
+end
+
+local buildQuestieSpecs = dofile(TESTS_DIR .. "\\questie_sources_spec.lua")
+local questieSpecs = buildQuestieSpecs(
+  Harness,
+  fixtures,
+  ToDo,
+  loadAddonChunk,
+  PORT_NAMES
+)
+for _, spec in ipairs(questieSpecs) do
+  Harness.test("QuestieSources: " .. spec.name, spec.callback)
+end
+
+local buildAvailableQuestSpecs = dofile(TESTS_DIR .. "\\available_quest_spec.lua")
+local availableQuestSpecs = buildAvailableQuestSpecs(
+  Harness,
+  fixtures,
+  loadAddonChunk
+)
+for _, spec in ipairs(availableQuestSpecs) do
+  Harness.test("AvailableQuests: " .. spec.name, spec.callback)
+end
+
+local buildWalkRefinementSpecs = dofile(TESTS_DIR .. "\\walk_refinement_spec.lua")
+local walkRefinementSpecs = buildWalkRefinementSpecs(
+  Harness,
+  fixtures,
+  loadAddonChunk
+)
+for _, spec in ipairs(walkRefinementSpecs) do
+  Harness.test("WalkRouteRefinement: " .. spec.name, spec.callback)
+end
+
+local buildObjectiveProgressSpecs = dofile(TESTS_DIR .. "\\objective_progress_spec.lua")
+buildObjectiveProgressSpecs(Harness, fixtures, loadAddonChunk)
+
+local buildTargetMacroSyncSpecs = dofile(TESTS_DIR .. "\\target_macro_sync_spec.lua")
+buildTargetMacroSyncSpecs(Harness, ToDo)
+
+local buildRouteOrderSpecs = dofile(TESTS_DIR .. "\\route_order_spec.lua")
+buildRouteOrderSpecs(Harness, fixtures, loadAddonChunk)
+
+local buildLifecycleSpecs = dofile(TESTS_DIR .. "\\route_build_lifecycle_spec.lua")
+buildLifecycleSpecs(Harness, fixtures, loadAddonChunk)
+
+local buildSimulationSpecs = dofile(TESTS_DIR .. "\\simulation_spec.lua")
+buildSimulationSpecs(Harness, fixtures, loadAddonChunk)
+
+local buildTaskExplorerSpecs = dofile(TESTS_DIR .. "\\task_explorer_spec.lua")
+buildTaskExplorerSpecs(Harness, fixtures, ToDo, loadAddonChunk)
+
+Harness.run()

@@ -5,11 +5,20 @@ local Refinement = ToDo.WalkRouteRefinement
 local cache = {}
 local cacheCount = 0
 local cacheClock = 0
-local cacheData
+local cacheAPI
+local cacheMovementProfile
 local activeWorker
 local backgroundGeneration = 0
 local backgroundResume
 local MAX_CACHE_ENTRIES = 768
+local PROGRESS_BATCH_SIZE = 16
+
+local function port(name)
+  local ports = ToDo.Ports
+  if type(ports) == "table" and type(ports.Get) == "function" then
+    return ports.Get(name)
+  end
+end
 
 local function IsNumber(value)
   return type(value) == "number" and value == value and value > -math.huge
@@ -23,8 +32,11 @@ local function Clamp(value, minimum, maximum, fallback)
 end
 
 local function Clock()
-  return type(debugprofilestop) == "function" and debugprofilestop()
-    or type(GetTime) == "function" and GetTime() * 1000 or 0
+  local api = port("wow")
+  return type(api) == "table" and type(api.debugprofilestop) == "function"
+      and api.debugprofilestop()
+    or type(api) == "table" and type(api.GetTime) == "function"
+      and api.GetTime() * 1000 or 0
 end
 
 local function HasWorldPoint(point)
@@ -44,22 +56,25 @@ local function ReadCache(key)
   return true, entry.value
 end
 
-local function WriteCache(key, value)
-  cacheClock = cacheClock + 1
-  if not cache[key] then cacheCount = cacheCount + 1 end
-  cache[key] = { value = value, used = cacheClock }
-  if cacheCount <= MAX_CACHE_ENTRIES then return end
-
-  local oldestKey, oldestUse
-  for existingKey, entry in pairs(cache) do
-    if not oldestUse or entry.used < oldestUse then
-      oldestKey, oldestUse = existingKey, entry.used
+local function TrimCache(limit)
+  while cacheCount > limit do
+    local oldestKey, oldestUse
+    for existingKey, entry in pairs(cache) do
+      if not oldestUse or entry.used < oldestUse then
+        oldestKey, oldestUse = existingKey, entry.used
+      end
     end
-  end
-  if oldestKey then
+    if not oldestKey then break end
     cache[oldestKey] = nil
     cacheCount = cacheCount - 1
   end
+end
+
+local function WriteCache(key, value, limit)
+  cacheClock = cacheClock + 1
+  if not cache[key] then cacheCount = cacheCount + 1 end
+  cache[key] = { value = value, used = cacheClock }
+  TrimCache(math.max(MAX_CACHE_ENTRIES, tonumber(limit) or MAX_CACHE_ENTRIES))
 end
 
 function Refinement.NormalizeSettings(settings)
@@ -72,7 +87,6 @@ function Refinement.NormalizeSettings(settings)
     minDistance = minimum,
     maxDistance = maximum,
     clusterRadius = Clamp(settings.clusterRadius, 0, 1000, 250),
-    maxQueries = Clamp(settings.maxQueries, 1, 128, 16),
   }
 end
 
@@ -101,10 +115,11 @@ local function BuildContext(planner)
     return nil, nil, nil, "MapWise movement options are unavailable."
   end
 
-  if type(UnitFactionGroup) ~= "function" then
+  local game = port("wow")
+  if type(game) ~= "table" or type(game.UnitFactionGroup) ~= "function" then
     return nil, nil, nil, "The player faction is unavailable for walking refinement."
   end
-  local factionOK, playerFaction = pcall(UnitFactionGroup, "player")
+  local factionOK, playerFaction = pcall(game.UnitFactionGroup, "player")
   if not factionOK or (playerFaction ~= "Alliance" and playerFaction ~= "Horde") then
     return nil, nil, nil, "MapWise could not determine the player faction for walking refinement."
   end
@@ -202,7 +217,7 @@ function Refinement.BuildWalkingTimeModel(stops, origin, baselineWalkingTime, se
     return nil, nil, "The baseline walking-time model is unavailable."
   end
 
-  local api = type(_G) == "table" and _G.MapWiseAPI
+  local api = port("mapwise")
   local planner = type(api) == "table" and api.RoutePlanner
   if type(planner) ~= "table" then
     return nil, nil, "MapWise RoutePlanner is unavailable; walking refinement was skipped."
@@ -221,12 +236,21 @@ function Refinement.BuildWalkingTimeModel(stops, origin, baselineWalkingTime, se
 
   local data, context, movementProfile, contextError = BuildContext(planner)
   if not data then return nil, nil, contextError end
-  if cacheData ~= data then
+  local cacheResetReason
+  if cacheAPI ~= api then
+    if cacheCount > 0 then cacheResetReason = "MapWise endpoint changed" end
     cache = {}
     cacheCount = 0
-    cacheData = data
+    cacheMovementProfile = nil
+    cacheAPI = api
   end
-  local profile = movementProfile .. "|" .. tostring(data)
+  if cacheMovementProfile and cacheMovementProfile ~= movementProfile and cacheCount > 0 then
+    cache = {}
+    cacheCount = 0
+    cacheResetReason = cacheResetReason or "walking movement profile changed"
+  end
+  cacheMovementProfile = movementProfile
+  local profile = movementProfile
   local worker = setmetatable({
     data = data,
     walkCache = {},
@@ -283,18 +307,19 @@ function Refinement.BuildWalkingTimeModel(stops, origin, baselineWalkingTime, se
     if left.from.id ~= right.from.id then return left.from.id < right.from.id end
     return left.to.id < right.to.id
   end)
+  local cacheLimit = #candidates + MAX_CACHE_ENTRIES
 
   local routeCosts = {}
   local stats = {
     queries = 0,
+    processedPairs = 0,
     cacheHits = 0,
     cachedFailures = 0,
     failedQueries = 0,
     candidates = #candidates,
     refinedPairs = 0,
+    cacheResetReason = cacheResetReason,
   }
-  local routeQueryCount = 0
-  local routeQueryLimit = math.max(1, math.floor(settings.maxQueries / 2))
   local function walkingTimeModel(from, to)
     local fromCluster, toCluster = pointCluster[from], pointCluster[to]
     if not fromCluster or not toCluster or fromCluster == toCluster then
@@ -312,8 +337,12 @@ function Refinement.BuildWalkingTimeModel(stops, origin, baselineWalkingTime, se
     return fromOffset + seconds + toOffset
   end
   local updatePending
-  local function NotifyUpdate()
-    if type(onUpdate) == "function" and stats.refinedPairs > 0 then
+  local lastNotifiedQueries, lastNotifiedRefinedPairs = 0, 0
+  local function NotifyUpdate(force)
+    if type(onUpdate) == "function" and stats.refinedPairs > lastNotifiedRefinedPairs
+      and (force == true or stats.queries - lastNotifiedQueries >= PROGRESS_BATCH_SIZE) then
+      lastNotifiedQueries = stats.queries
+      lastNotifiedRefinedPairs = stats.refinedPairs
       updatePending = onUpdate(walkingTimeModel, stats) == false
     end
   end
@@ -324,6 +353,7 @@ function Refinement.BuildWalkingTimeModel(stops, origin, baselineWalkingTime, se
     local key = CacheKey(profile, worker, candidate.from.center, candidate.to.center)
     local found, seconds = ReadCache(key)
     if found then
+      stats.processedPairs = stats.processedPairs + 1
       if type(seconds) == "number" then
         stats.cacheHits = stats.cacheHits + 1
         stats.refinedPairs = stats.refinedPairs + 1
@@ -336,37 +366,47 @@ function Refinement.BuildWalkingTimeModel(stops, origin, baselineWalkingTime, se
       uncachedCandidates[#uncachedCandidates + 1] = candidate
     end
   end
-  if stats.refinedPairs > 0 then NotifyUpdate() end
+  NotifyUpdate(true)
+  local lastReportedPairs = stats.processedPairs
+  if type(report) == "function" and #candidates > 0 then
+    report(stats.processedPairs, stats.candidates, stats.cacheHits, cacheResetReason)
+  end
+  TrimCache(math.max(MAX_CACHE_ENTRIES, cacheLimit - #uncachedCandidates))
 
   for _, candidate in ipairs(uncachedCandidates) do
-    if stats.queries < settings.maxQueries
-      and (not candidate.routeEdge or routeQueryCount < routeQueryLimit) then
-      stats.queries = stats.queries + 1
-      if candidate.routeEdge then routeQueryCount = routeQueryCount + 1 end
-      if type(report) == "function" then
-        report(stats.queries, math.min(#candidates, settings.maxQueries))
-      end
-      worker.slice = Clock()
-      worker.quantum = 2
-      local route = worker:PlanMode(candidate.from.center, candidate.to.center, "walk", context)
-      if type(route) == "table" and not route.error and not route.pending
-        and not route.directionOnly and IsNumber(route.seconds) and route.seconds >= 0 then
-        seconds = route.seconds
-      else
-        seconds = false
-        stats.failedQueries = stats.failedQueries + 1
-      end
-      WriteCache(candidate.cacheKey, seconds)
-      routeCosts[candidate.key] = seconds
-      if type(seconds) == "number" then
-        stats.refinedPairs = stats.refinedPairs + 1
-        NotifyUpdate()
-      end
+    stats.queries = stats.queries + 1
+    worker.slice = Clock()
+    worker.quantum = 2
+    local route = worker:PlanMode(candidate.from.center, candidate.to.center, "walk", context)
+    if type(route) == "table" and not route.error and not route.pending
+      and not route.directionOnly and IsNumber(route.seconds) and route.seconds >= 0 then
+      seconds = route.seconds
+    else
+      seconds = false
+      stats.failedQueries = stats.failedQueries + 1
     end
+    WriteCache(candidate.cacheKey, seconds, cacheLimit)
+    routeCosts[candidate.key] = seconds
+    stats.processedPairs = stats.processedPairs + 1
+    if type(seconds) == "number" then
+      stats.refinedPairs = stats.refinedPairs + 1
+      NotifyUpdate(false)
+    end
+    if type(report) == "function"
+      and stats.processedPairs - lastReportedPairs >= PROGRESS_BATCH_SIZE then
+      lastReportedPairs = stats.processedPairs
+      report(stats.processedPairs, stats.candidates, stats.cacheHits, cacheResetReason)
+    end
+  end
+  NotifyUpdate(true)
+  if type(report) == "function" and lastReportedPairs < stats.processedPairs then
+    report(stats.processedPairs, stats.candidates, stats.cacheHits, cacheResetReason)
   end
   if updatePending then
     updatePending = false
-    NotifyUpdate()
+    if type(onUpdate) == "function" and stats.refinedPairs > 0 then
+      updatePending = onUpdate(walkingTimeModel, stats) == false
+    end
   end
   activeWorker = nil
   worker.quantum = nil
@@ -399,7 +439,8 @@ end
 
 function Refinement.StartBackground(stops, origin, baselineWalkingTime, settings, report,
     onUpdate, onFinish)
-  if type(C_Timer) ~= "table" or type(C_Timer.After) ~= "function" then
+  local client = port("wow")
+  if type(client) ~= "table" or type(client.After) ~= "function" then
     return false, "The game timer API is unavailable."
   end
 
@@ -425,7 +466,7 @@ function Refinement.StartBackground(stops, origin, baselineWalkingTime, settings
   local function scheduleResume()
     timerGeneration = timerGeneration + 1
     local scheduledGeneration = timerGeneration
-    C_Timer.After(0, function()
+    client:After(0, function()
       if scheduledGeneration == timerGeneration then resume() end
     end)
   end
@@ -433,7 +474,7 @@ function Refinement.StartBackground(stops, origin, baselineWalkingTime, settings
   resume = function()
     if generation ~= backgroundGeneration then return end
     timerGeneration = timerGeneration + 1
-    if type(InCombatLockdown) == "function" and InCombatLockdown() then return end
+    if ToDo.Ports.InCombat() then return end
 
     Refinement.BeforeRouteBuildResume()
     local ok, model, stats, failure = coroutine.resume(worker)

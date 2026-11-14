@@ -1,0 +1,164 @@
+return function(Harness, ToDo, fixtures)
+  Harness.test("AddonEventLog keeps a bounded session-only event buffer", function()
+    ToDo.AddonEventLog.Clear()
+    for index = 1, 501 do
+      ToDo.AddonEventLog.Record("EVENT_" .. tostring(index))
+    end
+
+    Harness.assertEqual(500, #ToDo.AddonEventLog.entries)
+    Harness.assertStringContains(ToDo.AddonEventLog.entries[1], "EVENT_2")
+    Harness.assertStringContains(ToDo.AddonEventLog.entries[500], "EVENT_501")
+  end)
+
+  Harness.test("AddonEventLog registers QuestieTrace events and streams payloads", function()
+    local selectedFrame
+    local eventFrame = {
+      registered = {},
+    }
+    function eventFrame:SetScript(scriptName, callback)
+      self[scriptName] = callback
+    end
+    function eventFrame:RegisterEvent(eventName)
+      self.registered[eventName] = true
+    end
+    function eventFrame:Fire(eventName, ...)
+      if self.registered[eventName] then self.OnEvent(self, eventName, ...) end
+    end
+    local chatFrame = {
+      messages = {},
+      AddMessage = function(self, message)
+        self.messages[#self.messages + 1] = message
+      end,
+      Clear = function(self)
+        self.messages = {}
+      end,
+    }
+    local previousWow = ToDo.Ports.Get("wow")
+    local client = fixtures.FakeWoWClient.new({
+      api = {
+        date = function() return "2026-01-02 03:04:05" end,
+        GetTime = function() return 12.5 end,
+        CreateFrame = function(frameType)
+          Harness.assertEqual("Frame", frameType)
+          return eventFrame
+        end,
+        FCF_CanOpenNewWindow = function() return true end,
+        FCF_OpenNewWindow = function(name)
+          Harness.assertEqual("ToDoTracker Events", name)
+          return chatFrame
+        end,
+        FCF_SelectDockFrame = function(frame) selectedFrame = frame end,
+        ChatFrame_RemoveAllMessageGroups = function() end,
+        ChatFrame_RemoveAllChannels = function() end,
+      },
+    })
+    ToDo.Ports.Set("wow", client)
+    ToDo.AddonEventLog.Clear()
+    ToDo.AddonEventLog.Record("TAXIMAP_OPENED")
+
+    local opened, reason = ToDo.AddonEventLog.Open()
+    Harness.assertTrue(opened, reason)
+    Harness.assertEqual(chatFrame, selectedFrame)
+    Harness.assertTrue(eventFrame.registered.QUEST_LOG_UPDATE)
+    Harness.assertTrue(eventFrame.registered.BAG_UPDATE_DELAYED)
+    Harness.assertTrue(eventFrame.registered.HEARTHSTONE_BOUND)
+    Harness.assertTrue(eventFrame.registered.TAXIMAP_OPENED)
+    Harness.assertTrue(eventFrame.registered.TAXIMAP_CLOSED)
+    Harness.assertTrue(eventFrame.registered.TAXI_NODE_STATUS_CHANGED)
+    Harness.assertTrue(eventFrame.registered.TRAINER_UPDATE)
+    Harness.assertTrue(eventFrame.registered.CHAT_MSG_SKILL)
+    Harness.assertTrue(eventFrame.registered.NEW_RECIPE_LEARNED)
+    Harness.assertTrue(eventFrame.registered.UNIT_SPELLCAST_SUCCEEDED)
+    Harness.assertNil(eventFrame.registered.ADDON_LOADED)
+    Harness.assertNil(eventFrame.registered.CHAT_MSG_LOOT)
+    Harness.assertNil(eventFrame.registered.CHAT_MSG_SYSTEM)
+    Harness.assertTrue(#chatFrame.messages > 0)
+    local previousMessageCount = #chatFrame.messages
+    eventFrame:Fire("CHAT_MSG_LOOT", "not logged")
+    Harness.assertEqual(previousMessageCount, #chatFrame.messages)
+    eventFrame:Fire("TAXI_NODE_STATUS_CHANGED", 456, "discovered")
+    Harness.assertStringContains(chatFrame.messages[#chatFrame.messages], "TAXI_NODE_STATUS_CHANGED")
+    Harness.assertStringContains(chatFrame.messages[#chatFrame.messages], "discovered")
+    eventFrame:Fire("QUEST_LOG_UPDATE", "sample", nil, { count = 2 })
+    local streamedMessage = chatFrame.messages[#chatFrame.messages]
+    Harness.assertStringContains(streamedMessage, "QUEST_LOG_UPDATE")
+    Harness.assertStringContains(streamedMessage, '"sample"')
+    Harness.assertStringContains(streamedMessage, "2=nil")
+    Harness.assertStringContains(streamedMessage, '3={["count"]=2}')
+    eventFrame:Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-guid", 8690)
+    local spellMessage = chatFrame.messages[#chatFrame.messages]
+    Harness.assertStringContains(spellMessage, "UNIT_SPELLCAST_SUCCEEDED")
+    Harness.assertStringContains(spellMessage, '"player"')
+    Harness.assertStringContains(spellMessage, "cast-guid")
+    Harness.assertStringContains(spellMessage, "8690")
+
+    ToDo.AddonEventLog.Clear()
+    Harness.assertEqual(0, #ToDo.AddonEventLog.entries)
+    Harness.assertEqual(0, #chatFrame.messages)
+    ToDo.AddonEventLog.chatFrame = nil
+    ToDo.AddonEventLog.eventFrame = nil
+    ToDo.Ports.Set("wow", previousWow)
+  end)
+
+  Harness.test("AddonEventLog attaches to an existing tab without selecting or creating it", function()
+    local selectedFrame
+    local openedNewWindow = false
+    local eventFrame = {
+      registered = {},
+    }
+    function eventFrame:SetScript(scriptName, callback)
+      self[scriptName] = callback
+    end
+    function eventFrame:RegisterEvent(eventName)
+      self.registered[eventName] = true
+    end
+    local chatFrame = {
+      messages = {},
+      AddMessage = function(self, message)
+        self.messages[#self.messages + 1] = message
+      end,
+      Clear = function(self)
+        self.messages = {}
+      end,
+    }
+    local previousWow = ToDo.Ports.Get("wow")
+    local client = fixtures.FakeWoWClient.new({
+      api = {
+        date = function() return "2026-01-02 03:04:05" end,
+        GetTime = function() return 12.5 end,
+        NUM_CHAT_WINDOWS = 1,
+        ChatFrame1 = chatFrame,
+        CreateFrame = function() return eventFrame end,
+        FCF_GetChatWindowInfo = function(index)
+          Harness.assertEqual(1, index)
+          return "ToDoTracker Events"
+        end,
+        FCF_OpenNewWindow = function()
+          openedNewWindow = true
+          return chatFrame
+        end,
+        FCF_SelectDockFrame = function(frame) selectedFrame = frame end,
+        ChatFrame_RemoveAllMessageGroups = function() end,
+        ChatFrame_RemoveAllChannels = function() end,
+      },
+    })
+    ToDo.Ports.Set("wow", client)
+    ToDo.AddonEventLog.chatFrame = nil
+    ToDo.AddonEventLog.eventFrame = nil
+    ToDo.AddonEventLog.Clear()
+    ToDo.AddonEventLog.Record("EXISTING_TAB_EVENT")
+
+    local attached, reason = ToDo.AddonEventLog.AttachExisting()
+    Harness.assertTrue(attached, reason)
+    Harness.assertEqual(chatFrame, ToDo.AddonEventLog.chatFrame)
+    Harness.assertNil(selectedFrame)
+    Harness.assertFalse(openedNewWindow)
+    Harness.assertTrue(#chatFrame.messages > 0)
+    Harness.assertStringContains(chatFrame.messages[#chatFrame.messages], "EXISTING_TAB_EVENT")
+
+    ToDo.AddonEventLog.chatFrame = nil
+    ToDo.AddonEventLog.eventFrame = nil
+    ToDo.AddonEventLog.Clear()
+    ToDo.Ports.Set("wow", previousWow)
+  end)
+end
