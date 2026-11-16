@@ -1,0 +1,3 @@
+
+// Show all map nodes info
+/run for _,m in ipairs(TTX.q or {}) do local i=C_Map.GetMapInfo(m); local n=C_TaxiMap.GetTaxiNodesForMap(m) or {}; print(m,i and i.name,"type",i and i.mapType,"nodes",#n) end

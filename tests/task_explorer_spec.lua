@@ -1,8 +1,9 @@
 return function(Harness, fixtures, ToDo, loadAddonChunk)
   loadAddonChunk("BookSources.lua", ToDo)
+  loadAddonChunk("QuestAvailability.lua", ToDo)
   loadAddonChunk("TaskExplorer.lua", ToDo)
 
-  Harness.test("Task Explorer lists active quests with objective progress", function()
+  Harness.test("Task Explorer combines active and future quests in one catalog", function()
     local entries = {
       { isHeader = true, title = "Test zone" },
       { questID = 501, title = "Find the relic", isComplete = false },
@@ -10,7 +11,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local questLog = {}
     function questLog.GetNumQuestLogEntries() return #entries end
     function questLog.GetInfo(index) return entries[index] end
-    function questLog.IsComplete(questID) return questID == 501 end
+    function questLog.IsComplete() return false end
+    function questLog.GetAllCompletedQuestIDs() return { 503 } end
     function questLog.GetQuestObjectives(questID)
       if questID ~= 501 then return {} end
       return {
@@ -23,15 +25,422 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       }
     end
 
-    ToDo.Ports.Reset()
-    ToDo.Ports.Set("wow", { C_QuestLog = questLog })
-    local rows, warning = ToDo.TaskExplorer.GetSnapshot("quests")
+    local records = {
+      [501] = { id = 501, name = "Find the relic", level = 12 },
+      [502] = {
+        id = 502,
+        name = "Future chain quest",
+        level = 60,
+        requiredLevel = 60,
+        preQuestSingle = { 499 },
+      },
+      [503] = { id = 503, name = "Completed quest" },
+      [504] = { id = 504, name = "Class restricted", requiredClasses = 2 },
+      [505] = { id = 505, name = "Available now", questLevel = -1 },
+    }
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 501, 502, 503, 504, 505, 506 } end,
+      GetQuest = function(_, questID) return records[questID] end,
+    })
+    local previousFromPorts = ToDo.QuestAvailability.FromPorts
+    ToDo.QuestAvailability.FromPorts = function() return provider end
+    local previousGoalDiscovery = ToDo.GoalQuestDiscovery
+    ToDo.GoalQuestDiscovery = {
+      IdentityMasks = function(state)
+        state.classMask = 1
+        state.raceMask = 1
+        return true
+      end,
+    }
+    local availableModule = {
+      __availableQuests = { [505] = true },
+    }
+    local loader = {}
+    function loader:ImportModule(name)
+      if name == "AvailableQuests" then return availableModule end
+    end
+    local game = {
+      C_QuestLog = questLog,
+      UnitFactionGroup = function() return "Alliance" end,
+    }
 
-    Harness.assertEqual(1, #rows)
-    Harness.assertEqual("Find the relic", rows[1].quest)
-    Harness.assertEqual("ready", rows[1].status)
-    Harness.assertTrue(string.find(rows[1].objectives, "2/5", 1, true) ~= nil)
+    ToDo.Ports.Reset()
+    ToDo.Ports.Set("wow", game)
+    ToDo.Ports.Set("questie", loader)
+    local rows, warning = ToDo.TaskExplorer.GetSnapshot("quests")
+    ToDo.QuestAvailability.FromPorts = previousFromPorts
+    ToDo.GoalQuestDiscovery = previousGoalDiscovery
+
+    Harness.assertTrue(type(rows) == "table", warning)
+    Harness.assertEqual(4, #rows)
+    local byID = {}
+    for _, row in ipairs(rows) do byID[row.questID] = row end
+    Harness.assertEqual("Find the relic", byID[501].quest)
+    Harness.assertEqual("inProgress", byID[501].status)
+    Harness.assertEqual("In progress", byID[501].statusText)
+    Harness.assertEqual(12, byID[501].questLevel)
+    Harness.assertStringContains(byID[501].characterState, "2/5")
+    Harness.assertEqual("Future chain quest", byID[502].quest)
+    Harness.assertEqual("future", byID[502].status)
+    Harness.assertEqual("Future", byID[502].statusText)
+    Harness.assertEqual(60, byID[502].questLevel)
+    Harness.assertStringContains(byID[502].characterState, "Future")
+    Harness.assertEqual("Available now", byID[505].quest)
+    Harness.assertEqual("available", byID[505].status)
+    Harness.assertEqual("Available now", byID[505].statusText)
+    Harness.assertEqual("Dynamic", byID[505].questLevel)
+    Harness.assertStringContains(byID[505].characterState, "Available now")
+    Harness.assertEqual("Quest #506", byID[506].quest)
+    Harness.assertStringContains(byID[506].masterData, "record unavailable")
+    Harness.assertNil(byID[503], "completed quests are excluded")
+    Harness.assertNil(byID[504], "quests restricted to another class are excluded")
+    Harness.assertStringContains(warning, "1 QuestieDB records are unavailable")
+  end)
+
+  Harness.test("Task Explorer projects quest hand-in and mob-objective XP", function()
+    local oldFromPorts = ToDo.QuestAvailability.FromPorts
+    local oldIdentityMasks = ToDo.GoalQuestDiscovery
+    local oldQuestXPReward = ToDo.QuestieSources.QuestXPReward
+    local oldMobExperienceInfo = ToDo.QuestieSources.MobExperienceInfo
+    local oldQuestieMultiplier = ToDo.QuestXPProjection.QuestieMultiplier
+    local catalog = ToDo.MasterDataCatalog
+    local oldObjectiveData = catalog.GetQuestObjectiveData
+    local oldTaskData = catalog.GetQuestTaskData
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 777 } end,
+      GetQuest = function()
+        return { id = 777, name = "Wolf Cull", level = 20, questLevel = 20 }
+      end,
+    })
+    local questDB = {
+      RequireContract = function() return true end,
+      Quest = {
+        Get = function(questID, field)
+          Harness.assertEqual(777, questID)
+          if field == "objectivesText" then
+            return { "Kill 8 Wolves and collect 2 Wolf Pelts." }
+          end
+          Harness.assertEqual("objectives", field)
+          return {
+            [1] = { { 7001, "Cull wolves", 8 } },
+            [3] = { { 9001, "Collect wolf pelts", 2 } },
+          }
+        end,
+      },
+      Npc = {
+        GetAll = function(npcID, fields)
+          if fields[1] == "name" then
+            return { "Wolf" }
+          end
+          return { 20, 20 }
+        end,
+      },
+      Item = {
+        Get = function(itemID, field)
+          Harness.assertEqual(9001, itemID)
+          Harness.assertEqual("name", field)
+          return "Wolf Pelt"
+        end,
+        GetAll = function(itemID, fields)
+          Harness.assertEqual(9001, itemID)
+          Harness.assertEqual("npcDrops", fields[1])
+          return { { 7001, 7002 } }
+        end,
+      },
+    }
+    local plan = {
+      goals = {
+        {
+          kind = "npc",
+          id = 7001,
+          count = 8,
+          label = "Cull wolves",
+          points = {},
+        },
+        {
+          kind = "item",
+          id = 9001,
+          count = 2,
+          label = "Collect wolf pelts",
+          points = {},
+        },
+      },
+      markers = {},
+      turnIns = {},
+    }
+    local game = {
+      C_QuestLog = {
+        GetNumQuestLogEntries = function() return 0 end,
+        GetInfo = function() return nil end,
+        GetAllCompletedQuestIDs = function() return {} end,
+      },
+      UnitFactionGroup = function() return "Alliance" end,
+      UnitLevel = function() return 20 end,
+      UnitXP = function() return 0 end,
+      UnitXPMax = function() return ToDo.QuestXPProjection.XPToNextLevel(20) end,
+      GetMaxPlayerLevel = function() return 60 end,
+    }
+    local loader = {
+      ImportModule = function(_, name)
+        if name == "AvailableQuests" then return { __availableQuests = {} } end
+      end,
+    }
+    ToDo.QuestAvailability.FromPorts = function() return provider end
+    ToDo.GoalQuestDiscovery = {
+      IdentityMasks = function(state)
+        state.classMask, state.raceMask = 1, 1
+        return true
+      end,
+    }
+    ToDo.QuestieSources.QuestXPReward = function(questID)
+      Harness.assertEqual(777, questID)
+      return 1000, 20
+    end
+    ToDo.QuestieSources.MobExperienceInfo = function(npcIDs, itemID)
+      if itemID == 9001 then
+        Harness.assertEqual(2, #npcIDs)
+        return {
+          { npcID = 7001, minLevel = 20, maxLevel = 20, dropRatePercent = 25 },
+          { npcID = 7002, minLevel = 20, maxLevel = 20, dropRatePercent = 50 },
+        }
+      elseif #npcIDs == 1 then
+        Harness.assertEqual(7001, npcIDs[1])
+        return { { npcID = 7001, minLevel = 20, maxLevel = 20 } }
+      end
+      error("unexpected mob objective source")
+    end
+    ToDo.QuestXPProjection.QuestieMultiplier = function() return 1 end
+    catalog.GetQuestObjectiveData = function(questID)
+      Harness.assertEqual(777, questID)
+      return {
+        { Type = "monster", Id = 7001 },
+        { Type = "item", Id = 9001 },
+      }
+    end
+    catalog.GetQuestTaskData = function(questID)
+      Harness.assertEqual(777, questID)
+      return plan
+    end
+    ToDo.Ports.Reset()
+    ToDo.Ports.Set("wow", game)
+    ToDo.Ports.Set("questie", loader)
+    ToDo.Ports.Set("questieDB", questDB)
+    ToDo.Ports.Set("mapwise", {
+      QuestTargets = {
+        Plan = function(_, questID)
+          Harness.assertEqual(777, questID)
+          return plan
+        end,
+      },
+    })
+
+    local rows, warning = ToDo.TaskExplorer.GetSnapshot("quests")
     Harness.assertNil(warning)
+    Harness.assertEqual(1, #rows)
+    local details = ToDo.TaskExplorer.GetQuestBreakdown(777)
+    Harness.assertEqual("1000 XP (+1740 XP)", rows[1].xpText)
+    Harness.assertEqual("8*145 XP", details[2].xpText)
+    Harness.assertEqual("~4*145 XP", details[3].xpText)
+    local activeDetails = ToDo.TaskExplorer.GetQuestBreakdown(
+      777, {
+        { numFulfilled = 2, numRequired = 8 },
+        { numFulfilled = 0, numRequired = 2 },
+      })
+    Harness.assertEqual("6*145 XP", activeDetails[2].xpText)
+    Harness.assertEqual("~4*145 XP", activeDetails[3].xpText)
+
+    ToDo.QuestAvailability.FromPorts = oldFromPorts
+    ToDo.GoalQuestDiscovery = oldIdentityMasks
+    ToDo.QuestieSources.QuestXPReward = oldQuestXPReward
+    ToDo.QuestieSources.MobExperienceInfo = oldMobExperienceInfo
+    ToDo.QuestXPProjection.QuestieMultiplier = oldQuestieMultiplier
+    catalog.GetQuestObjectiveData = oldObjectiveData
+    catalog.GetQuestTaskData = oldTaskData
+    ToDo.Ports.Reset()
+  end)
+
+  Harness.test("Task Explorer quest search matches ID, name, and status", function()
+    local rows = {
+      { questID = 12, quest = "Chain starter", questLevel = 60, statusText = "Future" },
+      { questID = 1022, quest = "Find the relic", questLevel = 40, statusText = "In progress" },
+      { questID = 14, quest = "Return the item", questLevel = 10, statusText = "Available now" },
+    }
+
+    Harness.assertEqual(1, #ToDo.TaskExplorer.FilterQuestRows(rows, "1022"))
+    Harness.assertEqual("Chain starter", ToDo.TaskExplorer.FilterQuestRows(rows, "60")[1].quest)
+    Harness.assertEqual("Find the relic",
+      ToDo.TaskExplorer.FilterQuestRows(rows, "RELIC")[1].quest)
+    Harness.assertEqual("Return the item",
+      ToDo.TaskExplorer.FilterQuestRows(rows, "available now")[1].quest)
+    Harness.assertEqual(rows, ToDo.TaskExplorer.FilterQuestRows(rows, "  "))
+    Harness.assertEqual(0, #ToDo.TaskExplorer.FilterQuestRows(rows, "missing"))
+  end)
+
+  Harness.test("Task Explorer builds pickup, objective, and end quest locations", function()
+    local start = {
+      id = "n10",
+      name = "Quest giver",
+      positions = { { zone = 100, x = 0.2, y = 0.3 } },
+      questRole = "start",
+    }
+    local rows, warning = ToDo.TaskExplorer.BuildQuestBreakdown({
+      markers = { start },
+      starts = { start },
+      goals = {
+        {
+          label = "Collect wolf pelts",
+          points = {
+            { zone = 101, x = 0.4, y = 0.5 },
+            { zone = 102, x = 0.6, y = 0.7 },
+          },
+        },
+        { label = "Speak to the scout", points = {} },
+      },
+      turnIns = {
+        {
+          id = "n20",
+          name = "Quest recipient",
+          positions = { { zone = 103, x = 0.8, y = 0.9 } },
+        },
+      },
+    })
+
+    Harness.assertNil(warning)
+    Harness.assertEqual(4, #rows)
+    Harness.assertEqual("Pickup", rows[1].section)
+    Harness.assertEqual(100, rows[1].point.mapID)
+    Harness.assertEqual("Objective", rows[2].section)
+    Harness.assertEqual(2, rows[2].pointCount)
+    Harness.assertEqual(101, rows[2].point.mapID)
+    Harness.assertEqual("Objective", rows[3].section)
+    Harness.assertNil(rows[3].point, "unmapped objectives remain visible")
+    Harness.assertTrue(rows[3].showMapButton,
+      "every objective row has a Map action, including unresolved objectives")
+    Harness.assertEqual("End", rows[4].section)
+    Harness.assertEqual(103, rows[4].point.mapID)
+  end)
+
+  Harness.test("Task Explorer resolves objective map actions through Questie sources", function()
+    local catalog = ToDo.MasterDataCatalog
+    local oldObjectiveData = catalog.GetQuestObjectiveData
+    local oldTaskData = catalog.GetQuestTaskData
+    local oldQuestXPReward = ToDo.QuestieSources.QuestXPReward
+    local oldQuestMobObjectives = ToDo.QuestieSources.QuestMobObjectives
+    local oldTrackerPoints = ToDo.QuestieSources.TrackerObjectivePoints
+    local oldExtraPoints = ToDo.QuestieSources.QuestExtraObjectivePoints
+    local oldFromClient = ToDo.QuestXPProjection.FromClient
+    local plan = {
+      goals = {
+        { kind = "npc", id = 7001, label = "Cull the wolves", points = {} },
+        { kind = "reputation", id = 77, label = "Earn reputation", points = {} },
+        { kind = "event", id = 99, label = "Complete the ceremony", points = {} },
+      },
+    }
+
+    catalog.GetQuestTaskData = function(questID)
+      Harness.assertEqual(777, questID)
+      return plan
+    end
+    catalog.GetQuestObjectiveData = function(questID)
+      Harness.assertEqual(777, questID)
+      return {
+        { Type = "monster", Id = 7001 },
+        { Type = "reputation", Id = 77 },
+        { Type = "event", Id = 99 },
+      }
+    end
+    ToDo.QuestieSources.QuestXPReward = function() return 0, 20 end
+    ToDo.QuestieSources.QuestMobObjectives = function() return {} end
+    ToDo.QuestieSources.TrackerObjectivePoints = function(_, questID, index)
+      Harness.assertEqual(777, questID)
+      if index == 1 then
+        return { { mapID = 101, x = 0.25, y = 0.35 } }
+      end
+      return {}, "Questie tracker has no coordinates."
+    end
+    ToDo.QuestieSources.QuestExtraObjectivePoints = function(questID, label)
+      Harness.assertEqual(777, questID)
+      if label == "Earn reputation" then
+        return { { mapID = 102, x = 0.45, y = 0.55 } }
+      end
+      return {}, "Questie extra objectives have no coordinates."
+    end
+    ToDo.QuestXPProjection.FromClient = function()
+      return nil, "XP projection is not needed for this test."
+    end
+
+    ToDo.Ports.Reset()
+    ToDo.Ports.Set("wow", {})
+    ToDo.Ports.Set("mapwise", {
+      QuestTargets = {
+        Plan = function(_, questID)
+          Harness.assertEqual(777, questID)
+          return plan
+        end,
+      },
+    })
+    local rows, warning = ToDo.TaskExplorer.GetQuestBreakdown(777)
+
+    catalog.GetQuestObjectiveData = oldObjectiveData
+    ToDo.QuestieSources.QuestXPReward = oldQuestXPReward
+    ToDo.QuestieSources.QuestMobObjectives = oldQuestMobObjectives
+    ToDo.QuestieSources.TrackerObjectivePoints = oldTrackerPoints
+    ToDo.QuestieSources.QuestExtraObjectivePoints = oldExtraPoints
+    ToDo.QuestXPProjection.FromClient = oldFromClient
+    ToDo.Ports.Reset()
+    catalog.GetQuestTaskData = oldTaskData
+
+    Harness.assertNil(warning)
+    Harness.assertEqual(5, #rows)
+    Harness.assertEqual(101, rows[2].point.mapID, "tracker objective coordinates")
+    Harness.assertEqual(102, rows[3].point.mapID, "extra-objective fallback coordinates")
+    Harness.assertNil(rows[4].point, "unresolved objective stays clickable")
+    Harness.assertTrue(rows[4].showMapButton)
+    Harness.assertStringContains(rows[4].mapReason, "no coordinates")
+  end)
+
+  Harness.test("Task Explorer explains missing quest pickup, objective, and end locations", function()
+    local rows, warning = ToDo.TaskExplorer.BuildQuestBreakdown({})
+
+    Harness.assertNil(warning)
+    Harness.assertEqual(3, #rows)
+    Harness.assertEqual("Pickup", rows[1].section)
+    Harness.assertStringContains(rows[1].label, "No pickup")
+    Harness.assertEqual("Objective", rows[2].section)
+    Harness.assertStringContains(rows[2].label, "No objective")
+    Harness.assertEqual("End", rows[3].section)
+    Harness.assertStringContains(rows[3].label, "No end")
+  end)
+
+  Harness.test("Task Explorer reads quest pickup locations from the shared catalog", function()
+    local catalog = ToDo.MasterDataCatalog
+    local oldTaskData = catalog.GetQuestTaskData
+    local plan = {
+      starts = {
+        {
+          id = "npc:50",
+          name = "Forest wolf",
+          positions = { { zone = 104, x = 0.3, y = 0.4 } },
+        },
+      },
+      goals = {},
+      turnIns = {},
+    }
+
+    ToDo.Ports.Reset()
+    catalog.GetQuestTaskData = function(questID)
+      Harness.assertEqual(777, questID)
+      return plan
+    end
+    local rows, warning = ToDo.TaskExplorer.GetQuestBreakdown(777)
+
+    Harness.assertNil(warning)
+    Harness.assertEqual("Pickup", rows[1].section)
+    Harness.assertStringContains(rows[1].label, "Forest wolf")
+    Harness.assertEqual(104, rows[1].point.mapID)
+    Harness.assertEqual(1, #plan.starts)
+    catalog.GetQuestTaskData = oldTaskData
+    ToDo.Ports.Reset()
   end)
 
   Harness.test("Task Explorer reads book ownership using BookSources", function()
@@ -58,6 +467,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(2, #rows)
     Harness.assertEqual("bag", rows[1].state)
     Harness.assertEqual("missing", rows[2].state)
+    Harness.assertStringContains(rows[1].masterData, "Item 601")
+    Harness.assertStringContains(rows[1].characterState, "bag")
     Harness.assertNil(warning)
   end)
 
@@ -84,12 +495,146 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(3, #rows)
     Harness.assertEqual(250, found.Cooking.rank)
     Harness.assertEqual("Profession", found.Cooking.source)
+    Harness.assertStringContains(found.Cooking.masterData, "Cooking")
+    Harness.assertStringContains(found.Cooking.characterState, "250 / 300")
     Harness.assertEqual(50, found.Defense.rank)
     Harness.assertNil(found["Weapon Skills"])
     Harness.assertNil(warning)
   end)
 
-  Harness.test("Task Explorer flight snapshot exposes taxi IDs and saved states", function()
+  Harness.test("Task Explorer lists only paths captured at flight masters", function()
+    local flightToDo = {}
+    for _, fileName in ipairs({
+      "IntegrationPorts.lua",
+      "QuestSelection.lua",
+      "RouteEventPolicy.lua",
+      "RouteBuildLifecycle.lua",
+      "RouteRefreshCoordinator.lua",
+      "QuestieSources.lua",
+      "BookSources.lua",
+      "WalkRouteRefinement.lua",
+    }) do
+      loadAddonChunk(fileName, flightToDo)
+    end
+    local game = fixtures.FakeWoWClient.new()
+    flightToDo.Ports.Set("wow", game)
+    flightToDo.Ports.Set("mapwise", {})
+    loadAddonChunk("FlowUpPlanner.lua", flightToDo)
+
+    local rows, snapshotError = flightToDo.FlightPathKnowledge.BuildSnapshot({
+      nodes = {
+        ["10"] = { status = "discovered", source = "taxiMap", at = 123 },
+        ["11"] = { status = "notDiscovered", source = "taxiMap", at = 124 },
+      },
+      continents = {
+        ["100"] = {
+          masters = {
+            ["10"] = {
+              states = { ["10"] = 0, ["11"] = 2 },
+              nodes = {
+                ["10"] = { name = "MapWise node", faction = 2 },
+                ["11"] = { name = "Captured-only node", faction = 2 },
+              },
+            },
+          },
+        },
+      },
+    }, {
+      nodes = {
+        [10] = { n = "MapWise node", z = "Zone A" },
+        [12] = { n = "zzOLDBolder", z = "Old Zone" },
+      },
+    }, {
+      taxiNodes = {
+        {
+          nodeID = 12,
+          name = "zzOLDBolder",
+        },
+      },
+    })
+
+    Harness.assertNil(snapshotError)
+    Harness.assertEqual(2, #rows)
+    local byID = {}
+    for _, row in ipairs(rows) do byID[row.id] = row end
+    Harness.assertEqual("MapWise node", byID[10].location)
+    Harness.assertEqual("Captured-only node", byID[11].location)
+    Harness.assertEqual("discovered", byID[10].status)
+    Harness.assertEqual("notDiscovered", byID[11].status)
+    Harness.assertNil(byID[12], "global taxi/map catalogs must not add rows")
+  end)
+
+  Harness.test("Task Explorer API probes log map ancestry, children, and taxi rows", function()
+    local probeToDo = {}
+    loadAddonChunk("IntegrationPorts.lua", probeToDo)
+    loadAddonChunk("BookSources.lua", probeToDo)
+    loadAddonChunk("MasterDataCatalog.lua", probeToDo)
+    loadAddonChunk("TaskExplorer.lua", probeToDo)
+    local game = fixtures.FakeWoWClient.new()
+    game.position.mapID = 300
+    game.C_Map.GetBestMapForUnit = function(unit)
+      return unit == "player" and 300 or nil
+    end
+    game.C_Map.GetMapInfo = function(mapID)
+      local parentMapID = mapID == 300 and 30 or mapID == 30 and 3 or 0
+      return {
+        mapID = mapID,
+        name = "Map " .. tostring(mapID),
+        mapType = mapID == 3 and 0 or 3,
+        parentMapID = parentMapID,
+      }
+    end
+    game.C_Map.GetMapChildrenInfo = function(mapID)
+      if mapID == 3 then return { { mapID = 30, name = "Map 30" } } end
+      if mapID == 300 then return { { mapID = 301, name = "Map 301" } } end
+      return {}
+    end
+    game.C_TaxiMap = {
+      GetTaxiNodesForMap = function(mapID)
+        if mapID == 300 then
+          return {
+            {
+              nodeID = 88,
+              name = "Probe flight master",
+              isUndiscovered = false,
+              faction = "A",
+              position = { x = 0.12, y = 0.34 },
+              atlasName = "TaxiNodeAlliance",
+            },
+          }
+        end
+        return {}
+      end,
+    }
+    probeToDo.Ports.Set("wow", game)
+    local logRows = {}
+    probeToDo.LogDiagnostic = function(source, message)
+      logRows[#logRows + 1] = { source = source, message = message }
+      return true
+    end
+
+    local chainOK, chain = probeToDo.TaskExplorer.ProbeMapHierarchy()
+    local childrenOK = probeToDo.TaskExplorer.ProbeMapChildren()
+    local taxiOK = probeToDo.TaskExplorer.ProbeTaxiNodes()
+
+    Harness.assertTrue(chainOK)
+    Harness.assertEqual(3, chain.rootMapID)
+    Harness.assertTrue(childrenOK)
+    Harness.assertTrue(taxiOK)
+    local messages = {}
+    for _, row in ipairs(logRows) do
+      messages[#messages + 1] = row.message
+      Harness.assertEqual("Task Explorer API probe", row.source)
+    end
+    local text = table.concat(messages, "\n")
+    Harness.assertStringContains(text, "C_Map.GetMapInfo depth=3 mapID=3")
+    Harness.assertStringContains(text, "C_Map.GetMapChildrenInfo(3)")
+    Harness.assertStringContains(text, "C_TaxiMap.GetTaxiNodesForMap(300)")
+    Harness.assertStringContains(text, "Probe flight master")
+    Harness.assertStringContains(text, "position=0.1200,0.3400")
+  end)
+
+  Harness.test("Task Explorer flight snapshot shows saved flight-master evidence", function()
     local flightToDo = {}
     for _, fileName in ipairs({
       "IntegrationPorts.lua",
@@ -118,8 +663,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         ["2"] = { status = "notDiscovered", source = "nativeMap" },
         ["3"] = { status = "invalid-status" },
       },
-      mapExploration = {
-        ["3"] = { maps = { [10] = { explored = true } } },
+      continents = {
+        ["1414"] = {
+          masters = {
+            ["19"] = {
+              states = { ["1"] = 0, ["2"] = "unknown", ["3"] = "unknown" },
+              nodes = {
+                ["1"] = { name = "Zul'Gurub" },
+                ["2"] = { name = "Ashenvale" },
+                ["3"] = { name = "Darkshore" },
+              },
+            },
+          },
+        },
       },
     }, {
       nodes = {
@@ -133,11 +689,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(3, #rows)
     Harness.assertEqual("Ashenvale", rows[1].location)
     Harness.assertEqual(2, rows[1].id)
-    Harness.assertEqual("notDiscovered", rows[1].status)
+    Harness.assertEqual("unknown", rows[1].status)
+    Harness.assertEqual("unknown", rows[1].storedStatus)
     Harness.assertEqual("Darkshore", rows[2].location)
-    Harness.assertEqual("discovered", rows[2].status)
+    Harness.assertEqual("unknown", rows[2].status)
     Harness.assertEqual("unknown", rows[2].storedStatus)
-    Harness.assertTrue(rows[2].mapExplored)
+    Harness.assertEqual("Unknown", rows[1].characterState)
+    Harness.assertEqual("Flight path #2 | Ashenvale", rows[1].masterData)
     Harness.assertEqual("Zul'Gurub", rows[3].location)
     Harness.assertEqual(1, rows[3].id)
     Harness.assertEqual("discovered", rows[3].storedStatus)
@@ -148,24 +706,34 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     function worldMap:IsShown() return self.shown == true end
     function worldMap:GetMapID() return self.mapID end
     function worldMap:SetMapID(mapID) self.mapID = mapID end
-    local previousVectorMixin, previousLoadAddOn = _G.Vector2DMixin, _G.LoadAddOn
-    _G.Vector2DMixin = nil
-    _G.LoadAddOn = function(addonName)
-      Harness.assertEqual("Blizzard_SharedXML", addonName)
-      _G.Vector2DMixin = {}
-      return true
-    end
-    game.C_AddOns = { LoadAddOn = _G.LoadAddOn }
-    game.C_TaxiMap = {
-      GetTaxiNodesForMap = function(mapID)
-        Harness.assertTrue(type(_G.Vector2DMixin) == "table")
-        if mapID == 1414 then
-          return { { nodeID = 2, position = { x = 0.25, y = 0.75 } } }
-        end
-        return {}
-      end,
-    }
-    game.C_Map.GetBestMapForUnit = function() return 1414 end
+    flightToDo.Ports.Set("mapwise", {
+      RoutePlanner = {
+        Data = function()
+          return {
+            nodes = {
+              [2] = { n = "Ashenvale", z = "Ashenvale" },
+              [43] = { n = "Aerie Peak, The Hinterlands", z = "The Hinterlands" },
+            },
+          }
+        end,
+      },
+      Data = {
+        records = {
+          {
+            en = "Ashenvale",
+            exactText = "ashenvale",
+            services = { "flightmaster" },
+            positions = { { zone = 1414, x = 0.25, y = 0.75 } },
+          },
+          {
+            en = "Aerie Peak",
+            exactText = "aeriepeak|aeriepeakthehinterlands",
+            services = { "flightmaster" },
+            positions = { { zone = 1425, x = 0.11, y = 0.46 } },
+          },
+        },
+      },
+    })
     game.C_Map.OpenWorldMap = function(mapID)
       worldMap.shown = true
       worldMap.mapID = mapID
@@ -190,7 +758,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     game.WorldMapFrame = worldMap
 
     local opened, mapWarning = flightToDo.TaskExplorer.ShowOnMap(2)
-    _G.Vector2DMixin, _G.LoadAddOn = previousVectorMixin, previousLoadAddOn
     Harness.assertTrue(opened, mapWarning)
     Harness.assertTrue(worldMap.shown)
     Harness.assertEqual(1414, worldMap.mapID)
@@ -198,38 +765,56 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(0.75, game.userWaypoint.y)
     Harness.assertEqual(true, game.userWaypointTracked)
 
-    flightToDo.Ports.Set("mapwise", {
-      RoutePlanner = {
-        Data = function()
-          return {
-            nodes = {
-              [43] = { n = "Aerie Peak, The Hinterlands", z = "The Hinterlands" },
-            },
-          }
-        end,
-      },
-      Data = {
-        records = {
-          {
-            en = "Aerie Peak",
-            exactText = "aeriepeak|aeriepeakthehinterlands",
-            services = { "flightmaster" },
-            positions = { { zone = 1425, x = 0.11, y = 0.46 } },
-          },
-        },
-      },
-    })
-    game.C_TaxiMap.GetTaxiNodesForMap = function()
-      error("unable to find mixin or metatable (Vector2DMixin)")
-    end
+    local questOpened, questMapWarning =
+      flightToDo.TaskExplorer.ShowPointOnMap(1414, 0.4, 0.6)
+    Harness.assertTrue(questOpened, questMapWarning)
+    Harness.assertEqual(1414, game.userWaypoint.mapID)
+    Harness.assertEqual(0.4, game.userWaypoint.x)
+    Harness.assertEqual(0.6, game.userWaypoint.y)
+    local badPoint, badPointWarning = flightToDo.TaskExplorer.ShowPointOnMap(1414, 2, 0.6)
+    Harness.assertFalse(badPoint)
+    Harness.assertStringContains(badPointWarning, "invalid map coordinates")
+
     local fallbackLocation, fallbackError =
       flightToDo.FlightPathKnowledge.FindMapLocation(43)
-    _G.Vector2DMixin = previousVectorMixin
     Harness.assertNil(fallbackError)
     Harness.assertEqual(1425, fallbackLocation.mapID)
     Harness.assertEqual(0.11, fallbackLocation.x)
     Harness.assertEqual(0.46, fallbackLocation.y)
     Harness.assertEqual("MapWise", fallbackLocation.source)
+
+    local taskExplorerWindow
+    local newFrame
+    newFrame = function()
+      local frame = { scripts = {}, width = 900, shown = false }
+      function frame:SetScript(name, callback) self.scripts[name] = callback end
+      function frame:SetSize(width) self.width = width end
+      function frame:SetWidth(width) self.width = width end
+      function frame:GetWidth() return self.width end
+      function frame:IsShown() return self.shown end
+      function frame:Show() self.shown = true end
+      function frame:Hide() self.shown = false end
+      function frame:CreateFontString() return newFrame() end
+      function frame:CreateTexture() return newFrame() end
+      function frame:GetFontString() return newFrame() end
+      return setmetatable(frame, {
+        __index = function() return function() end end,
+      })
+    end
+    game.UIParent = newFrame()
+    game.CreateFrame = function(_, name)
+      local frame = newFrame()
+      if name == "ToDoTrackerTaskExplorer" then taskExplorerWindow = frame end
+      return frame
+    end
+    flightToDo.TaskExplorer.Open()
+    Harness.assertTrue(taskExplorerWindow and taskExplorerWindow.shown,
+      "Task Explorer opens before the map action")
+    local openedWithExplorer, explorerMapWarning =
+      flightToDo.TaskExplorer.ShowPointOnMap(1414, 0.3, 0.7)
+    Harness.assertTrue(openedWithExplorer, explorerMapWarning)
+    Harness.assertTrue(taskExplorerWindow.shown,
+      "placing a quest waypoint leaves Task Explorer open")
   end)
 
   Harness.test("FakeWoW export separates map and route-world positions", function()
@@ -277,6 +862,18 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     })
     captureToDo.Ports.Set("oneForAll", {})
     loadAddonChunk("FlowUpPlanner.lua", captureToDo)
+    captureToDo.RouteAnalysis.InitializeSavedVariables({
+      goalPlan = {
+        mode = "all",
+        goals = { { id = 1, type = "completeQuest", target = 705 } },
+      },
+      sources = {
+        availableQuests = "required",
+        availableQuestNPC = false,
+        availableQuestMobDrops = true,
+        availableQuestOther = false,
+      },
+    })
 
     local snapshot, captureError = captureToDo.FakeWoWState.Capture()
     Harness.assertTrue(type(snapshot) == "table", captureError)
@@ -284,6 +881,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(0.25, snapshot.mapPosition.x)
     Harness.assertEqual(0, snapshot.worldPosition.c)
     Harness.assertEqual(-11526.8, snapshot.worldPosition.x)
+    Harness.assertEqual(705, snapshot.plannerSettings.goalPlan.goals[1].target)
+    Harness.assertEqual("required", snapshot.plannerSettings.sources.availableQuests)
 
     local encoded, encodeError = captureToDo.FakeWoWState.Encode(snapshot)
     Harness.assertTrue(type(encoded) == "string", encodeError)

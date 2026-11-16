@@ -19,7 +19,7 @@ local STATE_FIELDS = {
   "quests", "completedQuests", "questObjectives", "questReadyToTurnIn",
   "bags", "bank", "knownFlightPaths", "flightPathStatuses",
   "skills", "knownSpells", "knownRecipes", "professions", "professionSlots",
-  "classTrainerSpellsDue",
+  "classTrainerSpellsDue", "xpState", "xpCaptureWarning", "plannerSettings",
 }
 
 local function finiteNumber(value)
@@ -189,11 +189,14 @@ local function projectState(source)
     "quests", "completedQuests", "questObjectives", "questReadyToTurnIn",
     "bags", "bank", "knownFlightPaths", "flightPathStatuses", "skills",
     "knownSpells", "knownRecipes", "professions", "professionSlots",
-    "classTrainerSpellsDue",
+    "classTrainerSpellsDue", "xpState", "plannerSettings",
   }) do
     if state[field] ~= nil and type(state[field]) ~= "table" then
       error("FakeWoW state " .. field .. " must be a table", 0)
     end
+  end
+  if state.xpCaptureWarning ~= nil and type(state.xpCaptureWarning) ~= "string" then
+    error("FakeWoW state XP capture warning must be a string", 0)
   end
   return state
 end

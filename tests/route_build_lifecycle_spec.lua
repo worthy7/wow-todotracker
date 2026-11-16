@@ -9,6 +9,8 @@ return function(Harness, fixtures, loadAddonChunk)
     pcall(loadAddonChunk, "SimulationState.lua", ToDo)
   local availabilityLoaded, availabilityLoadError =
     pcall(loadAddonChunk, "QuestAvailability.lua", ToDo)
+  local confirmationLoaded, confirmationLoadError =
+    pcall(loadAddonChunk, "RouteActionConfirmation.lua", ToDo)
   if not loaded then
     Harness.test("route build lifecycle preserves refresh generations", function()
       error("EXPECTED RED: RouteBuildLifecycle.lua is missing or failed to load: "
@@ -59,6 +61,20 @@ return function(Harness, fixtures, loadAddonChunk)
     local autoRebuild = false
     local callbacks = {}
     local buildCount = 0
+    local acceptedDiff = {
+      addedQuestIDs = { [101] = true },
+      removedQuestIDs = {},
+      changedQuestIDs = { [101] = true },
+      quests = {},
+      objectives = {},
+    }
+    local turnedInDiff = {
+      addedQuestIDs = {},
+      removedQuestIDs = { [101] = true },
+      changedQuestIDs = { [101] = true },
+      quests = {},
+      objectives = {},
+    }
     local coordinator = ToDo.RouteRefreshCoordinator.New({
       lifecycle = ToDo.RouteBuildLifecycle.New(),
       policy = ToDo.RouteEventPolicy,
@@ -78,12 +94,14 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(0, buildCount)
 
     autoRebuild = true
-    Harness.assertTrue(coordinator:OnEvent("QUEST_ACCEPTED"))
+    Harness.assertTrue(coordinator:OnEvent(
+      "QUEST_ACCEPTED", false, "Quest accepted", true, acceptedDiff))
     Harness.assertEqual(1, #callbacks)
     callbacks[1]()
     Harness.assertEqual(1, buildCount)
 
-    Harness.assertTrue(coordinator:OnEvent("QUEST_TURNED_IN"))
+    Harness.assertTrue(coordinator:OnEvent(
+      "QUEST_TURNED_IN", false, "Quest turned in", true, turnedInDiff))
     autoRebuild = false
     callbacks[2]()
     Harness.assertEqual(1, buildCount)
@@ -114,6 +132,220 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(pending.forceRebuild)
     Harness.assertEqual("QUEST_TURNED_IN", pending.trigger)
     Harness.assertNil(lifecycle:TakePendingRefresh())
+  end)
+
+  Harness.test("turn-in does not rebuild for a known skipped low-level quest", function()
+    Harness.assertTrue(availabilityLoaded, availabilityLoadError)
+    Harness.assertTrue(confirmationLoaded, confirmationLoadError)
+
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 1, 12, 13 } end,
+      GetQuest = function(_, questID)
+        return ({
+          [1] = { requiredLevel = 1, level = 1 },
+          [12] = { requiredLevel = 1, level = 12 },
+          [13] = { requiredLevel = 1, level = 13, preQuestSingle = { 12 } },
+        })[questID]
+      end,
+    }, { availableQuestLevelGap = 5 })
+    local client = fixtures.FakeWoWClient.new({
+      level = 50,
+      quests = { [12] = { active = true } },
+    })
+    local state = ToDo.SimulationState.Create({
+      level = 50,
+      faction = "Alliance",
+      activeQuests = { [12] = true },
+    })
+    local initialAvailability = provider:Evaluate(state)
+    Harness.assertTrue(initialAvailability.available[1],
+      "the level-1 quest is known to the availability evaluation")
+    Harness.assertFalse(initialAvailability.available[13],
+      "the follow-up is not yet available before the hand-in")
+
+    local route = {
+      { kind = "availableQuest", questID = 13, routeKey = "quest-accept:13" },
+    }
+    local lifecycle = ToDo.RouteBuildLifecycle.New()
+    local buildCount = 0
+    local coordinator = ToDo.RouteRefreshCoordinator.New({
+      lifecycle = lifecycle,
+      policy = ToDo.RouteEventPolicy,
+      enabled = function()
+        return { questSources = true, availableQuests = true, hasRouteSources = true }
+      end,
+      canRun = function() return true end,
+      isBuilding = function() return false end,
+      after = function(delay, callback)
+        client:After(delay, callback)
+        return true
+      end,
+      delay = 2,
+      build = function() buildCount = buildCount + 1 end,
+    })
+
+    client:On("QUEST_REMOVED", function()
+      coordinator:Schedule(false, "QUEST_REMOVED")
+    end)
+    client:On("QUEST_TURNED_IN", function(_, questID)
+      state = ToDo.SimulationState.Reduce(state, {
+        type = "turnInQuest",
+        questID = questID,
+      })
+      local projectedAvailability = provider:Evaluate(state)
+      local unexpected = ToDo.RouteActionConfirmation.FindUnexpectedAvailableQuestIDs(
+        initialAvailability, projectedAvailability, route)
+      Harness.assertTrue(not unexpected[1],
+        "the already-evaluated low-level quest stays intentionally skipped")
+      Harness.assertTrue(not unexpected[13],
+        "the newly available follow-up is already represented by the plan")
+      Harness.assertNil(next(unexpected),
+        "known availability and planned continuations are not unexpected")
+      coordinator:CancelPendingRefresh("QUEST_TURNED_IN")
+    end)
+
+    client:TurnInQuest(12)
+    Harness.assertTrue(client:RunNextTimer())
+    Harness.assertEqual(0, buildCount,
+      "a planned turn-in and a previously evaluated skipped quest do not rebuild")
+
+    local availabilityWithNewQuest = {
+      available = { [1] = true, [13] = true, [99] = true },
+    }
+    local unexpected = ToDo.RouteActionConfirmation.FindUnexpectedAvailableQuestIDs(
+      initialAvailability, availabilityWithNewQuest, route)
+    Harness.assertTrue(unexpected[99],
+      "a genuinely new, unplanned unlock remains detectable")
+  end)
+
+  Harness.test("player turn-ins preserve standalone and chained route plans", function()
+    Harness.assertTrue(coordinatorLoaded, coordinatorLoadError)
+    Harness.assertTrue(confirmationLoaded, confirmationLoadError)
+
+    local function playThroughTurnIn(questID, plannedContinuation)
+      local client = fixtures.FakeWoWClient.new({
+        quests = { [questID] = { active = true } },
+        questObjectives = {
+          [questID] = {
+            [1] = { current = 0, required = 1, text = "Complete the objective" },
+          },
+        },
+      })
+      local route = {
+        {
+          kind = "objective",
+          questID = questID,
+          questObjectiveIndex = 1,
+          objectiveRequired = 1,
+          routeKey = "quest-objective:" .. tostring(questID) .. ":1",
+        },
+        {
+          kind = "turnin",
+          questID = questID,
+          routeKey = "quest-turnin:" .. tostring(questID),
+        },
+      }
+      for _, step in ipairs(plannedContinuation) do
+        route[#route + 1] = step
+      end
+      local activeStepIndex = 1
+      local tracker = ToDo.RouteEventPolicy.NewQuestLogTracker()
+      Harness.assertTrue(tracker:Prime(client))
+      local buildCount = 0
+      local coordinator = ToDo.RouteRefreshCoordinator.New({
+        lifecycle = ToDo.RouteBuildLifecycle.New(),
+        policy = ToDo.RouteEventPolicy,
+        enabled = function()
+          return { questSources = true, availableQuests = true, hasRouteSources = true }
+        end,
+        canRun = function() return true end,
+        isBuilding = function() return false end,
+        after = function(delay, callback)
+          client:After(delay, callback)
+          return true
+        end,
+        delay = 2,
+        build = function() buildCount = buildCount + 1 end,
+      })
+
+      local function onPlayerEvent(eventName, eventQuestID)
+        local changed, diff = tracker:ObserveEvent(eventName, client, eventQuestID)
+        if eventName == "QUEST_REMOVED" then
+          coordinator:OnEvent(eventName, false, eventName, changed, diff)
+          return
+        end
+        local result = ToDo.RouteActionConfirmation.ObserveQuest(
+          route[activeStepIndex], eventName, eventQuestID, diff, tracker.snapshot)
+        if type(result) == "table" and result.status == "confirmed" then
+          local updated, nextIndex, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
+            route, activeStepIndex, result)
+          if applied then
+            route, activeStepIndex = updated, nextIndex
+            if eventName == "QUEST_TURNED_IN" then
+              coordinator:CancelPendingRefresh()
+            end
+            return
+          end
+        end
+        coordinator:OnEvent(eventName, false, eventName, changed, diff)
+      end
+
+      for _, eventName in ipairs({
+        "QUEST_WATCH_UPDATE", "QUEST_LOG_UPDATE", "QUEST_REMOVED", "QUEST_TURNED_IN",
+      }) do
+        client:On(eventName, onPlayerEvent)
+      end
+
+      client:CompleteQuestObjective(questID, 1, 1)
+      Harness.assertEqual("turnin", route[activeStepIndex].kind,
+        "the completed objective advances the existing route to its hand-in")
+
+      client:TurnInQuest(questID)
+      Harness.assertEqual(1, client:PendingTimerCount(),
+        "QUEST_REMOVED schedules a refresh before QUEST_TURNED_IN reconciles the route")
+      Harness.assertTrue(client:RunNextTimer())
+      Harness.assertEqual(0, buildCount,
+        "the later confirmed turn-in should invalidate the stale full rebuild")
+      Harness.assertEqual(#plannedContinuation, #route,
+        "the remaining planned tasks should stay on the route")
+      for index, plannedStep in ipairs(plannedContinuation) do
+        Harness.assertEqual(plannedStep.routeKey, route[index].routeKey)
+      end
+    end
+
+    playThroughTurnIn(95534, {
+      {
+        kind = "availableQuest",
+        questID = 802,
+        routeKey = "quest-accept:802",
+      },
+    })
+    playThroughTurnIn(12, {
+      {
+        kind = "availableQuest",
+        questID = 13,
+        routeKey = "quest-accept:13",
+      },
+      {
+        kind = "objective",
+        questID = 13,
+        routeKey = "quest-objective:13:1",
+        futureQuestStage = true,
+        plannedForAvailableQuestID = 13,
+      },
+      {
+        kind = "turnin",
+        questID = 13,
+        routeKey = "quest-turnin:13",
+        futureQuestStage = true,
+        plannedForAvailableQuestID = 13,
+      },
+      {
+        kind = "availableQuest",
+        questID = 14,
+        routeKey = "quest-accept:14",
+      },
+    })
   end)
 
   Harness.test("fake WoW client actions queue a second build after turn-in and level-up", function()
@@ -178,7 +410,13 @@ return function(Harness, fixtures, loadAddonChunk)
         type = "turnInQuest",
         questID = questID,
       })
-      coordinator:OnEvent("QUEST_TURNED_IN", false, "Quest turned in")
+      coordinator:OnEvent("QUEST_TURNED_IN", false, "Quest turned in", true, {
+        addedQuestIDs = {},
+        removedQuestIDs = { [questID] = true },
+        changedQuestIDs = { [questID] = true },
+        quests = {},
+        objectives = {},
+      })
     end)
     client:On("PLAYER_LEVEL_UP", function(_, level)
       state = ToDo.SimulationState.Reduce(state, {

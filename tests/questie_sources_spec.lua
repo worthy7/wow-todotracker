@@ -74,6 +74,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         { [100] = { { 70, 70 } } },
       },
     }
+    local npcExperienceLevels = {
+      [303] = { 12, 14 },
+      [304] = { 20, 20 },
+    }
     local questieDB = {
       Enum = { npcFlags = { TRAINER = 16 } },
       Npc = {},
@@ -86,7 +90,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     function questieDB.Npc.GetAllIds()
       return { 301, 302 }
     end
-    function questieDB.Npc.GetAll(id)
+    function questieDB.Npc.GetAll(id, fields)
+      if type(fields) == "table" and fields[1] == "minLevel" then
+        local levels = npcExperienceLevels[id]
+        return levels and { levels[1], levels[2] }
+      end
       return npcRows[id]
     end
     function questieDB.Item.GetAllIds()
@@ -120,6 +128,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       ToDo.Ports.Set(name, endpoints[name])
     end
     loadAddonChunk("SimulationState.lua", ToDo)
+    loadAddonChunk("MasterDataCatalog.lua", ToDo)
     loadAddonChunk("QuestieSources.lua", ToDo)
 
     return {
@@ -153,6 +162,152 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertEqual(2, #sources.questieMobDropNames)
       Harness.assertTrue(names["Sand Crawler"])
       Harness.assertTrue(names["Dust Howler"])
+      Harness.assertEqual(303, sources.questieMobDropIDs[1])
+      Harness.assertEqual(304, sources.questieMobDropIDs[2])
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "Questie extra-objective points use cached NPC spawn data",
+    callback = function()
+      local context = makeContext()
+      local questReads, npcReads, supportReads, positionReads = 0, 0, 0, 0
+      context.questieDB.Quest = {
+        Get = function(questID, field)
+          Harness.assertEqual(9101, questID)
+          Harness.assertEqual("extraObjectives", field)
+          questReads = questReads + 1
+          return { { nil, nil, nil, nil, { { "monster", 303 } } } }
+        end,
+      }
+      context.questieDB.Support.Get = function(name)
+        Harness.assertEqual("ZoneDB", name)
+        supportReads = supportReads + 1
+        return {
+          private = {
+            areaIdToUiMapId = { [100] = 101 },
+            areaIdToUiMapIdOverride = {},
+          },
+        }
+      end
+      context.api.Provider = {
+        Positions = function()
+          positionReads = positionReads + 1
+          return { { zone = 100, x = 1, y = 2 } }
+        end,
+      }
+      context.questieDB.Npc.GetAll = function(npcID, fields)
+        Harness.assertEqual(303, npcID)
+        Harness.assertEqual("name", fields[1])
+        Harness.assertEqual("spawns", fields[5])
+        npcReads = npcReads + 1
+        return { "Sand Crawler", "", nil, 0, { [100] = { { 61, 62 } } } }
+      end
+
+      local captured, captureReason =
+        context.ToDo.MasterDataCatalog.GetQuestExtraObjectiveData(9101)
+      Harness.assertTrue(type(captured) == "table", captureReason)
+      Harness.assertEqual(1, #captured.npcs)
+      Harness.assertEqual(101, captured.areaMap[100])
+      Harness.assertEqual(61, captured.npcs[1].spawns[100][1][1])
+
+      context.questieDB.Quest.Get = function()
+        error("QuestieDB quest data must not be queried after catalog capture")
+      end
+      context.questieDB.Npc.GetAll = function()
+        error("QuestieDB NPC data must not be queried after catalog capture")
+      end
+      context.questieDB.Support.Get = function()
+        error("QuestieDB zone data must not be queried after catalog capture")
+      end
+
+      local first = context.sources.QuestExtraObjectivePoints(
+        9101, "Sand Crawler")
+      first[1].x = -1
+      local second, reason, names = context.sources.QuestExtraObjectivePoints(
+        9101, "Sand Crawler")
+
+      Harness.assertNil(reason)
+      Harness.assertEqual(1, #second)
+      Harness.assertTrue(second[1].x ~= -1,
+        "route points do not alias captured Questie spawn records")
+      Harness.assertEqual("Sand Crawler", second[1].targetName)
+      Harness.assertEqual(303, second[1].recordID)
+      Harness.assertEqual("Sand Crawler", names[1])
+      Harness.assertEqual(1, questReads)
+      Harness.assertEqual(1, npcReads)
+      Harness.assertEqual(1, supportReads)
+      Harness.assertEqual(0, positionReads, "MapWise positions are not queried")
+
+      local replacementQuestReads = 0
+      context.ToDo.Ports.Set("questieDB", {
+        Quest = {
+          Get = function()
+            replacementQuestReads = replacementQuestReads + 1
+            return {}
+          end,
+        },
+        Npc = { GetAll = function() return {} end },
+        Item = {},
+        Support = {
+          Get = function()
+            return {
+              private = {
+                areaIdToUiMapId = { [100] = 101 },
+                areaIdToUiMapIdOverride = {},
+              },
+            }
+          end,
+        },
+      })
+      local _, replacementReason = context.sources.QuestExtraObjectivePoints(
+        9101, "Sand Crawler")
+      Harness.assertEqual(1, replacementQuestReads,
+        "switching QuestieDB invalidates cached quest references")
+      Harness.assertNotNil(replacementReason)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "mob XP sources include NPC levels and item drop rates",
+    callback = function()
+      local context = makeContext()
+      context.ToDo.Ports.Set("questie", {
+        ImportModule = function(_, name)
+          if name == "QuestieDB" then
+            return {
+              GetItemDroprate = function(itemID, npcID)
+                if itemID == 6011 and npcID == 303 then
+                  return { dropRatePercent = 25, source = "test" }
+                end
+              end,
+            }
+          end
+        end,
+      })
+      local targets, warning = context.sources.MobExperienceInfo({ 303, 304 }, 6011)
+      Harness.assertEqual(2, #targets)
+      Harness.assertEqual(12, targets[1].minLevel)
+      Harness.assertEqual(14, targets[1].maxLevel)
+      Harness.assertEqual(25, targets[1].dropRatePercent)
+      Harness.assertEqual(20, targets[2].minLevel)
+      Harness.assertNil(targets[2].dropRatePercent)
+      Harness.assertStringContains(warning, "no usable drop rate")
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "OneForAll farming points retain their mob IDs",
+    callback = function()
+      local context = makeContext()
+      context.ToDo.Ports.Set("oneForAll", {
+        REAGENT_SOURCES = { [6012] = { d = { 303 } } },
+        REAGENT_MOBS = { [303] = { "Sand Crawler", 100, 10, 20 } },
+      })
+      local sources = context.sources.ItemObjectiveSources(
+        context.api, 6012, function() end, { "farming" })
+      Harness.assertEqual(303, sources.farmingMobIDs[1])
+      Harness.assertEqual(303, sources.farmingPoints[1].recordID)
     end,
   }
 
@@ -191,6 +346,35 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       local stops, missing = skillStops(context)
       Harness.assertEqual(0, #stops)
       Harness.assertEqual(0, missing)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "profession matching checks inventory only for selected recipe subclasses",
+    callback = function()
+      local context = makeContext()
+      local itemIDs, itemRows = {}, {}
+      for index = 1, 1000 do
+        local itemID = 7000 + index
+        itemIDs[#itemIDs + 1] = itemID
+        itemRows[itemID] = { "Blacksmithing recipe", 9, 4, 0, { 301 } }
+      end
+      itemIDs[#itemIDs + 1] = 8001
+      itemRows[8001] = { "Cooking recipe", 9, 5, 8001, { 301 } }
+      function context.questieDB.Item.GetAllIds()
+        return itemIDs
+      end
+      function context.questieDB.Item.GetAll(id)
+        return itemRows[id]
+      end
+
+      local itemCountCalls = 0
+      context.player.GetItemCount = function()
+        itemCountCalls = itemCountCalls + 1
+        return 0
+      end
+      skillStops(context)
+      Harness.assertEqual(1, itemCountCalls)
     end,
   }
 
@@ -298,6 +482,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       local stops = context.sources.CollectSkillStops(context.api, db, function() end, projected)
       Harness.assertEqual(1, #stops)
       Harness.assertEqual("classSkill", stops[1].kind)
+      Harness.assertEqual(8888, stops[1].spellID)
       Harness.assertEqual("Learn Frostbolt (Rank 1)", stops[1].questTitle)
 
       local trained, emitted = ToDo.SimulationState.Reduce(projected, {
@@ -312,6 +497,35 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertEqual(0, #stops)
       Harness.assertEqual(1, #projected.classTrainerSpellsDue)
       Harness.assertEqual(0, #trained.classTrainerSpellsDue)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "class skill blacklist omits only the ignored spell",
+    callback = function()
+      local context = makeContext()
+      local projected = ToDo.SimulationState.Create({
+        level = 10,
+        faction = "Alliance",
+        class = "Mage",
+        classID = 8,
+        classTrainerSpellsDue = {
+          { 10, 8888, "Frostbolt", 1 },
+          { 10, 9999, "Fire Blast", 1 },
+        },
+      })
+      local db = {
+        sources = { classSkills = true },
+        trainerChecks = {},
+        classSkillBlacklist = { [8888] = "Learn Frostbolt (Rank 1)" },
+      }
+
+      local stops, missing =
+        context.sources.CollectSkillStops(context.api, db, function() end, projected)
+      Harness.assertEqual(1, #stops)
+      Harness.assertEqual(9999, stops[1].spellID)
+      Harness.assertEqual("Learn Fire Blast (Rank 1)", stops[1].questTitle)
+      Harness.assertEqual(0, missing)
     end,
   }
 

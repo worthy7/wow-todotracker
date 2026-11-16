@@ -6,12 +6,11 @@ ToDo.RouteEventDiagnostics = Diagnostics
 
 local eventActions = {
   BAG_UPDATE_DELAYED = "Bag contents changed",
+  ITEM_PUSH = "Item pushed into a bag",
   HEARTHSTONE_BOUND = "Hearthstone bind changed",
-  MAP_EXPLORATION_UPDATED = "Map exploration changed",
   PLAYER_ENTERING_WORLD = "Player entered the world",
   PLAYER_LEVEL_UP = "Player leveled up",
   QUEST_ACCEPTED = "Quest accepted",
-  QUEST_POI_UPDATE = "Quest map locations updated",
   QUEST_REMOVED = "Quest removed",
   QUEST_TURNED_IN = "Quest turned in",
   QUEST_WATCH_UPDATE = "Quest watch state updated",
@@ -47,6 +46,17 @@ function Diagnostics.SourceNames(sources)
   end
   table.sort(names)
   return names
+end
+
+function Diagnostics.FormatBuildStart(trigger, isAutomatic, forceRebuild, sources)
+  local sourceNames = Diagnostics.SourceNames(sources)
+  local sourceText = #sourceNames > 0 and table.concat(sourceNames, ",") or "none"
+  return string.format(
+    "Started (reason=%s; mode=%s; forceRebuild=%s; sourceRefreshes=%s)",
+    tostring(trigger or "Unknown"),
+    isAutomatic == true and "automatic" or "manual",
+    tostring(forceRebuild == true),
+    sourceText)
 end
 
 function Diagnostics.InventoryDelta(previous, current)
@@ -92,24 +102,19 @@ end
 
 function Diagnostics.DescribeAction(eventName, stateChanged, questDiff, inventoryChanges,
     inventoryError, spellID)
+  if eventName == "ITEM_PUSH" then
+    return stateChanged == true and "A needed library book was added"
+      or "The pushed item is not a needed library book"
+  end
   if eventName == "BAG_UPDATE_DELAYED" then
-    if inventoryError then return "Bag updated; item delta unavailable: " .. tostring(inventoryError) end
-    if type(inventoryChanges) ~= "table" then return "Bag updated; inventory baseline unavailable" end
-    if #inventoryChanges == 0 then
-      return "Bag slots updated; net item counts unchanged; checking quest progress"
-    end
-    local changes = {}
-    for index = 1, math.min(#inventoryChanges, 4) do
-      local change = inventoryChanges[index]
-      local verb = change.delta > 0 and "gained" or "lost"
-      changes[#changes + 1] = string.format("%s %d x item #%s",
-        verb, math.abs(change.delta), tostring(change.itemID))
-    end
-    if #inventoryChanges > #changes then changes[#changes + 1] = "..." end
-    return "Inventory delta: " .. table.concat(changes, ", ")
+    return "Bag contents changed; route refresh uses quest and book events"
   end
   if eventName == "UNIT_SPELLCAST_SUCCEEDED" and tonumber(spellID) == 8690 then
     return "Player used Hearthstone"
+  end
+  if eventName == "HEARTHSTONE_BOUND" then
+    return stateChanged == true and "Hearthstone destination changed"
+      or "Hearthstone destination unchanged"
   end
   if eventName == "QUEST_LOG_UPDATE" or eventName == "QUEST_WATCH_UPDATE" then
     if stateChanged == false then return "No quest-log state change" end
@@ -140,14 +145,24 @@ function Diagnostics.DescribeAction(eventName, stateChanged, questDiff, inventor
       or questDiff.removedQuestIDs)
     local id = idList(ids)
     if id ~= "" then return eventActions[eventName] .. ": #" .. id end
+    return stateChanged == false and "Quest event had no quest-log state change"
+      or "Quest event state is unconfirmed"
   end
   local action = eventActions[eventName]
   if action then return action end
   if eventName == "UNIT_SPELLCAST_SUCCEEDED" then
     return "Player spell cast completed: #" .. tostring(spellID or "unknown")
   end
-  if eventName == "PLAYER_REGEN_ENABLED" then return "Combat ended" end
+  if eventName == "PLAYER_REGEN_ENABLED" then
+    return "Combat ended; resuming any queued route build or refinement"
+  end
   return tostring(eventName or "Unknown event")
+end
+
+function Diagnostics.ShouldTraceEvent(eventName, hearthstoneUsed, neededBook)
+  if eventName == "UNIT_SPELLCAST_SUCCEEDED" then return hearthstoneUsed == true end
+  if eventName == "ITEM_PUSH" then return neededBook == true end
+  return true
 end
 
 local function formatMilliseconds(value)

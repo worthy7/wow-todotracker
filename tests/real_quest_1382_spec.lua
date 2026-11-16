@@ -1,7 +1,192 @@
-return function(Harness, ToDo, questieDB, mapwise, completeQuests)
+return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
   return {
     {
-      name = "QuestieDB extra-objective mob references resolve to MapWise points",
+      name = "QuestieDB distinguishes the 12 to 13 to 14 chain from standalone quest 95534",
+      callback = function()
+        Harness.assertEqual(13, questieDB.Quest.Get(12, "nextQuestInChain"))
+        Harness.assertEqual(14, questieDB.Quest.Get(13, "nextQuestInChain"))
+        Harness.assertTrue(questieDB.Quest.Exists(95534))
+        local nonChainNext = tonumber(questieDB.Quest.Get(95534, "nextQuestInChain"))
+        Harness.assertTrue(nonChainNext == nil or nonChainNext == 0,
+          "QuestieDB quest 95534 is a standalone quest")
+      end,
+    },
+    {
+      name = "available quest route preplans the complete 12 to 13 to 14 chain",
+      callback = function()
+        local state = testStates.load_default_human_paladin_state({ level = 20 }).plannerState
+        local projection = {
+          provider = {
+            GetQuest = function(_, questID)
+              return {
+                nextQuestInChain =
+                  tonumber(questieDB.Quest.Get(questID, "nextQuestInChain")),
+              }
+            end,
+          },
+          state = state,
+          availability = { questIDs = { 13, 14 } },
+        }
+        local origin = { c = 0, x = 0, y = 0 }
+        local pickup = {
+          kind = "availableQuest",
+          questID = 12,
+          points = { origin },
+        }
+        local originalCollector = ToDo.AvailableQuest.CollectStops
+        local ok, failure = pcall(function()
+          ToDo.AvailableQuest.CollectStops = function(_, _, _, _, _, _, _, _, chainProjection)
+            local chainStops = {}
+            for _, questID in ipairs(chainProjection.availability.questIDs) do
+              chainStops[#chainStops + 1] = {
+                kind = "availableQuest",
+                questID = questID,
+                points = { { c = 0, x = questID, y = questID } },
+              }
+            end
+            return chainStops, {}, nil
+          end
+          local stops, _, collectionError =
+            ToDo.AvailableQuest.AttachFutureStages(mapwise, { pickup }, function() end,
+              projection, { pickup })
+          Harness.assertNil(collectionError)
+
+          local plannedPickups, objectives, turnIns = {}, {}, {}
+          for _, stop in ipairs(stops) do
+            if stop.kind == "availableQuest" then
+              plannedPickups[stop.questID] = stop
+            elseif stop.kind == "objective" then
+              objectives[stop.questID] = objectives[stop.questID] or {}
+              objectives[stop.questID][#objectives[stop.questID] + 1] = stop
+            elseif stop.kind == "turnin" then
+              turnIns[stop.questID] = stop
+            end
+          end
+          local route, _, _, orderingError = ToDo.RouteOrdering.OrderStops(
+            stops, origin, mapwise.RoutePlanner,
+            function() return 1 end, nil, true, true)
+          Harness.assertNotNil(route, orderingError)
+
+          local routeIndexes = {}
+          for index, stop in ipairs(route) do
+            routeIndexes[stop] = index
+          end
+          for _, questID in ipairs({ 12, 13, 14 }) do
+            Harness.assertTrue(type(plannedPickups[questID]) == "table",
+              "quest #" .. questID .. " pickup is preplanned")
+            Harness.assertTrue(type(objectives[questID]) == "table"
+              and #objectives[questID] > 0,
+              "quest #" .. questID .. " has routeable objectives")
+            Harness.assertTrue(type(turnIns[questID]) == "table",
+              "quest #" .. questID .. " hand-in is preplanned")
+            Harness.assertTrue(routeIndexes[plannedPickups[questID]]
+              < routeIndexes[turnIns[questID]],
+              "quest #" .. questID .. " pickup precedes its hand-in")
+            for _, objective in ipairs(objectives[questID]) do
+              Harness.assertTrue(objective.futureQuestStage)
+              Harness.assertEqual(questID, objective.plannedForAvailableQuestID)
+              Harness.assertTrue(routeIndexes[plannedPickups[questID]]
+                < routeIndexes[objective],
+                "quest #" .. questID .. " pickup precedes its objectives")
+              Harness.assertTrue(routeIndexes[objective] < routeIndexes[turnIns[questID]],
+                "quest #" .. questID .. " objectives precede its hand-in")
+            end
+          end
+          local function requiresStop(stop, routeKey)
+            for _, requiredKey in ipairs(stop.requiredStopKeys or {}) do
+              if requiredKey == routeKey then return true end
+            end
+            return false
+          end
+          Harness.assertTrue(requiresStop(plannedPickups[13], "quest-turnin:12"),
+            "quest 13 pickup depends on quest 12 hand-in")
+          Harness.assertTrue(requiresStop(plannedPickups[14], "quest-turnin:13"),
+            "quest 14 pickup depends on quest 13 hand-in")
+          Harness.assertNil(plannedPickups[13].plannedForAvailableQuestID,
+            "a future pickup is not mistaken for one of its own objective stages")
+          Harness.assertTrue(routeIndexes[turnIns[12]] < routeIndexes[plannedPickups[13]],
+            "quest 13 pickup follows quest 12 hand-in")
+          Harness.assertTrue(routeIndexes[turnIns[13]] < routeIndexes[plannedPickups[14]],
+            "quest 14 pickup follows quest 13 hand-in")
+        end)
+        ToDo.AvailableQuest.CollectStops = originalCollector
+        Harness.assertTrue(ok, failure)
+      end,
+    },
+    {
+      name = "Quest 705 pre-acceptance item collection seeds objective progress",
+      callback = function()
+        Harness.assertTrue(questieDB.Quest.Exists(705), "QuestieDB quest 705")
+        Harness.assertEqual("Pearl Diving", questieDB.Quest.Get(705, "name"))
+
+        local pickup = {
+          kind = "availableQuest",
+          questID = 705,
+          routeKey = "quest-accept:705",
+        }
+        local stops, missing, collectionError, unmapped =
+          ToDo.AvailableQuest.AttachFutureStages(mapwise, { pickup }, function() end)
+        Harness.assertNil(collectionError)
+        Harness.assertEqual(0, missing)
+        Harness.assertEqual(0, #unmapped)
+
+        local itemStop, turnInStop
+        for _, stop in ipairs(stops) do
+          if stop.kind == "objective" and stop.questID == 705 then
+            itemStop = stop
+          elseif stop.kind == "turnin" and stop.questID == 705 then
+            turnInStop = stop
+          end
+        end
+        Harness.assertTrue(type(itemStop) == "table", "Questie/MapWise future item task")
+        Harness.assertEqual("Blue Pearl", itemStop.objectiveText)
+        Harness.assertEqual(4611, itemStop.objectiveItemID)
+        Harness.assertEqual(9, itemStop.objectiveRequired,
+          "QuestieDB objective text supplies the required Blue Pearl count")
+        Harness.assertEqual(true, itemStop.preQuestCollectible)
+        Harness.assertEqual(true, itemStop.inventoryTracked)
+        Harness.assertTrue(itemStop.futureQuestStage)
+        Harness.assertEqual(705, itemStop.plannedForAvailableQuestID)
+        Harness.assertNil(itemStop.futureUntilAccepted)
+        Harness.assertEqual(1, pickup.precollectItemRequirements[1].objectiveID)
+        Harness.assertTrue(type(turnInStop) == "table", "Quest 705 future hand-in")
+        Harness.assertTrue(turnInStop.futureUntilAccepted)
+
+        local fixture = testStates.load_default_human_paladin_state({ level = 43 })
+        local state = fixture.plannerState
+        local catalog = {
+          [705] = {
+            [1] = {
+              current = 0,
+              required = itemStop.objectiveRequired,
+              complete = false,
+              itemID = itemStop.objectiveItemID,
+            },
+          },
+        }
+        local collected, _, _, collectError =
+          ToDo.GoalPlanner.ApplyStop(state, itemStop, nil, catalog)
+        Harness.assertNil(collectError,
+          "pre-quest collection should acquire the item without an active quest")
+        Harness.assertEqual(9, collected.bagItems[4611])
+
+        local accepted, _, _, acceptError =
+          ToDo.GoalPlanner.ApplyStop(collected, pickup, nil, catalog)
+        Harness.assertNil(acceptError)
+        Harness.assertEqual(9, accepted.questObjectives[705][1].current)
+        Harness.assertTrue(accepted.questReadyToTurnIn[705])
+
+        local acceptedFirst = ToDo.GoalPlanner.ApplyStop(state, pickup, nil, catalog)
+        local collectedAfterAcceptance, _, _, activeCollectError =
+          ToDo.GoalPlanner.ApplyStop(acceptedFirst, itemStop, nil, catalog)
+        Harness.assertNil(activeCollectError)
+        Harness.assertEqual(9, collectedAfterAcceptance.bagItems[4611])
+        Harness.assertEqual(9, collectedAfterAcceptance.questObjectives[705][1].current)
+        Harness.assertTrue(collectedAfterAcceptance.questReadyToTurnIn[705])
+      end,
+    },
+    {
+      name = "QuestieDB extra-objective mob references resolve to Questie NPC spawns",
       callback = function()
         Harness.assertTrue(questieDB.Quest.Exists(1382), "QuestieDB quest 1382")
         Harness.assertEqual("Strange Alliance", questieDB.Quest.Get(1382, "name"))
@@ -9,36 +194,67 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
         Harness.assertTrue(#extraObjectives > 0,
           "QuestieDB quest 1382 extra objectives")
 
-        local plan = mapwise.QuestTargets:Plan(1382)
-        local snapshot = mapwise.QuestTargets:Snapshot(1382, "objective")
+        local plan, planError = ToDo.MasterDataCatalog.GetQuestTaskData(1382)
+        Harness.assertTrue(type(plan) == "table", planError)
+        local snapshot = ToDo.QuestRoute.QuestLogSnapshot(1382, plan)
         Harness.assertTrue(snapshot.onQuest, "fake WoW quest state is active")
         Harness.assertEqual(1, #snapshot.objectives)
         Harness.assertEqual("reputation", snapshot.objectives[1].kind)
-        Harness.assertEqual("no_coordinates", snapshot.reason)
         Harness.assertEqual(0, #plan.goals[1].points)
 
         Harness.assertTrue(type(ToDo.QuestObjectiveProgress) == "table"
           and type(ToDo.QuestObjectiveProgress.CollectStops) == "function",
           "production quest collector is available")
-        local stops, missing, collectionError, unmapped =
-          ToDo.QuestObjectiveProgress.CollectStops(mapwise, { 1382 }, {}, function() end)
+        local previousTargets = mapwise.QuestTargets
+        mapwise.QuestTargets = nil
+        local callOK, stops, missing, collectionError, unmapped = pcall(
+          ToDo.QuestObjectiveProgress.CollectStops, mapwise, { 1382 }, {}, function() end)
+        mapwise.QuestTargets = previousTargets
+        Harness.assertTrue(callOK, stops)
         Harness.assertNil(collectionError)
-        Harness.assertTrue(#unmapped == 0, "quest 1382 should not return as an unmapped task")
+        Harness.assertTrue(#unmapped == 0,
+          "quest 1382 should not return as an unmapped task: "
+            .. tostring(unmapped[1] and unmapped[1].reason))
         Harness.assertEqual(0, missing)
-        Harness.assertEqual(1, #stops)
+        Harness.assertEqual(2, #stops)
         Harness.assertEqual(1382, stops[1].questID)
+        Harness.assertEqual("objective", stops[1].kind)
+        Harness.assertTrue(type(stops[1].routeCandidates) == "table"
+          and #stops[1].routeCandidates >= #stops[1].points,
+          "objective stop retains all real locations for route-aware selection")
         Harness.assertTrue(#stops[1].points > 0, "quest objective stop has routeable points")
         Harness.assertTrue(#stops[1].mobTargetNames > 1,
           "quest objective stop retains all QuestieDB mob target names")
         Harness.assertEqual(
-          "Using QuestieDB extra-objective mob references and MapWise spawn locations.",
+          "Using QuestieDB extra-objective mob references and NPC spawn locations.",
           stops[1].details[1])
         for _, point in ipairs(stops[1].points) do
-          Harness.assertTrue(tonumber(point.c) ~= nil, "MapWise point has a continent ID")
-          Harness.assertTrue(tonumber(point.zone) ~= nil, "MapWise point has a map ID")
+          Harness.assertTrue(tonumber(point.c) ~= nil, "Questie spawn point has a continent ID")
+          Harness.assertTrue(tonumber(point.zone) ~= nil, "Questie spawn point has a map ID")
           Harness.assertTrue(type(point.x) == "number" and type(point.y) == "number",
-            "MapWise point has world coordinates")
+            "Questie spawn point has world coordinates")
         end
+      end,
+    },
+    {
+      name = "Task Explorer maps quest 1382 through Questie extra objectives",
+      callback = function()
+        local rows, breakdownError = ToDo.TaskExplorer.GetQuestBreakdown(1382)
+        Harness.assertNil(breakdownError)
+        local objective
+        for _, row in ipairs(rows) do
+          if row.section == "Objective" then
+            objective = row
+            break
+          end
+        end
+        Harness.assertTrue(type(objective) == "table", "quest objective row is visible")
+        Harness.assertTrue(objective.showMapButton,
+          "unmapped QuestieDB objectives retain their Map button")
+        Harness.assertTrue(type(objective.point) == "table",
+          "Questie extra-objective spawns resolve a map point")
+        Harness.assertTrue(objective.pointCount > 0,
+          "Questie extra-objective spawns provide map alternatives")
       end,
     },
     {
@@ -66,14 +282,59 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
         Harness.assertEqual(0, #unmapped,
           "quest 95534 should not return as an unmapped task")
         Harness.assertEqual(0, missing)
-        Harness.assertEqual(1, #stops)
+        Harness.assertEqual(2, #stops)
         Harness.assertEqual(95534, stops[1].questID)
+        Harness.assertEqual("objective", stops[1].kind)
         Harness.assertEqual(1, #stops[1].points)
         Harness.assertEqual(0.25, stops[1].points[1].mx)
         Harness.assertEqual(0.75, stops[1].points[1].my)
         Harness.assertEqual(
           "Using the WoW client quest-map marker as a final location fallback.",
           stops[1].details[1])
+      end,
+    },
+    {
+      name = "Quest 95789 orders its unmapped objective after dungeon entry",
+      callback = function()
+        local questID = 95789
+        Harness.assertTrue(questieDB.Quest.Exists(questID), "QuestieDB quest 95789")
+        local plan = mapwise.QuestTargets:Plan(questID)
+        Harness.assertTrue(#(plan.goals or {}) > 0,
+          "MapWise has an objective for quest 95789")
+        local snapshot = mapwise.QuestTargets:Snapshot(questID, "objective")
+        Harness.assertTrue(snapshot.onQuest, "fake WoW quest state is active")
+        Harness.assertTrue(#snapshot.objectives > 0,
+          "FakeWoWClient supplies the quest's unfinished objective")
+
+        local stops, missing, collectionError, unmapped =
+          ToDo.QuestObjectiveProgress.CollectStops(mapwise, { questID }, {}, function() end)
+        Harness.assertNil(collectionError)
+        Harness.assertEqual(1, #stops)
+        local entryStop = stops[1]
+        Harness.assertEqual("dungeonEntry", entryStop.kind)
+        Harness.assertEqual("Enter The Drowned City", entryStop.objectiveText)
+        Harness.assertEqual(1, #entryStop.routeCandidates)
+        Harness.assertEqual("1434", entryStop.routeCandidates[1].zone)
+        Harness.assertTrue(math.abs(entryStop.routeCandidates[1].mx - 0.214) < 0.000001)
+        Harness.assertTrue(math.abs(entryStop.routeCandidates[1].my - 0.279) < 0.000001)
+        Harness.assertStringContains(table.concat(entryStop.details or {}, " "),
+          "coordinates are unverified")
+        Harness.assertEqual(2, missing)
+        Harness.assertEqual(2, #unmapped)
+        local unmappedObjective, blockedHandIn
+        for _, row in ipairs(unmapped) do
+          if row.task.kind == "objective" then unmappedObjective = row end
+          if row.task.kind == "turnin" and row.task.futureTurnIn then
+            blockedHandIn = row
+          end
+        end
+        Harness.assertTrue(type(unmappedObjective) == "table")
+        Harness.assertTrue(type(blockedHandIn) == "table",
+          "the future hand-in remains visible but blocked by the unmapped objective")
+        Harness.assertEqual(entryStop.routeKey, unmappedObjective.task.afterRouteKey)
+        Harness.assertStringContains(unmappedObjective.reason,
+          "Use the dungeon-entry task to enter")
+        Harness.assertStringContains(unmappedObjective.reason, "no in-dungeon coordinates")
       end,
     },
     {
@@ -122,6 +383,12 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
         Harness.assertEqual(
           "Questie's finisher is inside a dungeon; routing to its known entrance.",
           stops[1].details[1])
+        Harness.assertEqual(
+          "QuestieDB XP reward: 315 base XP at quest level 40.",
+          stops[1].details[2])
+        local xpReward, xpQuestLevel = ToDo.QuestieSources.QuestXPReward(2398)
+        Harness.assertEqual(315, xpReward)
+        Harness.assertEqual(40, xpQuestLevel)
         for index, entrance in ipairs(dungeonData[4]) do
           Harness.assertEqual(entrance[2] / 100, stops[1].points[index].mx)
           Harness.assertEqual(entrance[3] / 100, stops[1].points[index].my)
@@ -144,6 +411,29 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
         end
         Harness.assertTrue(type(objectiveStep) == "table",
           "quest 1022 starts with a routeable objective task")
+        local futureTurnIn
+        for _, stop in ipairs(stops) do
+          if stop.kind == "turnin" and stop.questID == 1022 then
+            futureTurnIn = stop
+            break
+          end
+        end
+        Harness.assertTrue(type(futureTurnIn) == "table",
+          "an active quest includes its planned hand-in")
+        Harness.assertTrue(futureTurnIn.futureTurnIn,
+          "the hand-in is gated until objectives are complete")
+        local requiredKeys = {}
+        for _, key in ipairs(futureTurnIn.requiredStopKeys or {}) do
+          requiredKeys[key] = true
+        end
+        for _, stop in ipairs(stops) do
+          if stop.kind == "objective" and stop.questID == 1022 then
+            Harness.assertTrue(type(stop.routeKey) == "string",
+              "each routeable quest objective has a stable prerequisite key")
+            Harness.assertTrue(requiredKeys[stop.routeKey],
+              "the future hand-in depends on every routeable objective")
+          end
+        end
 
         local objectiveID = objectiveStep.questObjectiveIndex
         local required = tonumber(objectiveStep.objectiveRequired) or 1
@@ -181,6 +471,201 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
         end
         Harness.assertTrue(type(turnInStep) == "table",
           "quest 1022 completion produces a routeable turn-in task")
+        Harness.assertNil(turnInStep.futureTurnIn,
+          "a completed quest hand-in is no longer marked as future")
+      end,
+    },
+    {
+      name = "unaccepted quest objectives match their live route keys on acceptance",
+      callback = function()
+        local fixture = ToDo.RealQuestFixture
+        local questID, removedIndex = 1022
+        for index, activeQuestID in ipairs(fixture.questIDs) do
+          if activeQuestID == questID then
+            removedIndex = index
+            break
+          end
+        end
+        Harness.assertNotNil(removedIndex, "quest 1022 is initially in the fake quest log")
+
+        table.remove(fixture.questIDs, removedIndex)
+        local ok, failure = pcall(function()
+          local inactive = mapwise.QuestTargets:Snapshot(questID, "objective")
+          Harness.assertFalse(inactive.onQuest,
+            "the preview starts from a genuinely unaccepted quest")
+          local pickup = { kind = "availableQuest", questID = questID }
+          local preview, _, previewError =
+            ToDo.AvailableQuest.AttachFutureStages(mapwise, { pickup }, function() end)
+          Harness.assertNil(previewError)
+          local pickupKey = "quest-accept:" .. questID
+          Harness.assertEqual(pickupKey, pickup.routeKey)
+
+          local plannedObjectives, plannedHandIn = {}, nil
+          for _, stop in ipairs(preview) do
+            if stop.questID == questID and stop.kind == "objective" then
+              plannedObjectives[stop.routeKey] = stop
+              Harness.assertTrue(stop.futureUntilAccepted)
+              local requiresPickup = false
+              for _, key in ipairs(stop.requiredStopKeys or {}) do
+                if key == pickupKey then requiresPickup = true end
+              end
+              Harness.assertTrue(requiresPickup)
+            elseif stop.questID == questID and stop.kind == "turnin" then
+              plannedHandIn = stop
+            end
+          end
+          Harness.assertTrue(next(plannedObjectives) ~= nil,
+            "pre-accept planning creates routeable objective tasks")
+          Harness.assertTrue(type(plannedHandIn) == "table",
+            "pre-accept planning includes the future hand-in")
+          Harness.assertTrue(plannedHandIn.futureUntilAccepted)
+          Harness.assertTrue(plannedHandIn.futureTurnIn)
+
+          table.insert(fixture.questIDs, removedIndex, questID)
+          local active, _, activeError =
+            ToDo.QuestObjectiveProgress.CollectStops(mapwise, { questID }, {}, function() end)
+          Harness.assertNil(activeError)
+          local activeKeys = {}
+          for _, stop in ipairs(active) do
+            if stop.questID == questID and stop.kind == "objective" then
+              activeKeys[stop.routeKey] = true
+            end
+          end
+          for routeKey in pairs(plannedObjectives) do
+            Harness.assertTrue(activeKeys[routeKey],
+              "acceptance preserves the planned objective key " .. routeKey)
+          end
+        end)
+        if fixture.questIDs[removedIndex] ~= questID then
+          table.insert(fixture.questIDs, removedIndex, questID)
+        end
+        Harness.assertTrue(ok, failure)
+      end,
+    },
+    {
+      name = "Quest 577 partial item progress from FakeWoW does not rebuild or sort",
+      callback = function()
+        local fixture = ToDo.RealQuestFixture
+        Harness.assertTrue(questieDB.Quest.Exists(577), "QuestieDB quest 577")
+        Harness.assertEqual(questieDB.Quest.Get(577, "name"), fixture.questTitles[577])
+
+        local plan = mapwise.QuestTargets:Plan(577)
+        local objectiveRows = fixture.objectivesByQuest[577]
+        local itemGoal, objective
+        for _, goal in ipairs(plan.goals or {}) do
+          if goal.kind == "item" and questieDB.Item.Exists(goal.id) and #goal.points > 0 then
+            for index, row in ipairs(objectiveRows or {}) do
+              if row.type == "item" and row.text == goal.label
+                and tonumber(row.numRequired)
+                and (tonumber(row.numFulfilled) or 0) < row.numRequired
+                and row.finished ~= true then
+                itemGoal, objective = goal, row
+                break
+              end
+            end
+          end
+          if itemGoal then break end
+        end
+        local questObjectiveText = questieDB.Quest.Get(577, "objectivesText") or {}
+        Harness.assertTrue(type(itemGoal) == "table",
+          "QuestieDB and MapWise provide a routeable item objective for quest 577")
+        local describedRequired = tonumber(table.concat(questObjectiveText, " "):match("%d+"))
+        Harness.assertEqual(describedRequired, objective.numRequired,
+          "FakeWoW uses the item count described by QuestieDB")
+        Harness.assertTrue(objective.numRequired > 1,
+          "quest 577 supports an incomplete item-progress state")
+
+        local function collectStops()
+          local stops, _, collectionError =
+            ToDo.QuestObjectiveProgress.CollectStops(mapwise, { 577 }, {}, function() end)
+          Harness.assertNil(collectionError)
+          return stops
+        end
+        local initialStops = collectStops()
+        Harness.assertTrue(#initialStops > 0, "quest 577 has a route task")
+        local current = initialStops[1].points[1]
+        local initialRoute, _, _, initialSortError = ToDo.RouteOrdering.OrderStops(
+          initialStops, current, mapwise.RoutePlanner, function() return 1 end,
+          nil, true, true)
+        Harness.assertNotNil(initialRoute, initialSortError)
+        local initialTaskCount = #initialRoute
+
+        local generation, buildCount, sortCount = 0, 0, 0
+        local lifecycle = {}
+        function lifecycle:ScheduleRefresh()
+          generation = generation + 1
+          return generation
+        end
+        function lifecycle:IsRefreshCurrent(value) return value == generation end
+        function lifecycle:TakePendingRefresh() return nil end
+
+        local enabled = {
+          questSources = true,
+          availableQuests = false,
+          bookPickups = false,
+          bookTurnIns = false,
+          skills = true,
+        }
+        local routeTasks = initialRoute
+        local coordinator = ToDo.RouteRefreshCoordinator.New({
+          lifecycle = lifecycle,
+          policy = ToDo.RouteEventPolicy,
+          enabled = function() return enabled end,
+          canRun = function() return true end,
+          isBuilding = function() return false end,
+          after = function(_, callback) callback(); return true end,
+          build = function()
+            buildCount = buildCount + 1
+            local stops = collectStops()
+            local ordered, _, _, sortError = ToDo.RouteOrdering.OrderStops(
+              stops, current, mapwise.RoutePlanner, function() return 1 end,
+              nil, true, true)
+            Harness.assertNotNil(ordered, sortError)
+            routeTasks = ordered
+            sortCount = sortCount + 1
+          end,
+        })
+
+        local previousBagCount = fixture.wow:GetBagCount(itemGoal.id)
+        fixture.wow:On("BAG_UPDATE_DELAYED", function()
+          local currentBagCount = fixture.wow:GetBagCount(itemGoal.id)
+          local changed = currentBagCount ~= previousBagCount
+          previousBagCount = currentBagCount
+          coordinator:OnEvent("BAG_UPDATE_DELAYED", false,
+            "Quest objective item picked up", changed)
+        end)
+
+        local questLogAPI = { C_QuestLog = fixture.wow.C_QuestLog }
+        local tracker = ToDo.RouteEventPolicy.NewQuestLogTracker()
+        Harness.assertTrue(tracker:Prime(questLogAPI))
+        local questLogChanged, questDiff
+        Harness.assertTrue(fixture.wow:Off("QUEST_LOG_UPDATE", ToDo.HandleAddonEvent),
+          "isolate the test's route coordinator from the addon's event listener")
+        fixture.wow:On("QUEST_LOG_UPDATE", function()
+          questLogChanged, questDiff = tracker:Observe(questLogAPI)
+          coordinator:OnEvent("QUEST_LOG_UPDATE", false,
+            "Quest objective item progress", questLogChanged, questDiff)
+        end)
+
+        fixture.wow:SetBagCount(itemGoal.id, 2)
+        objective.numFulfilled = 2
+        fixture.wow:Emit("QUEST_LOG_UPDATE")
+
+        Harness.assertTrue(questLogChanged,
+          "FakeWoW quest log reports incomplete objective progress")
+        Harness.assertTrue(questDiff.changedQuestIDs[577])
+        Harness.assertNil(questDiff.quests[577],
+          "quest completion remains unchanged")
+        Harness.assertFalse(completeQuests[577] == true)
+
+        local partialStops = collectStops()
+        Harness.assertEqual(initialTaskCount, #partialStops,
+          "an objective-item bag update preserves the route task count")
+        Harness.assertEqual(0, buildCount, "an objective-item bag update does not rebuild")
+        Harness.assertEqual(0, sortCount, "an objective-item bag update does not sort")
+        Harness.assertEqual(initialTaskCount, #routeTasks,
+          "the existing route remains unchanged")
+        fixture.wow:On("QUEST_LOG_UPDATE", ToDo.HandleAddonEvent)
       end,
     },
     {
@@ -225,15 +710,23 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
             "Quest 338 should not contain unmapped pages: " .. table.concat(reasons, " | "))
         end
         Harness.assertEqual(0, missing)
-        Harness.assertEqual(15, #stops)
+        local objectiveCount, futureTurnInCount = 0, 0
         local pagesByChild = {}
         for _, stop in ipairs(stops) do
-          Harness.assertTrue(stop.questID >= 339 and stop.questID <= 342,
-            "chapter page task points to its rewarding child quest")
-          Harness.assertEqual("objective", stop.kind)
-          Harness.assertTrue(#stop.points > 0, "each page objective has a routeable location")
-          pagesByChild[stop.questID] = (pagesByChild[stop.questID] or 0) + 1
+          if stop.kind == "objective" then
+            objectiveCount = objectiveCount + 1
+            Harness.assertTrue(stop.questID >= 339 and stop.questID <= 342,
+              "chapter page task points to its rewarding child quest")
+            Harness.assertTrue(#stop.points > 0, "each page objective has a routeable location")
+            pagesByChild[stop.questID] = (pagesByChild[stop.questID] or 0) + 1
+          elseif stop.kind == "turnin" then
+            futureTurnInCount = futureTurnInCount + 1
+            Harness.assertTrue(stop.futureTurnIn,
+              "the parent quest's planned hand-in is shown as a future task")
+          end
         end
+        Harness.assertEqual(15, objectiveCount)
+        Harness.assertEqual(1, futureTurnInCount)
         Harness.assertEqual(4, pagesByChild[339])
         Harness.assertEqual(4, pagesByChild[340])
         Harness.assertEqual(4, pagesByChild[341])
@@ -264,11 +757,35 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests)
         Harness.assertNil(collectionError)
         Harness.assertEqual(0, #unmapped)
         Harness.assertEqual(0, missing)
-        Harness.assertEqual(15, #stops)
+        local objectiveCount, futureTurnInCount = 0, 0
         local pagesByChild = {}
         for _, stop in ipairs(stops) do
-          pagesByChild[stop.questID] = (pagesByChild[stop.questID] or 0) + 1
+          if stop.kind == "objective" then
+            objectiveCount = objectiveCount + 1
+            pagesByChild[stop.questID] = (pagesByChild[stop.questID] or 0) + 1
+          elseif stop.kind == "turnin" then
+            futureTurnInCount = futureTurnInCount + 1
+            Harness.assertTrue(stop.futureTurnIn)
+          end
         end
+        Harness.assertEqual(15, objectiveCount)
+        Harness.assertEqual(2, futureTurnInCount)
+        local parentTurnIn, activeChildTurnIn
+        for _, stop in ipairs(stops) do
+          if stop.kind == "turnin" and stop.questID == 338 then
+            parentTurnIn = stop
+          elseif stop.kind == "turnin" and stop.questID == 339 then
+            activeChildTurnIn = stop
+          end
+        end
+        Harness.assertTrue(type(parentTurnIn) == "table")
+        Harness.assertTrue(type(activeChildTurnIn) == "table")
+        local parentPrerequisites = {}
+        for _, key in ipairs(parentTurnIn.requiredStopKeys or {}) do
+          parentPrerequisites[key] = true
+        end
+        Harness.assertTrue(parentPrerequisites[activeChildTurnIn.routeKey],
+          "the parent hand-in waits for its active child quest's hand-in")
         Harness.assertEqual(4, pagesByChild[339])
         Harness.assertEqual(4, pagesByChild[340])
         Harness.assertEqual(4, pagesByChild[341])

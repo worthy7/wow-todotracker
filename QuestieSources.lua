@@ -11,7 +11,7 @@ local NPC_FIELDS = { "name", "subName", "friendlyToFaction", "npcFlags", "spawns
 local ITEM_FIELDS = { "name", "class", "subClass", "teachesSpell", "vendors", "requiredLevel" }
 local QUEST_SKILL_FIELDS = { "requiredSkill" }
 local QUEST_START_FIELDS = { "name", "startedBy" }
-local trainerCache, trainerByName, areaMapCache, recipeItemCache
+local trainerCache, trainerByName, areaMapCache, recipeItemCache, recipeItemsBySubclassCache
 local auctioneerPointCache, auctioneerPointCacheBuilt
 local npcCache = {}
 local professionDefinitionsCache
@@ -148,12 +148,13 @@ local function lower(value)
   return type(value) == "string" and value:lower() or ""
 end
 
-local function addUnmapped(rows, source, title, reason, sourceKind)
+local function addUnmapped(rows, source, title, reason, sourceKind, task)
   rows[#rows + 1] = {
     source = source,
     title = type(title) == "string" and title ~= "" and title or "Unlabeled task",
     reason = type(reason) == "string" and reason ~= "" and reason or "No location was resolved.",
     sourceKind = sourceKind,
+    task = type(task) == "table" and task or nil,
   }
 end
 
@@ -196,7 +197,8 @@ local function questieDB()
   local lib = port("questieDB")
   if lib ~= questieDBSource then
     questieDBSource = lib
-    trainerCache, trainerByName, areaMapCache, recipeItemCache = nil, nil, nil, nil
+    trainerCache, trainerByName, areaMapCache, recipeItemCache, recipeItemsBySubclassCache =
+      nil, nil, nil, nil, nil
     auctioneerPointCache, auctioneerPointCacheBuilt = nil, nil
     npcCache = {}
     professionDefinitionsCache = nil
@@ -210,6 +212,209 @@ local function questieDB()
     if not compatible then return nil, reason end
   end
   return lib
+end
+
+Q.QuestXPReward = function(questID)
+  local id = tonumber(questID)
+  if not number(id) or id <= 0 or id ~= math.floor(id) then
+    return nil, nil, "The quest ID is invalid."
+  end
+  local lib, libError = questieDB()
+  if not lib then return nil, nil, libError end
+  local support = type(lib.Support) == "table" and type(lib.Support.Get) == "function"
+    and lib.Support.Get("QuestXP")
+  local xpData = support and support.db
+  if type(xpData) ~= "table" then
+    return nil, nil, "QuestieDB quest XP data is unavailable."
+  end
+  local record = xpData[id]
+  if type(record) ~= "table" then
+    return nil, nil, "QuestieDB has no XP record for this quest."
+  end
+  local level, xp = tonumber(record[1]), tonumber(record[2])
+  if not number(xp) or xp < 0 or xp ~= math.floor(xp) then
+    return nil, nil, "QuestieDB XP data for this quest is invalid."
+  end
+  return xp, number(level) and level or nil
+end
+
+Q.QuestXPDetail = function(questID, playerLevel)
+  local xp, level, reason = Q.QuestXPReward(questID)
+  if xp == nil then return "Quest XP unavailable: " .. tostring(reason) end
+  local projection = ToDo.QuestXPProjection
+  local ports = ToDo.Ports
+  if number(playerLevel) and number(level) and level > 0
+    and type(projection) == "table"
+    and type(projection.AdjustReward) == "function"
+    and type(projection.QuestieMultiplier) == "function"
+    and type(projection.FormatDetail) == "function"
+    and type(ports) == "table" and type(ports.Get) == "function" then
+    local game = ports.Get("wow")
+    local getMaxPlayerLevel = type(game) == "table" and game.GetMaxPlayerLevel
+    if type(getMaxPlayerLevel) == "function" then
+      local maxOK, maxLevel = pcall(getMaxPlayerLevel)
+      if maxOK and number(maxLevel) then
+        local multiplier = projection.QuestieMultiplier(
+          questID, xp, level, playerLevel, maxLevel)
+        local reward = projection.AdjustReward(
+          xp, level, playerLevel, maxLevel, multiplier)
+        if number(reward) then
+          return projection.FormatDetail(xp, level, playerLevel, reward, playerLevel)
+        end
+      end
+    end
+  end
+  if number(level) and level > 0 then
+    return string.format("QuestieDB XP reward: %d base XP at quest level %d.", xp, level)
+  end
+  return string.format("QuestieDB XP reward: %d base XP.", xp)
+end
+
+local npcInfo
+
+local function objectiveTextCount(texts, names)
+  local function countBefore(text, name)
+    local normalizedText, normalizedName = lower(text), lower(name)
+    local variants = { normalizedName }
+    local finalTwo, finalOne = normalizedName:sub(-2), normalizedName:sub(-1)
+    if finalTwo == "fe" then
+      variants[#variants + 1] = normalizedName:sub(1, -3) .. "ves"
+    elseif finalOne == "f" then
+      variants[#variants + 1] = normalizedName:sub(1, -2) .. "ves"
+    elseif finalOne == "y" and not normalizedName:sub(-2, -2):match("[aeiou]") then
+      variants[#variants + 1] = normalizedName:sub(1, -2) .. "ies"
+    elseif finalTwo == "ch" or finalTwo == "sh"
+      or finalOne == "s" or finalOne == "x" or finalOne == "z" then
+      variants[#variants + 1] = normalizedName .. "es"
+    else
+      variants[#variants + 1] = normalizedName .. "s"
+    end
+
+    local start = 1
+    while true do
+      local earliestPosition, earliestVariant
+      for _, variant in ipairs(variants) do
+        local position = normalizedText:find(variant, start, true)
+        if position and (not earliestPosition or position < earliestPosition) then
+          earliestPosition, earliestVariant = position, variant
+        end
+      end
+      if not earliestPosition then break end
+      local prefix = normalizedText:sub(1, earliestPosition - 1)
+      local count = tonumber(prefix:match("(%d+)%s*$"))
+      if count and count > 0 then return count end
+      start = earliestPosition + #earliestVariant
+    end
+  end
+
+  for _, name in ipairs(names) do
+    if type(name) == "string" and name ~= "" then
+      for _, text in ipairs(texts) do
+        if type(text) == "string" then
+          local count = countBefore(text, name)
+          if count then return count end
+        end
+      end
+    end
+  end
+end
+
+Q.QuestMobObjectives = function(questID)
+  local id = tonumber(questID)
+  if not number(id) or id <= 0 or id ~= math.floor(id) then
+    return nil, "The quest ID is invalid."
+  end
+  local lib, libError = questieDB()
+  if not lib then return nil, libError end
+  local quest = lib.Quest
+  if type(quest) ~= "table" or type(quest.Get) ~= "function" then
+    return nil, "QuestieDB quest objectives are unavailable."
+  end
+
+  local ok, raw = pcall(quest.Get, id, "objectives")
+  if not ok then
+    return nil, "Could not read QuestieDB quest objectives: " .. tostring(raw)
+  end
+  if type(raw) ~= "table" then
+    return nil, "QuestieDB has no objective record for this quest."
+  end
+
+  local textOK, rawTexts = pcall(quest.Get, id, "objectivesText")
+  local objectiveTexts = {}
+  if textOK and type(rawTexts) == "table" then
+    for _, text in pairs(rawTexts) do
+      if type(text) == "string" then objectiveTexts[#objectiveTexts + 1] = text end
+    end
+  end
+  local objectives = {}
+  local function add(kind, rawIDs, rootID, itemID, text)
+    local ids, seen = {}, {}
+    local function addID(value)
+      local npcID = tonumber(value)
+      if number(npcID) and npcID > 0 and npcID == math.floor(npcID)
+        and not seen[npcID] then
+        seen[npcID] = true
+          ids[#ids + 1] = npcID
+      end
+    end
+    if kind ~= "item" then addID(rootID) end
+    for _, value in pairs(type(rawIDs) == "table" and rawIDs or {}) do
+      addID(value)
+    end
+    if #ids > 0 then
+      local names = {}
+      if kind == "item" then
+          local itemDB = lib.Item
+          if type(itemDB) == "table" and type(itemDB.Get) == "function" then
+            local itemOK, name = pcall(itemDB.Get, tonumber(itemID), "name")
+            if itemOK and type(name) == "string" then names[1] = name end
+          end
+      else
+          for _, npcID in ipairs(ids) do
+            local info = npcInfo(lib, npcID)
+            if info and type(info.name) == "string" then names[#names + 1] = info.name end
+          end
+      end
+      local texts = {}
+      if type(text) == "string" then texts[#texts + 1] = text end
+      for _, objectiveText in ipairs(objectiveTexts) do
+          texts[#texts + 1] = objectiveText
+      end
+      objectives[#objectives + 1] = {
+        kind = kind,
+        npcIDs = ids,
+        rootID = tonumber(rootID),
+          count = objectiveTextCount(texts, names),
+          itemID = tonumber(itemID),
+      }
+    end
+  end
+
+  for _, entry in pairs(type(raw[1] or raw.npcs) == "table" and (raw[1] or raw.npcs) or {}) do
+    if type(entry) == "table" then
+      add("monster", { entry[1] }, entry[1], nil, entry[2])
+    end
+  end
+  for _, entry in pairs(type(raw[5] or raw.killCredits) == "table"
+      and (raw[5] or raw.killCredits) or {}) do
+    if type(entry) == "table" then
+      add("killcredit", entry[1], entry[2], nil, entry[3])
+    end
+  end
+  for _, entry in pairs(type(raw[3] or raw.items) == "table"
+      and (raw[3] or raw.items) or {}) do
+    if type(entry) == "table" then
+      local itemID = tonumber(entry[1])
+      local npcDrops
+      if number(itemID) and type(lib.Item) == "table"
+        and type(lib.Item.GetAll) == "function" then
+        local itemOK, itemFields = pcall(lib.Item.GetAll, itemID, { "npcDrops" })
+        if itemOK and type(itemFields) == "table" then npcDrops = itemFields[1] end
+      end
+      add("item", npcDrops, nil, itemID, entry[2])
+    end
+  end
+  return objectives
 end
 
 local function decodeTable(value, label)
@@ -242,7 +447,7 @@ local function questieAreaMap(lib)
   return map
 end
 
-local function npcInfo(lib, id)
+npcInfo = function(lib, id)
   id = tonumber(id)
   if not number(id) then return end
   if npcCache and npcCache[id] then return npcCache[id] end
@@ -254,6 +459,98 @@ local function npcInfo(lib, id)
   }
   if npcCache then npcCache[id] = result end
   return result
+end
+
+Q.MobExperienceInfo = function(npcIDs, itemID)
+  local lib, reason = questieDB()
+  if not lib then return nil, reason end
+  if type(lib.Npc.GetAll) ~= "function" then
+    return nil, "QuestieDB NPC level data is unavailable."
+  end
+  if type(npcIDs) ~= "table" then
+    return nil, "QuestieDB mob IDs are unavailable."
+  end
+
+  itemID = tonumber(itemID)
+  local getDropRate
+  if itemID then
+    local questie = port("questie")
+    local importModule = type(questie) == "table" and questie.ImportModule
+    if type(importModule) == "function" then
+      local importOK, questieDBModule = pcall(importModule, questie, "QuestieDB")
+      if importOK and type(questieDBModule) == "table" then
+        getDropRate = questieDBModule.GetItemDroprate
+      end
+    end
+    if type(getDropRate) ~= "function" then
+      getDropRate = lib.GetItemDroprate
+    end
+  end
+
+  local targets, seen = {}, {}
+  local missingLevels, missingRates = 0, 0
+  for _, rawID in pairs(npcIDs) do
+    local id = tonumber(rawID)
+    if number(id) and id > 0 and id == math.floor(id) and not seen[id] then
+      seen[id] = true
+      local info = npcInfo(lib, id)
+      if not info then
+        info = { id = id }
+        npcCache[id] = info
+      end
+      if not info.experienceLoaded then
+        local packed = lib.Npc.GetAll(id, { "minLevel", "maxLevel" })
+        if type(packed) == "table" then
+          info.minLevel = tonumber(packed[1])
+          info.maxLevel = tonumber(packed[2])
+        end
+        info.experienceLoaded = true
+      end
+      local target = {
+        npcID = id,
+        minLevel = info.minLevel,
+        maxLevel = info.maxLevel,
+      }
+      if not number(target.minLevel) or target.minLevel <= 0
+        or not number(target.maxLevel) or target.maxLevel <= 0 then
+        missingLevels = missingLevels + 1
+      end
+      if itemID then
+        if type(getDropRate) == "function" then
+          local dropOK, dropData = pcall(getDropRate, itemID, id)
+          if dropOK and type(dropData) == "table" then
+            target.dropRatePercent = tonumber(
+              dropData.dropRatePercent or dropData[1])
+            target.dropRateSource = dropData.source or dropData[2]
+          elseif not dropOK then
+            target.dropRateReason = "Questie drop-rate lookup failed."
+          end
+        end
+        if not number(target.dropRatePercent) or target.dropRatePercent <= 0
+          or target.dropRatePercent > 100 then
+          missingRates = missingRates + 1
+        end
+      end
+      targets[#targets + 1] = target
+    end
+  end
+  if #targets == 0 then return nil, "QuestieDB has no valid mob records for this objective." end
+  table.sort(targets, function(first, second)
+    return first.npcID < second.npcID
+  end)
+
+  local warnings = {}
+  if missingLevels > 0 then
+    warnings[#warnings + 1] = string.format(
+      "QuestieDB has no usable level range for %d possible mob%s.",
+      missingLevels, missingLevels == 1 and "" or "s")
+  end
+  if itemID and missingRates > 0 then
+    warnings[#warnings + 1] = string.format(
+      "Questie has no usable drop rate for %d possible mob/item pair%s; XP uses only known rates.",
+      missingRates, missingRates == 1 and "" or "s")
+  end
+  return targets, #warnings > 0 and table.concat(warnings, " ") or nil
 end
 
 local function hasFlag(value, mask)
@@ -289,17 +586,61 @@ local function pointKey(point)
   return string.format("%s:%.2f:%.2f", tostring(point.c), point.x, point.y)
 end
 
-local function npcPoints(lib, areaMap, info, includeHostile, projectedState)
+local function dungeonLocations(lib, areaID, cachedDungeons)
+  local dungeons = cachedDungeons
+  if type(dungeons) ~= "table" then
+    local support = type(lib) == "table" and type(lib.Support) == "table"
+      and type(lib.Support.Get) == "function" and lib.Support.Get("ZoneDB")
+    local private = type(support) == "table" and support.private
+    dungeons = type(private) == "table" and private.dungeons
+  end
+  if type(dungeons) ~= "table" then return {} end
+  local dungeon = dungeons[areaID] or dungeons[tostring(areaID)]
+  if type(dungeon) == "table" then return dungeon[4] or {} end
+  for _, candidate in pairs(dungeons) do
+    for _, relatedAreaID in ipairs(
+        type(candidate) == "table" and type(candidate[2]) == "table" and candidate[2] or {}) do
+      if tonumber(relatedAreaID) == areaID then
+        return type(candidate[4]) == "table" and candidate[4] or {}
+      end
+    end
+  end
+  return {}
+end
+
+local function npcPoints(lib, areaMap, info, includeHostile, projectedState,
+    includeDungeonEntrances, cachedDungeons)
   if not info or (not includeHostile and not friendlyToPlayer(info, projectedState))
     or type(info.spawns) ~= "table" then return {} end
-  local points, seen = {}, {}
+  local points, seen, usedDungeonEntrance = {}, {}, false
   for area, spawns in pairs(info.spawns) do
     local areaID = tonumber(area)
     local mapID = areaID and (areaMap[areaID] or areaMap[tostring(areaID)])
-    if number(mapID) and mapID > 0 and type(spawns) == "table" then
+    if type(spawns) == "table" then
       for _, spawn in ipairs(spawns) do
         local x, y = type(spawn) == "table" and tonumber(spawn[1]), type(spawn) == "table" and tonumber(spawn[2])
-        if number(x) and number(y) and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
+        if includeDungeonEntrances and (x == -1 or y == -1) then
+          for _, entrance in ipairs(dungeonLocations(lib, areaID, cachedDungeons)) do
+            local entranceMap = type(entrance) == "table" and tonumber(entrance[1])
+            local entranceX = type(entrance) == "table" and tonumber(entrance[2])
+            local entranceY = type(entrance) == "table" and tonumber(entrance[3])
+            if number(entranceMap) and number(entranceX) and number(entranceY) then
+              local point = worldPoint(entranceMap,
+                entranceX / 100, entranceY / 100, info.name)
+              if point then
+                point.targetName = info.name
+                point.recordID = info.id
+                local key = pointKey(point)
+                if not seen[key] then
+                  seen[key] = true
+                  points[#points + 1] = point
+                end
+                usedDungeonEntrance = true
+              end
+            end
+          end
+        elseif number(mapID) and mapID > 0
+          and number(x) and number(y) and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
           local point = worldPoint(mapID, x / 100, y / 100, info.name)
           if point then
             if type(info.name) == "string" and info.name ~= "" then
@@ -312,7 +653,7 @@ local function npcPoints(lib, areaMap, info, includeHostile, projectedState)
       end
     end
   end
-  return points
+  return points, usedDungeonEntrance
 end
 
 local function professionDefinitions()
@@ -501,25 +842,29 @@ local function recipeLearned(spellID, projectedState)
 end
 
 local function loadRecipeItems(lib, progress)
-  if recipeItemCache then return recipeItemCache end
+  if recipeItemCache then return recipeItemCache, nil, recipeItemsBySubclassCache end
   local ids = lib.Item.GetAllIds()
   if type(ids) ~= "table" then return nil, "QuestieDB could not enumerate recipe items." end
-  local rows = {}
+  local rows, rowsBySubclass = {}, {}
   for index, id in ipairs(ids) do
     local item = lib.Item.GetAll(id, ITEM_FIELDS)
     if type(item) == "table" and item[2] == 9 and number(item[3])
       and type(item[5]) == "table" and #item[5] > 0 then
-      rows[#rows + 1] = {
+      local row = {
         id = id, name = item[1], recipeClass = item[2], subClass = item[3],
-        teachesSpell = item[4], vendors = item[5], requiredLevel = item[6],
+        teachesSpell = item[4], vendors = item[5], requiredLevel = item[6], order = index,
       }
+      rows[#rows + 1] = row
+      rowsBySubclass[row.subClass] = rowsBySubclass[row.subClass] or {}
+      rowsBySubclass[row.subClass][#rowsBySubclass[row.subClass] + 1] = row
     end
     if progress and index % 500 == 0 then
       progress(string.format("Searching QuestieDB recipe items (%d/%d)...", index, #ids))
     end
   end
   recipeItemCache = rows
-  return rows
+  recipeItemsBySubclassCache = rowsBySubclass
+  return rows, nil, rowsBySubclass
 end
 
 local function professionTierForItem(itemName, spec)
@@ -581,27 +926,47 @@ end
 local function professionSourceStops(api, lib, areaMap, selected, trainers, checks, progress,
     projectedState)
   if #selected == 0 then return {}, 0, nil, {} end
-  local rows, errorMessage = loadRecipeItems(lib, progress)
-  if not rows then
-    return {}, 0, errorMessage, {
-      { source = "Skill tasks", title = "Profession items", reason = errorMessage },
-    }
-  end
   local stops, missing, warnings, unmapped = {}, 0, {}, {}
   local game = wow(projectedState)
   local level = type(game.UnitLevel) == "function" and game.UnitLevel("player") or nil
+  local specsBySubclass, selectedSubclasses = {}, {}
+  local seenSubclasses = {}
 
   for _, spec in ipairs(selected) do
     spec.nextTier = spec.skillEnabled and nextProfessionTier(spec.state, level) or nil
     spec.skillTaskFound = false
+    local definition = spec.definition
+    local subclass = definition and definition.recipeSubClass
+    if number(subclass) then
+      if not specsBySubclass[subclass] then specsBySubclass[subclass] = {} end
+      specsBySubclass[subclass][#specsBySubclass[subclass] + 1] = spec
+      if not seenSubclasses[subclass] then
+        seenSubclasses[subclass] = true
+        selectedSubclasses[#selectedSubclasses + 1] = subclass
+      end
+    end
   end
 
-  for index, item in ipairs(rows) do
+  local matchingRows = {}
+  if #selectedSubclasses > 0 then
+    local rows, errorMessage, rowsBySubclass = loadRecipeItems(lib, progress)
+    if not rows then
+      return {}, 0, errorMessage, {
+        { source = "Skill tasks", title = "Profession items", reason = errorMessage },
+      }
+    end
+    for _, subclass in ipairs(selectedSubclasses) do
+      for _, item in ipairs(rowsBySubclass[subclass] or {}) do
+        matchingRows[#matchingRows + 1] = item
+      end
+    end
+    table.sort(matchingRows, function(first, second) return first.order < second.order end)
+  end
+
+  for index, item in ipairs(matchingRows) do
     local owned = type(game.GetItemCount) == "function" and game.GetItemCount(item.id) or 0
     local levelOK = not number(item.requiredLevel) or not number(level) or level >= item.requiredLevel
-    for _, spec in ipairs(selected) do
-      local definition = spec.definition
-      if definition and definition.recipeSubClass == item.subClass then
+    for _, spec in ipairs(specsBySubclass[item.subClass] or {}) do
         local manualTier = (not number(item.teachesSpell) or item.teachesSpell <= 0)
           and professionTierForItem(item.name, spec)
         if manualTier then
@@ -678,10 +1043,9 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
               spec.recipeKind)
           end
         end
-      end
     end
-    if progress and index % 500 == 0 then
-      progress(string.format("Matching QuestieDB profession items (%d/%d)...", index, #rows))
+    if progress and index % 50 == 0 then
+      progress(string.format("Matching QuestieDB profession items (%d/%d)...", index, #matchingRows))
     end
   end
 
@@ -840,59 +1204,37 @@ local function addUniquePoint(points, seen, point)
   points[#points + 1] = point
 end
 
-local function questExtraObjectivePoints(api, questID, objectiveText)
-  local lib, reason = questieDB()
-  if not lib then return {}, reason end
-  if type(lib.Quest) ~= "table" or type(lib.Quest.Get) ~= "function" then
-    return {}, "QuestieDB quest data is unavailable."
+local function questExtraObjectivePoints(questID, objectiveText)
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) ~= "table"
+    or type(catalog.GetQuestExtraObjectiveData) ~= "function" then
+    return {}, "Questie extra-objective catalog is unavailable."
   end
-  local extraObjectives = lib.Quest.Get(tonumber(questID), "extraObjectives")
-  if type(extraObjectives) ~= "table" then
-    return {}, "QuestieDB has no extra-objective references for this quest."
-  end
-
-  local provider = type(api) == "table" and api.Provider
-  local targets = type(api) == "table" and api.QuestTargets
-  if type(provider) ~= "table" or type(provider.Positions) ~= "function"
-    or type(targets) ~= "table" or type(targets.Point) ~= "function" then
-    return {}, "MapWise NPC positions are unavailable."
-  end
+  local data, reason = catalog.GetQuestExtraObjectiveData(questID)
+  if type(data) ~= "table" then return {}, reason end
 
   local points, seen, names, nameSeen = {}, {}, {}, {}
-  for _, extra in ipairs(extraObjectives) do
-    local references = type(extra) == "table" and extra[5]
-    for _, reference in ipairs(type(references) == "table" and references or {}) do
-      local npcID = type(reference) == "table" and reference[1] == "monster"
-        and tonumber(reference[2])
-      if number(npcID) then
-        local npc = npcInfo(lib, npcID)
-        local name = npc and type(npc.name) == "string" and npc.name or nil
-        if name and not nameSeen[name] then
-          names[#names + 1] = name
-          nameSeen[name] = true
-        end
-        local spawnPoints = provider:Positions("Npc", npcID)
-        for _, spawn in ipairs(type(spawnPoints) == "table" and spawnPoints or {}) do
-          local mapID = tonumber(spawn.zone)
-          local x, y = tonumber(spawn.x), tonumber(spawn.y)
-          if number(mapID) and number(x) and number(y) then
-            local label = name
-              or (type(objectiveText) == "string" and objectiveText ~= "" and objectiveText)
-              or "Quest objective target"
-            local point = targets:Point(mapID, x, y, label)
-            if point then
-              point.recordID = npcID
-              point.targetName = name
-              addUniquePoint(points, seen, point)
-            end
-          end
-        end
+  for _, npc in ipairs(data.npcs or {}) do
+    local npcID = npc.id
+    local name = npc and type(npc.name) == "string" and npc.name or nil
+    if name and not nameSeen[name] then
+      names[#names + 1] = name
+      nameSeen[name] = true
+    end
+    for _, point in ipairs(npcPoints(
+        nil, data.areaMap, npc, true, nil, true, data.dungeons)) do
+      point.recordID = npcID
+      if name then
+        point.targetName = name
+      elseif type(objectiveText) == "string" and objectiveText ~= "" then
+        point.name = objectiveText
       end
+      addUniquePoint(points, seen, point)
     end
   end
 
   if #points == 0 then
-    return {}, "QuestieDB extra-objective mob references have no routeable MapWise spawn points."
+    return {}, "QuestieDB extra-objective mob references have no routeable Questie spawn points."
   end
   return points, nil, names
 end
@@ -937,17 +1279,6 @@ local function questFinisherPoints(_, questID)
     addUniquePoint(points, seen, point)
     return true
   end
-  local function dungeonLocations(areaID)
-    local dungeon = dungeons[areaID] or dungeons[tostring(areaID)]
-    if dungeon then return dungeon[4] end
-    for _, candidate in pairs(dungeons) do
-      for _, relatedAreaID in ipairs(
-        type(candidate) == "table" and candidate[2] or {}) do
-        if tonumber(relatedAreaID) == areaID then return candidate[4] end
-      end
-    end
-  end
-
   for _, npcID in ipairs(npcIDs) do
     npcID = tonumber(npcID)
     local npc = npcInfo(lib, npcID)
@@ -963,10 +1294,14 @@ local function questFinisherPoints(_, questID)
           type(spawn) == "table" and tonumber(spawn[2])
         if number(x) and number(y) then
           if x == -1 or y == -1 then
-            for _, entrance in ipairs(dungeonLocations(areaID) or {}) do
+            for _, entrance in ipairs(dungeonLocations(lib, areaID)) do
+              local before = #points
               if type(entrance) == "table"
                 and addPoint(entrance[1], entrance[2], entrance[3], npcID, name) then
                 usedDungeonEntrance = true
+                if #points > before then
+                  points[#points].questieDungeonEntrance = true
+                end
               end
             end
           else
@@ -981,6 +1316,63 @@ local function questFinisherPoints(_, questID)
     return {}, "QuestieDB finisher NPCs have no routeable coordinates or known dungeon entrances."
   end
   return points, nil, names, usedDungeonEntrance
+end
+
+local function questDungeonEntrancePoints(_, questID)
+  local oneForAll = port("oneForAll")
+  local dungeons = type(oneForAll) == "table" and oneForAll.DUNGEONS
+  if type(dungeons) ~= "table" then
+    return {}, "OneForAll dungeon quest data is unavailable."
+  end
+  if type(ToDo.RouteGeometry) ~= "table"
+    or type(ToDo.RouteGeometry.World) ~= "function" then
+    return {}, "ToDo Tracker cannot convert OneForAll dungeon entrances."
+  end
+
+  local points, seen, details, matchedQuest = {}, {}, {}, false
+  for _, dungeon in ipairs(dungeons) do
+    local containsQuest = false
+    for _, quest in ipairs(type(dungeon) == "table" and dungeon.quests or {}) do
+      if tonumber(quest.id) == tonumber(questID) then
+        containsQuest = true
+        break
+      end
+    end
+    if containsQuest then
+      matchedQuest = true
+      local zone = dungeon.mapZone
+      local mapIDs = oneForAll.MAP_IDS
+      local mapID = type(mapIDs) == "table" and tonumber(mapIDs[zone])
+      if (not number(mapID) or mapID <= 0)
+        and type(oneForAll.FindMapID) == "function" then
+        local mapOK, found = pcall(oneForAll.FindMapID, oneForAll, zone)
+        mapID = mapOK and tonumber(found)
+      end
+      local x, y = tonumber(dungeon.mapX), tonumber(dungeon.mapY)
+      if number(mapID) and mapID > 0
+        and number(x) and x >= 0 and x <= 100
+        and number(y) and y >= 0 and y <= 100 then
+        local point = ToDo.RouteGeometry.World(mapID, x / 100, y / 100, dungeon.name)
+        if point then
+          point.dungeonName = dungeon.name
+          point.dungeonKey = tostring(dungeon.key or dungeon.name)
+          point.dungeonCoordsUnverified = dungeon.coordsUnverified == true
+          addUniquePoint(points, seen, point)
+          details[#details + 1] = "OneForAll lists this quest in " .. tostring(dungeon.name)
+            .. "; the entrance coordinates are "
+            .. (dungeon.coordsUnverified == true and "unverified." or "recorded.")
+          break
+        end
+      end
+    end
+  end
+
+  if #points == 0 then
+    return {}, matchedQuest
+      and "OneForAll lists this quest in a dungeon but has no usable entrance coordinates."
+      or "OneForAll has no dungeon mapping for this quest."
+  end
+  return points, nil, table.concat(details, " ")
 end
 
 local function trackerObjectivePoints(api, questID, objectiveIndex, label)
@@ -1163,6 +1555,32 @@ local function itemName(lib, itemID)
   return "Item #" .. tostring(itemID)
 end
 
+local function itemCanBePrecollected(lib, itemID)
+  local itemClass, flags
+  if lib and lib.Item and type(lib.Item.GetAll) == "function" then
+    local packed = lib.Item.GetAll(itemID, { "class", "flags" })
+    if type(packed) == "table" then itemClass, flags = packed[1], packed[2] end
+  end
+  local api = wow()
+  local enum = lib and lib.Enum
+  local questClass = enum and enum.itemClasses and enum.itemClasses.QUEST or 12
+  local itemFlags = (enum and enum.itemFlags) or (api.Enum and api.Enum.ItemFlags)
+  local questFlag = type(itemFlags) == "table"
+    and (itemFlags.QUEST_ITEM or itemFlags.QuestItem)
+  if hasFlag(flags, questFlag) then return false end
+  if number(tonumber(itemClass)) then
+    return tonumber(itemClass) ~= tonumber(questClass)
+  end
+  if number(flags) and number(questFlag) then return true end
+
+  if type(api.GetItemInfo) == "function" then
+    local info = { pcall(api.GetItemInfo, itemID) }
+    local clientClass = info[1] and tonumber(info[13])
+    if number(clientClass) then return clientClass ~= tonumber(questClass) end
+  end
+  return false
+end
+
 local function itemAuctionable(lib, itemID)
   local api = wow()
   local itemClass, flags
@@ -1325,18 +1743,23 @@ end
 local function itemObjectiveSources(api, itemID, progress, categories)
   local result = {
     points = {},
+    precollectable = false,
     auctionHousePoints = {},
     farmingPoints = {},
     craftingPoints = {},
     questieMobDropPoints = {},
     questieMobDropNames = {},
+    questieMobDropIDs = {},
     questieMobDropKnown = false,
+    questieMobDropUsesDungeonEntrance = false,
+    farmingMobIDs = {},
     details = {},
     fallbackDetails = { auctionHouse = {}, farming = {}, crafting = {} },
   }
   itemID = tonumber(itemID)
   if not number(itemID) then return result end
   local lib = questieDB()
+  result.precollectable = itemCanBePrecollected(lib, itemID)
   local areaMap = lib and questieAreaMap(lib)
   local pointSeen = {}
   local categorySeen = {
@@ -1346,6 +1769,8 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   }
   local questieDropSeen = {}
   local questieDropNameSeen = {}
+  local questieDropIDSeen = {}
+  local farmingMobIDSeen = {}
   local function addPoint(category, point)
     if category == "auctionHouse" then
       addUniquePoint(result.auctionHousePoints, categorySeen.auctionHouse, point)
@@ -1364,7 +1789,12 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     local npcDrops = type(itemFields) == "table" and itemFields[1]
     for _, npcID in pairs(type(npcDrops) == "table" and npcDrops or {}) do
       if number(tonumber(npcID)) then
+        local numericNPCID = tonumber(npcID)
         result.questieMobDropKnown = true
+        if not questieDropIDSeen[numericNPCID] then
+          questieDropIDSeen[numericNPCID] = true
+          result.questieMobDropIDs[#result.questieMobDropIDs + 1] = numericNPCID
+        end
         local canReadNPC = type(lib.Npc) == "table" and type(lib.Npc.GetAll) == "function"
         local npc = canReadNPC and npcInfo(lib, npcID)
         if type(npc) == "table" and type(npc.name) == "string" and npc.name ~= ""
@@ -1373,7 +1803,15 @@ local function itemObjectiveSources(api, itemID, progress, categories)
           result.questieMobDropNames[#result.questieMobDropNames + 1] = npc.name
         end
         if areaMap and canReadNPC then
-          for _, point in ipairs(npc and npcPoints(lib, areaMap, npc, true) or {}) do
+          local mobPoints, usedDungeonEntrance = {}, false
+          if npc then
+            mobPoints, usedDungeonEntrance = npcPoints(
+              lib, areaMap, npc, true, nil, true)
+          end
+          if usedDungeonEntrance then
+            result.questieMobDropUsesDungeonEntrance = true
+          end
+          for _, point in ipairs(mobPoints) do
             addUniquePoint(result.questieMobDropPoints, questieDropSeen, point)
           end
         end
@@ -1381,8 +1819,12 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     end
   end
   table.sort(result.questieMobDropNames)
+  table.sort(result.questieMobDropIDs)
+  table.sort(result.farmingMobIDs)
   if #result.questieMobDropPoints > 0 then
-    result.details[1] = "QuestieDB mob-drop locations take priority for this quest item."
+    result.details[1] = result.questieMobDropUsesDungeonEntrance
+      and "QuestieDB mob drops include known dungeon entrances."
+      or "QuestieDB mob-drop locations take priority for this quest item."
     return result
   end
   if result.questieMobDropKnown then
@@ -1441,6 +1883,13 @@ local function itemObjectiveSources(api, itemID, progress, categories)
       if type(ToDo.RouteGeometry) == "table"
         and type(ToDo.RouteGeometry.World) == "function" then
         for index, npcID in ipairs(dropIDs) do
+          local numericNPCID = tonumber(npcID)
+          if number(numericNPCID) and numericNPCID > 0
+            and numericNPCID == math.floor(numericNPCID)
+            and not farmingMobIDSeen[numericNPCID] then
+            farmingMobIDSeen[numericNPCID] = true
+            result.farmingMobIDs[#result.farmingMobIDs + 1] = numericNPCID
+          end
           local mob = type(reagentMobs) == "table" and reagentMobs[npcID]
           local mapID = type(mob) == "table" and tonumber(mob[2])
           local x = type(mob) == "table" and tonumber(mob[3])
@@ -1451,11 +1900,14 @@ local function itemObjectiveSources(api, itemID, progress, categories)
             point = worldPoint(mapID, x / 100, y / 100, mob[1])
           end
           if point then
+            point.recordID = numericNPCID
+            if type(mob[1]) == "string" then point.targetName = mob[1] end
             addPoint("farming", point)
             dropCount = dropCount + 1
           elseif lib and areaMap then
             local info = npcInfo(lib, npcID)
             for _, fallbackPoint in ipairs(npcPoints(lib, areaMap, info, true)) do
+              fallbackPoint.recordID = numericNPCID
               addPoint("farming", fallbackPoint)
               dropCount = dropCount + 1
             end
@@ -1573,6 +2025,8 @@ local function collectQuestieSkillStops(api, db, progress, projectedState)
   local professionStates = currentProfessionStates(projectedState)
   local selected = selectedProfessions(db, professionStates, projectedState)
   local stops, missing, warnings, unmapped = {}, 0, {}, {}
+  local classSkillBlacklist = type(db.classSkillBlacklist) == "table"
+    and db.classSkillBlacklist or {}
   local checks
   if type(projectedState) == "table" then
     checks = type(projectedState.trainerChecks) == "table"
@@ -1635,19 +2089,34 @@ local function collectQuestieSkillStops(api, db, progress, projectedState)
           local rank = type(spell) == "table" and tonumber(spell[4]) or 0
           if not spellLevel or not spellID or not spellName or spellName == "" then
             missing = missing + 1
+            local incompleteSpellID = type(spell) == "table" and tonumber(spell[2])
             addUnmapped(unmapped, "Class skills", "Class trainer spell",
-              "OneForAll returned an incomplete class-trainer spell record.", "classSkill")
+              "OneForAll returned an incomplete class-trainer spell record.", "classSkill",
+              number(incompleteSpellID) and incompleteSpellID > 0 and {
+                kind = "classSkill",
+                spellID = incompleteSpellID,
+                questTitle = "Class trainer spell #" .. tostring(incompleteSpellID),
+              } or nil)
+          elseif classSkillBlacklist[spellID] or classSkillBlacklist[tostring(spellID)] then
+            -- Omit only the explicitly ignored spell.
           elseif #points == 0 then
             missing = missing + 1
             noTrainerWarning = noTrainerWarning or "QuestieDB has no located class trainer for your class."
+            local taskName = spellName .. (rank > 0 and (" (Rank " .. rank .. ")") or "")
             addUnmapped(unmapped, "Class skills", spellName,
-              noTrainerWarning, "classSkill")
+              noTrainerWarning, "classSkill", {
+                kind = "classSkill",
+                spellID = spellID,
+                questTitle = "Learn " .. taskName,
+                objectiveText = "Train at a class trainer",
+              })
           else
             local taskName = spellName .. (rank > 0 and (" (Rank " .. rank .. ")") or "")
             local spellPoints = {}
             for index, point in ipairs(points) do spellPoints[index] = point end
             stops[#stops + 1] = {
               kind = "classSkill", sourceKind = "classSkill",
+              spellID = spellID,
               questTitle = "Learn " .. taskName,
               objectiveText = "Train at a class trainer",
               details = {
@@ -1738,9 +2207,370 @@ local function markTrainerReview(db)
   return changed
 end
 
+local function questEntityPoints(kind, ids, label)
+  local lib, libError = questieDB()
+  if not lib then return {}, libError end
+  local areaMap, areaError = questieAreaMap(lib)
+  if type(areaMap) ~= "table" then return {}, areaError end
+
+  local points, seen, names, nameSeen = {}, {}, {}, {}
+  local function addName(name)
+    if type(name) == "string" and name ~= "" and not nameSeen[name] then
+      names[#names + 1] = name
+      nameSeen[name] = true
+    end
+  end
+  for _, rawID in ipairs(type(ids) == "table" and ids or {}) do
+    local id = tonumber(rawID)
+    if number(id) and id > 0 and id == math.floor(id) then
+      local name, entityPoints
+      if kind == "npc" then
+        local info = npcInfo(lib, id)
+        name = info and info.name
+        entityPoints = npcPoints(lib, areaMap, info, true, nil, true)
+      elseif kind == "object" and type(lib.Object) == "table"
+        and type(lib.Object.GetAll) == "function" then
+        local ok, fields = pcall(lib.Object.GetAll, id, { "name", "spawns" })
+        if ok and type(fields) == "table" then
+          name = fields[1]
+          entityPoints = {}
+          for rawAreaID, spawns in pairs(type(fields[2]) == "table" and fields[2] or {}) do
+            local mapID = tonumber(areaMap[rawAreaID] or areaMap[tostring(rawAreaID)])
+            for _, spawn in ipairs(type(spawns) == "table" and spawns or {}) do
+              local x = type(spawn) == "table" and tonumber(spawn[1])
+              local y = type(spawn) == "table" and tonumber(spawn[2])
+              if number(mapID) and mapID > 0 and number(x) and number(y)
+                and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
+                local point = worldPoint(mapID, x / 100, y / 100, name or label)
+                if point then
+                  point.recordID = id
+                  point.targetName = name
+                  entityPoints[#entityPoints + 1] = point
+                end
+              end
+            end
+          end
+        end
+      end
+      addName(name)
+      for _, point in ipairs(entityPoints or {}) do
+        point.recordID = point.recordID or id
+        point.targetName = point.targetName or name
+        addUniquePoint(points, seen, point)
+      end
+    end
+  end
+  return points, nil, names
+end
+
+local function questRelationPoints(api, questID, relationName)
+  local lib, reason = questieDB()
+  if not lib then return {}, reason end
+  if type(lib.Quest) ~= "table" or type(lib.Quest.Get) ~= "function" then
+    return {}, "QuestieDB quest relations are unavailable."
+  end
+  local ok, relation = pcall(lib.Quest.Get, tonumber(questID), relationName)
+  if not ok then return {}, "Could not read QuestieDB quest locations." end
+  if type(relation) ~= "table" then return {}, "QuestieDB has no quest location records." end
+
+  local points, names, usedDungeonEntrance = {}, {}, false
+  if relationName == "finishedBy" then
+    local npcPoints, _, npcNames, usedEntrance = questFinisherPoints(api, questID)
+    for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
+    for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
+    usedDungeonEntrance = usedEntrance == true
+  else
+    local npcPoints, _, npcNames = questEntityPoints("npc", relation[1])
+    for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
+    for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
+  end
+  local objectPoints, _, objectNames = questEntityPoints("object", relation[2])
+  for _, point in ipairs(objectPoints or {}) do points[#points + 1] = point end
+  for _, name in ipairs(objectNames or {}) do names[#names + 1] = name end
+
+  if relationName == "startedBy" then
+    for _, itemID in ipairs(type(relation[3]) == "table" and relation[3] or {}) do
+      local sources = itemObjectiveSources(api, itemID, nil, { "farming" })
+      local candidates = type(sources) == "table" and sources.points or {}
+      for _, point in ipairs(candidates) do points[#points + 1] = point end
+    end
+  end
+  return points, nil, names, usedDungeonEntrance
+end
+
+local function questTaskPlan(questID)
+  questID = tonumber(questID)
+  if not number(questID) or questID <= 0 or questID ~= math.floor(questID) then
+    return nil, "The quest ID is invalid."
+  end
+  local lib, reason = questieDB()
+  if not lib then return nil, reason end
+  if type(lib.Quest) ~= "table" or type(lib.Quest.Get) ~= "function" then
+    return nil, "QuestieDB quest objectives are unavailable."
+  end
+  local objectivesOK, raw = pcall(lib.Quest.Get, questID, "objectives")
+  if not objectivesOK then return nil, "Could not read QuestieDB quest objectives." end
+  if type(raw) ~= "table" then return nil, "QuestieDB has no objective record for this quest." end
+
+  local textOK, rawTexts = pcall(lib.Quest.Get, questID, "objectivesText")
+  local objectiveTexts = {}
+  for _, value in pairs(textOK and type(rawTexts) == "table" and rawTexts or {}) do
+    if type(value) == "string" then objectiveTexts[#objectiveTexts + 1] = value end
+  end
+  local mobObjectives = Q.QuestMobObjectives(questID) or {}
+  local plan = { questID = questID, goals = {}, starts = {}, turnIns = {}, missing = 0 }
+
+  local function labelFor(kind, id, text)
+    if type(text) == "string" and text ~= "" then return text end
+    if kind == "npc" then
+      local info = npcInfo(lib, id)
+      if info and type(info.name) == "string" then return info.name end
+    elseif kind == "item" then
+      return itemName(lib, id)
+    elseif kind == "object" and type(lib.Object) == "table"
+      and type(lib.Object.GetAll) == "function" then
+      local ok, values = pcall(lib.Object.GetAll, id, { "name" })
+      if ok and type(values) == "table" and type(values[1]) == "string" then
+        return values[1]
+      end
+    end
+    return string.format("%s #%s", kind, tostring(id))
+  end
+
+  local function countFor(kind, id, npcIDs, label)
+    for _, objective in ipairs(mobObjectives) do
+      local matches = kind == "item" and objective.kind == "item"
+        and tonumber(objective.itemID) == tonumber(id)
+      if kind == "npc" and objective.kind ~= "item" then
+        matches = tonumber(objective.rootID) == tonumber(id)
+        for _, npcID in ipairs(npcIDs or {}) do
+          for _, objectiveNPCID in ipairs(objective.npcIDs or {}) do
+            if tonumber(npcID) == tonumber(objectiveNPCID) then matches = true end
+          end
+        end
+      end
+      if matches and number(tonumber(objective.count)) then
+        return tonumber(objective.count)
+      end
+    end
+    return objectiveTextCount(objectiveTexts, { label })
+  end
+
+  local function eventPoints(spawns, label)
+    local areaMap = questieAreaMap(lib)
+    if type(areaMap) ~= "table" then return {} end
+    local points, seen = {}, {}
+    for rawAreaID, rows in pairs(type(spawns) == "table" and spawns or {}) do
+      local mapID = tonumber(areaMap[rawAreaID] or areaMap[tostring(rawAreaID)])
+      for _, spawn in ipairs(type(rows) == "table" and rows or {}) do
+        local x = type(spawn) == "table" and tonumber(spawn[1])
+        local y = type(spawn) == "table" and tonumber(spawn[2])
+        if number(mapID) and mapID > 0 and number(x) and number(y)
+          and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
+          addUniquePoint(points, seen, worldPoint(mapID, x / 100, y / 100, label))
+        end
+      end
+    end
+    return points
+  end
+
+  local function addEventGoal(label, spawns, key)
+    label = type(label) == "string" and label ~= "" and label or "Quest event"
+    local points = eventPoints(spawns, label)
+    plan.goals[#plan.goals + 1] = {
+      kind = "event",
+      id = tonumber(key),
+      label = label,
+      count = 1,
+      points = points,
+      sources = {},
+      record = { id = "quest-event:" .. tostring(questID) .. ":" .. tostring(key),
+        kind = "event", name = label },
+    }
+    if #points == 0 then plan.missing = plan.missing + 1 end
+  end
+
+  local function addGoal(kind, id, text, npcIDs, rootID, relatedItemID)
+    id = tonumber(id)
+    if not number(id) or id <= 0 or id ~= math.floor(id) then return end
+    local label = labelFor(kind, id, text)
+    local goal = {
+      kind = kind,
+      id = id,
+      rootID = tonumber(rootID),
+      npcIDs = npcIDs or {},
+      itemID = kind == "item" and id or tonumber(relatedItemID),
+      label = label,
+      count = countFor(kind, id, npcIDs, label),
+      record = { id = kind .. ":" .. tostring(id), gameId = id, kind = kind, name = label },
+      points = {},
+      sources = {},
+    }
+    if kind == "npc" then
+      local ids, seen = {}, {}
+      for _, npcID in ipairs(npcIDs or { id }) do
+        npcID = tonumber(npcID)
+        if number(npcID) and npcID > 0 and not seen[npcID] then
+          seen[npcID] = true
+          ids[#ids + 1] = npcID
+        end
+      end
+      if #ids == 0 then ids[1] = id end
+      goal.npcIDs = ids
+      goal.points = questEntityPoints("npc", ids, label)
+    elseif kind == "object" then
+      goal.points = questEntityPoints("object", { id }, label)
+    elseif kind == "item" then
+      local itemSources = itemObjectiveSources(wow(), id, nil, { "farming" })
+      goal.itemSources = itemSources
+      local candidates = itemSources.questieMobDropPoints
+      if type(candidates) ~= "table" or #candidates == 0 then
+        candidates = itemSources.farmingPoints
+      end
+      for _, point in ipairs(type(candidates) == "table" and candidates or {}) do
+        goal.points[#goal.points + 1] = point
+      end
+      goal.sources = itemSources
+      goal.npcIDs = itemSources.questieMobDropIDs or {}
+    elseif kind == "spell" and tonumber(relatedItemID) then
+      local itemSources = itemObjectiveSources(wow(), relatedItemID, nil, { "farming" })
+      goal.itemSources = itemSources
+      goal.points = itemSources.questieMobDropPoints
+      if type(goal.points) ~= "table" or #goal.points == 0 then
+        goal.points = itemSources.farmingPoints or {}
+      end
+    end
+    if #goal.points == 0 then plan.missing = plan.missing + 1 end
+    plan.goals[#plan.goals + 1] = goal
+  end
+
+  local function objectiveGroup(groupIndex, kind)
+    local entries = raw[groupIndex]
+    if type(entries) ~= "table" then
+      entries = raw[kind == "npc" and "npcs" or kind == "object" and "objects" or "items"]
+    end
+    for _, entry in ipairs(type(entries) == "table" and entries or {}) do
+      if type(entry) == "table" then
+        addGoal(kind, entry[1] or entry.id, entry[2] or entry.text,
+          kind == "npc" and { tonumber(entry[1] or entry.id) } or nil)
+      end
+    end
+  end
+  objectiveGroup(1, "npc")
+  objectiveGroup(2, "object")
+  objectiveGroup(3, "item")
+  for _, entry in ipairs(type(raw[5]) == "table" and raw[5] or {}) do
+    if type(entry) == "table" then
+      local ids, seen = {}, {}
+      for _, npcID in pairs(type(entry[1]) == "table" and entry[1] or {}) do
+        npcID = tonumber(npcID)
+        if number(npcID) and npcID > 0 and not seen[npcID] then
+          seen[npcID] = true
+          ids[#ids + 1] = npcID
+        end
+      end
+      local rootID = tonumber(entry[2])
+      if rootID and not seen[rootID] then ids[#ids + 1] = rootID end
+      addGoal("npc", rootID or ids[1], entry[3], ids, rootID)
+    end
+  end
+  for _, entry in ipairs(type(raw[6]) == "table" and raw[6] or {}) do
+    if type(entry) == "table" then
+      addGoal("spell", entry[1], entry[2], nil, nil, entry[3])
+    end
+  end
+  local reputation = raw[4]
+  if type(reputation) == "table" then
+    plan.goals[#plan.goals + 1] = {
+      kind = "reputation",
+      label = "Reputation: " .. tostring(reputation.value or reputation[2] or "unknown"),
+      points = {},
+      sources = {},
+      mapless = true,
+    }
+  end
+  local triggerOK, triggerEnd = pcall(lib.Quest.Get, questID, "triggerEnd")
+  if triggerOK and type(triggerEnd) == "table" then
+    addEventGoal(triggerEnd[1], triggerEnd[2], "triggerEnd")
+  end
+  plan.extraObjectiveLocationsByIndex = {}
+  local extrasOK, extraObjectives = pcall(lib.Quest.Get, questID, "extraObjectives")
+  local extraLocationSeen = {}
+  for _, extra in ipairs(extrasOK and type(extraObjectives) == "table"
+      and extraObjectives or {}) do
+    local objectiveIndex = type(extra) == "table" and tonumber(extra[4])
+    if objectiveIndex and objectiveIndex > 0 and objectiveIndex == math.floor(objectiveIndex)
+      and type(extra[1]) == "table" then
+      local points = eventPoints(extra[1], extra[3])
+      if #points > 0 then
+        local location = plan.extraObjectiveLocationsByIndex[objectiveIndex]
+        if not location then
+          location = {
+            label = extra[3],
+            points = {},
+          }
+          plan.extraObjectiveLocationsByIndex[objectiveIndex] = location
+          extraLocationSeen[objectiveIndex] = {}
+        end
+        for _, point in ipairs(points) do
+          addUniquePoint(location.points, extraLocationSeen[objectiveIndex], point)
+        end
+      end
+    end
+  end
+
+  for _, relationName in ipairs({ "startedBy", "finishedBy" }) do
+    local points, locationError, names, usedDungeonEntrance =
+      questRelationPoints(wow(), questID, relationName)
+    if #points > 0 then
+      local records, byKey = {}, {}
+      for pointIndex, point in ipairs(points) do
+        if type(point) == "table" then
+          local id = point.recordID
+          local name = point.targetName or point.name
+            or names and names[pointIndex]
+          local key = id ~= nil and ("id:" .. tostring(id))
+            or name ~= nil and ("name:" .. tostring(name))
+            or ("point:" .. tostring(pointIndex))
+          local record = byKey[key]
+          if not record then
+            record = {
+              id = id or (tostring(relationName) .. ":" .. tostring(#records + 1)),
+              name = name,
+              positions = {},
+            }
+            byKey[key] = record
+            records[#records + 1] = record
+          end
+          record.positions[#record.positions + 1] = point
+        end
+      end
+      local target = relationName == "startedBy" and "starts" or "turnIns"
+      plan[target] = records
+      if relationName == "finishedBy" then
+        plan.turnInUsesDungeonEntrance = usedDungeonEntrance == true
+      end
+    elseif locationError then
+      plan[relationName == "startedBy" and "startReason" or "turnInReason"] = locationError
+    end
+  end
+  return plan
+end
+
+Q.QuestEntityPoints = questEntityPoints
+Q.QuestStarterPoints = function(api, questID)
+  return questRelationPoints(api, questID, "startedBy")
+end
+Q.QuestTaskPlan = questTaskPlan
 Q.CollectSkillStops = collectQuestieSkillStops
 Q.MarkTrainerReview = markTrainerReview
 Q.ItemObjectiveSources = itemObjectiveSources
+Q.IsPrecollectableItem = function(itemID)
+  itemID = tonumber(itemID)
+  if not number(itemID) then return false end
+  return itemCanBePrecollected(questieDB(), itemID)
+end
 Q.TrackerObjectivePoints = trackerObjectivePoints
 Q.QuestExtraObjectivePoints = questExtraObjectivePoints
+Q.QuestDungeonEntrancePoints = questDungeonEntrancePoints
 Q.QuestFinisherPoints = questFinisherPoints

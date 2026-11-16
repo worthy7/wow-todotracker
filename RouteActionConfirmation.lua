@@ -7,11 +7,11 @@ ToDo.RouteActionConfirmation = Confirmation
 local flightEvents = {
   TAXIMAP_OPENED = true,
   TAXI_NODE_STATUS_CHANGED = true,
-  MAP_EXPLORATION_UPDATED = true,
 }
 
 function Confirmation.ExpectedAction(step)
   if type(step) ~= "table" then return nil end
+  if step.preQuestCollectible == true then return nil end
   local questID = tonumber(step.questID)
   if step.kind == "objective" and questID and step.questObjectiveIndex then
     return {
@@ -42,11 +42,158 @@ function Confirmation.ExpectedAction(step)
   end
 end
 
-function Confirmation.RequiresFullRouteRefresh(result)
+function Confirmation.FindUnexpectedAvailableQuestIDs(previousAvailability,
+    currentAvailability, steps)
+  local previous = type(previousAvailability) == "table"
+    and previousAvailability.available or {}
+  local current = type(currentAvailability) == "table"
+    and currentAvailability.available or {}
+  local planned = {}
+  for _, step in ipairs(type(steps) == "table" and steps or {}) do
+    local questID = step.kind == "availableQuest" and tonumber(step.questID)
+    if questID then planned[questID] = true end
+    local futureQuestID = step.futureQuestStage == true
+      and tonumber(step.plannedForAvailableQuestID)
+    if futureQuestID then planned[futureQuestID] = true end
+  end
+
+  local unexpected = {}
+  for rawQuestID, available in pairs(current) do
+    local questID = tonumber(rawQuestID)
+    if available == true and questID and previous[questID] ~= true
+      and previous[tostring(questID)] ~= true and not planned[questID] then
+      unexpected[questID] = true
+    end
+  end
+  return unexpected
+end
+
+function Confirmation.ApplyBagItemProgress(steps, bagItems)
+  if type(steps) ~= "table" or type(bagItems) ~= "table" then
+    return steps, 0, false
+  end
+  local updated, changedCount, thresholdChanged = {}, 0, false
+  for key, value in pairs(steps) do
+    if type(key) ~= "number" then updated[key] = value end
+  end
+  for index, step in ipairs(steps) do
+    local replacement = step
+    if type(step) == "table" and step.kind == "availableQuest"
+      and type(step.precollectItemRequirements) == "table" then
+      local requirements, requirementsChanged = {}, false
+      for requirementIndex, requirement in ipairs(step.precollectItemRequirements) do
+        local itemID = type(requirement) == "table" and tonumber(requirement.itemID)
+        local required = type(requirement) == "table" and tonumber(requirement.required)
+        local count = itemID and (tonumber(bagItems[itemID] or bagItems[tostring(itemID)]) or 0)
+        if itemID and required and required > 0 and count and count >= 0 then
+          local previousCount = tonumber(requirement.current) or 0
+          if count ~= previousCount then
+            requirementsChanged = true
+            if (previousCount >= required) ~= (count >= required) then
+              thresholdChanged = true
+            end
+          end
+          local updatedRequirement = {}
+          for field, value in pairs(requirement) do updatedRequirement[field] = value end
+          updatedRequirement.current = count
+          requirements[requirementIndex] = updatedRequirement
+        else
+          requirements[requirementIndex] = requirement
+        end
+      end
+      if requirementsChanged then
+        replacement = {}
+        for field, value in pairs(step) do replacement[field] = value end
+        replacement.precollectItemRequirements = requirements
+        changedCount = changedCount + 1
+      end
+    elseif type(step) == "table" and step.inventoryTracked == true then
+      local itemID = tonumber(step.objectiveItemID)
+      local required = tonumber(step.objectiveRequired)
+      local count = itemID and (tonumber(bagItems[itemID] or bagItems[tostring(itemID)]) or 0)
+      if itemID and required and required > 0 and count and count >= 0 then
+        local current = math.min(count, required)
+        local satisfied = current >= required
+        local previous = tonumber(step.objectiveCurrent) or 0
+        if current ~= previous or step.precollectSatisfied ~= satisfied then
+          replacement = {}
+          for field, value in pairs(step) do replacement[field] = value end
+          replacement.objectiveCurrent = current
+          replacement.objectiveCurrentKnown = true
+          if step.preQuestCollectible == true then
+            replacement.precollectSatisfied = satisfied
+          end
+          replacement.progressText = string.format("%d/%d", current, required)
+          changedCount = changedCount + 1
+          if step.preQuestCollectible == true
+            and (previous >= required) ~= satisfied then
+            thresholdChanged = true
+          end
+        end
+      end
+    end
+    updated[index] = replacement
+  end
+  return updated, changedCount, thresholdChanged
+end
+
+function Confirmation.RequiresFullRouteRefresh(result, isFirstStep)
   return type(result) == "table"
     and result.status == "confirmed"
     and type(result.expected) == "table"
     and result.expected.type == "completeQuestObjective"
+    and isFirstStep ~= true
+end
+
+local function ApplyAcceptedQuestToRoute(steps, index, result, replacements)
+  local questID = type(result.expected) == "table"
+    and tonumber(result.expected.questID)
+  if not questID or steps[index].kind ~= "availableQuest"
+    or tonumber(steps[index].questID) ~= questID then
+    return steps, index, false, false
+  end
+
+  local replacementsByKey, usedReplacementKeys = {}, {}
+  for _, replacement in ipairs(replacements or {}) do
+    if type(replacement) == "table" and type(replacement.routeKey) == "string" then
+      replacementsByKey[replacement.routeKey] = replacement
+    end
+  end
+
+  local hasPlannedStages, allStagesMatched, allReplacementsMatched = false, true, true
+  local nextSteps = {}
+  for stepIndex, step in ipairs(steps) do
+    local plannedQuestID = tonumber(step.plannedForAvailableQuestID)
+    if step.futureQuestStage == true and plannedQuestID == questID then
+      hasPlannedStages = true
+      local replacement = type(step.routeKey) == "string"
+        and replacementsByKey[step.routeKey]
+      if replacement then
+        local activated = {}
+        for key, value in pairs(replacement) do activated[key] = value end
+        activated.futureUntilAccepted = nil
+        activated.futureQuestStage = nil
+        activated.plannedForAvailableQuestID = nil
+        nextSteps[#nextSteps + 1] = activated
+        usedReplacementKeys[step.routeKey] = true
+      else
+        allStagesMatched = false
+      end
+    elseif stepIndex ~= index then
+      nextSteps[#nextSteps + 1] = step
+    end
+  end
+
+  for _, replacement in ipairs(replacements or {}) do
+    local key = type(replacement) == "table" and replacement.routeKey
+    if not (type(key) == "string" and usedReplacementKeys[key]) then
+      allReplacementsMatched = false
+      nextSteps[#nextSteps + 1] = replacement
+    end
+  end
+
+  local reconciled = hasPlannedStages and allStagesMatched and allReplacementsMatched
+  return nextSteps, math.min(index, #nextSteps), true, reconciled
 end
 
 function Confirmation.ApplyToRoute(steps, index, result, replacements)
@@ -57,32 +204,289 @@ function Confirmation.ApplyToRoute(steps, index, result, replacements)
   if not steps[index] or result.status == "mismatch" then
     return steps, index, false
   end
+  if result.status == "confirmed" and type(result.expected) == "table"
+    and result.expected.type == "acceptQuest" then
+    return ApplyAcceptedQuestToRoute(steps, index, result, replacements)
+  end
+
+  local replaceTurnIns = {}
+  if result.status == "confirmed" and type(result.expected) == "table"
+    and result.expected.type == "completeQuestObjective" then
+    for _, replacement in ipairs(replacements or {}) do
+      local questID = replacement.kind == "turnin" and tonumber(replacement.questID)
+      if questID then
+        for stepIndex, step in ipairs(steps) do
+          if stepIndex ~= index and step.kind == "turnin"
+            and tonumber(step.questID) == questID then
+            replaceTurnIns[questID] = replacement
+            break
+          end
+        end
+      end
+    end
+  end
 
   local nextSteps = {}
   for stepIndex, step in ipairs(steps) do
     if stepIndex ~= index then
-      nextSteps[#nextSteps + 1] = step
+      local questID = step.kind == "turnin" and tonumber(step.questID)
+      local replacement = questID and replaceTurnIns[questID]
+      if replacement then
+        nextSteps[#nextSteps + 1] = replacement
+      else
+        nextSteps[#nextSteps + 1] = step
+      end
     elseif result.status == "progress" then
       local updated = {}
       for key, value in pairs(step) do updated[key] = value end
       if result.expected.type == "completeQuestObjective" then
         updated.objectiveCurrent = result.actual.current or updated.objectiveCurrent
         updated.objectiveRequired = result.actual.required or updated.objectiveRequired
+        if type(result.actual.text) == "string" then
+          updated.objectiveText = result.actual.text
+        end
         if updated.objectiveRequired and updated.objectiveCurrent then
-          updated.progressText = string.format("%s/%s",
-            tostring(updated.objectiveCurrent), tostring(updated.objectiveRequired))
+          local objectiveText = updated.objectiveText
+          local replacements = 0
+          if type(objectiveText) == "string" then
+            objectiveText, replacements = objectiveText:gsub(
+              "(%d+)(%s*/%s*)(%d+)", function(_, separator)
+                return tostring(updated.objectiveCurrent) .. separator
+                  .. tostring(updated.objectiveRequired)
+              end, 1)
+          end
+          if replacements > 0 then
+            updated.objectiveText = objectiveText
+            updated.progressText = nil
+          else
+            updated.progressText = string.format("%s/%s",
+              tostring(updated.objectiveCurrent), tostring(updated.objectiveRequired))
+          end
         end
       end
       nextSteps[#nextSteps + 1] = updated
       index = #nextSteps
     else
       for _, replacement in ipairs(replacements or {}) do
-        nextSteps[#nextSteps + 1] = replacement
+        local questID = replacement.kind == "turnin" and tonumber(replacement.questID)
+        if not (questID and replaceTurnIns[questID]) then
+          nextSteps[#nextSteps + 1] = replacement
+        end
       end
     end
   end
   local nextIndex = #nextSteps > 0 and math.min(index, #nextSteps) or nil
   return nextSteps, nextIndex, true
+end
+
+function Confirmation.ApplyBookPickup(steps, itemID)
+  itemID = tonumber(itemID)
+  if type(steps) ~= "table" or not itemID or itemID <= 0
+    or itemID ~= math.floor(itemID) then
+    return steps, nil, 0, false
+  end
+
+  local pickupIndex
+  for index, step in ipairs(steps) do
+    if step.kind == "bookPickup" and tonumber(step.bookItemID) == itemID then
+      pickupIndex = index
+      break
+    end
+  end
+  if not pickupIndex then return steps, nil, 0, false end
+
+  local nextSteps, activatedCount = {}, 0
+  for key, value in pairs(steps) do
+    if type(key) ~= "number" then nextSteps[key] = value end
+  end
+  local pickupRouteKey = "book-pickup:" .. tostring(itemID)
+  for index, step in ipairs(steps) do
+    if index ~= pickupIndex then
+      local matchingTask
+      for _, task in ipairs(step.bookTasks or {}) do
+        if tonumber(task.itemID) == itemID and task.future == true then
+          matchingTask = task
+          break
+        end
+      end
+      local directMatch = step.kind == "bookTurnIn"
+        and tonumber(step.bookItemID) == itemID
+      if matchingTask or directMatch then
+        local updated = {}
+        for key, value in pairs(step) do updated[key] = value end
+        local tasks, hasFutureTask = {}, false
+        for taskIndex, task in ipairs(step.bookTasks or {}) do
+          local updatedTask = task
+          if tonumber(task.itemID) == itemID and task.future == true then
+            updatedTask = {}
+            for key, value in pairs(task) do updatedTask[key] = value end
+            updatedTask.future = nil
+            updatedTask.held = true
+            activatedCount = activatedCount + 1
+          end
+          tasks[taskIndex] = updatedTask
+          if updatedTask.future == true then hasFutureTask = true end
+        end
+        if #tasks > 0 then updated.bookTasks = tasks end
+        if not hasFutureTask then updated.futureBookTurnIn = nil end
+        if directMatch then
+          updated.futureBookTurnIn = nil
+          updated.objectiveText = "Turn in this book at "
+            .. tostring(updated.librarianName or "the faction librarian")
+          updated.details = {
+            "In your bags: " .. tostring(updated.bookName or updated.questTitle or "Library book"),
+          }
+          activatedCount = math.max(activatedCount, 1)
+        end
+        local requiredStopKeys = {}
+        for _, key in ipairs(updated.requiredStopKeys or {}) do
+          if key ~= pickupRouteKey then
+            requiredStopKeys[#requiredStopKeys + 1] = key
+          end
+        end
+        updated.requiredStopKeys = #requiredStopKeys > 0 and requiredStopKeys or nil
+        nextSteps[#nextSteps + 1] = updated
+      else
+        nextSteps[#nextSteps + 1] = step
+      end
+    end
+  end
+  return nextSteps, pickupIndex, activatedCount, true
+end
+
+local function objectiveTextChangesOnlyWithProgress(previous, current,
+    previousCount, currentCount, required)
+  if previous == current then return true end
+  if type(previous) ~= "string" or type(current) ~= "string" then return false end
+
+  local function normalize(text, expectedCount)
+    local matched = false
+    local normalized, replacements = text:gsub(
+      "(%d+)(%s*/%s*)(%d+)", function(count, separator, total)
+        if not matched and tonumber(count) == expectedCount
+          and tonumber(total) == required then
+          matched = true
+          return "{current}" .. separator .. "{required}"
+        end
+        return count .. separator .. total
+      end, 1)
+    return normalized, replacements > 0 and matched
+  end
+
+  local previousText, previousMatched = normalize(previous, previousCount)
+  local currentText, currentMatched = normalize(current, currentCount)
+  if previousMatched and currentMatched then
+    return previousText == currentText
+  end
+
+  local function normalizeCount(text, expectedCount)
+    local token = string.format("%d", expectedCount)
+    local matches = 0
+    local normalized = text:gsub("(%f[%d])" .. token .. "(%f[%D])",
+      function(before, after)
+        matches = matches + 1
+        return before .. "{current}" .. after
+      end)
+    return normalized, matches > 0
+  end
+
+  previousText, previousMatched = normalizeCount(previous, previousCount)
+  currentText, currentMatched = normalizeCount(current, currentCount)
+  return previousMatched and currentMatched and previousText == currentText
+end
+
+function Confirmation.ApplyPartialObjectiveProgress(steps, diff)
+  if type(steps) ~= "table" or type(diff) ~= "table"
+    or type(diff.addedQuestIDs) ~= "table"
+    or type(diff.removedQuestIDs) ~= "table"
+    or type(diff.quests) ~= "table"
+    or type(diff.objectives) ~= "table"
+    or next(diff.addedQuestIDs) ~= nil
+    or next(diff.removedQuestIDs) ~= nil
+    or #diff.objectives == 0 then
+    return steps, 0, false
+  end
+
+  for _, questChange in pairs(diff.quests) do
+    local previous, current = questChange.previous, questChange.current
+    if type(previous) ~= "table" or type(current) ~= "table"
+      or previous.complete ~= current.complete then
+      return steps, 0, false
+    end
+  end
+
+  local changes = {}
+  local changedObjectives = {}
+  for _, change in ipairs(diff.objectives) do
+    if type(change) ~= "table" then return steps, 0, false end
+    local questID, objectiveID = tonumber(change.questID), tonumber(change.objectiveID)
+    local previous, current = change.previous, change.current
+    if not questID or not objectiveID or objectiveID < 1
+      or objectiveID ~= math.floor(objectiveID)
+      or type(previous) ~= "table" or type(current) ~= "table"
+      or previous.type ~= current.type
+      or previous.finished == true or current.finished == true
+      or tonumber(previous.numRequired) ~= tonumber(current.numRequired) then
+      return steps, 0, false
+    end
+
+    local required = tonumber(current.numRequired)
+    local previousCount = tonumber(previous.numFulfilled)
+    local currentCount = tonumber(current.numFulfilled)
+    if not required or required <= 0 or not previousCount or not currentCount
+      or previousCount == currentCount
+      or previousCount >= required or currentCount >= required
+      or not objectiveTextChangesOnlyWithProgress(
+        previous.text, current.text, previousCount, currentCount, required) then
+      return steps, 0, false
+    end
+
+    local questChanges = changedObjectives[questID]
+    if not questChanges then
+      questChanges = {}
+      changedObjectives[questID] = questChanges
+    end
+    if questChanges[objectiveID] then return steps, 0, false end
+    questChanges[objectiveID] = true
+
+    local indices = {}
+    for index, step in ipairs(steps) do
+      if step.kind == "objective"
+        and tonumber(step.questID) == questID
+        and tonumber(step.questObjectiveIndex) == objectiveID then
+        indices[#indices + 1] = index
+      end
+    end
+    if #indices == 0 then return steps, 0, false end
+    changes[#changes + 1] = {
+      indices = indices,
+      current = currentCount,
+      required = required,
+      text = current.text,
+    }
+  end
+
+  local updatedSteps = steps
+  local updatedTaskCount = 0
+  for _, change in ipairs(changes) do
+    local result = {
+      status = "progress",
+      expected = { type = "completeQuestObjective" },
+      actual = {
+        current = change.current,
+        required = change.required,
+        text = change.text,
+      },
+    }
+    for _, index in ipairs(change.indices) do
+      local nextSteps, _, applied =
+        Confirmation.ApplyToRoute(updatedSteps, index, result)
+      if not applied then return steps, 0, false end
+      updatedSteps = nextSteps
+      updatedTaskCount = updatedTaskCount + 1
+    end
+  end
+  return updatedSteps, updatedTaskCount, updatedTaskCount > 0
 end
 
 local function findObjectiveChange(diff, questID, objectiveID)
@@ -146,23 +550,14 @@ function Confirmation.ObserveQuest(step, eventName, eventQuestID, diff, snapshot
 
   if expected.type == "turnInQuest" then
     if eventName ~= "QUEST_TURNED_IN" or tonumber(eventQuestID) ~= questID then return nil end
-    local removed = type(diff) == "table" and diff.removedQuestIDs
-      and diff.removedQuestIDs[questID] == true
-    if not removed and actualQuest ~= nil then
-      return {
-        status = "mismatch",
-        expected = expected,
-        actual = { questID = questID, active = true },
-      }
-    end
-    if removed or actualQuest == nil then
-      return {
-        status = "confirmed",
-        expected = expected,
-        actual = { questID = questID, active = false },
-      }
-    end
-    return nil
+    return {
+      status = "confirmed",
+      expected = expected,
+      actual = {
+        questID = questID,
+        questLogStillActive = actualQuest ~= nil,
+      },
+    }
   end
 
   if expected.type == "acceptQuest" then

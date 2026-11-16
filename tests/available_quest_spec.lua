@@ -11,6 +11,7 @@ return function(Harness, fixtures, loadAddonChunk)
     load("QuestAvailability.lua")
     load("RouteSimulation.lua")
     load("QuestSelection.lua")
+    load("MasterDataCatalog.lua")
     load("RouteEventPolicy.lua")
     load("RouteBuildLifecycle.lua")
     load("RouteRefreshCoordinator.lua")
@@ -220,6 +221,7 @@ return function(Harness, fixtures, loadAddonChunk)
           private = {
             areaIdToUiMapId = { [100] = 101 },
             areaIdToUiMapIdOverride = {},
+            dungeons = {},
           },
         }
       end
@@ -312,6 +314,7 @@ return function(Harness, fixtures, loadAddonChunk)
     }
     ToDo.Ports.Reset()
     for name, endpoint in pairs(endpoints) do ToDo.Ports.Set(name, endpoint) end
+    load("RouteActionConfirmation.lua")
     load("FlowUpPlanner.lua")
 
     return {
@@ -323,6 +326,7 @@ return function(Harness, fixtures, loadAddonChunk)
       npcRows = npcRows,
       oneForAll = oneForAll,
       player = player,
+      libQuestieDB = libQuestieDB,
       refreshAvailable = refreshAvailable,
     }
   end
@@ -428,6 +432,165 @@ return function(Harness, fixtures, loadAddonChunk)
       route = orderWithFixedStop(context, stops)
       Harness.assertEqual("Chained quest", route[1].questTitle)
       Harness.assertEqual("Level-gated quest", route[2].questTitle)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "ordinary item quest objectives can be collected before quest acceptance",
+    callback = function()
+      local context = makeContext()
+      local itemID, requiredCount = 9901, 2
+      local itemClass = 15
+      context.npcRows[801].spawns = { [100] = { { 80, 80 } } }
+      context.libQuestieDB.Enum.itemClasses = { QUEST = 12 }
+      context.libQuestieDB.Enum.itemFlags = { QUEST_ITEM = 1 }
+      context.libQuestieDB.Quest.Get = function(requestedQuestID, field)
+        if requestedQuestID ~= 7001 then return nil end
+        if field == "objectives" then
+          return { [3] = { { itemID, "Wolf Pelt" } } }
+        elseif field == "objectivesText" then
+          return { "Collect 2 Wolf Pelts." }
+        elseif field == "startedBy" or field == "finishedBy" then
+          return { { 801 }, {}, {} }
+        elseif field == "name" then
+          return "First quest"
+        end
+      end
+      context.libQuestieDB.Item.GetAll = function(requestedItemID, fields)
+        if requestedItemID ~= itemID then return nil end
+        local values = {}
+        for index, field in ipairs(fields) do
+          if field == "name" then values[index] = "Wolf Pelt"
+          elseif field == "class" then values[index] = itemClass
+          elseif field == "flags" then values[index] = 0
+          elseif field == "npcDrops" then values[index] = { 802 } end
+        end
+        return values
+      end
+
+      local settings = {
+        availableQuestLevelGap = 2,
+        optionalTaskRadius = 100000,
+        availableQuestBlacklist = {},
+      }
+      local function plannedRoute()
+        local availableStops = collect(context, settings)
+        local plannedStops, _, planningError =
+          context.ToDo.AvailableQuest.AttachFutureStages(
+            context.api, availableStops, function() end)
+        Harness.assertNotNil(plannedStops, planningError)
+        local planner = context.api.RoutePlanner
+        local route, _, _, orderingError =
+          context.ToDo.RouteOrdering.OrderStops(plannedStops, planner:Player(), planner,
+            function(first, second) return planner.Distance(first, second) end,
+            nil, true, true)
+        Harness.assertNotNil(route, orderingError)
+        return route
+      end
+      local function findStep(route, kind)
+        for index, step in ipairs(route) do
+          if step.kind == kind then return step, index end
+        end
+      end
+
+      local route = plannedRoute()
+      local itemTask, itemIndex = findStep(route, "objective")
+      local _, questIndex = findStep(route, "availableQuest")
+      local _, turnInIndex = findStep(route, "turnin")
+      Harness.assertNotNil(itemTask, "the route should include the missing item objective")
+      Harness.assertTrue(itemTask.preQuestCollectible)
+      Harness.assertEqual(itemID, itemTask.objectiveItemID)
+      Harness.assertEqual(0, itemTask.objectiveCurrent)
+      Harness.assertEqual(requiredCount, itemTask.objectiveRequired)
+      Harness.assertTrue(itemIndex < questIndex,
+        "the item objective should be routed before accepting the quest")
+      Harness.assertTrue(questIndex < turnInIndex,
+        "the hand-in should follow quest acceptance")
+      Harness.assertNil(context.ToDo.RouteActionConfirmation.ExpectedAction(itemTask),
+        "a pre-quest collection task should be completed by bag progress, not quest-log credit")
+
+      itemClass = 12
+      route = plannedRoute()
+      local _, questIndexForQuestItem = findStep(route, "availableQuest")
+      local _, objectiveIndexForQuestItem = findStep(route, "objective")
+      Harness.assertTrue(questIndexForQuestItem < objectiveIndexForQuestItem,
+        "Quest-class items must remain gated on quest acceptance")
+
+      itemClass = 15
+      route = plannedRoute()
+      itemTask, itemIndex = findStep(route, "objective")
+      context.player:ApplyAction({
+        type = "lootItem",
+        itemID = itemID,
+        count = requiredCount,
+      })
+      local progressedRoute, changedCount, thresholdChanged =
+        context.ToDo.RouteActionConfirmation.ApplyBagItemProgress(
+          route, context.player:GetBagItemCounts())
+      Harness.assertTrue(changedCount > 0)
+      Harness.assertTrue(thresholdChanged)
+      Harness.assertEqual(requiredCount, progressedRoute[itemIndex].objectiveCurrent)
+      Harness.assertTrue(progressedRoute[itemIndex].precollectSatisfied)
+
+      route = plannedRoute()
+      itemTask = findStep(route, "objective")
+      local _, questIndexAfterLoot = findStep(route, "availableQuest")
+      local _, turnInIndexAfterLoot = findStep(route, "turnin")
+      Harness.assertNil(itemTask,
+        "owned items should satisfy the pre-quest collection task")
+      Harness.assertEqual("availableQuest", route[questIndexAfterLoot].kind)
+      Harness.assertTrue(questIndexAfterLoot < turnInIndexAfterLoot)
+
+      context.player:AcceptQuest(7001)
+      local activeStops = context.ToDo.QuestObjectiveProgress.CollectStops(
+        context.api, { 7001 }, {}, function() end)
+      Harness.assertEqual(0, #activeStops,
+        "pre-collected items should satisfy the accepted item objective")
+      context.player:ApplyAction({
+        type = "completeQuestObjective",
+        questID = 7001,
+        objectiveID = 1,
+        required = requiredCount,
+        current = requiredCount,
+      })
+      local handInStops = context.ToDo.QuestObjectiveProgress.CollectStops(
+        context.api, {}, { 7001 }, function() end)
+      Harness.assertEqual(1, #handInStops)
+      Harness.assertEqual("turnin", handInStops[1].kind)
+      context.player:TurnInQuest(7001)
+      Harness.assertTrue(context.player.completedQuests[7001])
+      Harness.assertEqual(requiredCount, context.player:GetBagCount(itemID))
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "future quest item objectives track bag counts when items are not precollectable",
+    callback = function()
+      local context = makeContext()
+      local questieSources = context.ToDo.QuestieSources
+      local previousPrecollectable = questieSources.IsPrecollectableItem
+      local ok, failure = pcall(function()
+        questieSources.IsPrecollectableItem = function() return false end
+        local objective = {
+          futureQuestStage = true,
+          plannedForAvailableQuestID = 9001,
+        }
+        context.ToDo.QuestObjectiveProgress.ApplyTaskMetadata(
+          objective, { kind = "item", id = 9001, count = 2 }, nil,
+          { index = 1, current = 0, required = 2 })
+        Harness.assertEqual(9001, objective.objectiveItemID)
+        Harness.assertTrue(objective.inventoryTracked,
+          "all item objectives should be reconciled against bag inventory")
+
+        local updated, changedCount =
+          context.ToDo.RouteActionConfirmation.ApplyBagItemProgress(
+            { objective }, { [9001] = 1 })
+        Harness.assertEqual(1, changedCount)
+        Harness.assertEqual(1, updated[1].objectiveCurrent)
+        Harness.assertEqual("1/2", updated[1].progressText)
+      end)
+      questieSources.IsPrecollectableItem = previousPrecollectable
+      Harness.assertTrue(ok, failure)
     end,
   }
 
@@ -644,14 +807,14 @@ return function(Harness, fixtures, loadAddonChunk)
             .. "/" .. tostring(cooking and cooking.maxSkill))
         end
         for _, stop in ipairs(skillStops) do stops[#stops + 1] = stop end
-        local pickups, turnIn = context.ToDo.BookSources.CollectStops(
+        local pickups, turnIns = context.ToDo.BookSources.CollectStops(
           context.api,
           true,
           true,
           state
         )
         for _, stop in ipairs(pickups) do stops[#stops + 1] = stop end
-        if turnIn then stops[#stops + 1] = turnIn end
+        for _, stop in ipairs(turnIns) do stops[#stops + 1] = stop end
         return stops
       end
       local function optimize(stops, state)
@@ -731,7 +894,7 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       Harness.assertNotNil(findStep(trace[4], "availableQuest", 7005))
       Harness.assertNotNil(findStep(trace[1], "bookPickup"))
-      Harness.assertNil(findStep(trace[1], "bookTurnIn"))
+      Harness.assertTrue(findStep(trace[1], "bookTurnIn").futureBookTurnIn)
       Harness.assertNil(findStep(trace[5], "bookPickup"))
       Harness.assertNotNil(findStep(trace[5], "bookTurnIn"))
       Harness.assertNil(findStep(trace[6], "bookTurnIn"))

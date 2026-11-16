@@ -18,20 +18,42 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(1, changes[3].delta)
   end)
 
-  Harness.test("bag action descriptions distinguish item deltas from unchanged counts", function()
-    Harness.assertEqual(
-      "Inventory delta: gained 2 x item #7001, lost 1 x item #7002",
-      diagnostics.DescribeAction("BAG_UPDATE_DELAYED", nil, nil, {
-        { itemID = 7001, delta = 2 },
-        { itemID = 7002, delta = -1 },
-      }))
-    Harness.assertEqual(
-      "Bag slots updated; net item counts unchanged; checking quest progress",
-      diagnostics.DescribeAction("BAG_UPDATE_DELAYED", nil, nil, {}))
+  Harness.test("bag and item-push descriptions reflect focused source detection", function()
+    Harness.assertEqual("Bag contents changed; route refresh uses quest and book events",
+      diagnostics.DescribeAction("BAG_UPDATE_DELAYED"))
+    Harness.assertEqual("A needed library book was added",
+      diagnostics.DescribeAction("ITEM_PUSH", true))
+    Harness.assertEqual("The pushed item is not a needed library book",
+      diagnostics.DescribeAction("ITEM_PUSH", false))
+  end)
+
+  Harness.test("route build start records its trigger, mode, and refreshed sources", function()
+    local line = diagnostics.FormatBuildStart("QUEST_TURNED_IN", true, false, {
+      questObjectives = true,
+      availableQuests = true,
+    })
+
+    Harness.assertStringContains(line, "reason=QUEST_TURNED_IN")
+    Harness.assertStringContains(line, "mode=automatic")
+    Harness.assertStringContains(line, "forceRebuild=false")
+    Harness.assertStringContains(line, "sourceRefreshes=availableQuests,questObjectives")
     Harness.assertStringContains(
-      diagnostics.DescribeAction("BAG_UPDATE_DELAYED", nil, nil, nil,
-        "An inventory baseline is unavailable."),
-      "inventory baseline is unavailable")
+      diagnostics.FormatBuildStart("Manual build", false, true, nil),
+      "sourceRefreshes=none")
+  end)
+
+  Harness.test("route traces explain combat resumption and omit irrelevant item events", function()
+    Harness.assertFalse(diagnostics.ShouldTraceEvent("UNIT_SPELLCAST_SUCCEEDED", false))
+    Harness.assertFalse(diagnostics.ShouldTraceEvent("UNIT_SPELLCAST_SUCCEEDED", nil))
+    Harness.assertTrue(diagnostics.ShouldTraceEvent("UNIT_SPELLCAST_SUCCEEDED", true))
+    Harness.assertTrue(diagnostics.ShouldTraceEvent("PLAYER_REGEN_ENABLED", false))
+    Harness.assertEqual(
+      "Combat ended; resuming any queued route build or refinement",
+      diagnostics.DescribeAction("PLAYER_REGEN_ENABLED"))
+    Harness.assertFalse(diagnostics.ShouldTraceEvent("ITEM_PUSH", false))
+    Harness.assertFalse(diagnostics.ShouldTraceEvent("ITEM_PUSH", nil))
+    Harness.assertTrue(diagnostics.ShouldTraceEvent("ITEM_PUSH", false, true))
+    Harness.assertTrue(diagnostics.ShouldTraceEvent("BAG_UPDATE_DELAYED", false))
   end)
 
   Harness.test("quest event descriptions identify objective progress and no-op updates", function()

@@ -3,6 +3,7 @@ ToDo = ToDo or {}
 
 local QuestAvailability = {}
 ToDo.QuestAvailability = QuestAvailability
+local questMasterDataCache = {}
 
 local function number(value)
   return type(value) == "number" and value == value
@@ -54,6 +55,38 @@ local function completed(state, questID)
   return hasID(state.completedQuests, questID)
 end
 
+local function identityAllowed(provider, state, quest, allowUnknown)
+  local requiredFaction = quest.requiredFaction or quest.faction
+  if (not allowUnknown or state.faction ~= nil)
+    and not factionAllowed(requiredFaction, state.faction) then
+    return false, "faction"
+  end
+
+  local requiredRaces = tonumber(quest.requiredRaces)
+  if requiredRaces and requiredRaces ~= 0 then
+    local masks = provider.options.factionRaceMasks or {}
+    if state.faction ~= nil
+      and (requiredRaces == masks.Alliance and state.faction ~= "Alliance"
+        or requiredRaces == masks.Horde and state.faction ~= "Horde") then
+      return false, "faction"
+    end
+    local raceMask = tonumber(state.raceMask)
+    if (not allowUnknown or number(raceMask) and raceMask > 0)
+      and not bitContains(requiredRaces, raceMask) then
+      return false, "race"
+    end
+  end
+
+  local requiredClasses = tonumber(quest.requiredClasses)
+  local classMask = tonumber(state.classMask)
+  if requiredClasses and requiredClasses ~= 0
+    and (not allowUnknown or number(classMask) and classMask > 0)
+    and not bitContains(requiredClasses, classMask) then
+    return false, "class"
+  end
+  return true
+end
+
 local function anyCompleted(state, ids)
   for _, questID in ipairs(type(ids) == "table" and ids or {}) do
     if completed(state, math.abs(questID)) then return true end
@@ -92,27 +125,8 @@ local function eligible(provider, state, quest)
   if quest.hidden == true or quest.isHidden == true then return false, "hidden" end
   if completed(state, questID) or active(state, questID) then return false, "already_active_or_complete" end
 
-  if not factionAllowed(quest.requiredFaction or quest.faction, state.faction) then
-    return false, "faction"
-  end
-
-  local requiredRaces = tonumber(quest.requiredRaces)
-  if requiredRaces and requiredRaces ~= 0 then
-    local masks = provider.options.factionRaceMasks or {}
-    if requiredRaces == masks.Alliance and state.faction ~= "Alliance"
-      or requiredRaces == masks.Horde and state.faction ~= "Horde" then
-      return false, "faction"
-    end
-    if not bitContains(requiredRaces, tonumber(state.raceMask)) then
-      return false, "race"
-    end
-  end
-
-  local requiredClasses = tonumber(quest.requiredClasses)
-  if requiredClasses and requiredClasses ~= 0
-    and not bitContains(requiredClasses, tonumber(state.classMask)) then
-    return false, "class"
-  end
+  local identityOK, identityReason = identityAllowed(provider, state, quest, false)
+  if not identityOK then return false, identityReason end
 
   local level = tonumber(state.level)
   local requiredLevel = tonumber(quest.requiredLevel)
@@ -256,29 +270,57 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
   local fieldIndex = {}
   for index, name in ipairs(fields) do fieldIndex[name] = index end
 
-  local masterData = {}
-  function masterData:GetQuestIDs()
-    local ids = libQuestieDB.Quest.GetAllIds()
-    if type(ids) ~= "table" then error("LibQuestieDB returned no quest ID list", 2) end
-    return ids
+  local masterData
+  for _, cached in ipairs(questMasterDataCache) do
+    if cached.questieDB == questieDB and cached.libQuestieDB == libQuestieDB then
+      masterData = cached.masterData
+      break
+    end
   end
-  function masterData:GetQuest(id)
-    local packed = libQuestieDB.Quest.GetAll(id, fields)
-    if type(packed) ~= "table" then return nil end
-    local quest = { id = tonumber(id) }
-    for _, name in ipairs(fields) do
-      quest[name] = packed[fieldIndex[name]]
-    end
-    quest.level = quest.questLevel
-    if type(questieDB) == "table" and type(questieDB.GetQuest) == "function" then
-      local ok, enriched = pcall(questieDB.GetQuest, id)
-      if ok and type(enriched) == "table" then
-        quest.name = enriched.name or quest.name
-        quest.hidden = enriched.isHidden == true
-        quest.repeatable = enriched.repeatable == true
+  if not masterData then
+    masterData = {}
+    local cachedQuestIDs
+    local cachedQuestRecords = {}
+    function masterData:GetQuestIDs()
+      if not cachedQuestIDs then
+        local ids = libQuestieDB.Quest.GetAllIds()
+        if type(ids) ~= "table" then error("LibQuestieDB returned no quest ID list", 2) end
+        cachedQuestIDs = copyArray(ids)
       end
+      return copyArray(cachedQuestIDs)
     end
-    return quest
+    function masterData:GetQuest(id)
+      id = tonumber(id)
+      if not number(id) then return nil end
+      if cachedQuestRecords[id] ~= nil then
+        return cachedQuestRecords[id] or nil
+      end
+      local packed = libQuestieDB.Quest.GetAll(id, fields)
+      if type(packed) ~= "table" then
+        cachedQuestRecords[id] = false
+        return nil
+      end
+      local quest = { id = id }
+      for _, name in ipairs(fields) do
+        quest[name] = packed[fieldIndex[name]]
+      end
+      quest.level = quest.questLevel
+      if type(questieDB) == "table" and type(questieDB.GetQuest) == "function" then
+        local ok, enriched = pcall(questieDB.GetQuest, id)
+        if ok and type(enriched) == "table" then
+          quest.name = enriched.name or quest.name
+          quest.hidden = enriched.isHidden == true
+          quest.repeatable = enriched.repeatable == true
+        end
+      end
+      cachedQuestRecords[id] = quest
+      return quest
+    end
+    questMasterDataCache[#questMasterDataCache + 1] = {
+      questieDB = questieDB,
+      libQuestieDB = libQuestieDB,
+      masterData = masterData,
+    }
   end
   local providerOptions = {}
   for key, value in pairs(type(options) == "table" and options or {}) do
@@ -291,6 +333,12 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
 end
 
 function QuestAvailability.FromPorts(options)
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) == "table"
+    and type(catalog.GetQuestAvailabilityProvider) == "function" then
+    return catalog.GetQuestAvailabilityProvider(options)
+  end
+
   local ports = ToDo.Ports
   if type(ports) ~= "table" or type(ports.Get) ~= "function" then
     error("Quest availability integration ports are unavailable", 2)
@@ -322,10 +370,15 @@ function QuestAvailability:GetQuest(questID)
   self.cache[questID] = false
 end
 
+function QuestAvailability:GetQuestIDs()
+  local ids = self.masterData:GetQuestIDs()
+  if type(ids) ~= "table" then error("Quest master data returned no quest ID list", 2) end
+  return ids
+end
+
 function QuestAvailability:Evaluate(state)
   if type(state) ~= "table" then error("projected player state must be a table", 2) end
-  local rawIDs = self.masterData:GetQuestIDs()
-  if type(rawIDs) ~= "table" then error("Quest master data returned no quest ID list", 2) end
+  local rawIDs = self:GetQuestIDs()
   local ids, seen = {}, {}
   for _, rawID in ipairs(rawIDs) do
     local questID = tonumber(rawID)
@@ -358,6 +411,51 @@ function QuestAvailability:Evaluate(state)
       else
         result.excluded[questID] = reason
       end
+    end
+  end
+  return result
+end
+
+function QuestAvailability:EvaluatePotential(state)
+  if type(state) ~= "table" then error("projected player state must be a table", 2) end
+  local rawIDs = self:GetQuestIDs()
+  local ids, seen = {}, {}
+  for _, rawID in ipairs(rawIDs) do
+    local questID = tonumber(rawID)
+    if number(questID) and questID > 0 and questID == math.floor(questID)
+      and not seen[questID] then
+      ids[#ids + 1] = questID
+      seen[questID] = true
+    end
+  end
+  table.sort(ids)
+
+  local result = {
+    questIDs = {},
+    potential = {},
+    records = {},
+    excluded = {},
+    missingRecords = {},
+  }
+  for _, questID in ipairs(ids) do
+    local quest = self:GetQuest(questID)
+    result.records[questID] = quest
+    if not quest then result.missingRecords[questID] = true end
+
+    local allowed, reason
+    if completed(state, questID) then
+      reason = "completed"
+    elseif active(state, questID) or not quest then
+      allowed = true
+    else
+      allowed, reason = identityAllowed(self, state, quest, true)
+    end
+    if allowed then
+      result.potential[questID] = true
+      result.questIDs[#result.questIDs + 1] = questID
+    else
+      result.potential[questID] = false
+      result.excluded[questID] = reason
     end
   end
   return result

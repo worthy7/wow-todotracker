@@ -4,6 +4,8 @@ ToDo = ToDo or {}
 local Geometry = {}
 ToDo.RouteGeometry = Geometry
 
+local BASE_WALK_SPEED = 7
+
 local function number(value)
   return type(value) == "number" and value == value
     and value ~= math.huge and value ~= -math.huge
@@ -31,34 +33,6 @@ local function validPoint(point)
     and number(point.x) and number(point.y)
 end
 
-local function mapWisePlanner()
-  local ports = ToDo.Ports
-  local api = type(ports) == "table" and type(ports.Get) == "function"
-    and ports.Get("mapwise")
-  return type(api) == "table" and api.RoutePlanner
-end
-
-local function mapWiseWorldFallback(mapID, x, y, name, reason)
-  local planner = mapWisePlanner()
-  if type(planner) == "table" and type(planner.World) == "function" then
-    local ok, point = pcall(planner.World, planner, mapID, x, y, name)
-    if ok and validPoint(point) then return point end
-    reason = reason .. " MapWise's backup conversion failed."
-  else
-    reason = reason .. " MapWise's backup conversion is unavailable."
-  end
-  return nil, reason
-end
-
-local function mapWisePlayerFallback(reason)
-  local planner = mapWisePlanner()
-  if type(planner) == "table" and type(planner.Player) == "function" then
-    local ok, point = pcall(planner.Player, planner)
-    if ok and validPoint(point) then return point end
-  end
-  return nil, reason .. " MapWise backup is unavailable."
-end
-
 function Geometry.World(mapID, x, y, name)
   mapID, x, y = tonumber(mapID), tonumber(x), tonumber(y)
   if not number(mapID) or mapID <= 0 or not number(x) or not number(y)
@@ -72,25 +46,21 @@ function Geometry.World(mapID, x, y, name)
   if type(createVector) ~= "function" then createVector = CreateVector2D end
   if type(map) ~= "table" or type(map.GetWorldPosFromMapPos) ~= "function"
     or type(createVector) ~= "function" then
-    return mapWiseWorldFallback(mapID, x, y, name,
-      "The client map-coordinate API is unavailable.")
+    return nil, "The client map-coordinate API is unavailable."
   end
 
   local vectorOK, position = pcall(createVector, x, y)
   if not vectorOK or not position then
-    return mapWiseWorldFallback(mapID, x, y, name,
-      "The client could not create map coordinates.")
+    return nil, "The client could not create map coordinates."
   end
   local converted, continent, worldPosition =
     pcall(map.GetWorldPosFromMapPos, mapID, position)
   if not converted then
-    return mapWiseWorldFallback(mapID, x, y, name,
-      "The client map-coordinate conversion failed: " .. tostring(continent))
+    return nil, "The client map-coordinate conversion failed: " .. tostring(continent)
   end
   local worldX, worldY = vectorXY(worldPosition)
   if not number(continent) or not worldX or not worldY then
-    return mapWiseWorldFallback(mapID, x, y, name,
-      "The client could not resolve the map coordinates to a world point.")
+    return nil, "The client could not resolve the map coordinates to a world point."
   end
 
   return {
@@ -102,6 +72,7 @@ function Geometry.World(mapID, x, y, name)
     my = y,
     name = name,
     n = name,
+    source = "WoW",
   }
 end
 
@@ -121,26 +92,25 @@ function Geometry.Player()
   local map = type(game) == "table" and game.C_Map
   if type(map) ~= "table" or type(map.GetBestMapForUnit) ~= "function"
     or type(map.GetPlayerMapPosition) ~= "function" then
-    return mapWisePlayerFallback("The client player-map APIs are unavailable.")
+    return nil, "The client player-map APIs are unavailable."
   end
 
   local mapOK, mapID = pcall(map.GetBestMapForUnit, "player")
   mapID = mapOK and tonumber(mapID)
   if not number(mapID) or mapID <= 0 then
-    return mapWisePlayerFallback("The client could not determine the player's map.")
+    return nil, "The client could not determine the player's map."
   end
   local positionOK, position = pcall(map.GetPlayerMapPosition, mapID, "player")
   if not positionOK then
-    return mapWisePlayerFallback(
-      "The client could not read the player's map position: " .. tostring(position))
+    return nil, "The client could not read the player's map position: " .. tostring(position)
   end
   local x, y = vectorXY(position)
   if not x or not y then
-    return mapWisePlayerFallback("The player's map position is not available.")
+    return nil, "The player's map position is not available."
   end
   local point, reason = Geometry.World(mapID, x, y, "Your current position")
   if point then return point end
-  return mapWisePlayerFallback(reason)
+  return nil, reason
 end
 
 function Geometry.DistanceSquared(first, second)
@@ -176,11 +146,30 @@ local function spellSpeedPercent(game, spellID, fallback)
   return fallback
 end
 
+local function hasCollectedMount(game)
+  local journal = game.C_MountJournal
+  if type(journal) ~= "table" or type(journal.GetMountIDs) ~= "function"
+    or type(journal.GetMountInfoByID) ~= "function" then
+    return false
+  end
+
+  local idsOK, mountIDs = pcall(journal.GetMountIDs)
+  if not idsOK or type(mountIDs) ~= "table" then return false end
+
+  for _, mountID in ipairs(mountIDs) do
+    local info = { pcall(journal.GetMountInfoByID, mountID) }
+    if info[1] and (info[12] == true or info[12] == 1) then return true end
+  end
+  return false
+end
+
 function Geometry.Movement()
   local game = worldAPI()
-  if type(game) ~= "table" then return { { name = "Walk", speed = 7, cast = 0 } } end
+  if type(game) ~= "table" then
+    return { { name = "Walk", speed = BASE_WALK_SPEED, cast = 0 } }
+  end
 
-  local options = { { name = "Walk", speed = 7, cast = 0 } }
+  local options = { { name = "Walk", speed = BASE_WALK_SPEED, cast = 0 } }
   for _, spell in ipairs({
     { 783, "Travel Form", 40, 0 },
     { 2645, "Ghost Wolf", 40, 3 },
@@ -195,6 +184,15 @@ function Geometry.Movement()
         estimated = true,
       }
     end
+  end
+
+  if hasCollectedMount(game) then
+    options[#options + 1] = {
+      name = "Mount",
+      speed = BASE_WALK_SPEED * 1.6,
+      cast = 3,
+      estimated = true,
+    }
   end
 
   if type(game.UnitRace) == "function" then

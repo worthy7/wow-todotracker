@@ -145,11 +145,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     end
   end
 
-  local function hasBookTask(tasks, itemID)
-    for _, task in ipairs(tasks or {}) do
-      if task.itemID == itemID then return true end
+  local function findTurnIn(stops, itemID)
+    for _, stop in ipairs(stops or {}) do
+      if stop.kind == "bookTurnIn" and tonumber(stop.bookItemID) == tonumber(itemID) then
+        return stop
+      end
     end
-    return false
   end
 
   local function hasUnmappedTitle(unmapped, title)
@@ -162,7 +163,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   add("BookSources creates a pickup for a missing book", function()
     local book = makeBook(1001, 2001)
     local context = makeContext({ books = { book } })
-    local pickups, turnIn, stats = context.bookSources.CollectStops(
+    local pickups, turnIns, stats = context.bookSources.CollectStops(
       context.api,
       true,
       false
@@ -172,8 +173,75 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertEqual("bookPickup", pickups[1].kind)
     Harness.assertEqual(1001, pickups[1].bookItemID)
     Harness.assertEqual(2001, pickups[1].bookQuestID)
-    Harness.assertNil(turnIn)
+    Harness.assertEqual(0, #turnIns)
     Harness.assertEqual(1, stats.pickupCount)
+  end)
+
+  add("BookSources collects tasks from the captured master catalog", function()
+    local book = makeBook(1008, 2008, { name = "Captured book" })
+    local context = makeContext({ books = {} })
+    local previousCatalog = ToDo.MasterDataCatalog
+    local catalogReads = 0
+    ToDo.MasterDataCatalog = {
+      GetBookDefinitions = function()
+        catalogReads = catalogReads + 1
+        return { book }
+      end,
+    }
+    context.oneForAll.BOOKS = nil
+    context.oneForAll.ItemName = nil
+    local ok, pickups = pcall(context.bookSources.CollectStops,
+      context.api, true, false)
+    ToDo.MasterDataCatalog = previousCatalog
+
+    Harness.assertTrue(ok, tostring(pickups))
+    Harness.assertEqual(1, catalogReads)
+    Harness.assertEqual(1, #pickups)
+    Harness.assertEqual(book.itemId, pickups[1].bookItemID)
+    Harness.assertEqual("Captured book", pickups[1].questTitle)
+  end)
+
+  add("ITEM_PUSH matches the pushed icon to a needed book in the bags", function()
+    local book = makeBook(1006, 2006)
+    local stateOverrides = {}
+    local context = makeContext({
+      books = { book },
+      stateOverrides = stateOverrides,
+    })
+    local iconFileID = 133740
+    context.player.C_Item = {
+      GetItemIconByID = function(itemID)
+        if itemID == book.itemId then return iconFileID end
+      end,
+    }
+    context.player:SetBagCount(book.itemId, 1)
+
+    local needed, itemID = context.bookSources.IsNeededItemPush(34, iconFileID)
+    Harness.assertTrue(needed)
+    Harness.assertEqual(book.itemId, itemID)
+    needed = context.bookSources.IsNeededItemPush(34, iconFileID + 1)
+    Harness.assertFalse(needed)
+
+    stateOverrides[book.itemId] = "done"
+    needed = context.bookSources.IsNeededItemPush(34, iconFileID)
+    Harness.assertFalse(needed)
+
+    stateOverrides[book.itemId] = "questflag"
+    needed = context.bookSources.IsNeededItemPush(34, iconFileID)
+    Harness.assertFalse(needed)
+
+    stateOverrides[book.itemId] = nil
+    context.player:SetBagCount(book.itemId, 0)
+    needed = context.bookSources.IsNeededItemPush(34, iconFileID)
+    Harness.assertFalse(needed)
+  end)
+
+  add("ITEM_PUSH reports missing icon lookup APIs", function()
+    local context = makeContext({ books = { makeBook(1007, 2007) } })
+    local needed, reason = context.bookSources.IsNeededItemPush(34, 133740)
+
+    Harness.assertNil(needed)
+    Harness.assertStringContains(reason, "item icon file IDs")
   end)
 
   add("picking up a book changes bag ownership and yields a turn-in", function()
@@ -198,17 +266,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertTrue(bagUpdateObserved)
     Harness.assertEqual("bag", context.oneForAll:GetBookState(book))
 
-    local pickups, turnIn = context.bookSources.CollectStops(
+    local pickups, turnIns = context.bookSources.CollectStops(
       context.api,
       true,
       true
     )
     Harness.assertEqual(0, #pickups)
-    Harness.assertNotNil(turnIn)
-    Harness.assertEqual("bookTurnIn", turnIn.kind)
-    Harness.assertEqual(1, #turnIn.bookTasks)
-    Harness.assertEqual(book.itemId, turnIn.bookTasks[1].itemID)
-    Harness.assertEqual("Turn in 1 library book", turnIn.questTitle)
+    Harness.assertEqual(1, #turnIns)
+    Harness.assertEqual("bookTurnIn", turnIns[1].kind)
+    Harness.assertEqual(1, #turnIns[1].bookTasks)
+    Harness.assertEqual(book.itemId, turnIns[1].bookTasks[1].itemID)
+    Harness.assertEqual("Turn in " .. book.name, turnIns[1].questTitle)
   end)
 
   add("turning in a book removes the turn-in", function()
@@ -219,9 +287,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     })
     context.player:PickUpBook(book.itemId)
 
-    local _, turnIn = context.bookSources.CollectStops(context.api, false, true)
-    Harness.assertNotNil(turnIn)
-    Harness.assertEqual(1, #turnIn.bookTasks)
+    local _, turnIns = context.bookSources.CollectStops(context.api, false, true)
+    Harness.assertEqual(1, #turnIns)
+    Harness.assertEqual(1, #turnIns[1].bookTasks)
 
     local bagUpdateObserved = false
     local questTurnInObserved = false
@@ -244,27 +312,34 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertTrue(questTurnInObserved)
     Harness.assertEqual("done", context.oneForAll:GetBookState(book))
 
-    local pickups, remainingTurnIn, stats = context.bookSources.CollectStops(
+    local pickups, remainingTurnIns, stats = context.bookSources.CollectStops(
       context.api,
       true,
       true
     )
     Harness.assertEqual(0, #pickups)
-    Harness.assertNil(remainingTurnIn)
+    Harness.assertEqual(0, #remainingTurnIns)
     Harness.assertEqual(0, stats.pickupCount)
     Harness.assertEqual(0, stats.turnInCount)
   end)
 
-  add("missing books schedule pickup without a future turn-in", function()
+  add("missing books schedule a linked future turn-in", function()
     local book = makeBook(1005, 2005)
     local context = makeContext({ books = { book } })
 
-    local pickups, turnIn, stats =
+    local pickups, turnIns, stats =
       context.bookSources.CollectStops(context.api, true, true)
 
     Harness.assertEqual(1, #pickups)
-    Harness.assertNil(turnIn)
-    Harness.assertEqual(0, stats.turnInCount)
+    Harness.assertEqual(1, stats.turnInCount)
+    Harness.assertEqual(1, #turnIns)
+    Harness.assertEqual("bookTurnIn", turnIns[1].kind)
+    Harness.assertEqual("book-pickup:" .. tostring(book.itemId),
+      turnIns[1].requiredStopKeys[1])
+    Harness.assertEqual("book-turn-in:" .. tostring(book.itemId),
+      pickups[1].followupStopKeys[1])
+    Harness.assertEqual(book.itemId, turnIns[1].bookTasks[1].itemID)
+    Harness.assertTrue(turnIns[1].futureBookTurnIn)
   end)
 
   add("banked, ambiguous, done, and manual books are omitted", function()
@@ -282,11 +357,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       },
     })
 
-    local pickups, turnIn, stats, warning, unmapped =
+    local pickups, turnIns, stats, warning, unmapped =
       context.bookSources.CollectStops(context.api, true, true)
 
     Harness.assertEqual(0, #pickups)
-    Harness.assertNil(turnIn)
+    Harness.assertEqual(0, #turnIns)
     Harness.assertEqual(1, stats.banked)
     Harness.assertEqual(1, stats.ambiguous)
     Harness.assertEqual(0, stats.pickupCount)
@@ -296,7 +371,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertStringContains(warning, "quest-completion")
   end)
 
-  add("book turn-in includes only books currently in the bags", function()
+  add("each held and planned book has its own hand-in stop", function()
     local first = makeBook(1201, 2201)
     local selected = makeBook(1202, 2202)
     local unselected = makeBook(1203, 2203)
@@ -306,23 +381,27 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       bags = { [held.itemId] = 1 },
     })
 
-    local pickups, turnIn = context.bookSources.CollectStops(
+    local pickups, turnIns, stats = context.bookSources.CollectStops(
       context.api,
       true,
       true
     )
     Harness.assertEqual(3, #pickups)
-    Harness.assertNotNil(turnIn)
-    Harness.assertEqual(1, #turnIn.bookTasks)
+    Harness.assertEqual(4, stats.turnInCount)
+    Harness.assertEqual(4, #turnIns)
+    for _, turnIn in ipairs(turnIns) do
+      Harness.assertEqual(1, #turnIn.bookTasks)
+    end
     Harness.assertNotNil(findPickup(pickups, first.itemId))
     Harness.assertNotNil(findPickup(pickups, selected.itemId))
     Harness.assertNotNil(findPickup(pickups, unselected.itemId))
-    Harness.assertEqual(held.itemId, turnIn.bookTasks[1].itemID)
-    Harness.assertEqual(true, turnIn.bookTasks[1].held)
-    Harness.assertEqual("Turn in 1 library book", turnIn.questTitle)
-    Harness.assertFalse(hasBookTask(turnIn.bookTasks, first.itemId))
-    Harness.assertFalse(hasBookTask(turnIn.bookTasks, selected.itemId))
-    Harness.assertFalse(hasBookTask(turnIn.bookTasks, unselected.itemId))
+    Harness.assertNotNil(findTurnIn(turnIns, held.itemId))
+    Harness.assertTrue(findTurnIn(turnIns, held.itemId).bookTasks[1].held)
+    for _, book in ipairs({ first, selected, unselected }) do
+      local turnIn = findTurnIn(turnIns, book.itemId)
+      Harness.assertNotNil(turnIn)
+      Harness.assertTrue(turnIn.futureBookTurnIn)
+    end
   end)
 
   add("held books use the Alliance librarian without unmapped turn-in tasks", function()
@@ -333,11 +412,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       bags = { [book.itemId] = 1 },
     })
 
-    local pickups, turnIn, stats, _, unmapped =
+    local pickups, turnIns, stats, _, unmapped =
       context.bookSources.CollectStops(context.api, true, true)
 
     Harness.assertEqual(0, #pickups)
-    Harness.assertNotNil(turnIn)
+    Harness.assertEqual(1, #turnIns)
+    local turnIn = turnIns[1]
     Harness.assertEqual(0, stats.turnInUnmapped)
     Harness.assertEqual(1, stats.turnInCount)
     Harness.assertEqual(0, #unmapped)
@@ -361,18 +441,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertEqual(101, pickups[1].points[1].c)
   end)
 
-  add("MapWise world conversion remains a fallback when local conversion is unavailable", function()
+  add("book locations remain unmapped when local map conversion is unavailable", function()
     local book = makeBook(1254, 2254)
     local context = makeContext({
       books = { book },
       worldPointMissing = true,
     })
 
-    local pickups = context.bookSources.CollectStops(context.api, true, false)
-    Harness.assertEqual(1, #pickups)
-    Harness.assertEqual(101, pickups[1].points[1].c)
-    Harness.assertEqual(0.25, pickups[1].points[1].x)
-    Harness.assertEqual(0.65, pickups[1].points[1].y)
+    local pickups, _, stats, _, unmapped =
+      context.bookSources.CollectStops(context.api, true, false)
+    Harness.assertEqual(0, #pickups)
+    Harness.assertEqual(1, stats.pickupUnmapped)
+    Harness.assertEqual(1, #unmapped)
+    Harness.assertStringContains(unmapped[1].reason, "client could not resolve")
   end)
 
   add("safe book-zone filter hides underlevelled and unknown zones", function()
@@ -395,7 +476,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       },
     })
 
-    local pickups, turnIn, stats = context.bookSources.CollectStops(
+    local pickups, turnIns, stats = context.bookSources.CollectStops(
       context.api, true, true, nil, true)
     Harness.assertEqual(1, #pickups)
     Harness.assertEqual(safeBook.itemId, pickups[1].bookItemID)
@@ -403,11 +484,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertEqual(1, stats.safeZoneUnknownRanges)
     Harness.assertEqual(1, stats.pickupCount)
 
-    Harness.assertEqual(1, #turnIn.bookTasks)
-    Harness.assertTrue(hasBookTask(turnIn.bookTasks, heldBook.itemId))
-    Harness.assertFalse(hasBookTask(turnIn.bookTasks, safeBook.itemId))
-    Harness.assertFalse(hasBookTask(turnIn.bookTasks, underlevelledBook.itemId))
-    Harness.assertFalse(hasBookTask(turnIn.bookTasks, unknownZoneBook.itemId))
+    Harness.assertEqual(2, #turnIns)
+    Harness.assertNotNil(findTurnIn(turnIns, heldBook.itemId))
+    Harness.assertNotNil(findTurnIn(turnIns, safeBook.itemId))
+    Harness.assertNil(findTurnIn(turnIns, underlevelledBook.itemId))
+    Harness.assertNil(findTurnIn(turnIns, unknownZoneBook.itemId))
 
     context.player:LevelUp(21)
     pickups = context.bookSources.CollectStops(context.api, true, false, nil, true)
@@ -422,10 +503,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       faction = "Horde",
     })
 
-    local _, turnIn, stats, _, unmapped =
+    local _, turnIns, stats, _, unmapped =
       context.bookSources.CollectStops(context.api, false, true)
 
-    Harness.assertNotNil(turnIn)
+    Harness.assertEqual(1, #turnIns)
+    local turnIn = turnIns[1]
     Harness.assertEqual(1, stats.turnInCount)
     Harness.assertEqual(0, stats.turnInUnmapped)
     Harness.assertEqual(0, #unmapped)
@@ -452,18 +534,30 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       mapwiseMissing = true,
     })
 
-    local ok, pickups, turnIn, stats, _, unmapped = pcall(function()
-      return context.bookSources.CollectStops(context.api, true, false)
+    local ok, pickups, turnIns, stats, _, unmapped = pcall(function()
+      return context.bookSources.CollectStops(context.api, true, true)
     end)
     Harness.assertTrue(ok, "CollectStops must not throw for missing coordinates")
     Harness.assertEqual(0, #pickups)
-    Harness.assertNil(turnIn)
+    Harness.assertEqual(0, #turnIns)
     Harness.assertEqual(2, stats.pickupUnmapped)
-    Harness.assertEqual(2, #unmapped)
+    Harness.assertEqual(2, stats.turnInUnmapped)
+    Harness.assertEqual(4, #unmapped)
     Harness.assertTrue(hasUnmappedTitle(unmapped, noWorldPoint.name))
     Harness.assertTrue(hasUnmappedTitle(unmapped, noSourceCoordinates.name))
+    local tasksByTitle = {}
     for _, item in ipairs(unmapped) do
-      Harness.assertEqual("Book pickups", item.source)
+      tasksByTitle[item.source .. ":" .. item.title] = item.task
+    end
+    for _, book in ipairs({ noWorldPoint, noSourceCoordinates }) do
+      local pickup = tasksByTitle["Book pickups:" .. book.name]
+      local turnInTask = tasksByTitle["Book turn-ins:" .. book.name]
+      Harness.assertEqual("bookPickup", pickup.kind)
+      Harness.assertEqual(book.questId, pickup.questID)
+      Harness.assertEqual("Pick up this book", pickup.objectiveText)
+      Harness.assertEqual("bookTurnIn", turnInTask.kind)
+      Harness.assertEqual(book.itemId, turnInTask.bookItemID)
+      Harness.assertTrue(turnInTask.futureBookTurnIn)
     end
   end)
 

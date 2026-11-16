@@ -63,7 +63,8 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(true, turnedIn.completedQuests[200])
     Harness.assertEqual(1, turnedIn.bagItems[7001])
     Harness.assertEqual("BAG_UPDATE_DELAYED", turnInEvents[1].name)
-    Harness.assertEqual("QUEST_TURNED_IN", turnInEvents[2].name)
+    Harness.assertEqual("QUEST_REMOVED", turnInEvents[2].name)
+    Harness.assertEqual("QUEST_TURNED_IN", turnInEvents[3].name)
 
     local consumed, consumeEvents = Simulation.Reduce(turnedIn, {
       type = "consumeItem",
@@ -111,7 +112,7 @@ return function(Harness, fixtures, loadAddonChunk)
     })
     Harness.assertEqual(true, learned.knownFlightPaths[15])
     Harness.assertEqual("TAXI_NODE_STATUS_CHANGED", flightEvents[1].name)
-    Harness.assertEqual("MAP_EXPLORATION_UPDATED", flightEvents[2].name)
+    Harness.assertEqual(1, #flightEvents)
 
     local objectiveState = Simulation.Create({
       activeQuests = { [300] = true },
@@ -161,6 +162,20 @@ return function(Harness, fixtures, loadAddonChunk)
       count = 1,
     })
     Harness.assertFalse(ok, "consuming unavailable projected inventory must fail")
+  end)
+
+  Harness.test("FakeWoW enforces quest log capacity and turn-ins free a slot", function()
+    local activeQuests = {}
+    for questID = 1, 40 do activeQuests[questID] = true end
+    local client = fixtures.FakeWoWClient.new({ quests = activeQuests })
+    local accepted, failure = pcall(client.AcceptQuest, client, 41)
+    Harness.assertFalse(accepted)
+    Harness.assertTrue(string.find(tostring(failure), "quest log is full", 1, true) ~= nil)
+
+    client:TurnInQuest(1)
+    client:AcceptQuest(41)
+    Harness.assertTrue(client.quests[41])
+    Harness.assertEqual(40, client.C_QuestLog.GetNumQuestLogEntries())
   end)
 
   Harness.test("QuestAvailability evaluates Questie prerequisite and character fields", function()
@@ -253,6 +268,49 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(result.available[110])
     Harness.assertTrue(result.available[111])
     Harness.assertFalse(result.available[112])
+  end)
+
+  Harness.test("QuestAvailability retains future quests and filters only completion and identity", function()
+    Harness.assertTrue(simulationLoaded, simulationLoadError)
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 100, 101, 102, 103, 104, 105, 106, 107 } end,
+      GetQuest = function(_, questID)
+        return ({
+          [100] = { requiredLevel = 1 },
+          [101] = { requiredLevel = 60, preQuestSingle = { 999 } },
+          [102] = { requiredFaction = "Horde" },
+          [103] = { requiredClasses = 2 },
+          [104] = { requiredRaces = 8 },
+          [105] = { requiredSkill = { 185, 300 }, requiredSpell = 9999 },
+          [106] = { requiredClasses = 2 },
+        })[questID]
+      end,
+    }, {
+      factionRaceMasks = { Alliance = 2, Horde = 4 },
+    })
+    local state = ToDo.SimulationState.Create({
+      level = 10,
+      faction = "Alliance",
+      raceMask = 2,
+      classMask = 1,
+      activeQuests = { [106] = true },
+      completedQuests = { [100] = true },
+    })
+
+    local result = provider:EvaluatePotential(state)
+    Harness.assertTrue(result.potential[101], "level and prerequisite gates may be met later")
+    Harness.assertTrue(result.potential[105], "skill and spell gates may be met later")
+    Harness.assertTrue(result.potential[106], "active quests remain visible")
+    Harness.assertTrue(result.potential[107], "missing records are retained conservatively")
+    Harness.assertFalse(result.potential[100])
+    Harness.assertFalse(result.potential[102])
+    Harness.assertFalse(result.potential[103])
+    Harness.assertFalse(result.potential[104])
+    Harness.assertEqual("completed", result.excluded[100])
+    Harness.assertEqual("faction", result.excluded[102])
+    Harness.assertEqual("class", result.excluded[103])
+    Harness.assertEqual("race", result.excluded[104])
+    Harness.assertTrue(result.missingRecords[107])
   end)
 
   Harness.test("QuestAvailability matches Questie master-data adapter fields", function()
@@ -499,6 +557,65 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(acceptedUnavailable,
       "simulation must reject quest acceptance before prerequisites are completed")
     Harness.assertNil(initialState.activeQuests[302])
+  end)
+
+  Harness.test("RouteSimulation discovers chain quests after a simulated hand-in", function()
+    Harness.assertTrue(simulationLoaded, simulationLoadError)
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 301, 302 } end,
+      GetQuest = function(_, questID)
+        return ({
+          [301] = { requiredLevel = 1, level = 1 },
+          [302] = { requiredLevel = 1, level = 1, preQuestSingle = { 301 } },
+        })[questID]
+      end,
+    })
+    local collectCount, optimizeCount = 0, 0
+    local updateAvailabilityCount, updateTasksCount, updateRouteCount = 0, 0, 0
+    local function collectTasks(_, availability)
+      collectCount = collectCount + 1
+      local stops = {}
+      for _, questID in ipairs(availability.questIDs) do
+        stops[#stops + 1] = { kind = "availableQuest", questID = questID }
+      end
+      return stops
+    end
+    local function optimize(stops)
+      optimizeCount = optimizeCount + 1
+      local route = {}
+      for _, stop in ipairs(stops) do route[#route + 1] = stop end
+      return route
+    end
+
+    local trace = ToDo.RouteSimulation.Run({}, {
+      { type = "acceptQuest", questID = 301 },
+      { type = "turnInQuest", questID = 301 },
+    }, provider, {
+      collectTasks = collectTasks,
+      optimize = optimize,
+      updateAvailability = function(_, previous)
+        updateAvailabilityCount = updateAvailabilityCount + 1
+        return previous
+      end,
+      updateTasks = function(_, _, previousStops)
+        updateTasksCount = updateTasksCount + 1
+        return previousStops
+      end,
+      updateRoute = function(_, _, _, previousRoute)
+        updateRouteCount = updateRouteCount + 1
+        return previousRoute
+      end,
+    })
+
+    Harness.assertTrue(trace[3].availability.available[302])
+    Harness.assertEqual(1, #trace[3].stops)
+    Harness.assertEqual(302, trace[3].stops[1].questID)
+    Harness.assertEqual(302, trace[3].route[1].questID)
+    Harness.assertEqual(2, collectCount)
+    Harness.assertEqual(2, optimizeCount)
+    Harness.assertEqual(1, updateAvailabilityCount)
+    Harness.assertEqual(1, updateTasksCount)
+    Harness.assertEqual(1, updateRouteCount)
   end)
 
   Harness.test("RouteSimulation passes scoped changes to incremental updates", function()

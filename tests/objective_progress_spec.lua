@@ -27,10 +27,41 @@ return function(Harness, fixtures, loadAddonChunk)
   local objectiveAPI = ToDo.QuestObjectiveProgress
   Harness.assertNotNil(objectiveAPI, "QuestObjectiveProgress should be exposed")
 
-  Harness.test("objective candidate locations cluster within 100 yards", function()
+  Harness.test("legacy quest logs provide titles, completion, and objective progress", function()
+    local legacyClient = {
+      GetNumQuestLogEntries = function() return 2 end,
+      GetQuestLogTitle = function(index)
+        if index == 1 then
+          return "Header", 0, 0, true, false, nil, nil, nil
+        end
+        return "Old Quest", 10, 0, false, false, true, 0, 8401
+      end,
+      GetNumQuestLeaderBoards = function(index) return index == 2 and 1 or 0 end,
+      GetQuestLogLeaderBoard = function(objectiveIndex, questIndex)
+        Harness.assertEqual(1, objectiveIndex)
+        Harness.assertEqual(2, questIndex)
+        return "Kill 2 gnolls", "monster", false
+      end,
+    }
+    local previousClient = ToDo.Ports.Get("wow")
+    ToDo.Ports.Set("wow", legacyClient)
+    local callOK, snapshot, snapshotError = pcall(
+      ToDo.QuestRoute.QuestLogSnapshot, 8401, { goals = {} })
+    ToDo.Ports.Set("wow", previousClient)
+    Harness.assertTrue(callOK, snapshot)
+    Harness.assertTrue(type(snapshot) == "table", snapshotError)
+    Harness.assertEqual("Old Quest", snapshot.title)
+    Harness.assertTrue(snapshot.onQuest)
+    Harness.assertTrue(snapshot.complete)
+    Harness.assertEqual("Kill 2 gnolls", snapshot.objectives[1].text)
+    Harness.assertEqual("monster", snapshot.objectives[1].kind)
+    Harness.assertFalse(snapshot.objectives[1].finished)
+  end)
+
+  Harness.test("objective candidate locations cluster within 50 yards by default", function()
     local anchor = { c = 0, x = 0, y = 0, name = "anchor" }
-    local nearby = { c = 0, x = 100, y = 0, name = "nearby" }
-    local chained = { c = 0, x = 200, y = 0, name = "chained" }
+    local nearby = { c = 0, x = 50, y = 0, name = "nearby" }
+    local chained = { c = 0, x = 100, y = 0, name = "chained" }
     local otherContinent = { c = 1, x = 50, y = 0, name = "other continent" }
     local representatives = objectiveAPI.ClusterPoints({
       anchor, nearby, chained, otherContinent,
@@ -42,6 +73,18 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(selected[anchor] or selected[nearby])
     Harness.assertTrue(selected[chained])
     Harness.assertTrue(selected[otherContinent])
+  end)
+
+  Harness.test("objective clustering radius is configurable and can be disabled", function()
+    local anchor = { c = 0, x = 0, y = 0 }
+    local nearby = { c = 0, x = 75, y = 0 }
+
+    Harness.assertEqual(50, objectiveAPI.NormalizeClusterRadius(nil))
+    Harness.assertEqual(0, objectiveAPI.NormalizeClusterRadius(-5))
+    Harness.assertEqual(1000, objectiveAPI.NormalizeClusterRadius(1200))
+    Harness.assertEqual(2, #objectiveAPI.ClusterPoints({ anchor, nearby }))
+    Harness.assertEqual(1, #objectiveAPI.ClusterPoints({ anchor, nearby }, 100))
+    Harness.assertEqual(2, #objectiveAPI.ClusterPoints({ anchor, nearby }, 0))
   end)
 
   Harness.test("bag changes update item-objective completion thresholds", function()
@@ -65,11 +108,12 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(satisfied)
   end)
 
-  Harness.test("sixth quest item is counted from the refreshed bag snapshot", function()
+  Harness.test("item objective progress reads the current bag count", function()
     local traceState = ToDo.RouteEventTraceState
     local previousSnapshot = traceState.bagInventorySnapshot
     local previousGetItemCount = player.GetItemCount
-    player.GetItemCount = function() return 5 end
+    local liveCount = 5
+    player.GetItemCount = function() return liveCount end
     traceState.bagInventorySnapshot = { [6010] = 5 }
 
     local goal = { kind = "item", id = 6010, count = 6 }
@@ -79,7 +123,8 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(6, required)
     Harness.assertFalse(satisfied)
 
-    traceState.bagInventorySnapshot = { [6010] = 6 }
+    traceState.bagInventorySnapshot = { [6010] = 5 }
+    liveCount = 6
     count, required, satisfied = objectiveAPI.ItemProgress(goal, objective)
     Harness.assertEqual(6, count)
     Harness.assertEqual(6, required)
@@ -95,6 +140,173 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(objectiveAPI.IsComplete({ text = "Items: 2/2" }))
     Harness.assertFalse(objectiveAPI.IsComplete({ current = 1, required = 2 }))
     Harness.assertFalse(objectiveAPI.IsComplete({ text = "Items: 1/2" }))
+  end)
+
+  Harness.test("quest objective labels refresh embedded counters from live progress", function()
+    local label, progress = objectiveAPI.Details({
+      text = "Defeat 0/5 enemies",
+      current = 3,
+      required = 5,
+    })
+    Harness.assertEqual("Defeat 3/5 enemies", label)
+    Harness.assertNil(progress,
+      "the inline counter should not be duplicated as a separate progress string")
+
+    label, progress = objectiveAPI.Details({
+      text = "Collect the tokens",
+      current = 2,
+      required = 5,
+    })
+    Harness.assertEqual("Collect the tokens", label)
+    Harness.assertEqual("2/5", progress)
+  end)
+
+  Harness.test("partial quest progress refreshes inline counters without duplication", function()
+    local step = {
+      kind = "objective",
+      questID = 94843,
+      questObjectiveIndex = 1,
+      objectiveText = "0.1 0/5 Sapling planted",
+      objectiveCurrent = 0,
+      objectiveRequired = 5,
+      progressText = "4/5",
+    }
+    local updated, _, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
+      { step, { kind = "objective", questID = 1022 } }, 1, {
+        status = "progress",
+        expected = { type = "completeQuestObjective" },
+        actual = { current = 4, required = 5 },
+      })
+    Harness.assertTrue(applied)
+    Harness.assertEqual("0.1 4/5 Sapling planted", updated[1].objectiveText)
+    Harness.assertNil(updated[1].progressText,
+      "progress already included in the objective label is not duplicated")
+    Harness.assertEqual(1022, updated[2].questID)
+  end)
+
+  Harness.test("partial progress updates a matching non-first quest task in place", function()
+    local first = {
+      kind = "objective",
+      questID = 94678,
+      questObjectiveIndex = 1,
+      objectiveText = "0/8 Redridge Mystics",
+      objectiveCurrent = 0,
+      objectiveRequired = 8,
+    }
+    local second = {
+      kind = "objective",
+      questID = 94678,
+      questObjectiveIndex = 2,
+      objectiveText = "0/8 Redridge Trappers",
+      objectiveCurrent = 0,
+      objectiveRequired = 8,
+    }
+    local route = { first, second, { kind = "objective", questID = 2000 } }
+    local updated, count, applied =
+      ToDo.RouteActionConfirmation.ApplyPartialObjectiveProgress(route, {
+        addedQuestIDs = {},
+        removedQuestIDs = {},
+        changedQuestIDs = { [94678] = true },
+        quests = {},
+        objectives = {{
+          questID = 94678,
+          objectiveID = 2,
+          previous = {
+            type = "monster", text = "0/8 Redridge Trappers",
+            numFulfilled = 0, numRequired = 8, finished = false,
+          },
+          current = {
+            type = "monster", text = "1/8 Redridge Trappers",
+            numFulfilled = 1, numRequired = 8, finished = false,
+          },
+        }},
+      })
+
+    Harness.assertTrue(applied)
+    Harness.assertEqual(1, count)
+    Harness.assertEqual(3, #updated)
+    Harness.assertEqual(first, updated[1], "the unrelated first task is preserved")
+    Harness.assertEqual("1/8 Redridge Trappers", updated[2].objectiveText)
+    Harness.assertEqual(1, updated[2].objectiveCurrent)
+    Harness.assertEqual(2000, updated[3].questID)
+    Harness.assertEqual("0/8 Redridge Trappers", second.objectiveText,
+      "the existing route snapshot is not mutated")
+  end)
+
+  Harness.test("partial objective update rejects completion and unrelated text changes", function()
+    local step = {
+      kind = "objective",
+      questID = 94678,
+      questObjectiveIndex = 2,
+      objectiveText = "0/8 Redridge Trappers",
+      objectiveCurrent = 0,
+      objectiveRequired = 8,
+    }
+    local base = {
+      addedQuestIDs = {},
+      removedQuestIDs = {},
+      changedQuestIDs = { [94678] = true },
+      quests = {},
+      objectives = {{
+        questID = 94678,
+        objectiveID = 2,
+        previous = {
+          type = "monster", text = "0/8 Redridge Trappers",
+          numFulfilled = 0, numRequired = 8, finished = false,
+        },
+        current = {
+          type = "monster", text = "8/8 Redridge Trappers",
+          numFulfilled = 8, numRequired = 8, finished = true,
+        },
+      }},
+    }
+    local unchanged, _, applied =
+      ToDo.RouteActionConfirmation.ApplyPartialObjectiveProgress({ step }, base)
+    Harness.assertFalse(applied, "completed objectives must use the existing refresh path")
+    Harness.assertEqual(step, unchanged[1])
+
+    base.objectives[1].current = {
+      type = "monster", text = "1/8 A different objective",
+      numFulfilled = 1, numRequired = 8, finished = false,
+    }
+    unchanged, _, applied =
+      ToDo.RouteActionConfirmation.ApplyPartialObjectiveProgress({ step }, base)
+    Harness.assertFalse(applied, "non-counter text changes must use the existing refresh path")
+    Harness.assertEqual(step, unchanged[1])
+  end)
+
+  Harness.test("partial progress accepts labels that show a count without a fraction", function()
+    local step = {
+      kind = "objective",
+      questID = 95792,
+      questObjectiveIndex = 1,
+      objectiveText = "Cinderscale Whelps slain: 0",
+      objectiveCurrent = 0,
+      objectiveRequired = 8,
+    }
+    local updated, _, applied =
+      ToDo.RouteActionConfirmation.ApplyPartialObjectiveProgress({ step }, {
+        addedQuestIDs = {},
+        removedQuestIDs = {},
+        changedQuestIDs = { [95792] = true },
+        quests = {},
+        objectives = {{
+          questID = 95792,
+          objectiveID = 1,
+          previous = {
+            type = "monster", text = "Cinderscale Whelps slain: 0",
+            numFulfilled = 0, numRequired = 8, finished = false,
+          },
+          current = {
+            type = "monster", text = "Cinderscale Whelps slain: 1",
+            numFulfilled = 1, numRequired = 8, finished = false,
+          },
+        }},
+      })
+
+    Harness.assertTrue(applied)
+    Harness.assertEqual("Cinderscale Whelps slain: 1", updated[1].objectiveText)
+    Harness.assertEqual("1/8", updated[1].progressText)
   end)
 
   Harness.test("confirmed route actions mutate tasks before reordering remaining stops", function()
@@ -153,6 +365,11 @@ return function(Harness, fixtures, loadAddonChunk)
     }
     local result = confirmation.ObserveQuest(
       step, firedEvent, 101, diff, tracker.snapshot)
+    Harness.assertTrue(confirmation.RequiresFullRouteRefresh(result))
+    Harness.assertFalse(confirmation.RequiresFullRouteRefresh(result, true),
+      "a completed first task can be consumed without rebuilding the route")
+    Harness.assertTrue(confirmation.RequiresFullRouteRefresh(result, false),
+      "completing a later task still requests a full route refresh")
     local route, _, applied = confirmation.ApplyToRoute({
       step,
       {
@@ -167,6 +384,13 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(applied)
     Harness.assertEqual("turnin", route[1].kind)
     Harness.assertEqual("objective", route[2].kind)
+    local remaining, _, removed = confirmation.ApplyToRoute({
+      step,
+      { kind = "objective", questID = 202 },
+    }, 1, result)
+    Harness.assertTrue(removed)
+    Harness.assertEqual(1, #remaining)
+    Harness.assertEqual(202, remaining[1].questID)
 
     local ordered = ToDo.RouteOrdering.ReorderAfterAction(
       route, { c = 0, x = 0, y = 0 }, {}, result,
@@ -179,7 +403,251 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(mismatchApplied)
     Harness.assertEqual(route, unchanged)
     Harness.assertTrue(ToDo.RouteEventPolicy.ShouldRefresh(
-      "QUEST_WATCH_UPDATE", { questSources = true }, true))
+      "QUEST_WATCH_UPDATE", { questSources = true }, true, diff))
+  end)
+
+  Harness.test("turn-in confirmation advances a known route before the quest log updates", function()
+    local client = fixtures.FakeWoWClient.new({
+      quests = { [101] = true },
+      questObjectives = {
+        [101] = { [1] = {
+          text = "Defeat two targets",
+          current = 2,
+          required = 2,
+          complete = true,
+        } },
+      },
+      questReadyToTurnIn = { [101] = true },
+    })
+    local tracker = ToDo.RouteEventPolicy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+    local route = {
+      { kind = "turnin", questID = 101 },
+      { kind = "objective", questID = 202, questObjectiveIndex = 1 },
+    }
+    local generation, buildCount, sortCount, handledCount = 0, 0, 0, 0
+    local lifecycle = {}
+    function lifecycle:ScheduleRefresh()
+      generation = generation + 1
+      return generation
+    end
+    function lifecycle:IsRefreshCurrent(value) return value == generation end
+    function lifecycle:TakePendingRefresh() return nil end
+    local coordinator = ToDo.RouteRefreshCoordinator.New({
+      lifecycle = lifecycle,
+      policy = ToDo.RouteEventPolicy,
+      enabled = function()
+        return { questSources = true, availableQuests = true }
+      end,
+      canRun = function() return true end,
+      isBuilding = function() return false end,
+      after = function(_, callback) callback(); return true end,
+      build = function()
+        buildCount = buildCount + 1
+        table.sort(route, function(first, second)
+          return tostring(first.kind) < tostring(second.kind)
+        end)
+        sortCount = sortCount + 1
+      end,
+    })
+
+    local turnInResult
+    client:On("QUEST_TURNED_IN", function(eventName, questID)
+      local changed, diff = tracker:ObserveEvent(eventName, client, questID)
+      local result = ToDo.RouteActionConfirmation.ObserveQuest(
+        route[1], eventName, questID, diff, tracker.snapshot)
+      turnInResult = result
+      local routeActionHandled = false
+      if result and result.status == "confirmed" then
+        local updatedRoute, _, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
+          route, 1, result)
+        if applied then
+          route = updatedRoute
+          routeActionHandled = true
+          handledCount = handledCount + 1
+        end
+      end
+      if not routeActionHandled then
+        coordinator:OnEvent(eventName, false, "Quest turned in", changed, diff)
+      end
+    end)
+
+    client:Emit("QUEST_TURNED_IN", 101)
+
+    Harness.assertEqual(1, handledCount)
+    Harness.assertEqual("confirmed", turnInResult.status)
+    Harness.assertFalse(turnInResult.actual.questLogStillActive)
+    Harness.assertEqual(0, buildCount)
+    Harness.assertEqual(0, sortCount)
+    Harness.assertEqual(1, #route)
+    Harness.assertEqual("objective", route[1].kind)
+    Harness.assertEqual(202, route[1].questID)
+  end)
+
+  Harness.test("completing the first known quest objective advances its planned hand-in without rebuilding", function()
+    local client = fixtures.FakeWoWClient.new({
+      quests = { [101] = true },
+      questObjectives = {
+        [101] = { [1] = {
+          text = "Defeat two targets",
+          current = 0,
+          required = 2,
+          complete = false,
+        } },
+      },
+    })
+    local tracker = ToDo.RouteEventPolicy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+
+    local route = {
+      {
+        kind = "objective",
+        questID = 101,
+        questObjectiveIndex = 1,
+        objectiveCurrent = 0,
+        objectiveRequired = 2,
+        routeKey = "quest-objective:101:1",
+      },
+      {
+        kind = "turnin",
+        questID = 101,
+        routeKey = "quest-turnin:101",
+        futureTurnIn = true,
+      },
+      { kind = "objective", questID = 202, questObjectiveIndex = 1 },
+    }
+    local generation, buildCount, sortCount, handledCount = 0, 0, 0, 0
+    local lifecycle = {}
+    function lifecycle:ScheduleRefresh()
+      generation = generation + 1
+      return generation
+    end
+    function lifecycle:IsRefreshCurrent(value) return value == generation end
+    function lifecycle:TakePendingRefresh() return nil end
+    local coordinator = ToDo.RouteRefreshCoordinator.New({
+      lifecycle = lifecycle,
+      policy = ToDo.RouteEventPolicy,
+      enabled = function()
+        return { questSources = true, availableQuests = true }
+      end,
+      canRun = function() return true end,
+      isBuilding = function() return false end,
+      after = function(_, callback) callback(); return true end,
+      build = function()
+        buildCount = buildCount + 1
+        table.sort(route, function(first, second)
+          return tostring(first.kind) < tostring(second.kind)
+        end)
+        sortCount = sortCount + 1
+      end,
+    })
+
+    local function onQuestEvent(eventName)
+      local changed, diff = tracker:Observe(client)
+      local result = ToDo.RouteActionConfirmation.ObserveQuest(
+        route[1], eventName, nil, diff, tracker.snapshot)
+      local routeActionHandled = false
+      if result and not ToDo.RouteActionConfirmation.RequiresFullRouteRefresh(
+        result, true) then
+        local updatedRoute, _, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
+          route, 1, result, {
+            { kind = "turnin", questID = 101, routeKey = "quest-turnin:101" },
+          })
+        if applied then
+          route = updatedRoute
+          routeActionHandled = true
+          handledCount = handledCount + 1
+        end
+      end
+      if not routeActionHandled then
+        coordinator:OnEvent(eventName, false, "Quest objective completed", changed, diff)
+      end
+    end
+
+    client:On("QUEST_WATCH_UPDATE", onQuestEvent)
+    client:On("QUEST_LOG_UPDATE", onQuestEvent)
+    client:ApplyAction({
+      type = "completeQuestObjective",
+      questID = 101,
+      objectiveID = 1,
+      required = 2,
+    })
+
+    Harness.assertEqual(1, handledCount)
+    Harness.assertEqual(0, buildCount)
+    Harness.assertEqual(0, sortCount)
+    Harness.assertEqual(2, #route)
+    Harness.assertEqual("turnin", route[1].kind)
+    Harness.assertEqual(101, route[1].questID)
+    Harness.assertNil(route[1].futureTurnIn)
+    Harness.assertEqual("objective", route[2].kind)
+    Harness.assertEqual(202, route[2].questID)
+  end)
+
+  Harness.test("completing a quest upgrades its planned hand-in without duplicating it", function()
+    local confirmation = ToDo.RouteActionConfirmation
+    local route, nextIndex, applied = confirmation.ApplyToRoute({
+      { kind = "objective", questID = 101, questObjectiveIndex = 1 },
+      {
+        kind = "turnin",
+        questID = 101,
+        futureTurnIn = true,
+        requiredStopKeys = { "quest-objective:101:1:1" },
+      },
+      { kind = "objective", questID = 202, questObjectiveIndex = 1 },
+    }, 1, {
+      status = "confirmed",
+      expected = { type = "completeQuestObjective", questID = 101 },
+    }, {
+      { kind = "turnin", questID = 101, routeKey = "quest-turnin:101" },
+    })
+
+    Harness.assertTrue(applied)
+    Harness.assertEqual(1, nextIndex)
+    Harness.assertEqual(2, #route)
+    Harness.assertEqual("turnin", route[1].kind)
+    Harness.assertNil(route[1].futureTurnIn)
+    Harness.assertEqual("quest-turnin:101", route[1].routeKey)
+    Harness.assertEqual(202, route[2].questID)
+  end)
+
+  Harness.test("picking up a planned book removes its task and activates its hand-in", function()
+    local confirmation = ToDo.RouteActionConfirmation
+    local route = {
+      {
+        kind = "bookPickup",
+        bookItemID = 1234,
+        routeKey = "book-pickup:1234",
+      },
+      {
+        kind = "bookTurnIn",
+        bookItemID = 1234,
+        bookName = "Test book",
+        routeKey = "book-turn-in:1234",
+        requiredStopKeys = { "book-pickup:1234" },
+        futureBookTurnIn = true,
+        bookTasks = {
+          { itemID = 1234, questID = 5678, name = "Test book", future = true },
+        },
+      },
+      { kind = "objective", questID = 9012 },
+    }
+    route.routeObjective = "travelTime"
+
+    local updated, removedIndex, activated, applied =
+      confirmation.ApplyBookPickup(route, 1234)
+
+    Harness.assertTrue(applied)
+    Harness.assertEqual(1, removedIndex)
+    Harness.assertEqual(1, activated)
+    Harness.assertEqual(2, #updated)
+    Harness.assertEqual("bookTurnIn", updated[1].kind)
+    Harness.assertNil(updated[1].futureBookTurnIn)
+    Harness.assertNil(updated[1].requiredStopKeys)
+    Harness.assertNil(updated[1].bookTasks[1].future)
+    Harness.assertTrue(updated[1].bookTasks[1].held)
+    Harness.assertEqual("travelTime", updated.routeObjective)
+    Harness.assertEqual("objective", updated[2].kind)
   end)
 
   Harness.test("target button tries each safe mob name in order", function()

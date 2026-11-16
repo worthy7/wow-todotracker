@@ -11,6 +11,49 @@ local function copyMap(source)
   return copy
 end
 
+local function copyTaxiRows(rows, createVector2D)
+  local copy = {}
+  for index, node in ipairs(type(rows) == "table" and rows or {}) do
+    if type(node) == "table" then
+      local taxiNode = copyMap(node)
+      local position = node.position
+      if type(position) == "table" and type(position.x) == "number"
+        and type(position.y) == "number" then
+        taxiNode.position = createVector2D(position.x, position.y)
+      end
+      copy[index] = taxiNode
+    else
+      copy[index] = node
+    end
+  end
+  return copy
+end
+
+local function copyTaxiMapPositions(positions)
+  local copy = {}
+  for slotIndex, position in pairs(positions or {}) do
+    if type(position) == "table" then
+      copy[slotIndex] = { x = position.x, y = position.y }
+    end
+  end
+  return copy
+end
+
+local function copyTaxiRoutes(routes)
+  local copy = {}
+  for slotIndex, segments in pairs(routes or {}) do
+    if type(segments) == "table" then
+      copy[slotIndex] = {}
+      for index, segment in ipairs(segments) do
+        if type(segment) == "table" then
+          copy[slotIndex][index] = copyMap(segment)
+        end
+      end
+    end
+  end
+  return copy
+end
+
 function FakeWoWClient.new(options)
   options = options or {}
   local worldPosition = type(options.worldPosition) == "table"
@@ -109,7 +152,19 @@ function FakeWoWClient.new(options)
   client.GetRouteWorldPosition = function()
     return client.worldPosition and copyMap(client.worldPosition) or nil
   end
-  client.CreateVector2D = function(x, y) return { x = x, y = y } end
+  local vector2DMixin = {
+    GetXY = function(vector) return vector.x, vector.y end,
+    SetXY = function(vector, x, y)
+      vector.x, vector.y = x, y
+    end,
+    Clone = function(vector)
+      return client.CreateVector2D(vector.x, vector.y)
+    end,
+  }
+  client.Vector2DMixin = vector2DMixin
+  client.CreateVector2D = function(x, y)
+    return setmetatable({ x = x, y = y }, { __index = vector2DMixin })
+  end
   client.C_Map = {
     GetWorldPosFromMapPos = function(mapID, point) return mapID, point end,
     GetBestMapForUnit = function(unit)
@@ -119,6 +174,155 @@ function FakeWoWClient.new(options)
       if mapID == client.position.mapID and unit == "player" then
         return { x = client.position.x, y = client.position.y }
       end
+    end,
+  }
+  client.Enum = {
+    FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 },
+  }
+  local function activeQuestIDs()
+    local ids = {}
+    for questID, quest in pairs(client.quests) do
+      if quest == true or quest == 1 or type(quest) == "table" then
+        local id = tonumber(questID)
+        if id then ids[#ids + 1] = id end
+      end
+    end
+    table.sort(ids)
+    return ids
+  end
+  client.C_QuestLog = {
+    GetNumQuestLogEntries = function()
+      local count = #activeQuestIDs()
+      return count, count
+    end,
+    GetInfo = function(index)
+      local questID = activeQuestIDs()[index]
+      if not questID then return nil end
+      local quest = client.quests[questID] or client.quests[tostring(questID)]
+      return {
+        questID = questID,
+        title = type(quest) == "table" and quest.title
+          or ("Quest #" .. tostring(questID)),
+        isComplete = client.actionState.questReadyToTurnIn[questID] == true,
+      }
+    end,
+    GetQuestObjectives = function(questID)
+      local objectives = client.actionState.questObjectives[tonumber(questID)] or {}
+      local ids = {}
+      for objectiveID in pairs(objectives) do ids[#ids + 1] = objectiveID end
+      table.sort(ids)
+      local result = {}
+      for index, objectiveID in ipairs(ids) do
+        local objective = objectives[objectiveID]
+        result[index] = {
+          text = objective.text or ("Objective " .. tostring(objectiveID)),
+          numFulfilled = objective.current or 0,
+          numRequired = objective.required or 1,
+          finished = objective.complete == true,
+        }
+      end
+      return result
+    end,
+    IsComplete = function(questID)
+      return client.actionState.questReadyToTurnIn[tonumber(questID)] == true
+    end,
+  }
+
+  local taxiMaps = {}
+  for mapID, mapData in pairs(options.taxiMaps or {}) do
+    if type(mapData) == "table" then
+      taxiMaps[tostring(mapID)] = {
+        mapNodes = copyTaxiRows(mapData.mapNodes, client.CreateVector2D),
+      }
+    end
+  end
+  client.taxiMasterNodes = copyTaxiRows(
+    options.taxiMasterNodes, client.CreateVector2D)
+  client.taxiMapPositions = copyTaxiMapPositions(options.taxiMapPositions)
+  client.taxiRoutes = copyTaxiRoutes(options.taxiRoutes)
+  client.taxiMapApiCalls = {}
+  client.taxiMapID = options.taxiMapID
+  client.GetTaxiMapID = function() return client.taxiMapID end
+  client.SetTaxiMasterSnapshot = function(
+    self, mapID, nodes, taxiMapPositions, routes)
+    self.taxiMapID = mapID
+    self.taxiMasterNodes = copyTaxiRows(nodes, self.CreateVector2D)
+    self.taxiMapPositions = copyTaxiMapPositions(taxiMapPositions)
+    self.taxiRoutes = copyTaxiRoutes(routes)
+  end
+  client.NumTaxiNodes = function()
+    return #client.taxiMasterNodes
+  end
+  client.TaxiNodePosition = function(slotIndex)
+    local position = client.taxiMapPositions[tonumber(slotIndex) or slotIndex]
+    if not position then
+      position = client.taxiMapPositions[tostring(slotIndex)]
+    end
+    if not position then return nil end
+    return position.x, position.y
+  end
+  client.GetNumRoutes = function(destinationIndex)
+    local routes = client.taxiRoutes[tonumber(destinationIndex) or destinationIndex]
+    if not routes then
+      routes = client.taxiRoutes[tostring(destinationIndex)]
+    end
+    return type(routes) == "table" and #routes or 0
+  end
+  local function taxiRouteSegment(destinationIndex, routeIndex)
+    local routes = client.taxiRoutes[tonumber(destinationIndex) or destinationIndex]
+    if not routes then
+      routes = client.taxiRoutes[tostring(destinationIndex)]
+    end
+    return type(routes) == "table" and routes[tonumber(routeIndex) or routeIndex]
+  end
+  client.TaxiGetSrcX = function(destinationIndex, routeIndex)
+    local segment = taxiRouteSegment(destinationIndex, routeIndex)
+    return segment and segment.srcX
+  end
+  client.TaxiGetSrcY = function(destinationIndex, routeIndex)
+    local segment = taxiRouteSegment(destinationIndex, routeIndex)
+    return segment and segment.srcY
+  end
+  client.TaxiGetDestX = function(destinationIndex, routeIndex)
+    local segment = taxiRouteSegment(destinationIndex, routeIndex)
+    return segment and segment.destX
+  end
+  client.TaxiGetDestY = function(destinationIndex, routeIndex)
+    local segment = taxiRouteSegment(destinationIndex, routeIndex)
+    return segment and segment.destY
+  end
+  client.TaxiNodeGetType = function(slot)
+    for _, node in ipairs(client.taxiMasterNodes) do
+      if tonumber(node.slotIndex) == tonumber(slot) then
+        if node.state == client.Enum.FlightPathState.Current then return "CURRENT" end
+        if node.state == client.Enum.FlightPathState.Reachable then return "REACHABLE" end
+        return "DISTANT"
+      end
+    end
+    return nil
+  end
+  client.C_TaxiMap = {
+    GetAllTaxiNodes = function(mapID)
+      client.taxiMapApiCalls[#client.taxiMapApiCalls + 1] = {
+        api = "C_TaxiMap.GetAllTaxiNodes", mapID = mapID,
+      }
+      return copyTaxiRows(client.taxiMasterNodes, client.CreateVector2D)
+    end,
+    GetTaxiNodesForMap = function(mapID)
+      client.taxiMapApiCalls[#client.taxiMapApiCalls + 1] = {
+        api = "C_TaxiMap.GetTaxiNodesForMap", mapID = mapID,
+      }
+      local mapData = taxiMaps[tostring(mapID)]
+      return copyTaxiRows(mapData and mapData.mapNodes, client.CreateVector2D)
+    end,
+  }
+  client.C_AddOns = {
+    IsAddOnLoaded = function(addonName)
+      return addonName == "Blizzard_SharedXML"
+    end,
+    LoadAddOn = function(addonName)
+      if addonName == "Blizzard_SharedXML" then return true end
+      return false, "MISSING"
     end,
   }
 
@@ -310,6 +514,16 @@ function FakeWoWClient:AcceptQuest(questID, quest)
     type = "acceptQuest",
     questID = questID,
     quest = quest,
+  })
+end
+
+function FakeWoWClient:CompleteQuestObjective(questID, objectiveID, required, current)
+  self:ApplyAction({
+    type = "completeQuestObjective",
+    questID = questID,
+    objectiveID = objectiveID,
+    required = required,
+    current = current,
   })
 end
 

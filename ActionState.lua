@@ -3,6 +3,7 @@ ToDo = ToDo or {}
 
 local ActionState = {}
 ToDo.ActionState = ActionState
+ActionState.MAX_QUEST_LOG_SIZE = 40
 
 local unpackValues = unpack or table.unpack
 
@@ -61,6 +62,16 @@ local function ensureTable(state, key)
   return state[key]
 end
 
+local function countActiveQuests(quests)
+  local count = 0
+  for _, quest in pairs(quests or {}) do
+    if quest == true or quest == 1 or type(quest) == "table" then
+      count = count + 1
+    end
+  end
+  return count
+end
+
 local function event(name, fields, ...)
   local args = { ... }
   args.n = select("#", ...)
@@ -101,6 +112,7 @@ function ActionState.Create(seed)
   state.position.mapID, state.position.x, state.position.y = mapID, x, y
   ensureTable(state, "activeQuests")
   ensureTable(state, "completedQuests")
+  ensureTable(state, "completedBooks")
   ensureTable(state, "questObjectives")
   ensureTable(state, "questReadyToTurnIn")
   ensureTable(state, "bagItems")
@@ -114,6 +126,9 @@ function ActionState.Create(seed)
   ensureTable(state, "professions")
   ensureTable(state, "professionSlots")
   ensureTable(state, "classTrainerSpellsDue")
+  if state.booksHandedIn ~= nil then
+    state.booksHandedIn = nonnegativeCount(state.booksHandedIn, "books handed in")
+  end
   return state
 end
 
@@ -132,6 +147,7 @@ function ActionState.Reduce(current, action)
     quests = {},
     objectives = {},
     items = {},
+    books = {},
     flightPaths = {},
     invalidatedSources = {},
   }
@@ -147,9 +163,29 @@ function ActionState.Reduce(current, action)
     if nextState.activeQuests[questID] or nextState.completedQuests[questID] then
       error("quest " .. tostring(questID) .. " is already active or complete", 2)
     end
+    local activeQuestCount = countActiveQuests(nextState.activeQuests)
+    if activeQuestCount >= ActionState.MAX_QUEST_LOG_SIZE then
+      error(string.format("quest log is full (%d/%d)",
+        activeQuestCount, ActionState.MAX_QUEST_LOG_SIZE), 2)
+    end
     nextState.activeQuests = shallowCopy(nextState.activeQuests)
     nextState.activeQuests[questID] = type(action.quest) == "table"
       and clone(action.quest) or true
+    if type(action.objectives) == "table" then
+      nextState.questObjectives = shallowCopy(nextState.questObjectives)
+      nextState.questObjectives[questID] = clone(action.objectives)
+      local readyToTurnIn = true
+      for _, progress in pairs(action.objectives) do
+        if type(progress) ~= "table" or progress.complete ~= true then
+          readyToTurnIn = false
+          break
+        end
+      end
+      nextState.questReadyToTurnIn = shallowCopy(nextState.questReadyToTurnIn)
+      nextState.questReadyToTurnIn[questID] = readyToTurnIn
+      changed("questObjectives")
+      changed("questReadyToTurnIn")
+    end
     delta.quests[questID] = { active = true }
     changed("activeQuests")
     invalidate("questObjectives")
@@ -201,12 +237,68 @@ function ActionState.Reduce(current, action)
       invalidate("books")
       inventoryChange(events, itemID)
     end
+    events[#events + 1] = event("QUEST_REMOVED", {
+      questID = questID,
+    }, questID)
     events[#events + 1] = event("QUEST_TURNED_IN", {
       questID = questID,
       xpReward = tonumber(action.xpReward) or 0,
       moneyReward = tonumber(action.moneyReward) or 0,
     }, questID, tonumber(action.xpReward) or 0, tonumber(action.moneyReward) or 0)
     events[#events + 1] = event("QUEST_LOG_UPDATE", { questID = questID })
+  elseif actionType == "handInBook" then
+    local itemID = positiveID(action.itemID, "itemID")
+    local count = positiveCount(action.count or 1, "book count")
+    local handedIn = nonnegativeCount(nextState.booksHandedIn, "books handed in")
+    if nextState.completedBooks[itemID] then
+      error("book item " .. tostring(itemID) .. " is already handed in", 2)
+    end
+    local owned = nextState.bagItems[itemID] or 0
+    if owned < count then
+      error(string.format("cannot hand in book item %d: need %d, have %d",
+        itemID, count, owned), 2)
+    end
+    nextState.bagItems = shallowCopy(nextState.bagItems)
+    nextState.bagItems[itemID] = owned > count and owned - count or nil
+    nextState.completedBooks = shallowCopy(nextState.completedBooks)
+    nextState.completedBooks[itemID] = true
+    nextState.booksHandedIn = handedIn + count
+    delta.items[itemID] = { bags = true }
+    delta.books[itemID] = { handedIn = true }
+    changed("bagItems")
+    changed("completedBooks")
+    changed("booksHandedIn")
+    invalidate("books")
+    invalidate("availableQuests")
+    inventoryChange(events, itemID)
+    local questID = action.questID ~= nil
+      and positiveID(action.questID, "questID") or nil
+    if questID then
+      nextState.activeQuests = shallowCopy(nextState.activeQuests)
+      nextState.activeQuests[questID] = nil
+      nextState.completedQuests = shallowCopy(nextState.completedQuests)
+      nextState.completedQuests[questID] = true
+      nextState.questObjectives = shallowCopy(nextState.questObjectives)
+      nextState.questObjectives[questID] = nil
+      nextState.questReadyToTurnIn = shallowCopy(nextState.questReadyToTurnIn)
+      nextState.questReadyToTurnIn[questID] = nil
+      delta.quests[questID] = { active = false, completed = true }
+      changed("activeQuests")
+      changed("completedQuests")
+      changed("questObjectives")
+      changed("questReadyToTurnIn")
+      invalidate("questObjectives")
+      events[#events + 1] = event("QUEST_LOG_UPDATE", { questID = questID })
+      events[#events + 1] = event("QUEST_TURNED_IN", {
+        questID = questID,
+        bookItemID = itemID,
+      }, questID, 0, 0)
+    end
+    events[#events + 1] = event("BOOK_TURNED_IN", {
+      itemID = itemID,
+      count = count,
+      questID = questID,
+    }, itemID, count, questID)
   elseif actionType == "lootItem" then
     local itemID = positiveID(action.itemID, "itemID")
     local count = positiveCount(action.count or 1, "item count")
@@ -433,9 +525,6 @@ function ActionState.Reduce(current, action)
     invalidate("availableQuests")
     invalidate("transportCosts")
     events[#events + 1] = event("TAXI_NODE_STATUS_CHANGED", {
-      flightPathID = flightPathID,
-    })
-    events[#events + 1] = event("MAP_EXPLORATION_UPDATED", {
       flightPathID = flightPathID,
     })
   else

@@ -7,6 +7,8 @@ end
 
 local BookSources = {}
 ToDo.BookSources = BookSources
+local catalogProvider
+local catalogDefinitions
 
 -- OneForAll documents the faction librarians but does not expose a runtime location API.
 local defaultLibrarians = {
@@ -26,17 +28,27 @@ local function addWarning(warnings, seen, text)
   end
 end
 
-local function addUnmapped(unmapped, stats, source, title, reason)
+local function addUnmapped(unmapped, stats, source, title, reason, task)
   unmapped[#unmapped + 1] = {
     source = source,
     title = title or "Library book",
     reason = reason,
+    task = type(task) == "table" and task or nil,
   }
   if source == "Book pickups" then
     stats.pickupUnmapped = stats.pickupUnmapped + 1
   elseif source == "Book turn-ins" then
     stats.turnInUnmapped = stats.turnInUnmapped + 1
   end
+end
+
+local function unmappedBookTask(source, questID, title, objectiveText)
+  return {
+    kind = source == "Book turn-ins" and "bookTurnIn" or "bookPickup",
+    questID = tonumber(questID),
+    questTitle = title,
+    objectiveText = objectiveText,
+  }
 end
 
 local function displayName(oneForAll, book)
@@ -52,6 +64,113 @@ local function integration(name)
   if type(ports) == "table" and type(ports.Get) == "function" then
     return ports.Get(name)
   end
+end
+
+local function bookDefinitions(oneForAll)
+  if type(oneForAll) ~= "table" or type(oneForAll.BOOKS) ~= "table" then
+    return nil, "OneForAll book definitions are unavailable."
+  end
+  if catalogProvider ~= oneForAll then
+    catalogProvider = oneForAll
+    catalogDefinitions = {}
+    for _, book in ipairs(oneForAll.BOOKS) do
+      if type(book) == "table" then
+        local definition = {}
+        for key, value in pairs(book) do definition[key] = value end
+        catalogDefinitions[#catalogDefinitions + 1] = definition
+      end
+    end
+  end
+  return catalogDefinitions
+end
+
+local function runtimeBookDefinitions(oneForAll)
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) == "table" and type(catalog.GetBookDefinitions) == "function" then
+    local definitions, reason = catalog.GetBookDefinitions()
+    if type(definitions) == "table" then return definitions end
+    if type(catalog.GetSnapshot) == "function" then
+      local snapshot = catalog.GetSnapshot()
+      if type(snapshot) == "table" and snapshot.status ~= "notStarted"
+        and snapshot.status ~= "loading" then
+        return nil, reason or "The initialized book catalog is unavailable."
+      end
+    end
+  end
+  return bookDefinitions(oneForAll)
+end
+
+function BookSources.GetCatalog()
+  local oneForAll = integration("oneForAll")
+  local books, reason = bookDefinitions(oneForAll)
+  if not books then return nil, reason end
+  local snapshot = {}
+  for index, book in ipairs(catalogDefinitions) do
+    local definition = {}
+    for key, value in pairs(book) do definition[key] = value end
+    snapshot[index] = definition
+  end
+  return snapshot
+end
+
+function BookSources.IsNeededItemPush(bagSlot, iconFileID)
+  bagSlot = tonumber(bagSlot)
+  iconFileID = tonumber(iconFileID)
+  if not number(bagSlot) or bagSlot ~= math.floor(bagSlot)
+    or not number(iconFileID) or iconFileID <= 0
+    or iconFileID ~= math.floor(iconFileID) then
+    return nil, "ITEM_PUSH did not provide a valid bag slot and icon file ID."
+  end
+
+  local oneForAll = integration("oneForAll")
+  if type(oneForAll) ~= "table" or type(oneForAll.GetBookState) ~= "function" then
+    return nil, "OneForAll book data is unavailable."
+  end
+  local books, catalogError = runtimeBookDefinitions(oneForAll)
+  if not books then return nil, catalogError end
+  local game = integration("wow")
+  if type(game) ~= "table" then return nil, "The WoW client is unavailable." end
+
+  local itemAPI = game.C_Item
+  local getItemIcon = type(itemAPI) == "table" and itemAPI.GetItemIconByID
+  if type(getItemIcon) ~= "function" then
+    return nil, "The client does not expose item icon file IDs."
+  end
+
+  if type(game.GetBagItemCounts) ~= "function" then
+    return nil, "The client does not expose bag item counts."
+  end
+  local bagCountsOK, bagCounts, bagCountsError =
+    pcall(game.GetBagItemCounts, game)
+  if not bagCountsOK then
+    return nil, "Could not read bag item counts: " .. tostring(bagCounts)
+  end
+  if type(bagCounts) ~= "table" then
+    return nil, tostring(bagCountsError or "Could not read bag item counts.")
+  end
+
+  for _, book in ipairs(books) do
+    local itemID = type(book) == "table" and tonumber(book.itemId)
+    if number(itemID) and itemID > 0 and book.status ~= "not-in-forever" then
+      local count = tonumber(bagCounts[itemID] or bagCounts[tostring(itemID)]) or 0
+      if count > 0 then
+        local iconOK, itemIconFileID = pcall(getItemIcon, itemID)
+        if not iconOK then
+          return nil, "Could not read icon file ID for book item " .. tostring(itemID) .. "."
+        end
+        if tonumber(itemIconFileID) == iconFileID then
+          local stateOK, state = pcall(oneForAll.GetBookState, oneForAll, book)
+          if not stateOK then
+            return nil, "Could not read book state for item " .. tostring(itemID) .. "."
+          end
+          if state ~= "done" and state ~= "manual" and state ~= "questflag" then
+            return true, itemID
+          end
+        end
+      end
+    end
+  end
+  return false
 end
 
 local function projectedBookState(oneForAll, book, projection)
@@ -117,13 +236,14 @@ end
 
 function BookSources.GetBookStates()
   local oneForAll = integration("oneForAll")
-  if type(oneForAll) ~= "table" or type(oneForAll.BOOKS) ~= "table"
-    or type(oneForAll.GetBookState) ~= "function" then
+  if type(oneForAll) ~= "table" or type(oneForAll.GetBookState) ~= "function" then
     return nil, "OneForAll book data is unavailable."
   end
 
+  local books, catalogError = runtimeBookDefinitions(oneForAll)
+  if not books then return nil, catalogError end
   local rows, warnings = {}, {}
-  for _, book in ipairs(oneForAll.BOOKS) do
+  for _, book in ipairs(books) do
     if type(book) == "table" and book.status ~= "not-in-forever" then
       local name = displayName(oneForAll, book)
       local state, stateError = bookState(oneForAll, book)
@@ -137,6 +257,9 @@ function BookSources.GetBookStates()
         error = stateError,
         itemID = book.itemId,
         questID = book.questId,
+        masterData = name .. " | Item " .. tostring(book.itemId or "?")
+          .. " | Quest " .. tostring(book.questId or "?"),
+        characterState = state and tostring(state) or "Unavailable",
       }
     end
   end
@@ -201,7 +324,8 @@ end
 
 function BookSources.CollectStops(api, includePickups, includeTurnIns, projection,
     onlySafeLevelZones)
-  local pickupStops, unmapped, warnings, warningsSeen = {}, {}, {}, {}
+  local pickupStops, turnInStops, unmapped, warnings, warningsSeen =
+    {}, {}, {}, {}, {}
   local stats = {
     dataAvailable = false,
     pickupUnmapped = 0,
@@ -220,12 +344,21 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
     or includeTurnIns and "Book turn-ins" or "Book pickups"
 
   local oneForAll = integration("oneForAll")
-  if type(oneForAll) ~= "table" or type(oneForAll.BOOKS) ~= "table"
-    or type(oneForAll.GetBookState) ~= "function" then
+  if type(oneForAll) ~= "table" or type(oneForAll.GetBookState) ~= "function" then
     local warning = "OneForAll book data is unavailable; enable OneForAll to route library books."
     addWarning(warnings, warningsSeen, warning)
-    addUnmapped(unmapped, stats, unavailableSource, "Book catalog", warning)
-    return pickupStops, nil, stats, table.concat(warnings, " "), unmapped
+    addUnmapped(unmapped, stats, unavailableSource, "Book catalog", warning,
+      unmappedBookTask(unavailableSource, nil, "Book catalog", "Review the book catalog"))
+    return pickupStops, turnInStops, stats, table.concat(warnings, " "), unmapped
+  end
+
+  local books, catalogError = runtimeBookDefinitions(oneForAll)
+  if not books then
+    addWarning(warnings, warningsSeen, tostring(catalogError))
+    addUnmapped(unmapped, stats, unavailableSource, "Book catalog",
+      tostring(catalogError), unmappedBookTask(unavailableSource, nil,
+        "Book catalog", "Review the book catalog"))
+    return pickupStops, turnInStops, stats, table.concat(warnings, " "), unmapped
   end
 
   stats.dataAvailable = true
@@ -233,7 +366,18 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
   if includePickups and onlySafeLevelZones then
     safePlayerLevel, safePlayerLevelError = currentPlayerLevel(projection)
   end
-  local heldBooks, heldBookIDs = {}, {}
+  local heldBooks, heldBookIDs, futureBooks = {}, {}, {}
+  local function addFutureTurnInUnmapped(book, name, pickupRouteKey, turnInRouteKey, reason)
+    local itemID = tonumber(book.itemId or book.itemID)
+    local questID = tonumber(book.questId or book.questID)
+    local task = unmappedBookTask(
+      "Book turn-ins", questID, name, "Turn in this book after pickup")
+    task.bookItemID = itemID
+    task.routeKey = turnInRouteKey
+    task.requiredStopKeys = { pickupRouteKey }
+    task.futureBookTurnIn = true
+    addUnmapped(unmapped, stats, "Book turn-ins", name, reason, task)
+  end
   local function addHeldBook(book, name)
     if not includeTurnIns or heldBookIDs[book.itemId] then return end
     heldBookIDs[book.itemId] = true
@@ -245,19 +389,21 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
     }
   end
 
-  for _, book in ipairs(oneForAll.BOOKS) do
+  for _, book in ipairs(books) do
     if type(book) == "table" and book.status ~= "not-in-forever" then
       local name = displayName(oneForAll, book)
       if not number(tonumber(book.itemId)) or not number(tonumber(book.questId)) then
         addUnmapped(unmapped, stats, unavailableSource, name,
-          "OneForAll returned a book without a valid item or quest ID.")
+          "OneForAll returned a book without a valid item or quest ID.",
+          unmappedBookTask(unavailableSource, book.questId, name, "Review this book"))
       else
         local state, stateError = bookState(oneForAll, book, projection)
         if not state then
           addWarning(warnings, warningsSeen,
             "OneForAll could not read book ownership: " .. tostring(stateError))
           addUnmapped(unmapped, stats, unavailableSource, name,
-            "OneForAll could not determine whether this book is missing or owned.")
+            "OneForAll could not determine whether this book is missing or owned.",
+            unmappedBookTask(unavailableSource, book.questId, name, "Review this book"))
         elseif state == "missing" then
           if includePickups then
             local safeZone = true
@@ -292,20 +438,46 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
                 elseif book.status == "reported" then
                   details[#details + 1] = "This book location is based on a player report."
                 end
+                local itemID, questID = tonumber(book.itemId), tonumber(book.questId)
+                local pickupRouteKey = "book-pickup:" .. tostring(itemID)
+                local turnInRouteKey = "book-turn-in:" .. tostring(itemID)
                 pickupStops[#pickupStops + 1] = {
                   kind = "bookPickup",
                   sourceKind = "bookPickup",
+                  routeKey = pickupRouteKey,
+                  followupStopKeys = includeTurnIns and { turnInRouteKey } or nil,
                   questTitle = name,
                   objectiveText = "Pick up this book",
                   details = details,
                   points = { point },
-                  bookItemID = tonumber(book.itemId),
-                  bookQuestID = tonumber(book.questId),
+                  bookItemID = itemID,
+                  bookQuestID = questID,
                   bookName = name,
                 }
+                if includeTurnIns then
+                  futureBooks[#futureBooks + 1] = {
+                    itemID = itemID,
+                    questID = questID,
+                    name = name,
+                    pickupRouteKey = pickupRouteKey,
+                    turnInRouteKey = turnInRouteKey,
+                  }
+                end
                 stats.pickupCount = stats.pickupCount + 1
               else
-                addUnmapped(unmapped, stats, "Book pickups", name, pointError)
+                local itemID, questID = tonumber(book.itemId), tonumber(book.questId)
+                local pickupRouteKey = "book-pickup:" .. tostring(itemID)
+                local turnInRouteKey = "book-turn-in:" .. tostring(itemID)
+                local task = unmappedBookTask(
+                  "Book pickups", questID, name, "Pick up this book")
+                task.bookItemID = itemID
+                task.routeKey = pickupRouteKey
+                addUnmapped(unmapped, stats, "Book pickups", name, pointError,
+                  task)
+                if includeTurnIns then
+                  addFutureTurnInUnmapped(book, name, pickupRouteKey, turnInRouteKey,
+                    "The book pickup has no routeable location, so its hand-in cannot be ordered.")
+                end
                 addWarning(warnings, warningsSeen,
                   "Some missing books have no usable pickup coordinates; see Unmapped Tasks.")
               end
@@ -321,14 +493,14 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
           addWarning(warnings, warningsSeen,
             "OneForAll returned an unknown ownership state for " .. name .. ".")
           addUnmapped(unmapped, stats, unavailableSource, name,
-            "OneForAll returned an unrecognized book ownership state.")
+            "OneForAll returned an unrecognized book ownership state.",
+            unmappedBookTask(unavailableSource, book.questId, name, "Review this book"))
         end
       end
     end
   end
 
-  local turnInStop
-  if includeTurnIns and #heldBooks > 0 then
+  if includeTurnIns and (#heldBooks > 0 or #futureBooks > 0) then
     local wow = integration("wow")
     local faction = type(wow) == "table" and type(wow.UnitFactionGroup) == "function"
       and wow.UnitFactionGroup("player")
@@ -340,7 +512,12 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
       local warning = "OneForAll has no turn-in location for the player's faction."
       addWarning(warnings, warningsSeen, warning)
       for _, book in ipairs(heldBooks) do
-        addUnmapped(unmapped, stats, "Book turn-ins", book.name, warning)
+        addUnmapped(unmapped, stats, "Book turn-ins", book.name, warning,
+          unmappedBookTask("Book turn-ins", book.questID, book.name, "Turn in this book"))
+      end
+      for _, book in ipairs(futureBooks) do
+        addFutureTurnInUnmapped(book, book.name, book.pickupRouteKey,
+          book.turnInRouteKey, warning)
       end
     else
       local point, pointError = makePoint(oneForAll, librarian.zone,
@@ -354,27 +531,59 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
         addWarning(warnings, warningsSeen,
           "The faction librarian has no usable world location; see Unmapped Tasks.")
         for _, book in ipairs(heldBooks) do
-          addUnmapped(unmapped, stats, "Book turn-ins", book.name, pointError)
+          addUnmapped(unmapped, stats, "Book turn-ins", book.name, pointError,
+            unmappedBookTask("Book turn-ins", book.questID, book.name, "Turn in this book"))
+        end
+        for _, book in ipairs(futureBooks) do
+          addFutureTurnInUnmapped(book, book.name, book.pickupRouteKey,
+            book.turnInRouteKey, pointError)
         end
       else
-        local title = string.format("Turn in %d library book%s",
-          #heldBooks, #heldBooks == 1 and "" or "s")
-        local details = {}
         for _, book in ipairs(heldBooks) do
-          details[#details + 1] = "In your bags: " .. book.name
+          turnInStops[#turnInStops + 1] = {
+            kind = "bookTurnIn",
+            sourceKind = "bookTurnIn",
+            routeKey = "book-turn-in:" .. tostring(book.itemID),
+            bookItemID = book.itemID,
+            bookQuestID = book.questID,
+            bookName = book.name,
+            questTitle = "Turn in " .. book.name,
+            objectiveText = "Turn in this book at " .. tostring(librarian.name),
+            details = { "In your bags: " .. book.name },
+            points = { point },
+            bookTasks = { book },
+            librarianName = librarian.name,
+          }
+          stats.turnInCount = stats.turnInCount + 1
         end
-        turnInStop = {
-          kind = "bookTurnIn",
-          sourceKind = "bookTurnIn",
-          questTitle = title,
-          objectiveText = "Complete each carried book's separate turn-in at "
-            .. tostring(librarian.name),
-          details = details,
-          points = { point },
-          bookTasks = heldBooks,
-          librarianName = librarian.name,
-        }
-        stats.turnInCount = #heldBooks
+        for _, book in ipairs(futureBooks) do
+          turnInStops[#turnInStops + 1] = {
+            kind = "bookTurnIn",
+            sourceKind = "bookTurnIn",
+            routeKey = book.turnInRouteKey,
+            requiredStopKeys = { book.pickupRouteKey },
+            futureBookTurnIn = true,
+            bookItemID = book.itemID,
+            bookQuestID = book.questID,
+            bookName = book.name,
+            questTitle = "Turn in " .. book.name,
+            objectiveText = "Turn in this book after pickup at "
+              .. tostring(librarian.name),
+            details = {
+              "Future hand-in; navigate only after picking up this book.",
+            },
+            points = { point },
+            bookTasks = {{
+              itemID = book.itemID,
+              questID = book.questID,
+              name = book.name,
+              held = false,
+              future = true,
+            }},
+            librarianName = librarian.name,
+          }
+          stats.turnInCount = stats.turnInCount + 1
+        end
       end
     end
   end
@@ -404,6 +613,6 @@ function BookSources.CollectStops(api, includePickups, includeTurnIns, projectio
         stats.ambiguous))
   end
 
-  return pickupStops, turnInStop, stats,
+  return pickupStops, turnInStops, stats,
     #warnings > 0 and table.concat(warnings, " ") or nil, unmapped
 end

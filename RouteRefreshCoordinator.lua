@@ -35,6 +35,7 @@ function Coordinator.New(options)
     delay = tonumber(options.delay) or 0,
     maxDelay = tonumber(options.maxDelay) or 0,
     debounceStartedAt = nil,
+    scheduledGeneration = nil,
   }, Instance)
 end
 
@@ -43,11 +44,13 @@ function Instance:Schedule(forceRebuild, trigger)
   if type(self.beforeSchedule) == "function" then self.beforeSchedule(trigger) end
   local generation = self.lifecycle:ScheduleRefresh()
   if self.isBuilding() then
+    self.scheduledGeneration = nil
     self.debounceStartedAt = nil
     self.lifecycle:QueueRefresh(forceRebuild, trigger)
-    log(self, trigger, "Refresh queued behind the in-progress route build.")
+    log(self, trigger, "Source refresh queued behind the current route evaluation.")
     return "queued"
   end
+  self.scheduledGeneration = generation
 
   local scheduledAt = type(self.nowMilliseconds) == "function"
     and self.nowMilliseconds() or nil
@@ -71,13 +74,16 @@ function Instance:Schedule(forceRebuild, trigger)
     else
       log(self, trigger, "Refresh timer fired.")
     end
+    if self.scheduledGeneration == generation then
+      self.scheduledGeneration = nil
+    end
     if not self.lifecycle:IsRefreshCurrent(generation) then
-      log(self, trigger, "Route not rebuilt (superseded by a later event)")
+      log(self, trigger, "Task-source evaluation skipped (superseded by a later event)")
       return
     end
     self.debounceStartedAt = nil
     if not self.canRun() then
-      log(self, trigger, "Route not rebuilt (automatic updates are off)")
+      log(self, trigger, "Task-source evaluation skipped (automatic updates are off)")
       return
     end
     self.build(forceRebuild == true, trigger)
@@ -89,10 +95,38 @@ function Instance:Schedule(forceRebuild, trigger)
   return "scheduled"
 end
 
-function Instance:OnEvent(eventName, forceRebuild, trigger, eventStateChanged)
-  if not self.policy.ShouldRefresh(eventName, self.enabled(), eventStateChanged) then return false end
+function Instance:CancelPendingRefresh(trigger)
+  local pending = self.lifecycle:TakePendingRefresh()
+  local cancelled = self.scheduledGeneration ~= nil or pending ~= nil
+  self.scheduledGeneration = nil
+  self.debounceStartedAt = nil
+  if cancelled then
+    self.lifecycle:InvalidateRefresh()
+    log(self, trigger or "Route action reconciliation",
+      "Pending source refresh cancelled after the route was updated in place.")
+  end
+  return cancelled
+end
+
+function Instance:OnEvent(eventName, forceRebuild, trigger, eventStateChanged,
+    questDiff, decision)
+  if type(decision) ~= "table" then
+    local enabled = self.enabled()
+    if type(self.policy.Decide) == "function" then
+      decision = self.policy.Decide(eventName, enabled, eventStateChanged, questDiff)
+    else
+      decision = {
+        needsEvaluation = self.policy.ShouldRefresh(
+          eventName, enabled, eventStateChanged, questDiff),
+      }
+    end
+  end
+  if decision.needsEvaluation ~= true then
+    return false
+  end
   if not self.canRun() then
-    log(self, trigger or eventName, "Route not rebuilt (automatic updates are off)")
+    log(self, trigger or eventName,
+      "Task-source evaluation skipped (automatic updates are off)")
     return false
   end
   self:Schedule(forceRebuild, trigger or eventName)

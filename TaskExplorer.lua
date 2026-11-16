@@ -16,10 +16,16 @@ local TAB_LABELS = {
   skills = "Skills",
 }
 local TAB_EMPTY_LABELS = {
-  flight = "flight paths",
-  quests = "quests",
+  flight = "captured flight paths",
+  quests = "possible quests",
   books = "books",
   skills = "skills",
+}
+local TAB_SOURCE_NOTES = {
+  flight = "Character-specific saved flight-master snapshots; only captured paths are listed",
+  quests = "QuestieDB catalog + WoW log; excludes done and known faction/race/class locks, retains future level/prerequisite quests",
+  books = "Master: OneForAll book list | Character: ownership + turn-in state",
+  skills = "WoW skill APIs: learned profession/skill ranks only; QuestieDB trainer/upgrade sources are not shown",
 }
 local STATUS_LABELS = {
   discovered = "Discovered",
@@ -44,7 +50,577 @@ local function stringValue(value)
   return tostring(value)
 end
 
-local function questRows()
+local function finiteNumber(value)
+  return type(value) == "number" and value == value
+    and value ~= math.huge and value ~= -math.huge
+end
+
+local function displayQuestLevel(record, logRow)
+  local rawLevel = type(record) == "table" and (record.level or record.questLevel)
+    or type(logRow) == "table" and logRow.questLevel
+  local level = tonumber(rawLevel)
+  if level == -1 then return "Dynamic" end
+  return level
+end
+
+local function validMapPoint(point)
+  if type(point) ~= "table" then return nil end
+  local mapID = tonumber(point.mapID or point.zone)
+  local x, y = tonumber(point.x), tonumber(point.y)
+  if not mapID or mapID <= 0 or mapID == math.huge or mapID ~= math.floor(mapID)
+    or not x or not y or x ~= x or y ~= y or x == math.huge or y == math.huge
+    or x == -math.huge or y == -math.huge or x < 0 or x > 1 or y < 0 or y > 1 then
+    return nil
+  end
+  return { mapID = mapID, x = x, y = y }
+end
+
+local function mapPoints(record)
+  if type(record) ~= "table" then return {} end
+  local points, seen = {}, {}
+  local candidates = record.positions or record.points
+  for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+    local point = type(candidate) == "table" and validMapPoint({
+      mapID = candidate.mapID or candidate.zone,
+      x = candidate.mx or candidate.x,
+      y = candidate.my or candidate.y,
+    })
+    if point then
+      local key = table.concat({ point.mapID, point.x, point.y }, ":")
+      if not seen[key] then
+        seen[key] = true
+        points[#points + 1] = point
+      end
+    end
+  end
+  if #points == 0 and type(record.record) == "table" then
+    return mapPoints(record.record)
+  end
+  return points
+end
+
+local function questieMapPoints(candidates)
+  local points, seen = {}, {}
+  for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+    if type(candidate) == "table" then
+      local point = validMapPoint({
+        mapID = candidate.mapID or candidate.zone,
+        x = candidate.mx or candidate.x,
+        y = candidate.my or candidate.y,
+      })
+      if point then
+        local key = table.concat({ point.mapID, point.x, point.y }, ":")
+        if not seen[key] then
+          seen[key] = true
+          points[#points + 1] = point
+        end
+      end
+    end
+  end
+  return points
+end
+
+local function questRecordLabel(record, fallback)
+  if type(record) ~= "table" then return fallback end
+  local nested = type(record.record) == "table" and record.record or nil
+  local label = record.name or record.label or record.title
+    or nested and (nested.name or nested.label or nested.title)
+  if type(label) == "string" and label ~= "" then return label end
+  return fallback
+end
+
+local function objectiveDataIndex(objective, objectiveData)
+  local expectedType = type(objective) == "table" and objective.kind
+  for index, data in ipairs(type(objectiveData) == "table" and objectiveData or {}) do
+    if type(data) == "table"
+      and type(data.Type) == "string"
+      and data.Type:lower() == expectedType then
+      if expectedType == "monster" and tonumber(data.Id) == objective.rootID then
+        return index
+      elseif expectedType == "item" and tonumber(data.Id) == objective.itemID then
+        return index
+      elseif expectedType == "killcredit" then
+        if tonumber(data.RootId) == objective.rootID then return index end
+        local ids = {}
+        for _, npcID in pairs(type(data.IdList) == "table" and data.IdList or {}) do
+          ids[tonumber(npcID)] = true
+        end
+        for _, npcID in ipairs(objective.npcIDs or {}) do
+          if ids[npcID] then return index end
+        end
+      end
+    end
+  end
+end
+
+local function objectiveMatchesGoal(objective, goal)
+  if type(objective) ~= "table" or type(goal) ~= "table" then
+    return false
+  end
+  local goalID = tonumber(goal.id)
+  if not goalID then return false end
+  if objective.kind == "item" then
+    return goal.kind == "item" and goalID == objective.itemID
+  end
+  if goal.kind ~= "npc" then return false end
+  if objective.rootID == goalID then return true end
+  for _, npcID in ipairs(objective.npcIDs or {}) do
+    if npcID == goalID then return true end
+  end
+  return false
+end
+
+local function questObjectiveData(questID)
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) ~= "table" or type(catalog.GetQuestObjectiveData) ~= "function" then
+    return nil
+  end
+  local ok, data = pcall(catalog.GetQuestObjectiveData, questID)
+  return ok and type(data) == "table" and data or nil
+end
+
+local function questieObjectiveIndexForGoal(goal, objectiveData)
+  if type(goal) ~= "table" then return nil end
+  local catalogIndex = tonumber(goal.objectiveIndex)
+  if catalogIndex and type(objectiveData) == "table"
+    and type(objectiveData[catalogIndex]) == "table" then
+    return catalogIndex
+  end
+  local goalID = tonumber(goal.id or goal.gameId
+    or type(goal.record) == "table" and (goal.record.id or goal.record.gameId))
+  local kind = goal.kind
+  for index, data in ipairs(type(objectiveData) == "table" and objectiveData or {}) do
+    local dataType = type(data) == "table" and type(data.Type) == "string"
+      and data.Type:lower()
+    if dataType then
+      if kind == "npc" then
+        if dataType == "monster" and goalID and tonumber(data.Id) == goalID then
+          return index
+        elseif dataType == "killcredit" and goalID then
+          if tonumber(data.RootId) == goalID then return index end
+          for _, npcID in pairs(type(data.IdList) == "table" and data.IdList or {}) do
+            if tonumber(npcID) == goalID then return index end
+          end
+        end
+      else
+        local expectedType = (kind == "reputation" or kind == "rep")
+            and "reputation"
+          or kind == "object" and "object"
+          or kind == "item" and "item"
+          or kind == "spell" and "spell"
+          or kind == "event" and "event"
+        if expectedType == dataType and goalID and tonumber(data.Id) == goalID then
+          return index
+        end
+      end
+    end
+  end
+end
+
+local function questXPState()
+  local projection = ToDo.QuestXPProjection
+  if type(projection) ~= "table" or type(projection.FromClient) ~= "function" then
+    return nil, "The quest XP projection module is unavailable."
+  end
+  return projection.FromClient(wow())
+end
+
+local function questXPInfo(questID, fallbackQuestLevel, activeObjectives, xpState, xpStateError)
+  local info = { objectives = {} }
+  info.objectiveData = questObjectiveData(questID)
+  local sources = ToDo.QuestieSources
+  local projection = ToDo.QuestXPProjection
+  if type(sources) ~= "table" or type(projection) ~= "table"
+    or type(projection.ProjectRoute) ~= "function" then
+    info.text = "Unavailable"
+    return info
+  end
+
+  local rewardXP, questLevel, rewardError
+  if type(sources.QuestXPReward) == "function" then
+    local rewardOK, baseXP, baseLevel, reason =
+      pcall(sources.QuestXPReward, questID)
+    if rewardOK then
+      rewardXP, questLevel, rewardError = baseXP, baseLevel, reason
+    else
+      rewardError = tostring(baseXP)
+    end
+  else
+    rewardError = "Questie quest XP data is unavailable."
+  end
+  questLevel = tonumber(questLevel) or tonumber(fallbackQuestLevel)
+  if not finiteNumber(rewardXP) or rewardXP < 0 or rewardXP ~= math.floor(rewardXP) then
+    rewardXP = nil
+  end
+
+  local objectives, objectiveError
+  if type(sources.QuestMobObjectives) == "function" then
+    local objectivesOK, values, reason = pcall(sources.QuestMobObjectives, questID)
+    if objectivesOK then
+      objectives, objectiveError = values, reason
+    else
+      objectiveError = tostring(values)
+    end
+  else
+    objectiveError = "Questie mob-objective data is unavailable."
+  end
+  local objectiveDataAvailable = type(objectives) == "table"
+
+  local mobStops, stopByObjective = {}, {}
+  local hasMobObjectives = type(objectives) == "table" and #objectives > 0
+  local incompleteMobXP = not objectiveDataAvailable
+    or hasMobObjectives and not finiteNumber(xpState and xpState.level)
+  for _, objective in ipairs(type(objectives) == "table" and objectives or {}) do
+    local index = objectiveDataIndex(objective, info.objectiveData)
+    local live = index and type(activeObjectives) == "table" and activeObjectives[index]
+    local required = type(live) == "table" and tonumber(live.numRequired) or nil
+    required = required or tonumber(objective.count)
+    local current = type(live) == "table" and tonumber(live.numFulfilled) or nil
+    local currentKnown = activeObjectives == nil or finiteNumber(current)
+    if activeObjectives == nil then current = 0 end
+
+    local mobTargets, mobReason
+    if type(sources.MobExperienceInfo) == "function" then
+      local targetsOK, targets, reason =
+        pcall(sources.MobExperienceInfo, objective.npcIDs, objective.itemID)
+      if targetsOK then
+        mobTargets, mobReason = targets, reason
+      else
+        mobReason = tostring(targets)
+      end
+    else
+      mobReason = "Questie mob experience data is unavailable."
+    end
+
+    local selectedTargetID
+    if objective.kind == "item" and type(mobTargets) == "table"
+      and finiteNumber(required) and required > 0 and currentKnown
+      and finiteNumber(xpState and xpState.level) then
+      local remaining = math.max(0, required - (current or 0))
+      local bestExpectedXP
+      for _, target in ipairs(mobTargets) do
+        local npcID = type(target) == "table" and tonumber(target.npcID)
+        local minimum = type(target) == "table" and tonumber(target.minLevel)
+        local maximum = type(target) == "table" and tonumber(target.maxLevel)
+        local dropRate = type(target) == "table" and tonumber(target.dropRatePercent)
+        local mobLevel
+        if finiteNumber(minimum) and minimum > 0 and finiteNumber(maximum)
+          and maximum > 0 then
+          mobLevel = math.floor((minimum + maximum) / 2 + 0.5)
+        else
+          mobLevel = minimum or maximum
+        end
+        if finiteNumber(npcID) and npcID > 0 and npcID == math.floor(npcID)
+          and finiteNumber(mobLevel) and mobLevel > 0
+          and finiteNumber(dropRate) and dropRate > 0 and dropRate <= 100 then
+          local xpPerKill = projection.MobKillXP(mobLevel, xpState.level)
+          local expectedXP = xpPerKill and remaining * 100 / dropRate * xpPerKill
+          if expectedXP and (bestExpectedXP == nil or expectedXP < bestExpectedXP) then
+            selectedTargetID, bestExpectedXP = npcID, expectedXP
+          end
+        end
+      end
+    end
+
+    local stop = {
+      kind = "objective",
+      objectiveTaskType = objective.kind == "item" and "collect" or "kill",
+      objectiveCurrent = current,
+      objectiveCurrentKnown = currentKnown,
+      objectiveRequired = required,
+      mobXPTargets = mobTargets,
+    }
+    if selectedTargetID then
+      stop.point = { recordID = selectedTargetID }
+      stop.mobXPRequireTargetID = true
+    end
+    objective.objectiveIndex = index
+    objective.required = required
+    objective.current = current
+    objective.mobReason = mobReason or objectiveError
+    objective.xpText = "Unavailable"
+    if currentKnown and finiteNumber(required) and required <= (current or 0) then
+      objective.xpText = "0 XP"
+    elseif not finiteNumber(required) or required <= 0 or not currentKnown
+      or type(mobTargets) ~= "table" or #mobTargets == 0 or mobReason
+      or objective.kind == "item" and not selectedTargetID then
+      incompleteMobXP = true
+    else
+      mobStops[#mobStops + 1] = stop
+      stopByObjective[objective] = stop
+    end
+  end
+
+  local stops = {}
+  for _, stop in ipairs(mobStops) do stops[#stops + 1] = stop end
+  local turnIn
+  if rewardXP ~= nil and finiteNumber(questLevel)
+    and questLevel >= 1 and questLevel <= 100 and xpState then
+    local multiplier = type(projection.QuestieMultiplier) == "function"
+      and projection.QuestieMultiplier(
+        questID, rewardXP, questLevel, xpState.level, xpState.maxLevel) or 1
+    turnIn = {
+      kind = "turnin",
+      questXPBase = rewardXP,
+      questXPLevel = questLevel,
+      questXPMultiplier = multiplier,
+    }
+    stops[#stops + 1] = turnIn
+  end
+
+  local projectedXP, _, byStop
+  if xpState then
+    projectedXP, _, byStop = projection.ProjectRoute(stops, xpState)
+  end
+  local mobXP, handinXP = 0, nil
+  if type(byStop) == "table" then
+    for _, stop in ipairs(mobStops) do
+      local projected = byStop[stop]
+      if type(projected) == "table" then
+        mobXP = mobXP + (tonumber(projected.reward) or 0)
+        for objective, objectiveStop in pairs(stopByObjective) do
+          if objectiveStop == stop then
+            local remaining = math.max(0,
+              (tonumber(objective.required) or 0) - (tonumber(objective.current) or 0))
+            if remaining <= 0 then
+              objective.xpText = "0 XP"
+            elseif objective.kind == "item" then
+              objective.xpText = string.format("~%d*%d XP",
+                math.ceil(tonumber(projected.kills) or 0), projected.xpPerKill)
+            else
+              objective.xpText = string.format("%d*%d XP",
+                math.floor(remaining), projected.xpPerKill)
+            end
+            break
+          end
+        end
+      end
+    end
+    handinXP = turnIn and type(byStop[turnIn]) == "table"
+      and tonumber(byStop[turnIn].reward) or nil
+  end
+
+  if not xpState then
+    info.text = "Unavailable"
+  else
+    local handinText = handinXP ~= nil and (tostring(handinXP) .. " XP") or "Unavailable"
+    if hasMobObjectives or not objectiveDataAvailable then
+      local mobText = incompleteMobXP and "?" or tostring(mobXP)
+      info.text = handinText .. " (+" .. mobText .. " XP)"
+    else
+      info.text = handinText
+    end
+  end
+  if projectedXP == nil and xpState and (#stops > 0) then
+    info.text = "Unavailable"
+    for _, objective in ipairs(objectives or {}) do objective.xpText = "Unavailable" end
+  end
+  info.objectives = objectives or {}
+  info.error = rewardError or objectiveError or xpStateError
+  return info
+end
+
+local function objectiveXPText(goal, xpInfo, usedObjectives)
+  for _, objective in ipairs(type(xpInfo) == "table" and xpInfo.objectives or {}) do
+    if not usedObjectives[objective] and objectiveMatchesGoal(objective, goal) then
+      usedObjectives[objective] = true
+      return objective.xpText
+    end
+  end
+end
+
+local function resolveQuestObjectivePoints(questID, plan, xpInfo)
+  local sources = ToDo.QuestieSources
+  local objectiveData = type(xpInfo) == "table" and xpInfo.objectiveData
+  local resolved = {}
+  for _, goal in ipairs(type(plan.goals) == "table" and plan.goals or {}) do
+    if type(goal) == "table" and #mapPoints(goal) == 0 then
+      local points, reason = {}, nil
+      local objectiveIndex = questieObjectiveIndexForGoal(goal, objectiveData)
+      if objectiveIndex and type(sources) == "table"
+        and type(sources.TrackerObjectivePoints) == "function" then
+        local ok, values, trackerReason = pcall(
+          sources.TrackerObjectivePoints, wow(), questID, objectiveIndex, goal.label)
+        if ok then
+          points = questieMapPoints(values)
+          reason = trackerReason
+        else
+          reason = tostring(values)
+        end
+      elseif not objectiveIndex then
+        reason = "Questie has no objective-data match for this task."
+      end
+
+      local extraLocation = objectiveIndex
+        and type(plan.extraObjectiveLocationsByIndex) == "table"
+        and plan.extraObjectiveLocationsByIndex[objectiveIndex]
+      if #points == 0 and type(extraLocation) == "table"
+        and type(extraLocation.points) == "table" then
+        points = questieMapPoints(extraLocation.points)
+      end
+
+      if #points == 0 and goal.kind == "item" and type(sources) == "table"
+        and type(sources.ItemObjectiveSources) == "function" and tonumber(goal.id) then
+        local ok, itemSources = pcall(
+          sources.ItemObjectiveSources, wow(), tonumber(goal.id), nil, { "farming" })
+        if ok and type(itemSources) == "table" then
+          local candidates = itemSources.questieMobDropPoints
+          if type(candidates) ~= "table" or #candidates == 0 then
+            candidates = itemSources.questieMobDropKnown and itemSources.farmingPoints
+          end
+          points = questieMapPoints(candidates)
+          if #points == 0 then reason = itemSources.questieMobDropReason or reason end
+        elseif not ok then
+          reason = tostring(itemSources)
+        end
+      end
+
+      if #points == 0 and type(plan.extraObjectivePoints) == "table" then
+        points = questieMapPoints(plan.extraObjectivePoints)
+        if #points == 0 then reason = plan.extraObjectivePointError or reason end
+      elseif #points == 0 and type(sources) == "table"
+        and type(sources.QuestExtraObjectivePoints) == "function" then
+        local ok, values, extraReason = pcall(
+          sources.QuestExtraObjectivePoints, questID, goal.label)
+        if ok then
+          points = questieMapPoints(values)
+          if #points == 0 then reason = extraReason or reason end
+        else
+          reason = tostring(values)
+        end
+      end
+
+      if #points == 0 then
+        reason = reason or "QuestieDB has no map coordinates for this task."
+      end
+      resolved[goal] = { points = points, reason = reason }
+    end
+  end
+  return resolved
+end
+
+local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
+  if type(plan) ~= "table" then
+    return nil, "The quest location plan is unavailable."
+  end
+  local rows = {}
+
+  local function addRecordPart(section, records, fallback, seen)
+    local added = 0
+    for _, record in ipairs(type(records) == "table" and records or {}) do
+      if type(record) == "table" then
+        local id = record.id or record.gameId
+          or type(record.record) == "table" and (record.record.id or record.record.gameId)
+        local key = tostring(id or questRecordLabel(record, fallback))
+        if not seen[key] then
+          seen[key] = true
+          local points = mapPoints(record)
+          local name = questRecordLabel(record, fallback)
+          local label = section .. ": " .. name
+          if #points > 1 then
+            label = label .. " (" .. tostring(#points) .. " locations; Map opens the first)"
+          elseif #points == 0 then
+            label = label .. " (no map location)"
+          end
+          rows[#rows + 1] = {
+            section = section,
+            label = label,
+            point = points[1],
+            pointCount = #points,
+          }
+          added = added + 1
+        end
+      end
+    end
+    return added
+  end
+
+  local startSeen, startCount = {}, 0
+  for _, marker in ipairs(type(plan.markers) == "table" and plan.markers or {}) do
+    if type(marker) == "table" and marker.questRole == "start" then
+      startCount = startCount + addRecordPart("Pickup", { marker }, "Quest giver", startSeen)
+    end
+  end
+  for _, records in ipairs({ plan.starts or {}, plan.startPointers or {} }) do
+    startCount = startCount + addRecordPart("Pickup", records, "Quest giver", startSeen)
+  end
+  if startCount == 0 then
+    rows[#rows + 1] = { section = "Pickup", label = "No pickup location is available." }
+  end
+  if type(plan.startSourceWarning) == "string" then
+    rows[#rows + 1] = { section = "Pickup", label = plan.startSourceWarning }
+  end
+
+  local goals = type(plan.goals) == "table" and plan.goals or {}
+  local usedObjectives = {}
+  if #goals == 0 then
+    rows[#rows + 1] = { section = "Objective", label = "No objective location data is available." }
+  else
+    for index, goal in ipairs(goals) do
+      if type(goal) == "table" then
+        local points = mapPoints(goal)
+        local pointInfo = type(objectivePointInfo) == "table" and objectivePointInfo[goal]
+        if #points == 0 and type(pointInfo) == "table" then
+          points = pointInfo.points or {}
+        end
+        local name = questRecordLabel(goal, "Objective " .. tostring(index))
+        local label = "Objective: " .. name
+        if #points > 1 then
+          label = label .. " (" .. tostring(#points) .. " locations; Map opens the first)"
+        elseif #points == 0 then
+          label = label .. " (no map location)"
+        end
+        rows[#rows + 1] = {
+          section = "Objective",
+          label = label,
+          point = points[1],
+          pointCount = #points,
+          showMapButton = true,
+          mapReason = #points == 0 and type(pointInfo) == "table" and pointInfo.reason or nil,
+          xpText = objectiveXPText(goal, xpInfo, usedObjectives),
+        }
+      end
+    end
+  end
+
+  local endSeen, endCount = {}, 0
+  endCount = endCount + addRecordPart("End", plan.turnIns, "Quest turn-in", endSeen)
+  for _, marker in ipairs(type(plan.markers) == "table" and plan.markers or {}) do
+    if type(marker) == "table" and marker.questRole == "finish" then
+      endCount = endCount + addRecordPart("End", { marker }, "Quest turn-in", endSeen)
+    end
+  end
+  for _, records in ipairs({ plan.ends or {}, plan.endPointers or {} }) do
+    endCount = endCount + addRecordPart("End", records, "Quest turn-in", endSeen)
+  end
+  if endCount == 0 then
+    rows[#rows + 1] = { section = "End", label = "No end location is available." }
+  end
+  return rows
+end
+
+Explorer.BuildQuestBreakdown = buildQuestBreakdown
+
+function Explorer.GetQuestBreakdown(questID, activeObjectives)
+  questID = tonumber(questID)
+  if not questID or questID <= 0 or questID ~= math.floor(questID) then
+    return nil, "The quest ID is invalid."
+  end
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) ~= "table" or type(catalog.GetQuestTaskData) ~= "function" then
+    return nil, "The Questie-backed quest task catalog is unavailable."
+  end
+  local plan, planError = catalog.GetQuestTaskData(questID)
+  if type(plan) ~= "table" then
+    return nil, planError or "QuestieDB returned no quest task data."
+  end
+  local xpState, xpStateError = questXPState()
+  local xpInfo = questXPInfo(questID, nil, activeObjectives, xpState, xpStateError)
+  local objectivePoints = resolveQuestObjectivePoints(questID, plan, xpInfo)
+  return buildQuestBreakdown(plan, xpInfo, objectivePoints)
+end
+
+local function questLogRows()
   local game = wow()
   local api = type(game) == "table" and game.C_QuestLog
   if type(api) ~= "table" or type(api.GetNumQuestLogEntries) ~= "function"
@@ -80,7 +656,7 @@ local function questRows()
         complete = complete or isComplete == true
       end
 
-      local objectives = {}
+      local objectives, objectiveProgress = {}, {}
       if type(api.GetQuestObjectives) == "function" then
         local objectivesOK, values = pcall(api.GetQuestObjectives, questID)
         if not objectivesOK then
@@ -94,6 +670,10 @@ local function questRows()
                 or ("Objective " .. tostring(objectiveIndex))
               local fulfilled = tonumber(objective.numFulfilled or objective.fulfilled)
               local required = tonumber(objective.numRequired or objective.required)
+              objectiveProgress[objectiveIndex] = {
+                numFulfilled = fulfilled,
+                numRequired = required,
+              }
               if required then
                 text = tostring(text) .. " (" .. tostring(fulfilled or 0)
                   .. "/" .. tostring(required) .. ")"
@@ -108,14 +688,225 @@ local function questRows()
         warnings[#warnings + 1] = "Quest objective details are unavailable."
       end
 
-      rows[#rows + 1] = {
-        quest = info.title or ("Quest #" .. tostring(questID)),
+      local title = info.title or ("Quest #" .. tostring(questID))
+      local objectiveSummary = #objectives > 0 and table.concat(objectives, " | ")
+        or "No objectives reported"
+      rows[questID] = {
+        quest = title,
+        questLevel = tonumber(info.level),
         status = complete and "ready" or "inProgress",
-        objectives = #objectives > 0 and table.concat(objectives, " | ")
-          or "No objectives reported",
+        statusText = complete and "Ready to turn in" or "In progress",
+        objectives = objectiveSummary,
+        objectiveProgress = objectiveProgress,
         questID = questID,
+        masterData = "WoW Quest Log | Quest #" .. tostring(questID) .. " | " .. title,
+        characterState = (complete and "Ready to turn in" or "In progress")
+          .. " | " .. objectiveSummary,
       }
     end
+  end
+  return rows, #warnings > 0 and table.concat(warnings, " ") or nil
+end
+
+local function completedQuestSet(game, questIDs)
+  local api = type(game) == "table" and game.C_QuestLog
+  local getAll = type(api) == "table" and api.GetAllCompletedQuestIDs
+  local completed = {}
+  if type(getAll) == "function" then
+    local ok, values = pcall(getAll)
+    if not ok or type(values) ~= "table" then
+      return nil, "Could not read completed quest IDs: " .. tostring(values)
+    end
+    for _, rawQuestID in ipairs(values) do
+      local questID = tonumber(rawQuestID)
+      if questID and questID > 0 then completed[questID] = true end
+    end
+    return completed
+  end
+
+  local checker = type(api) == "table" and api.IsQuestFlaggedCompleted
+    or type(game) == "table" and game.IsQuestFlaggedCompleted
+  if type(checker) ~= "function" then
+    return nil, "The client cannot report completed quest IDs."
+  end
+  for _, rawQuestID in ipairs(questIDs) do
+    local questID = tonumber(rawQuestID)
+    if questID and questID > 0 then
+      local ok, isComplete = pcall(checker, questID)
+      if not ok or type(isComplete) ~= "boolean" then
+        return nil, "Could not read completion state for quest "
+          .. tostring(questID) .. ": " .. tostring(isComplete)
+      end
+      if isComplete then completed[questID] = true end
+    end
+  end
+  return completed
+end
+
+local function currentAvailableQuestSet()
+  local loader = ToDo.Ports.Get("questie")
+  if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then
+    return {}, "Questie's current available-quest list is unavailable."
+  end
+
+  local availableOK, available = pcall(loader.ImportModule, loader, "AvailableQuests")
+  if not availableOK or type(available) ~= "table"
+    or type(available.__availableQuests) ~= "table" then
+    return {}, "Questie's current available-quest list is unavailable."
+  end
+
+  local questIDs = {}
+  for rawQuestID, isAvailable in pairs(available.__availableQuests) do
+    local questID = tonumber(rawQuestID)
+    if isAvailable == true and questID and questID > 0
+      and questID < math.huge and questID == math.floor(questID) then
+      questIDs[questID] = true
+    end
+  end
+
+  local warnings = {}
+  if type(available.__getPassState) == "function" then
+    local passOK, passRunning = pcall(available.__getPassState)
+    if not passOK then
+      warnings[#warnings + 1] = "Could not read Questie's available-list refresh state: "
+        .. tostring(passRunning)
+    elseif passRunning == true then
+      warnings[#warnings + 1] = "Questie is refreshing its available-quest list; this count may be incomplete."
+    end
+  end
+  return questIDs, #warnings > 0 and table.concat(warnings, " ") or nil
+end
+
+local function getQuestCatalogProvider()
+  local questie = ToDo.Ports.Get("questie")
+  local questieDB = ToDo.Ports.Get("questieDB")
+  if questCatalogProvider and questCatalogQuestie == questie
+    and questCatalogDB == questieDB then
+    return questCatalogProvider
+  end
+
+  local providerOK, provider = pcall(ToDo.QuestAvailability.FromPorts)
+  if not providerOK or type(provider) ~= "table" then
+    return nil, "Could not initialize the Questie quest catalog: " .. tostring(provider)
+  end
+  questCatalogProvider = provider
+  questCatalogQuestie, questCatalogDB = questie, questieDB
+  return provider
+end
+
+local function questRows()
+  local game = wow()
+  local activeRows, questLogWarning = questLogRows()
+  if not activeRows then return nil, questLogWarning end
+
+  local availability = ToDo.QuestAvailability
+  if type(availability) ~= "table" or type(availability.FromPorts) ~= "function" then
+    return nil, "Questie quest-catalog access is unavailable."
+  end
+  local provider, providerError = getQuestCatalogProvider()
+  if type(provider) ~= "table"
+    or type(provider.GetQuestIDs) ~= "function"
+    or type(provider.EvaluatePotential) ~= "function" then
+    return nil, providerError or "Questie quest-catalog evaluation is unavailable."
+  end
+
+  local idsOK, questIDs = pcall(provider.GetQuestIDs, provider)
+  if not idsOK or type(questIDs) ~= "table" then
+    return nil, "Could not enumerate Questie quest IDs: " .. tostring(questIDs)
+  end
+  local completed, completedError = completedQuestSet(game, questIDs)
+  if not completed then return nil, completedError end
+
+  local activeQuestIDs = {}
+  local state = {
+    activeQuests = activeQuestIDs,
+    completedQuests = completed,
+  }
+  for questID in pairs(activeRows) do activeQuestIDs[questID] = true end
+  if type(game) == "table" and type(game.UnitFactionGroup) == "function" then
+    local factionOK, faction = pcall(game.UnitFactionGroup, "player")
+    if factionOK then state.faction = faction end
+  end
+
+  local warnings = {}
+  if questLogWarning then warnings[#warnings + 1] = questLogWarning end
+  local discovery = ToDo.GoalQuestDiscovery
+  if type(discovery) == "table" and type(discovery.IdentityMasks) == "function" then
+    local identityOK, identityResult, identityError =
+      pcall(discovery.IdentityMasks, state, game, ToDo.Ports.Get("questieDB"))
+    if not identityOK or identityResult ~= true then
+      warnings[#warnings + 1] = "Could not verify class/race quest restrictions: "
+        .. tostring(identityOK and identityError or identityResult)
+    end
+  else
+    warnings[#warnings + 1] = "Class/race quest restrictions could not be verified."
+  end
+
+  local evaluateOK, potential = pcall(provider.EvaluatePotential, provider, state)
+  if not evaluateOK or type(potential) ~= "table" then
+    return nil, "Could not evaluate the Questie quest catalog: " .. tostring(potential)
+  end
+
+  local currentAvailable, currentWarning = currentAvailableQuestSet()
+  if currentWarning then warnings[#warnings + 1] = currentWarning end
+
+  local xpState, xpStateError = questXPState()
+  local function addXP(row)
+    local info = questXPInfo(row.questID, row.questLevel,
+      row.objectiveProgress, xpState, xpStateError)
+    row.xpText = info.text
+  end
+
+  local rows, included = {}, {}
+  for _, questID in ipairs(potential.questIDs) do
+    local record = potential.records[questID]
+    local activeRow = activeRows[questID]
+    local level = displayQuestLevel(record, activeRow)
+    if activeRow then
+      activeRow.questLevel = level
+      addXP(activeRow)
+      rows[#rows + 1] = activeRow
+    else
+      local title = record and type(record.name) == "string" and record.name ~= ""
+        and record.name or ("Quest #" .. tostring(questID))
+      local isAvailable = currentAvailable[questID] == true
+      rows[#rows + 1] = {
+        questID = questID,
+        quest = title,
+        questLevel = level,
+        status = isAvailable and "available" or "future",
+        statusText = isAvailable and "Available now" or "Future",
+        objectives = "Not accepted",
+        masterData = (record and "QuestieDB" or "QuestieDB record unavailable")
+          .. " | Quest #" .. tostring(questID) .. " | " .. title,
+        characterState = isAvailable and "Available now | Not accepted"
+          or "Future | Not currently available",
+      }
+      addXP(rows[#rows])
+    end
+    included[questID] = true
+  end
+
+  for questID, activeRow in pairs(activeRows) do
+    if not included[questID] and not completed[questID] then
+      addXP(activeRow)
+      rows[#rows + 1] = activeRow
+      included[questID] = true
+    end
+  end
+
+  table.sort(rows, function(first, second)
+    local firstName, secondName = first.quest:lower(), second.quest:lower()
+    if firstName == secondName then return first.questID < second.questID end
+    return firstName < secondName
+  end)
+
+  local missingRecords = 0
+  for _ in pairs(potential.missingRecords or {}) do missingRecords = missingRecords + 1 end
+  if missingRecords > 0 then
+    warnings[#warnings + 1] = string.format(
+      "%d QuestieDB records are unavailable; those quest IDs are included as possible.",
+      missingRecords)
   end
   return rows, #warnings > 0 and table.concat(warnings, " ") or nil
 end
@@ -196,6 +987,12 @@ local function skillRows()
   table.sort(rows, function(first, second)
     return first.skill:lower() < second.skill:lower()
   end)
+  for _, row in ipairs(rows) do
+    row.masterData = "WoW skill APIs | " .. row.skill .. " | " .. row.source
+    row.characterState = row.rank ~= nil
+      and tostring(row.rank) .. " / " .. stringValue(row.maxRank)
+      or "Unavailable"
+  end
   return rows, #warnings > 0 and table.concat(warnings, " ") or nil
 end
 
@@ -205,7 +1002,9 @@ local function snapshot(tabID)
     if type(state) ~= "table" or type(state.GetSnapshot) ~= "function" then
       return nil, "ToDo Tracker flight-path state is unavailable."
     end
-    return state.GetSnapshot()
+    local rows, warning = state.GetSnapshot()
+    if not rows then return nil, warning end
+    return rows, warning
   elseif tabID == "quests" then
     return questRows()
   elseif tabID == "books" then
@@ -276,6 +1075,64 @@ local function forceWorldMap(game, mapFrame, mapAPI, mapID)
   return false
 end
 
+local window
+
+local function inCombat(game)
+  local checker = type(game) == "table" and game.InCombatLockdown or InCombatLockdown
+  if type(checker) ~= "function" then return false end
+  local combatOK, combat = pcall(checker)
+  return combatOK and combat == true
+end
+
+local function setWaypoint(game, mapFrame, mapAPI, location, targetDescription)
+  if type(mapFrame) ~= "table" then
+    return false, "The Blizzard World Map frame is unavailable."
+  end
+  if inCombat(game) then
+    return false, "The World Map cannot be switched by the addon during combat."
+  end
+  local selected = forceWorldMap(game, mapFrame, mapAPI, location.mapID)
+  if selected == "pending" then
+    return false, "The World Map must be opened with the controller before placing a waypoint."
+  elseif not selected then
+    return false, "Could not open the map for this " .. targetDescription .. "."
+  end
+
+  local mapPoint = type(game) == "table" and game.UiMapPoint or UiMapPoint
+  local superTrack = type(game) == "table" and game.C_SuperTrack or C_SuperTrack
+  if type(mapAPI) ~= "table" or type(mapAPI.SetUserWaypoint) ~= "function"
+    or type(mapPoint) ~= "table" or type(mapPoint.CreateFromCoordinates) ~= "function" then
+    return false, "Opened the Blizzard World Map, but the waypoint API is unavailable."
+  end
+  if type(mapAPI.CanSetUserWaypointOnMap) == "function" then
+    local allowedOK, allowed = pcall(mapAPI.CanSetUserWaypointOnMap, location.mapID)
+    if not allowedOK then
+      return false, "Could not check whether the Blizzard map accepts a waypoint."
+    elseif allowed ~= true then
+      return false, "The Blizzard map does not allow a waypoint on this map."
+    end
+  end
+
+  local pointOK, point = pcall(mapPoint.CreateFromCoordinates,
+    location.mapID, location.x, location.y)
+  if not pointOK or not point then
+    return false, "The client could not create a waypoint for this " .. targetDescription .. "."
+  end
+  local waypointOK, waypointResult = pcall(mapAPI.SetUserWaypoint, point)
+  if not waypointOK or waypointResult == false then
+    return false, "The client could not place a waypoint for this " .. targetDescription .. "."
+  end
+  if type(superTrack) == "table"
+    and type(superTrack.SetSuperTrackedUserWaypoint) == "function" then
+    local trackedOK, trackedResult =
+      pcall(superTrack.SetSuperTrackedUserWaypoint, true)
+    if not trackedOK or trackedResult == false then
+      return true, "Waypoint placed, but user-waypoint tracking could not be enabled."
+    end
+  end
+  return true
+end
+
 function Explorer.ShowOnMap(nodeID)
   local game = wow()
   local mapFrame = type(game) == "table" and game.WorldMapFrame or WorldMapFrame
@@ -283,16 +1140,8 @@ function Explorer.ShowOnMap(nodeID)
   if type(mapFrame) ~= "table" then
     return false, "The Blizzard World Map frame is unavailable."
   end
-  if type(game) == "table" and type(game.InCombatLockdown) == "function" then
-    local combatOK, inCombat = pcall(game.InCombatLockdown)
-    if combatOK and inCombat then
-      return false, "The World Map cannot be switched by the addon during combat."
-    end
-  elseif type(InCombatLockdown) == "function" then
-    local combatOK, inCombat = pcall(InCombatLockdown)
-    if combatOK and inCombat then
-      return false, "The World Map cannot be switched by the addon during combat."
-    end
+  if inCombat(game) then
+    return false, "The World Map cannot be switched by the addon during combat."
   end
 
   local currentMapID
@@ -328,50 +1177,216 @@ function Explorer.ShowOnMap(nodeID)
       "Using MapWise's flight-master location for taxi node " .. tostring(nodeID) .. ".")
   end
 
-  local mapPoint = type(game) == "table" and game.UiMapPoint
-  local superTrack = type(game) == "table" and game.C_SuperTrack
-  if type(mapAPI) ~= "table" or type(mapAPI.SetUserWaypoint) ~= "function"
-    or type(mapPoint) ~= "table" or type(mapPoint.CreateFromCoordinates) ~= "function" then
-    return false, "Opened the Blizzard World Map, but the waypoint API is unavailable."
+  local placed, placeError =
+    setWaypoint(game, mapFrame, mapAPI, location, "taxi node")
+  if not placed and placeError and not placeError:find("World Map", 1, true) then
+    return false, "Opened the Blizzard World Map, but " .. placeError
   end
-  local selected = forceWorldMap(game, mapFrame, mapAPI, location.mapID)
-  if selected == "pending" then
-    return false, "The World Map must be opened with the controller before placing a waypoint."
-  elseif not selected then
-    return false, "The taxi node's map could not be opened."
-  end
-  if type(mapAPI.CanSetUserWaypointOnMap) == "function" then
-    local allowedOK, allowed = pcall(mapAPI.CanSetUserWaypointOnMap, location.mapID)
-    if not allowedOK then
-      return false, "Could not check whether the Blizzard map accepts a waypoint."
-    elseif allowed ~= true then
-      return false, "The Blizzard map does not allow a waypoint on this map."
-    end
-  end
+  return placed, placeError
+end
 
-  local pointOK, point = pcall(mapPoint.CreateFromCoordinates,
-    location.mapID, location.x, location.y)
-  if not pointOK or not point then
-    return false, "The client could not create a waypoint for this taxi node."
+function Explorer.ShowPointOnMap(mapID, x, y)
+  local location = validMapPoint({ mapID = mapID, x = x, y = y })
+  if not location then
+    return false, "The quest location has invalid map coordinates."
   end
-  local waypointOK, waypointResult = pcall(mapAPI.SetUserWaypoint, point)
-  if not waypointOK or waypointResult == false then
-    return false, "The client could not place a waypoint at this taxi node."
-  end
-  if window and type(window.Hide) == "function" then window:Hide() end
+  local game = wow()
+  local mapFrame = type(game) == "table" and game.WorldMapFrame or WorldMapFrame
+  local mapAPI = type(game) == "table" and game.C_Map or C_Map
+  return setWaypoint(game, mapFrame, mapAPI, location, "quest location")
+end
 
-  if type(superTrack) == "table"
-    and type(superTrack.SetSuperTrackedUserWaypoint) == "function" then
-    local trackedOK, trackedResult =
-      pcall(superTrack.SetSuperTrackedUserWaypoint, true)
-    if not trackedOK or trackedResult == false then
-      return true, "Waypoint placed, but user-waypoint tracking could not be enabled."
-    end
+local function logAPIProbe(message)
+  if type(ToDo.LogDiagnostic) ~= "function" then
+    return false, "The ToDoTracker Log is unavailable."
   end
+  local logged = ToDo.LogDiagnostic("Task Explorer API probe", message)
+  if logged == false then return false, "The ToDoTracker Log could not save the probe." end
   return true
 end
 
-local window
+local function resolvedMapChain(game)
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) ~= "table" or type(catalog.ResolveCurrentMapRoot) ~= "function" then
+    return nil, "The current-map resolver is unavailable."
+  end
+  local callOK, result, reason = pcall(catalog.ResolveCurrentMapRoot, game)
+  if not callOK then return nil, "Map hierarchy lookup raised an error: " .. tostring(result) end
+  if type(result) ~= "table" then
+    return nil, tostring(reason or "The current UI map could not be resolved.")
+  end
+  return result
+end
+
+local function probeStatus(message)
+  if window and window.status then window.status:SetText(message) end
+end
+
+local function probeMapIDs(result)
+  local mapIDs, seen = {}, {}
+  local function add(mapID)
+    mapID = tonumber(mapID)
+    if mapID and mapID > 0 and not seen[mapID] then
+      seen[mapID] = true
+      mapIDs[#mapIDs + 1] = mapID
+    end
+  end
+  for _, map in ipairs(type(result.chain) == "table" and result.chain or {}) do
+    add(map.mapID)
+  end
+  add(result.startMapID)
+  add(result.rootMapID)
+  return mapIDs
+end
+
+function Explorer.ProbeMapHierarchy()
+  local game = wow()
+  local result, reason = resolvedMapChain(game)
+  if not result then
+    logAPIProbe("Map hierarchy probe failed: " .. tostring(reason))
+    probeStatus("Map hierarchy probe failed; see ToDoTracker Log.")
+    return false, reason
+  end
+
+  local logged, logError = logAPIProbe(string.format(
+    "Map hierarchy: start=%s source=%s root=%s complete=%s levels=%d.",
+    tostring(result.startMapID), tostring(result.startMapSource or "unknown"),
+    tostring(result.rootMapID), tostring(result.complete == true), #result.chain))
+  if not logged then
+    probeStatus(tostring(logError))
+    return false, logError
+  end
+  for depth, map in ipairs(result.chain) do
+    logAPIProbe(string.format(
+      "C_Map.GetMapInfo depth=%d mapID=%s name=%s mapType=%s parentMapID=%s.",
+      depth, tostring(map.mapID), tostring(map.name or "unavailable"),
+      tostring(map.mapType or "unavailable"), tostring(map.parentMapID)))
+  end
+  if result.error then logAPIProbe("Map hierarchy note: " .. tostring(result.error)) end
+  probeStatus("Map chain logged to ToDoTracker Log; candidate root "
+    .. tostring(result.rootMapID) .. ".")
+  return result.complete == true, result
+end
+
+function Explorer.ProbeMapChildren()
+  local game = wow()
+  local mapAPI = type(game) == "table" and game.C_Map
+  if type(mapAPI) ~= "table" or type(mapAPI.GetMapChildrenInfo) ~= "function" then
+    local reason = "C_Map.GetMapChildrenInfo is unavailable."
+    logAPIProbe(reason)
+    probeStatus(reason)
+    return false, reason
+  end
+  local result, reason = resolvedMapChain(game)
+  if not result then
+    logAPIProbe("Map-children probe failed: " .. tostring(reason))
+    probeStatus("Map-children probe failed; see ToDoTracker Log.")
+    return false, reason
+  end
+
+  local mapIDs = { result.startMapID }
+  if result.rootMapID ~= result.startMapID then
+    mapIDs[#mapIDs + 1] = result.rootMapID
+  end
+  for _, mapID in ipairs(mapIDs) do
+    if mapID then
+      local callOK, children = pcall(mapAPI.GetMapChildrenInfo, mapID)
+      if not callOK then
+        logAPIProbe("C_Map.GetMapChildrenInfo(" .. tostring(mapID)
+          .. ") failed: " .. tostring(children))
+      elseif type(children) ~= "table" then
+        logAPIProbe("C_Map.GetMapChildrenInfo(" .. tostring(mapID)
+          .. ") returned " .. type(children) .. ".")
+      else
+        logAPIProbe("C_Map.GetMapChildrenInfo(" .. tostring(mapID)
+          .. ") returned " .. tostring(#children) .. " children.")
+        for index, child in ipairs(children) do
+          if type(child) == "table" then
+            logAPIProbe(string.format(
+              "Child map parent=%s index=%d mapID=%s name=%s mapType=%s.",
+              tostring(mapID), index, tostring(child.mapID),
+              tostring(child.name or "unavailable"), tostring(child.mapType or "unavailable")))
+          end
+        end
+      end
+    end
+  end
+  probeStatus("Map children logged to ToDoTracker Log.")
+  return true, result
+end
+
+function Explorer.ProbeTaxiNodes()
+  local game = wow()
+  local taxiAPI = type(game) == "table" and game.C_TaxiMap
+  if type(taxiAPI) ~= "table" or type(taxiAPI.GetTaxiNodesForMap) ~= "function" then
+    local reason = "C_TaxiMap.GetTaxiNodesForMap is unavailable."
+    logAPIProbe(reason)
+    probeStatus(reason)
+    return false, reason
+  end
+
+  local flightState = ToDo.FlightPathKnowledge
+  if type(flightState) == "table"
+    and type(flightState.EnsureSharedMapVectors) == "function" then
+    local vectorOK, vectorError = pcall(flightState.EnsureSharedMapVectors, game)
+    if not vectorOK then logAPIProbe("Vector dependency check failed: " .. tostring(vectorError)) end
+  end
+  local result, reason = resolvedMapChain(game)
+  if not result then
+    logAPIProbe("Taxi-node probe failed: " .. tostring(reason))
+    probeStatus("Taxi-node probe failed; see ToDoTracker Log.")
+    return false, reason
+  end
+
+  local mapIDs = probeMapIDs(result)
+  logAPIProbe("Taxi-node probe: C_TaxiMap.GetTaxiNodesForMap across current-to-root maps "
+    .. table.concat(mapIDs, ",") .. ".")
+  local sampled = 0
+  for _, mapID in ipairs(mapIDs) do
+    local callOK, nodes = pcall(taxiAPI.GetTaxiNodesForMap, mapID)
+    if not callOK then
+      logAPIProbe("C_TaxiMap.GetTaxiNodesForMap(" .. tostring(mapID)
+        .. ") failed: " .. tostring(nodes))
+    elseif type(nodes) ~= "table" then
+      logAPIProbe("C_TaxiMap.GetTaxiNodesForMap(" .. tostring(mapID)
+        .. ") returned " .. type(nodes) .. ".")
+    else
+      logAPIProbe("C_TaxiMap.GetTaxiNodesForMap(" .. tostring(mapID)
+        .. ") returned " .. tostring(#nodes) .. " rows.")
+      local loggedForMap = 0
+      for index, node in ipairs(nodes) do
+        if index <= 20 and sampled < 60 and type(node) == "table" then
+          local x, y = nil, nil
+          local position = node.position
+          if type(position) == "table" then
+            x, y = tonumber(position.x), tonumber(position.y)
+            if (not x or not y) and type(position.GetXY) == "function" then
+              local positionOK, vectorX, vectorY = pcall(position.GetXY, position)
+              if positionOK then x, y = tonumber(vectorX), tonumber(vectorY) end
+            end
+          end
+          logAPIProbe(string.format(
+            "Taxi map=%s row=%d nodeID=%s name=%s undiscovered=%s faction=%s position=%s atlas=%s transition=%s.",
+            tostring(mapID), index, tostring(node.nodeID),
+            tostring(node.name or "unavailable"), tostring(node.isUndiscovered),
+            tostring(node.faction or "unavailable"),
+            x and y and string.format("%.4f,%.4f", x, y) or "unavailable",
+            tostring(node.atlasName or "unavailable"),
+            tostring(node.isMapLayerTransition == true)))
+          sampled = sampled + 1
+          loggedForMap = loggedForMap + 1
+        end
+      end
+      if #nodes > loggedForMap then
+        logAPIProbe("Taxi map=" .. tostring(mapID) .. " omitted "
+          .. tostring(#nodes - loggedForMap) .. " additional rows.")
+      end
+    end
+  end
+  probeStatus("Taxi API results logged to ToDoTracker Log ("
+    .. tostring(sampled) .. " rows sampled).")
+  return true, result
+end
 
 local function reportMapAction(nodeID)
   ToDo.LogDiagnostic("Task Explorer map click",
@@ -393,73 +1408,88 @@ local function reportMapAction(nodeID)
   end
 end
 
+local function reportQuestMapAction(point, label, unresolvedReason)
+  if type(point) ~= "table" then
+    local message = unresolvedReason or "Questie has no map coordinates for this task."
+    ToDo.LogDiagnostic("Task Explorer quest map action", tostring(message))
+    if window and window.status then
+      window.status:SetText("Map action: " .. tostring(message))
+    end
+    return
+  end
+  local callOK, opened, message =
+    pcall(Explorer.ShowPointOnMap, point.mapID, point.x, point.y)
+  if not callOK then
+    message = "Quest map action raised an error: " .. tostring(opened)
+  elseif opened and not message then
+    message = "Opened the Blizzard map for " .. tostring(label) .. "."
+  elseif not opened then
+    message = message or "Could not open the Blizzard map for this quest location."
+  end
+  if not opened or message then
+    ToDo.LogDiagnostic("Task Explorer quest map action", tostring(message))
+  end
+  if window and window.status then
+    window.status:SetText("Map action: " .. tostring(message))
+  end
+end
+
+local expandedQuestID
+
 local TAB_COLUMNS = {
   flight = {
-    { key = "location", label = "Flight location", width = 250 },
-    { key = "id", label = "Taxi Node ID", width = 82 },
-    { key = "status", label = "Effective", width = 115 },
-    { key = "storedStatus", label = "Saved", width = 115 },
-    {
-      label = "Evidence",
-      width = 190,
-      value = function(row)
-        local evidence = row.source or "No saved evidence"
-        if row.mapExplored then evidence = evidence .. " | map explored" end
-        if row.at and type(date) == "function" then
-          evidence = evidence .. " | " .. date("%m-%d %H:%M", row.at)
-        end
-        return evidence
-      end,
-    },
+    { key = "masterData", label = "Master data / identity", width = 500 },
+    { key = "characterState", label = "Character state", width = 300 },
     { label = "Map", action = "showMap", width = 65 },
   },
   quests = {
-    { key = "quest", label = "Quest", width = 245 },
-    {
-      key = "status",
-      label = "Status",
-      width = 115,
-      value = function(row) return row.status == "ready" and "Ready to turn in" or "In progress" end,
-    },
-    { key = "objectives", label = "Objectives and progress", width = 435 },
+    { key = "questID", label = "Quest ID", width = 100 },
+    { key = "quest", label = "Name", width = 390 },
+    { key = "questLevel", label = "Level", width = 80 },
+    { key = "statusText", label = "Status", width = 300 },
+    { key = "xpText", label = "XP", width = 180 },
   },
   books = {
-    { key = "name", label = "Book", width = 350 },
-    {
-      key = "state",
-      label = "State",
-      width = 150,
-      value = function(row)
-        return row.error and "Unavailable"
-          or STATUS_LABELS[row.state] or stringValue(row.state)
-      end,
-    },
-    {
-      label = "Quest / Item",
-      width = 295,
-      value = function(row)
-        return "Quest " .. stringValue(row.questID) .. " / Item " .. stringValue(row.itemID)
-      end,
-    },
+    { key = "masterData", label = "Master data / identity", width = 500 },
+    { key = "characterState", label = "Character state", width = 250 },
   },
   skills = {
-    { key = "skill", label = "Skill or profession", width = 360 },
-    {
-      label = "Rank",
-      width = 160,
-      value = function(row)
-        return row.rank ~= nil and tostring(row.rank) .. " / " .. stringValue(row.maxRank)
-          or "Unavailable"
-      end,
-    },
-    { key = "source", label = "Source", width = 180 },
+    { key = "masterData", label = "Master data / identity", width = 500 },
+    { key = "characterState", label = "Character state", width = 250 },
   },
 }
+
+local function filterQuestRows(rows, query)
+  local search = tostring(query or ""):lower():match("^%s*(.-)%s*$")
+  if search == "" then return rows end
+
+  local filtered = {}
+  for _, row in ipairs(type(rows) == "table" and rows or {}) do
+    local searchable = table.concat({
+      tostring(row.questID or ""),
+      tostring(row.quest or ""),
+      tostring(row.questLevel or ""),
+      tostring(row.statusText or ""),
+      tostring(row.xpText or ""),
+    }, " "):lower()
+    if searchable:find(search, 1, true) then
+      filtered[#filtered + 1] = row
+    end
+  end
+  return filtered
+end
+
+Explorer.FilterQuestRows = filterQuestRows
 
 local activeTab = "flight"
 local rowFrames = {}
 local ROW_HEIGHT = 42
+local QUEST_DETAIL_ROW_HEIGHT = 32
 local lastRows, lastWarning, lastError, lastRefreshedAt
+local questCatalogProvider
+local questCatalogQuestie, questCatalogDB
+local questSearchText = ""
+local expandedQuestRows, expandedQuestError
 
 local function colorText(fontString, color)
   fontString:SetTextColor(color[1], color[2], color[3])
@@ -485,6 +1515,10 @@ end
 local function columnValue(column, row)
   if type(column.value) == "function" then
     return stringValue(column.value(row))
+  end
+  if column.key == "quest" and row.questID then
+    local marker = row.questID == expandedQuestID and "[-] " or "[+] "
+    return marker .. stringValue(row.quest)
   end
   local value = row[column.key]
   return STATUS_LABELS[value] or stringValue(value)
@@ -542,12 +1576,15 @@ local function updateTabs()
   end
 end
 
-local function updateRowFrame(rowFrame, rowIndex, row, columns, layout)
+local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height)
   rowFrame:ClearAllPoints()
-  rowFrame:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -(rowIndex - 1) * ROW_HEIGHT)
-  rowFrame:SetSize(window.content:GetWidth(), ROW_HEIGHT)
+  rowFrame:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -(topOffset or (rowIndex - 1) * ROW_HEIGHT))
+  rowFrame:SetSize(window.content:GetWidth(), height or ROW_HEIGHT)
   rowFrame.bg:SetColorTexture(0.1, 0.12, 0.15, rowIndex % 2 == 0 and 0.72 or 0.42)
   rowFrame:Show()
+  if rowFrame.detailLabel then rowFrame.detailLabel:Hide() end
+  if rowFrame.detailXP then rowFrame.detailXP:Hide() end
+  if rowFrame.questMapButton then rowFrame.questMapButton:Hide() end
 
   local hasMapButton = false
   for columnIndex, column in ipairs(columns) do
@@ -562,7 +1599,7 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout)
         rowFrame.mapButton:SetScript("OnEnter", function(self)
           GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
           GameTooltip:AddLine("Show on Blizzard map", 1, 1, 1)
-          GameTooltip:AddLine("Opens the WoW map, closes Task Explorer, and replaces the current user waypoint.",
+          GameTooltip:AddLine("Opens the WoW map and replaces the current user waypoint. Task Explorer stays open.",
             0.75, 0.8, 0.82, true)
           GameTooltip:Show()
         end)
@@ -598,18 +1635,111 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout)
   if not hasMapButton and rowFrame.mapButton then rowFrame.mapButton:Hide() end
 end
 
+local function updateQuestDetailFrame(rowFrame, rowIndex, detail, topOffset, layout)
+  rowFrame:ClearAllPoints()
+  rowFrame:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -topOffset)
+  rowFrame:SetSize(window.content:GetWidth(), QUEST_DETAIL_ROW_HEIGHT)
+  rowFrame.bg:SetColorTexture(0.055, 0.075, 0.09, rowIndex % 2 == 0 and 0.94 or 0.78)
+  rowFrame:EnableMouse(false)
+  rowFrame:SetScript("OnMouseUp", nil)
+  rowFrame:Show()
+  if rowFrame.mapButton then rowFrame.mapButton:Hide() end
+  if rowFrame.detailXP then rowFrame.detailXP:Hide() end
+  for _, cell in ipairs(rowFrame.cells) do cell:Hide() end
+
+  local xpPlacement = layout[5]
+  local labelRight = xpPlacement and xpPlacement.offset - 8
+    or rowFrame:GetWidth() - (detail.point and 76 or 12)
+  if not rowFrame.detailLabel then
+    rowFrame.detailLabel = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    rowFrame.detailLabel:SetJustifyH("LEFT")
+    rowFrame.detailLabel:SetJustifyV("MIDDLE")
+    rowFrame.detailLabel:SetWordWrap(false)
+  end
+  rowFrame.detailLabel:ClearAllPoints()
+  rowFrame.detailLabel:SetPoint("LEFT", rowFrame, "LEFT", 18, 0)
+  rowFrame.detailLabel:SetPoint("RIGHT", rowFrame, "LEFT", labelRight, 0)
+  rowFrame.detailLabel:SetText(detail.label)
+  colorText(rowFrame.detailLabel, { 0.78, 0.83, 0.86 })
+  rowFrame.detailLabel:Show()
+
+  if detail.xpText and xpPlacement then
+    if not rowFrame.detailXP then
+      rowFrame.detailXP = rowFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      rowFrame.detailXP:SetJustifyH("LEFT")
+      rowFrame.detailXP:SetJustifyV("MIDDLE")
+      rowFrame.detailXP:SetWordWrap(false)
+    end
+    rowFrame.detailXP:ClearAllPoints()
+    rowFrame.detailXP:SetPoint("LEFT", rowFrame, "LEFT", xpPlacement.offset, 0)
+    rowFrame.detailXP:SetWidth(xpPlacement.width)
+    rowFrame.detailXP:SetText(detail.xpText)
+    colorText(rowFrame.detailXP, { 0.82, 0.88, 0.8 })
+    rowFrame.detailXP:Show()
+  end
+
+  if detail.point or detail.showMapButton then
+    if not rowFrame.questMapButton then
+      rowFrame.questMapButton = CreateFrame("Button", nil, rowFrame, "UIPanelButtonTemplate")
+      rowFrame.questMapButton:EnableMouse(true)
+      rowFrame.questMapButton:RegisterForClicks("LeftButtonUp")
+      rowFrame.questMapButton:SetText("Map")
+    end
+    rowFrame.questMapButton:ClearAllPoints()
+    if xpPlacement then
+      rowFrame.questMapButton:SetPoint(
+        "TOPLEFT", rowFrame, "TOPLEFT", xpPlacement.offset - 62, -5)
+    else
+      rowFrame.questMapButton:SetPoint("RIGHT", rowFrame, "RIGHT", -8, 0)
+    end
+    rowFrame.questMapButton:SetSize(58, 22)
+    rowFrame.questMapButton:SetScript("OnClick", function()
+      reportQuestMapAction(detail.point, detail.label, detail.mapReason)
+    end)
+    rowFrame.questMapButton:Show()
+  elseif rowFrame.questMapButton then
+    rowFrame.questMapButton:Hide()
+  end
+end
+
 local function render()
   if not window then return end
   updateTabs()
+  local isQuestPage = activeTab == "quests"
+  if isQuestPage then
+    window.questSearchLabel:Show()
+    window.questSearch:Show()
+  else
+    window.questSearchLabel:Hide()
+    window.questSearch:Hide()
+    window.questSearch:ClearFocus()
+  end
+  window.status:ClearAllPoints()
+  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -101)
+  if isQuestPage then
+    window.status:SetPoint("RIGHT", window.questSearchLabel, "LEFT", -8, 0)
+  else
+    window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  end
   local columns = TAB_COLUMNS[activeTab]
   local layout = layoutColumns(columns)
   updateColumnHeaders(columns, layout)
-  if activeTab == "flight" then
-    window.sourceNote:Show()
-    window.mapTestButton:Show()
-  else
-    window.sourceNote:Hide()
-    window.mapTestButton:Hide()
+  local sourceNote = TAB_SOURCE_NOTES[activeTab]
+  if isQuestPage then
+    sourceNote = "QuestieDB + WoW log | XP = turn-in + kill XP; click a row for locations"
+  end
+  if type(ToDo.MasterDataCatalog) == "table" then
+    local catalog = ToDo.MasterDataCatalog.GetSnapshot()
+    local sources = type(catalog.sources) == "table" and catalog.sources or {}
+    if activeTab == "books" and type(sources.books) == "table" then
+      sourceNote = sourceNote .. " | Catalog " .. tostring(sources.books.status)
+        .. " (" .. tostring(sources.books.itemCount or 0) .. " books)"
+    end
+  end
+  window.sourceNote:SetText(sourceNote)
+  window.sourceNote:Show()
+  for _, button in pairs(window.probeButtons) do
+    if activeTab == "flight" then button:Show() else button:Hide() end
   end
   for _, rowFrame in ipairs(rowFrames) do rowFrame:Hide() end
   if not lastRows then
@@ -621,7 +1751,27 @@ local function render()
     return
   end
 
-  for index, row in ipairs(lastRows) do
+  local displayRows = isQuestPage
+    and filterQuestRows(lastRows, questSearchText) or lastRows
+  local visualRows = {}
+  for _, row in ipairs(displayRows) do
+    visualRows[#visualRows + 1] = { kind = "quest", row = row }
+    if isQuestPage and row.questID == expandedQuestID then
+      if expandedQuestRows then
+        for _, detail in ipairs(expandedQuestRows) do
+          visualRows[#visualRows + 1] = { kind = "questDetail", row = detail }
+        end
+      else
+        visualRows[#visualRows + 1] = {
+          kind = "questDetail",
+          row = { label = "Quest locations unavailable: " .. tostring(expandedQuestError) },
+        }
+      end
+    end
+  end
+
+  local topOffset = 0
+  for index, visualRow in ipairs(visualRows) do
     local rowFrame = rowFrames[index]
     if not rowFrame then
       rowFrame = CreateFrame("Frame", nil, window.content)
@@ -631,18 +1781,51 @@ local function render()
       rowFrame.cells = {}
       rowFrames[index] = rowFrame
     end
-    updateRowFrame(rowFrame, index, row, columns, layout)
+    if visualRow.kind == "questDetail" then
+      updateQuestDetailFrame(rowFrame, index, visualRow.row, topOffset, layout)
+      topOffset = topOffset + QUEST_DETAIL_ROW_HEIGHT
+    else
+      local row = visualRow.row
+      updateRowFrame(rowFrame, index, row, columns, layout, topOffset)
+      rowFrame:EnableMouse(isQuestPage)
+      if isQuestPage then
+        local questRow = row
+        rowFrame:SetScript("OnMouseUp", function(_, button)
+          if button ~= "LeftButton" then return end
+          if expandedQuestID == questRow.questID then
+            expandedQuestID, expandedQuestRows, expandedQuestError = nil, nil, nil
+          else
+            expandedQuestID = questRow.questID
+            expandedQuestRows, expandedQuestError =
+              Explorer.GetQuestBreakdown(questRow.questID, questRow.objectiveProgress)
+          end
+          render()
+        end)
+      else
+        rowFrame:SetScript("OnMouseUp", nil)
+      end
+      topOffset = topOffset + ROW_HEIGHT
+    end
   end
 
-  window.content:SetHeight(math.max(1, #lastRows * ROW_HEIGHT))
+  window.content:SetHeight(math.max(1, topOffset))
   if window.scroll.UpdateScrollChildRect then window.scroll:UpdateScrollChildRect() end
-  if #lastRows == 0 then
-    window.empty:SetText("No " .. TAB_EMPTY_LABELS[activeTab] .. " to display.")
+  if #displayRows == 0 then
+    if isQuestPage and questSearchText:match("%S") then
+      window.empty:SetText("No quests match the search.")
+    else
+      window.empty:SetText(activeTab == "flight"
+        and "No captured flight paths yet. Open a flight master to record them."
+        or "No " .. TAB_EMPTY_LABELS[activeTab] .. " to display.")
+    end
     window.empty:Show()
   else
     window.empty:Hide()
   end
-  window.status:SetText(tostring(#lastRows) .. " entries"
+  local entryCount = isQuestPage and questSearchText:match("%S")
+    and (tostring(#displayRows) .. " of " .. tostring(#lastRows) .. " quests")
+    or (tostring(#displayRows) .. " entries")
+  window.status:SetText(entryCount
     .. (lastWarning and ("; " .. lastWarning) or "")
     .. (type(lastRefreshedAt) == "string" and lastRefreshedAt ~= ""
       and ("; refreshed " .. lastRefreshedAt) or ""))
@@ -651,6 +1834,17 @@ end
 local function refresh()
   if not window then return end
   local rows, warning = snapshot(activeTab)
+  if activeTab == "quests" and expandedQuestID then
+    local activeObjectives
+    for _, row in ipairs(rows or {}) do
+      if row.questID == expandedQuestID then
+        activeObjectives = row.objectiveProgress
+        break
+      end
+    end
+    expandedQuestRows, expandedQuestError =
+      Explorer.GetQuestBreakdown(expandedQuestID, activeObjectives)
+  end
   lastRows = rows
   lastWarning = warning
   lastError = rows and nil or warning
@@ -709,20 +1903,28 @@ local function createWindow()
   window.refreshButton:SetPoint("TOPRIGHT", window, "TOPRIGHT", -38, -52)
   window.refreshButton:SetText("Refresh")
   window.refreshButton:SetScript("OnClick", refresh)
-  window.mapTestButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-  window.mapTestButton:SetSize(78, 24)
-  window.mapTestButton:SetPoint("RIGHT", window.refreshButton, "LEFT", -6, 0)
-  window.mapTestButton:EnableMouse(true)
-  window.mapTestButton:RegisterForClicks("LeftButtonUp")
-  window.mapTestButton:SetText("Click test")
-  window.mapTestButton:SetScript("OnClick", function(self)
-    self:SetText("Clicked")
-    window.status:SetText("External button click registered.")
-    ToDo.LogDiagnostic("Task Explorer click test", "Standalone button click handler fired.")
-  end)
+  window.probeButtons = {}
+  local probeSpecs = {
+    { key = "taxiNodes", label = "Taxi API", width = 78, action = Explorer.ProbeTaxiNodes },
+    { key = "children", label = "Children", width = 80, action = Explorer.ProbeMapChildren },
+    { key = "mapChain", label = "Map chain", width = 84, action = Explorer.ProbeMapHierarchy },
+  }
+  local precedingButton = window.refreshButton
+  for _, spec in ipairs(probeSpecs) do
+    local probe = spec
+    local button = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+    button:SetSize(probe.width, 24)
+    button:SetPoint("RIGHT", precedingButton, "LEFT", -6, 0)
+    button:EnableMouse(true)
+    button:RegisterForClicks("LeftButtonUp")
+    button:SetText(probe.label)
+    button:SetScript("OnClick", probe.action)
+    window.probeButtons[probe.key] = button
+    precedingButton = button
+  end
   window.sourceNote = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   window.sourceNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -82)
-  window.sourceNote:SetText("Master list comes from MapWise.")
+  window.sourceNote:SetText(TAB_SOURCE_NOTES.flight)
   colorText(window.sourceNote, { 0.45, 0.9, 0.8 })
   window.status = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -101)
@@ -731,6 +1933,27 @@ local function createWindow()
   window.status:SetJustifyH("LEFT")
   window.status:SetWordWrap(true)
   colorText(window.status, { 0.7, 0.75, 0.8 })
+
+  window.questSearch = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
+  window.questSearch:SetSize(190, 22)
+  window.questSearch:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -101)
+  window.questSearch:SetAutoFocus(false)
+  window.questSearch:SetMaxLetters(80)
+  window.questSearch:SetText(questSearchText)
+  window.questSearch:SetScript("OnEscapePressed", function(editBox)
+    editBox:ClearFocus()
+  end)
+  window.questSearch:SetScript("OnTextChanged", function(editBox)
+    local text = editBox:GetText() or ""
+    if questSearchText ~= text then
+      questSearchText = text
+      if activeTab == "quests" then render() end
+    end
+  end)
+  window.questSearchLabel = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.questSearchLabel:SetPoint("RIGHT", window.questSearch, "LEFT", -8, 0)
+  window.questSearchLabel:SetText("Search")
+  colorText(window.questSearchLabel, { 0.7, 0.75, 0.8 })
 
   window.columnHeader = CreateFrame("Frame", nil, window)
   window.columnHeader:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -128)

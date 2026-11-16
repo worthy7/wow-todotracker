@@ -13,6 +13,7 @@ AddonEventLog.lua
 TargetMacroSync.lua
 RouteGeometry.lua
 ActionState.lua
+GoalModel.lua
 FakeWoWState.lua
 SimulationState.lua
 QuestAvailability.lua
@@ -23,8 +24,11 @@ RouteEventDiagnostics.lua
 RouteBuildLifecycle.lua
 RouteRefreshCoordinator.lua
 RouteActionConfirmation.lua
+QuestXPProjection.lua
+GoalPlanner.lua
 QuestieSources.lua
 BookSources.lua
+MasterDataCatalog.lua
 WalkRouteRefinement.lua
 FlowUpPlanner.lua
 TaskExplorer.lua

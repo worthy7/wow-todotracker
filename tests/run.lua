@@ -20,6 +20,18 @@ local function loadAddonChunk(fileName, ToDo)
   if fileName == "FlowUpPlanner.lua" and type(ToDo.FakeWoWState) ~= "table" then
     loadAddonChunk("FakeWoWState.lua", ToDo)
   end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.MasterDataCatalog) ~= "table" then
+    loadAddonChunk("MasterDataCatalog.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.GoalModel) ~= "table" then
+    loadAddonChunk("GoalModel.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.QuestXPProjection) ~= "table" then
+    loadAddonChunk("QuestXPProjection.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.GoalPlanner) ~= "table" then
+    loadAddonChunk("GoalPlanner.lua", ToDo)
+  end
   local path = ADDON_DIR .. "\\" .. fileName
   local chunk, loadError = loadfile(path)
   if not chunk then
@@ -49,8 +61,12 @@ local function loadAddonChunk(fileName, ToDo)
 end
 
 loadAddonChunk("ActionState.lua", ToDo)
+loadAddonChunk("GoalModel.lua", ToDo)
 loadAddonChunk("SimulationState.lua", ToDo)
 loadAddonChunk("FakeWoWState.lua", ToDo)
+loadAddonChunk("QuestXPProjection.lua", ToDo)
+loadAddonChunk("GoalPlanner.lua", ToDo)
+local testStates = dofile(TESTS_DIR .. "\\test_state_fixtures.lua")(ToDo, fixtures)
 
 local buildFakeWoWStateSpecs = dofile(TESTS_DIR .. "\\fakewow_state_spec.lua")
 buildFakeWoWStateSpecs(Harness, ToDo, fixtures)
@@ -165,7 +181,7 @@ Harness.test("FakeWoWClient uses shared action transitions and event delivery", 
   ToDo.Ports.Reset()
   ToDo.Ports.Set("wow", client)
   ToDo.Ports.RegisterEvents({
-    "BAG_UPDATE_DELAYED", "QUEST_TURNED_IN", "QUEST_LOG_UPDATE",
+    "BAG_UPDATE_DELAYED", "QUEST_REMOVED", "QUEST_TURNED_IN", "QUEST_LOG_UPDATE",
   }, function(eventName)
     listenedEvents[#listenedEvents + 1] = eventName
   end)
@@ -183,6 +199,178 @@ Harness.test("FakeWoWClient uses shared action transitions and event delivery", 
     Harness.assertEqual(expected.name, client.eventHistory[index].event)
     Harness.assertEqual(expected.name, listenedEvents[index])
   end
+end)
+
+Harness.test("FakeWoW taxi master snapshot is independent of map query context", function()
+  local game = fixtures.FakeWoWClient.new({
+    taxiMapID = 2548,
+    taxiMasterNodes = {
+      {
+        nodeID = 3276,
+        name = "Farholde Keep",
+        state = 0,
+        slotIndex = 1,
+        position = { x = 0.2, y = 0.3 },
+      },
+      {
+        nodeID = 3207,
+        name = "zzOLDRiverglades, Farholde Keep",
+        state = 2,
+        slotIndex = 2,
+      },
+    },
+    taxiMaps = {
+      [2548] = {
+        mapNodes = {
+          { nodeID = 3276, name = "Farholde Keep", position = { x = 0.2, y = 0.3 } },
+        },
+      },
+      [1415] = {
+        mapNodes = {
+          { nodeID = 3207, name = "zzOLDRiverglades, Farholde Keep", position = { x = 0.4, y = 0.5 } },
+        },
+      },
+    },
+  })
+
+  local localNodes = game.C_TaxiMap.GetTaxiNodesForMap(2548)
+  local continentNodes = game.C_TaxiMap.GetTaxiNodesForMap(1415)
+  local masterByLocalMap = game.C_TaxiMap.GetAllTaxiNodes(2548)
+  local masterByContinent = game.C_TaxiMap.GetAllTaxiNodes(1415)
+
+  Harness.assertEqual(3276, localNodes[1].nodeID)
+  Harness.assertEqual(3207, continentNodes[1].nodeID)
+  Harness.assertEqual(2, #masterByLocalMap)
+  Harness.assertEqual(#masterByLocalMap, #masterByContinent)
+  for index, node in ipairs(masterByLocalMap) do
+    Harness.assertEqual(node.nodeID, masterByContinent[index].nodeID)
+    Harness.assertEqual(node.state, masterByContinent[index].state)
+  end
+  Harness.assertEqual(2, game.NumTaxiNodes())
+  Harness.assertEqual("CURRENT", game.TaxiNodeGetType(1))
+  Harness.assertEqual("DISTANT", game.TaxiNodeGetType(2))
+  Harness.assertTrue(masterByLocalMap ~= masterByContinent)
+  Harness.assertTrue(masterByLocalMap[1] ~= masterByContinent[1])
+
+  game:SetTaxiMasterSnapshot(1415, {
+    { nodeID = 3207, state = 0, slotIndex = 1 },
+  })
+  Harness.assertEqual(1415, game.GetTaxiMapID())
+  Harness.assertEqual(3207, game.C_TaxiMap.GetAllTaxiNodes(2548)[1].nodeID)
+  Harness.assertEqual("CURRENT", game.TaxiNodeGetType(1))
+end)
+
+Harness.test("FakeWoW exposes native taxi route segments in taxi-map coordinates", function()
+  local game = fixtures.FakeWoWClient.new({
+    taxiMapID = 1434,
+    taxiMasterNodes = {
+      {
+        nodeID = 5,
+        state = 0,
+        slotIndex = 3,
+        position = { x = 0.51793897151947, y = 0.71998924016953 },
+      },
+      {
+        nodeID = 3276,
+        state = 1,
+        slotIndex = 18,
+        position = { x = 0.5917763710022, y = 0.70613980293274 },
+      },
+    },
+    taxiMapPositions = {
+      [3] = { x = 0.55734276771545, y = 0.69945859909058 },
+      [18] = { x = 0.67658257484436, y = 0.68454831838608 },
+    },
+    taxiRoutes = {
+      [18] = {
+        {
+          srcX = 0.55734276771545,
+          srcY = 0.69945859909058,
+          destX = 0.67658257484436,
+          destY = 0.68454831838608,
+        },
+      },
+    },
+  })
+
+  local sourceX, sourceY = game.TaxiNodePosition(3)
+  local destinationX, destinationY = game.TaxiNodePosition(18)
+  Harness.assertEqual(1, game.GetNumRoutes(18))
+  Harness.assertEqual(0, game.GetNumRoutes(3))
+  Harness.assertEqual(sourceX, game.TaxiGetSrcX(18, 1))
+  Harness.assertEqual(sourceY, game.TaxiGetSrcY(18, 1))
+  Harness.assertEqual(destinationX, game.TaxiGetDestX(18, 1))
+  Harness.assertEqual(destinationY, game.TaxiGetDestY(18, 1))
+  Harness.assertEqual(0.51793897151947,
+    game.C_TaxiMap.GetAllTaxiNodes(1415)[1].position.x)
+  Harness.assertTrue(sourceX
+    ~= game.C_TaxiMap.GetAllTaxiNodes(1415)[1].position.x)
+end)
+
+Harness.test("FakeWoW preserves multi-segment routes and duplicate node positions", function()
+  local game = fixtures.FakeWoWClient.new({
+    taxiMapID = 1434,
+    taxiMasterNodes = {
+      { nodeID = 5, state = 0, slotIndex = 3 },
+      { nodeID = 3276, state = 1, slotIndex = 18 },
+      { nodeID = 8, state = 1, slotIndex = 6 },
+      { nodeID = 16, state = 1, slotIndex = 9 },
+      { nodeID = 14, state = 1, slotIndex = 8 },
+      { nodeID = 3207, state = 2, slotIndex = 17 },
+      { nodeID = 66, state = 1, slotIndex = 13 },
+    },
+    taxiMapPositions = {
+      [3] = { x = 0.55734276771545, y = 0.69945859909058 },
+      [18] = { x = 0.67658257484436, y = 0.68454831838608 },
+      [6] = { x = 0.58939349651337, y = 0.51561725139618 },
+      [9] = { x = 0.57035875320435, y = 0.32378447055817 },
+      [8] = { x = 0.478619992733, y = 0.29951280355453 },
+      [17] = { x = 0.478619992733, y = 0.29951280355453 },
+      [13] = { x = 0.52058124542236, y = 0.22414457798004 },
+    },
+    taxiRoutes = {
+      [13] = {
+        {
+          srcX = 0.55734276771545, srcY = 0.69945859909058,
+          destX = 0.67658257484436, destY = 0.68454831838608,
+        },
+        {
+          srcX = 0.67658257484436, srcY = 0.68454831838608,
+          destX = 0.58939349651337, destY = 0.51561725139618,
+        },
+        {
+          srcX = 0.58939349651337, srcY = 0.51561725139618,
+          destX = 0.57035875320435, destY = 0.32378434300423,
+        },
+        {
+          srcX = 0.57035875320435, srcY = 0.32378434300423,
+          destX = 0.478619992733, destY = 0.29951280355453,
+        },
+        {
+          srcX = 0.478619992733, srcY = 0.29951280355453,
+          destX = 0.52058124542236, destY = 0.22414457798004,
+        },
+      },
+    },
+  })
+
+  Harness.assertEqual(5, game.GetNumRoutes(13))
+  for index = 1, 4 do
+    Harness.assertEqual(game.TaxiGetDestX(13, index),
+      game.TaxiGetSrcX(13, index + 1))
+    Harness.assertEqual(game.TaxiGetDestY(13, index),
+      game.TaxiGetSrcY(13, index + 1))
+  end
+  local southshoreX, southshoreY = game.TaxiNodePosition(8)
+  local legacyNodeX, legacyNodeY = game.TaxiNodePosition(17)
+  Harness.assertEqual(southshoreX, legacyNodeX)
+  Harness.assertEqual(southshoreY, legacyNodeY)
+  local hinterlandsX, hinterlandsY = game.TaxiNodePosition(13)
+  Harness.assertTrue(math.abs(hinterlandsX - game.TaxiGetDestX(13, 5)) < 0.000001)
+  Harness.assertTrue(math.abs(hinterlandsY - game.TaxiGetDestY(13, 5)) < 0.000001)
+  local lochModanX, lochModanY = game.TaxiNodePosition(9)
+  Harness.assertEqual(lochModanX, game.TaxiGetDestX(13, 3))
+  Harness.assertTrue(math.abs(lochModanY - game.TaxiGetDestY(13, 3)) < 0.000001)
 end)
 
 local integrationLoaded, integrationLoadError =
@@ -546,8 +734,21 @@ buildLifecycleSpecs(Harness, fixtures, loadAddonChunk)
 
 local buildSimulationSpecs = dofile(TESTS_DIR .. "\\simulation_spec.lua")
 buildSimulationSpecs(Harness, fixtures, loadAddonChunk)
-
+local buildGoalSpecs = dofile(TESTS_DIR .. "\\goal_spec.lua")
+buildGoalSpecs(Harness, ToDo, loadAddonChunk, testStates)
 local buildTaskExplorerSpecs = dofile(TESTS_DIR .. "\\task_explorer_spec.lua")
 buildTaskExplorerSpecs(Harness, fixtures, ToDo, loadAddonChunk)
+
+local buildMasterDataCatalogSpecs =
+  dofile(TESTS_DIR .. "\\master_data_catalog_spec.lua")
+buildMasterDataCatalogSpecs(Harness, fixtures, loadAddonChunk)
+
+local registerRealDataTestSuite =
+  dofile(TESTS_DIR .. "\\real_data_test_suite.lua")
+registerRealDataTestSuite(Harness)
+
+local registerFakeQuestieTestSuite =
+  dofile(TESTS_DIR .. "\\fake_questie_test_suite.lua")
+registerFakeQuestieTestSuite(Harness, fixtures)
 
 Harness.run()

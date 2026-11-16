@@ -22,7 +22,6 @@ local TRACKED_EVENTS = {
   "QUEST_WATCH_UPDATE",
   "UNIT_QUEST_LOG_CHANGED",
   "QUEST_AUTOCOMPLETE",
-  "QUEST_POI_UPDATE",
   "QUEST_ITEM_UPDATE",
   "QUEST_LOG_CRITERIA_UPDATE",
   "QUEST_DATA_LOAD_RESULT",
@@ -93,7 +92,6 @@ local TRACKED_EVENTS = {
   "ZONE_CHANGED_NEW_AREA",
   "ZONE_CHANGED_INDOORS",
   "HEARTHSTONE_BOUND",
-  "MAP_EXPLORATION_UPDATED",
   "PLAYER_MAP_CHANGED",
   "WORLD_MAP_OPEN",
   "AREA_POIS_UPDATED",
@@ -265,8 +263,8 @@ local function Present(selectFrame, createIfMissing)
   local started, startError = EventLog.Start()
   if not started then return false, startError end
 
-  local chatFrame = EventLog.chatFrame
-  if not chatFrame and type(wow.FCF_GetChatWindowInfo) == "function" then
+  local chatFrame
+  if type(wow.FCF_GetChatWindowInfo) == "function" then
     for index = 1, tonumber(wow.NUM_CHAT_WINDOWS) or 10 do
       local ok, windowName = pcall(wow.FCF_GetChatWindowInfo, index)
       if ok and windowName == WINDOW_NAME then
@@ -275,6 +273,7 @@ local function Present(selectFrame, createIfMissing)
       end
     end
   end
+  chatFrame = chatFrame or EventLog.chatFrame
   if not chatFrame and createIfMissing and type(wow.FCF_OpenNewWindow) == "function" then
     local canOpen = true
     if type(wow.FCF_CanOpenNewWindow) == "function" then

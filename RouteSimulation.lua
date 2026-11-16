@@ -34,8 +34,10 @@ function RouteSimulation.Run(initialState, actions, availabilityProvider, depend
   local trace = {}
   local function record(action, emitted, delta)
     local previous = trace[#trace]
+    local turnInCompleted = action and action.type == "turnInQuest"
     local availability
-    if previous and type(dependencies.updateAvailability) == "function" then
+    if previous and not turnInCompleted
+      and type(dependencies.updateAvailability) == "function" then
       availability = dependencies.updateAvailability(
         state, previous.availability, delta, action)
     else
@@ -46,7 +48,8 @@ function RouteSimulation.Run(initialState, actions, availabilityProvider, depend
     end
 
     local stops
-    if previous and type(dependencies.updateTasks) == "function" then
+    if previous and not turnInCompleted
+      and type(dependencies.updateTasks) == "function" then
       stops = dependencies.updateTasks(
         state, availability, previous.stops, delta, action)
       if type(stops) ~= "table" then
@@ -60,7 +63,8 @@ function RouteSimulation.Run(initialState, actions, availabilityProvider, depend
     end
 
     local route
-    if previous and type(dependencies.updateRoute) == "function" then
+    if previous and not turnInCompleted
+      and type(dependencies.updateRoute) == "function" then
       route = dependencies.updateRoute(
         stops, state, availability, previous.route, delta, action)
       if type(route) ~= "table" then

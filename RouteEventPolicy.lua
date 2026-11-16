@@ -5,7 +5,6 @@ local Policy = {}
 ToDo.RouteEventPolicy = Policy
 
 local questEvents = {
-  QUEST_POI_UPDATE = true,
   QUEST_WATCH_UPDATE = true,
   QUEST_ACCEPTED = true,
   QUEST_REMOVED = true,
@@ -119,6 +118,47 @@ local function captureQuestLogSignature(api)
   return table.concat(signature), snapshot
 end
 
+function Policy.ReadQuestLogEntryCount(api)
+  local questLog = type(api) == "table" and api.C_QuestLog
+  if type(questLog) ~= "table"
+    or type(questLog.GetNumQuestLogEntries) ~= "function"
+    or type(questLog.GetInfo) ~= "function" then
+    return nil, "C_QuestLog count APIs are unavailable."
+  end
+
+  local countOK, entryCount, questCount = pcall(questLog.GetNumQuestLogEntries)
+  if not countOK or type(entryCount) ~= "number" or entryCount < 0
+    or entryCount ~= math.floor(entryCount) then
+    return nil, "C_QuestLog returned an invalid quest-entry count."
+  end
+  if questCount ~= nil then
+    if type(questCount) ~= "number" or questCount < 0
+      or questCount ~= math.floor(questCount) then
+      return nil, "C_QuestLog returned an invalid active quest count."
+    end
+    return questCount
+  end
+
+  local questIDs, scannedQuestCount = {}, 0
+  for index = 1, entryCount do
+    local infoOK, info = pcall(questLog.GetInfo, index)
+    if not infoOK or type(info) ~= "table" then
+      return nil, "C_QuestLog could not read entry " .. tostring(index) .. "."
+    end
+    if info.isHeader ~= true and info.isHeader ~= 1 then
+      local questID = tonumber(info.questID or info.questId)
+      if not questID or questID <= 0 or questID ~= math.floor(questID) then
+        return nil, "C_QuestLog returned an entry without a valid quest ID."
+      end
+      if not questIDs[questID] then
+        questIDs[questID] = true
+        scannedQuestCount = scannedQuestCount + 1
+      end
+    end
+  end
+  return scannedQuestCount
+end
+
 local function equalObjective(first, second)
   if type(first) ~= "table" or type(second) ~= "table" then
     return first == second
@@ -217,29 +257,67 @@ function QuestLogTracker:Observe(api)
   return changed, diff
 end
 
-function Policy.ShouldRefresh(eventName, enabled, eventStateChanged)
+function QuestLogTracker:ApplyTurnIn(questID)
+  questID = tonumber(questID)
+  if not questID or questID <= 0 or questID ~= math.floor(questID) then
+    return nil, nil, "QUEST_TURNED_IN did not provide a valid quest ID."
+  end
+
+  local snapshot = type(self.snapshot) == "table" and self.snapshot or {}
+  local previous = snapshot[questID]
+  snapshot[questID] = nil
+  self.snapshot = snapshot
+  self.signature = nil
+  return true, {
+    addedQuestIDs = {},
+    removedQuestIDs = { [questID] = true },
+    changedQuestIDs = { [questID] = true },
+    quests = { [questID] = { previous = previous, current = nil } },
+    objectives = {},
+  }
+end
+
+function QuestLogTracker:ObserveEvent(eventName, api, eventQuestID)
+  if eventName == "QUEST_TURNED_IN" then
+    return self:ApplyTurnIn(eventQuestID)
+  end
+  return self:Observe(api)
+end
+
+local questDiffAffectsRouteTasks
+local questDiffAffectsAvailability
+local questActionConfirmed
+
+function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff)
   enabled = type(enabled) == "table" and enabled or {}
   if eventName == "QUEST_LOG_UPDATE" then
+    if questDiffAffectsRouteTasks(questDiff) ~= true then return false end
     return eventStateChanged == true
-      and (enabled.questSources == true or enabled.availableQuests == true)
+      and (enabled.questSources == true or enabled.availableQuests == true
+        or (questDiffAffectsAvailability(questDiff) == true
+          and (enabled.bookPickups == true or enabled.bookTurnIns == true)))
   end
-  if eventName == "QUEST_WATCH_UPDATE" and eventStateChanged == false then
-    return false
+  if eventName == "QUEST_WATCH_UPDATE" then
+    return eventStateChanged == true
+      and questDiffAffectsRouteTasks(questDiff) == true
+      and (enabled.questSources == true or enabled.availableQuests == true
+        or (questDiffAffectsAvailability(questDiff) == true
+          and (enabled.bookPickups == true or enabled.bookTurnIns == true)))
+  end
+  if bookQuestEvents[eventName] then
+    return questActionConfirmed(eventName, eventStateChanged, questDiff)
+      and (enabled.questSources == true or enabled.availableQuests == true
+        or enabled.bookPickups == true or enabled.bookTurnIns == true)
   end
   if questEvents[eventName] then
-    return enabled.questSources == true
-      or enabled.availableQuests == true
-      or (bookQuestEvents[eventName] == true
-        and (enabled.bookPickups == true or enabled.bookTurnIns == true))
+    return false
   end
   if eventName == "BAG_UPDATE_DELAYED" then
-    if eventStateChanged == false then
-      return enabled.questSources == true
-    end
-    return enabled.questSources == true
-      or enabled.bookPickups == true
-      or enabled.bookTurnIns == true
-      or enabled.skills == true
+    return false
+  end
+  if eventName == "ITEM_PUSH" then
+    return eventStateChanged == true
+      and (enabled.bookPickups == true or enabled.bookTurnIns == true)
   end
   if eventName == "PLAYER_LEVEL_UP" then
     return enabled.questSources == true
@@ -248,17 +326,17 @@ function Policy.ShouldRefresh(eventName, enabled, eventStateChanged)
       or (enabled.bookPickups == true and enabled.safeBookZones == true)
   end
   if skillEvents[eventName] then return enabled.skills == true end
-  if eventName == "MAP_EXPLORATION_UPDATED" then
-    return enabled.flightPaths == true
-  end
   if eventName == "PLAYER_ENTERING_WORLD" or eventName == "ZONE_CHANGED_NEW_AREA"
     or eventName == "HEARTHSTONE_BOUND" then
+    if eventName == "HEARTHSTONE_BOUND" then
+      return eventStateChanged == true and enabled.hasRouteSources == true
+    end
     return enabled.hasRouteSources == true
   end
   return false
 end
 
-local function questDiffAffectsAvailability(questDiff)
+questDiffAffectsAvailability = function(questDiff)
   if type(questDiff) ~= "table" then return nil end
   if next(questDiff.addedQuestIDs or {}) or next(questDiff.removedQuestIDs or {}) then
     return true
@@ -269,6 +347,62 @@ local function questDiffAffectsAvailability(questDiff)
       or previous.complete ~= current.complete then
       return true
     end
+  end
+  return false
+end
+
+questActionConfirmed = function(eventName, eventStateChanged, questDiff)
+  if eventStateChanged ~= true or questDiffAffectsRouteTasks(questDiff) ~= true then
+    return false
+  end
+  if eventName == "QUEST_ACCEPTED" then
+    return type(questDiff.addedQuestIDs) == "table"
+      and next(questDiff.addedQuestIDs) ~= nil
+  end
+  if eventName == "QUEST_REMOVED" or eventName == "QUEST_TURNED_IN" then
+    return type(questDiff.removedQuestIDs) == "table"
+      and next(questDiff.removedQuestIDs) ~= nil
+  end
+  return false
+end
+
+local function objectiveIsComplete(objective)
+  if type(objective) ~= "table" then return false end
+  if objective.finished == true then return true end
+  local current = tonumber(objective.numFulfilled)
+  local required = tonumber(objective.numRequired)
+  return current ~= nil and required ~= nil and current >= required
+end
+
+questDiffAffectsRouteTasks = function(questDiff)
+  if type(questDiff) ~= "table"
+    or type(questDiff.addedQuestIDs) ~= "table"
+    or type(questDiff.removedQuestIDs) ~= "table"
+    or type(questDiff.quests) ~= "table"
+    or type(questDiff.objectives) ~= "table" then
+    return nil
+  end
+  if next(questDiff.addedQuestIDs) or next(questDiff.removedQuestIDs) then
+    return true
+  end
+  for _, change in pairs(questDiff.quests) do
+    local previous, current = change.previous, change.current
+    if type(previous) ~= "table" or type(current) ~= "table"
+      or previous.complete ~= current.complete then
+      return true
+    end
+  end
+  for _, change in ipairs(questDiff.objectives) do
+    local previous, current = change.previous, change.current
+    if type(previous) ~= "table" or type(current) ~= "table"
+      or previous.type ~= current.type
+      or previous.text ~= current.text
+      or previous.numRequired ~= current.numRequired
+      or previous.finished ~= current.finished
+      or objectiveIsComplete(previous) ~= objectiveIsComplete(current) then
+      return true
+    end
+    if previous.numFulfilled == current.numFulfilled then return true end
   end
   return false
 end
@@ -307,32 +441,40 @@ end
 function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChanged)
   settings = type(settings) == "table" and settings or {}
   if eventName == "BAG_UPDATE_DELAYED" then
-    local refresh = {}
-    if eventStateChanged == false then
-      addQuestSourceRefreshes(refresh, settings)
-      return refresh
+    return {}
+  end
+  if eventName == "ITEM_PUSH" then
+    if eventStateChanged == true and bookSourcesEnabled(settings) then
+      return { books = true }
     end
-    addQuestSourceRefreshes(refresh, settings)
-    if sourceEnabled(settings, "skills", nil, true) then refresh.skillUpgrades = true end
-    if bookSourcesEnabled(settings) then refresh.books = true end
-    return refresh
+    return {}
   end
   if eventName == "QUEST_LOG_UPDATE" or eventName == "QUEST_WATCH_UPDATE" then
+    if eventStateChanged ~= true or questDiffAffectsRouteTasks(questDiff) ~= true then
+      return {}
+    end
     local refresh = {}
     addQuestSourceRefreshes(refresh, settings)
     local availabilityChanged = questDiffAffectsAvailability(questDiff)
     if availabilityChanged == nil then availabilityChanged = eventStateChanged == true end
-    if availabilityChanged then addAvailableQuestRefresh(refresh, settings) end
+    if availabilityChanged then
+      addAvailableQuestRefresh(refresh, settings)
+      if bookSourcesEnabled(settings) then refresh.books = true end
+    end
     return refresh
   end
-  if questEvents[eventName] then
+  if bookQuestEvents[eventName] then
+    if not questActionConfirmed(eventName, eventStateChanged, questDiff) then
+      return {}
+    end
     local refresh = {}
     addQuestSourceRefreshes(refresh, settings)
     addAvailableQuestRefresh(refresh, settings)
-    if bookQuestEvents[eventName] and bookSourcesEnabled(settings) then
-      refresh.books = true
-    end
+    if bookSourcesEnabled(settings) then refresh.books = true end
     return refresh
+  end
+  if questEvents[eventName] then
+    return {}
   end
   if eventName == "PLAYER_LEVEL_UP" then
     local refresh = {}
@@ -344,13 +486,44 @@ function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChang
     end
     return refresh
   end
+  if eventName == "Quest objective fallback changed"
+    or eventName == "Objective cluster radius changed" then
+    local refresh = {}
+    addQuestSourceRefreshes(refresh, settings)
+    return refresh
+  end
+  if eventName == "Quest level filter changed"
+    or eventName == "Dungeon filter changed" then
+    local refresh = {}
+    addQuestSourceRefreshes(refresh, settings)
+    addAvailableQuestRefresh(refresh, settings)
+    return refresh
+  end
+  if eventName == "Optional-task radius changed"
+    or eventName == "Available quest blacklist changed" then
+    local refresh = {}
+    addAvailableQuestRefresh(refresh, settings)
+    return refresh
+  end
+  if eventName == "Class skill blacklist changed" then
+    return sourceEnabled(settings, "skills", nil, true)
+      and { skillUpgrades = true } or {}
+  end
+  if eventName == "Master provider catalogs loaded" then
+    local refresh = {}
+    if sourceEnabled(settings, "flightPaths", nil, true) then
+      refresh.flightPaths = true
+    end
+    addAvailableQuestRefresh(refresh, settings)
+    return refresh
+  end
   if skillEvents[eventName] or eventName == "TRAINER_SHOW" or eventName == "TRAINER_UPDATE" then
     local refresh = {}
     if sourceEnabled(settings, "skills", nil, true) then refresh.skillUpgrades = true end
     addAvailableQuestRefresh(refresh, settings)
     return refresh
   end
-  if eventName == "MAP_EXPLORATION_UPDATED" or eventName == "TAXIMAP_OPENED"
+  if eventName == "TAXIMAP_OPENED"
     or eventName == "TAXI_NODE_STATUS_CHANGED" or eventName == "Flight paths" then
     local refresh = {}
     if sourceEnabled(settings, "flightPaths", nil, true) then refresh.flightPaths = true end
@@ -375,4 +548,20 @@ function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChang
   if eventName == "HEARTHSTONE_BOUND" then
     return {}
   end
+end
+
+function Policy.Decide(eventName, settings, eventStateChanged, questDiff)
+  local needsEvaluation = Policy.ShouldRefresh(
+    eventName, settings, eventStateChanged, questDiff)
+  local sourceRefreshes = {}
+  if needsEvaluation then
+    local selectedSources = Policy.SourcesToRefresh(
+      eventName, settings, questDiff, eventStateChanged)
+    if type(selectedSources) == "table" then sourceRefreshes = selectedSources end
+  end
+  return {
+    eventName = eventName,
+    needsEvaluation = needsEvaluation,
+    sourceRefreshes = sourceRefreshes,
+  }
 end
