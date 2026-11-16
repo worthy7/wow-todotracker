@@ -291,23 +291,13 @@ local questActionConfirmed
 function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff)
   enabled = type(enabled) == "table" and enabled or {}
   if eventName == "QUEST_LOG_UPDATE" then
-    if questDiffAffectsRouteTasks(questDiff) ~= true then return false end
-    return eventStateChanged == true
-      and (enabled.questSources == true or enabled.availableQuests == true
-        or (questDiffAffectsAvailability(questDiff) == true
-          and (enabled.bookPickups == true or enabled.bookTurnIns == true)))
+    return false
   end
   if eventName == "QUEST_WATCH_UPDATE" then
-    return eventStateChanged == true
-      and questDiffAffectsRouteTasks(questDiff) == true
-      and (enabled.questSources == true or enabled.availableQuests == true
-        or (questDiffAffectsAvailability(questDiff) == true
-          and (enabled.bookPickups == true or enabled.bookTurnIns == true)))
+    return false
   end
   if bookQuestEvents[eventName] then
-    return questActionConfirmed(eventName, eventStateChanged, questDiff)
-      and (enabled.questSources == true or enabled.availableQuests == true
-        or enabled.bookPickups == true or enabled.bookTurnIns == true)
+    return false
   end
   if questEvents[eventName] then
     return false
@@ -316,22 +306,15 @@ function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff)
     return false
   end
   if eventName == "ITEM_PUSH" then
-    return eventStateChanged == true
-      and (enabled.bookPickups == true or enabled.bookTurnIns == true)
+    return false
   end
   if eventName == "PLAYER_LEVEL_UP" then
-    return enabled.questSources == true
-      or enabled.availableQuests == true
-      or enabled.skills == true
-      or (enabled.bookPickups == true and enabled.safeBookZones == true)
+    return false
   end
-  if skillEvents[eventName] then return enabled.skills == true end
+  if skillEvents[eventName] then return false end
   if eventName == "PLAYER_ENTERING_WORLD" or eventName == "ZONE_CHANGED_NEW_AREA"
     or eventName == "HEARTHSTONE_BOUND" then
-    if eventName == "HEARTHSTONE_BOUND" then
-      return eventStateChanged == true and enabled.hasRouteSources == true
-    end
-    return enabled.hasRouteSources == true
+    return false
   end
   return false
 end

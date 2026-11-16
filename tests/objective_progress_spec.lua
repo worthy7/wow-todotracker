@@ -365,13 +365,10 @@ return function(Harness, fixtures, loadAddonChunk)
     }
     local result = confirmation.ObserveQuest(
       step, firedEvent, 101, diff, tracker.snapshot)
-    Harness.assertTrue(confirmation.RequiresFullRouteRefresh(result))
-    Harness.assertFalse(confirmation.RequiresFullRouteRefresh(result, true),
-      "a completed first task can be consumed without rebuilding the route")
-    Harness.assertTrue(confirmation.RequiresFullRouteRefresh(result, false),
-      "completing a later task still requests a full route refresh")
+    result.actual.questComplete = true
     local route, _, applied = confirmation.ApplyToRoute({
       step,
+      { kind = "turnin", questID = 101, futureTurnIn = true },
       {
         kind = "objective",
         questID = 202,
@@ -383,6 +380,7 @@ return function(Harness, fixtures, loadAddonChunk)
     })
     Harness.assertTrue(applied)
     Harness.assertEqual("turnin", route[1].kind)
+    Harness.assertNil(route[1].futureTurnIn)
     Harness.assertEqual("objective", route[2].kind)
     local remaining, _, removed = confirmation.ApplyToRoute({
       step,
@@ -402,7 +400,7 @@ return function(Harness, fixtures, loadAddonChunk)
       route, 1, { status = "mismatch" })
     Harness.assertFalse(mismatchApplied)
     Harness.assertEqual(route, unchanged)
-    Harness.assertTrue(ToDo.RouteEventPolicy.ShouldRefresh(
+    Harness.assertFalse(ToDo.RouteEventPolicy.ShouldRefresh(
       "QUEST_WATCH_UPDATE", { questSources = true }, true, diff))
   end)
 
@@ -547,8 +545,7 @@ return function(Harness, fixtures, loadAddonChunk)
       local result = ToDo.RouteActionConfirmation.ObserveQuest(
         route[1], eventName, nil, diff, tracker.snapshot)
       local routeActionHandled = false
-      if result and not ToDo.RouteActionConfirmation.RequiresFullRouteRefresh(
-        result, true) then
+      if result then
         local updatedRoute, _, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
           route, 1, result, {
             { kind = "turnin", questID = 101, routeKey = "quest-turnin:101" },

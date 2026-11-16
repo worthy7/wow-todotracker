@@ -136,16 +136,6 @@ local function eligible(provider, state, quest)
     return false, "max_level"
   end
 
-  local levelGap = tonumber(provider.options.availableQuestLevelGap)
-  local questLevel = tonumber(quest.level or quest.questLevel)
-  if questLevel == -1 and level then
-    questLevel = math.max(level, requiredLevel or level)
-  end
-  if levelGap and levelGap > 0 and level and questLevel
-    and questLevel - level >= levelGap then
-    return false, "level_gap"
-  end
-
   local single = quest.preQuestSingle
   if type(single) == "table" and next(single) ~= nil then
     if not anyCompleted(state, single) then return false, "pre_quest_single" end

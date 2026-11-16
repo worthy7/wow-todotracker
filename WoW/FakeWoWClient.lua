@@ -87,6 +87,7 @@ function FakeWoWClient.new(options)
     timerQueue = {},
     timerSequence = 0,
     SlashCmdList = {},
+    date = os and os.date,
   }, FakeWoWClient)
   if type(FakeWoWClient.ActionState) ~= "table" then
     error("fake WoW client action state is not configured", 2)

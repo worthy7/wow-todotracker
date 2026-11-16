@@ -41,7 +41,7 @@ return function(Harness, ToDo, fixtures)
           mode = "all",
           goals = { { id = 1, type = "completeQuest", target = 705 } },
         },
-        sources = { availableQuests = "required", availableQuestNPC = false },
+        taskFilters = { availableQuests = true, availableQuestNPC = false },
       },
       characterName = "must not be exported",
       guid = "must not be exported",
@@ -66,7 +66,7 @@ return function(Harness, ToDo, fixtures)
     Harness.assertTrue(decoded.knownFlightPaths[123])
     Harness.assertEqual(1200, decoded.xpState.xp)
     Harness.assertEqual(705, decoded.plannerSettings.goalPlan.goals[1].target)
-    Harness.assertEqual("required", decoded.plannerSettings.sources.availableQuests)
+    Harness.assertTrue(decoded.plannerSettings.taskFilters.availableQuests)
     Harness.assertNil(decoded.characterName)
     Harness.assertNil(decoded.guid)
 

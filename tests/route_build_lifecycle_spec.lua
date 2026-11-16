@@ -56,7 +56,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(lifecycle:IsRefreshCurrent(current))
   end)
 
-  Harness.test("automatic route events respect the auto-rebuild preference", function()
+  Harness.test("gameplay events never auto-build after the initial plan", function()
     Harness.assertTrue(coordinatorLoaded, coordinatorLoadError)
     local autoRebuild = false
     local callbacks = {}
@@ -94,17 +94,15 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(0, buildCount)
 
     autoRebuild = true
-    Harness.assertTrue(coordinator:OnEvent(
+    Harness.assertFalse(coordinator:OnEvent(
       "QUEST_ACCEPTED", false, "Quest accepted", true, acceptedDiff))
-    Harness.assertEqual(1, #callbacks)
-    callbacks[1]()
-    Harness.assertEqual(1, buildCount)
-
-    Harness.assertTrue(coordinator:OnEvent(
+    Harness.assertEqual(0, #callbacks)
+    Harness.assertEqual(0, buildCount)
+    Harness.assertFalse(coordinator:OnEvent(
       "QUEST_TURNED_IN", false, "Quest turned in", true, turnedInDiff))
     autoRebuild = false
-    callbacks[2]()
-    Harness.assertEqual(1, buildCount)
+    Harness.assertEqual(0, #callbacks)
+    Harness.assertEqual(0, buildCount)
   end)
 
   Harness.test("a newer route build invalidates old background work", function()
@@ -301,11 +299,10 @@ return function(Harness, fixtures, loadAddonChunk)
         "the completed objective advances the existing route to its hand-in")
 
       client:TurnInQuest(questID)
-      Harness.assertEqual(1, client:PendingTimerCount(),
-        "QUEST_REMOVED schedules a refresh before QUEST_TURNED_IN reconciles the route")
-      Harness.assertTrue(client:RunNextTimer())
+      Harness.assertEqual(0, client:PendingTimerCount(),
+        "quest state changes must not schedule route rebuilds")
       Harness.assertEqual(0, buildCount,
-        "the later confirmed turn-in should invalidate the stale full rebuild")
+        "quest completion and turn-in must preserve the initial route")
       Harness.assertEqual(#plannedContinuation, #route,
         "the remaining planned tasks should stay on the route")
       for index, plannedStep in ipairs(plannedContinuation) do
@@ -348,7 +345,7 @@ return function(Harness, fixtures, loadAddonChunk)
     })
   end)
 
-  Harness.test("fake WoW client actions queue a second build after turn-in and level-up", function()
+  Harness.test("fake WoW client actions update state without a second route build", function()
     Harness.assertTrue(coordinatorLoaded, coordinatorLoadError)
     Harness.assertTrue(stateLoaded, stateLoadError)
     Harness.assertTrue(availabilityLoaded, availabilityLoadError)
@@ -375,7 +372,7 @@ return function(Harness, fixtures, loadAddonChunk)
       faction = "Alliance",
       activeQuests = { [801] = true },
     })
-    local isBuilding, buildCount = false, 0
+    local isBuilding, buildCount = false, 1
     local routes, logs = {}, {}
     local coordinator
     coordinator = ToDo.RouteRefreshCoordinator.New({
@@ -404,6 +401,7 @@ return function(Harness, fixtures, loadAddonChunk)
         coordinator:AfterBuild()
       end,
     })
+    routes[1] = provider:Evaluate(state).questIDs
 
     client:On("QUEST_TURNED_IN", function(_, questID)
       state = ToDo.SimulationState.Reduce(state, {
@@ -427,21 +425,12 @@ return function(Harness, fixtures, loadAddonChunk)
     end)
 
     client:TurnInQuest(801)
-    Harness.assertEqual(1, client:PendingTimerCount())
-    Harness.assertTrue(client:RunNextTimer())
+    client:LevelUp(25)
+    Harness.assertEqual(0, client:PendingTimerCount())
     Harness.assertEqual(1, buildCount)
     Harness.assertEqual(25, state.level)
-    Harness.assertEqual(1, #routes[1])
-    Harness.assertEqual(802, routes[1][1])
-    Harness.assertEqual(1, client:PendingTimerCount(),
-      "the level-up refresh during the build must be replayed after build completion")
-
-    Harness.assertTrue(client:RunNextTimer())
-    Harness.assertEqual(2, buildCount)
-    Harness.assertEqual(2, #routes[2])
-    Harness.assertEqual(802, routes[2][1])
-    Harness.assertEqual(803, routes[2][2])
-    Harness.assertEqual(0, client:PendingTimerCount())
-    Harness.assertTrue(#logs > 0)
+    Harness.assertEqual(1, #routes)
+    Harness.assertTrue(#logs == 0,
+      "runtime quest and level events should not queue automatic route builds")
   end)
 end

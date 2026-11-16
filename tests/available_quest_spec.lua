@@ -377,6 +377,25 @@ return function(Harness, fixtures, loadAddonChunk)
   end
 
   specs[#specs + 1] = {
+    name = "route planner subscribes to bag updates for item objectives",
+    callback = function()
+      local context = makeContext()
+      local listeners = context.player.listeners.BAG_UPDATE_DELAYED
+      Harness.assertTrue(type(listeners) == "table" and #listeners > 0,
+        "bag updates must reach the planner's item-objective reconciliation")
+      local plannerListenerRegistered = false
+      for _, listener in ipairs(listeners) do
+        if listener == context.ToDo.HandleAddonEvent then
+          plannerListenerRegistered = true
+          break
+        end
+      end
+      Harness.assertTrue(plannerListenerRegistered,
+        "the planner's addon event handler must receive bag updates")
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "available quests follow accept, turn-in chain, and level changes",
     callback = function()
       local context = makeContext()
@@ -399,9 +418,9 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertFalse(ids[7002] == true)
       Harness.assertFalse(ids[7003] == true)
       Harness.assertFalse(ids[7004] == true)
-      Harness.assertFalse(ids[7005] == true)
+      Harness.assertTrue(ids[7005], "quest level is constrained during path search")
       Harness.assertEqual(3, stats.candidateCount)
-      Harness.assertEqual(1, stats.excludedByLevel)
+      Harness.assertEqual(0, stats.excludedByLevel)
       local route = orderWithFixedStop(context, stops)
       Harness.assertEqual("First quest", route[1].questTitle)
 
@@ -409,9 +428,9 @@ return function(Harness, fixtures, loadAddonChunk)
       stops = collect(context, settings)
       ids = questIDs(stops)
       Harness.assertFalse(ids[7001] == true)
-      Harness.assertFalse(ids[7005] == true)
+      Harness.assertTrue(ids[7005])
       route = orderWithFixedStop(context, stops)
-      Harness.assertEqual("Fixed objective", route[1].questTitle)
+      Harness.assertEqual("High-level available quest", route[1].questTitle)
 
       context.player:TurnInQuest(7001)
       stops = collect(context, settings)
@@ -531,6 +550,14 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertTrue(thresholdChanged)
       Harness.assertEqual(requiredCount, progressedRoute[itemIndex].objectiveCurrent)
       Harness.assertTrue(progressedRoute[itemIndex].precollectSatisfied)
+      Harness.assertTrue(progressedRoute[itemIndex].objectiveSatisfied)
+      local displaySteps = context.ToDo.RouteOrdering.BuildDisplaySteps(
+        progressedRoute, {})
+      for _, displayStep in ipairs(displaySteps) do
+        Harness.assertFalse(displayStep.type == "task"
+          and displayStep.task.routeKey == itemTask.routeKey,
+          "satisfied item objectives should disappear from the route list")
+      end
 
       route = plannedRoute()
       itemTask = findStep(route, "objective")
@@ -582,12 +609,20 @@ return function(Harness, fixtures, loadAddonChunk)
         Harness.assertTrue(objective.inventoryTracked,
           "all item objectives should be reconciled against bag inventory")
 
-        local updated, changedCount =
+        local updated, changedCount, thresholdChanged =
           context.ToDo.RouteActionConfirmation.ApplyBagItemProgress(
             { objective }, { [9001] = 1 })
         Harness.assertEqual(1, changedCount)
         Harness.assertEqual(1, updated[1].objectiveCurrent)
         Harness.assertEqual("1/2", updated[1].progressText)
+        Harness.assertFalse(updated[1].objectiveSatisfied)
+        Harness.assertFalse(thresholdChanged)
+
+        local completed, _, reachedThreshold =
+          context.ToDo.RouteActionConfirmation.ApplyBagItemProgress(
+            updated, { [9001] = 2 })
+        Harness.assertTrue(completed[1].objectiveSatisfied)
+        Harness.assertTrue(reachedThreshold)
       end)
       questieSources.IsPrecollectableItem = previousPrecollectable
       Harness.assertTrue(ok, failure)
@@ -629,7 +664,7 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
-    name = "optional quest proximity follows the simulated player position",
+    name = "available quest task eligibility does not use player proximity",
     callback = function()
       local context = makeContext()
       local settings = {
@@ -657,15 +692,15 @@ return function(Harness, fixtures, loadAddonChunk)
       context.player:SetPosition(101, 0.2, 0, "Test Zone")
       stops = collectOptional()
       ids = questIDs(stops)
-      Harness.assertFalse(ids[7001] == true)
+      Harness.assertTrue(ids[7001])
     end,
   }
 
   specs[#specs + 1] = {
-    name = "available quest nearest-anchor search prunes distant anchors",
+    name = "available quests retain all candidate tasks and choose a nearby starter",
     callback = function()
       local context = makeContext()
-      local questID, candidateCount, anchorCount = 7990, 3322, 468
+      local questID, candidateCount, anchorCount = 7990, 64, 16
       local starterIDs = {}
       local candidatePoints = {}
       for index = 1, candidateCount do
@@ -713,17 +748,14 @@ return function(Harness, fixtures, loadAddonChunk)
 
       Harness.assertEqual(1, #stops)
       Harness.assertEqual(questID, stops[1].questID)
-      Harness.assertTrue(stats.proximityDistanceChecks < candidateCount * 40,
-        "nearest-anchor search should avoid scanning every nearby grid bucket")
+      Harness.assertEqual(1, stats.candidateCount)
 
-      local playerPoint = { x = 1000, y = 1000 }
       local expectedDistanceSquared = math.huge
       local actualDistanceSquared = math.huge
       local actualPoint = stops[1].points[1]
       local actualIsStarter = false
       for _, candidate in ipairs(candidatePoints) do
-        local dx, dy = candidate.x - playerPoint.x, candidate.y - playerPoint.y
-        expectedDistanceSquared = math.min(expectedDistanceSquared, dx * dx + dy * dy)
+        local dx, dy
         for _, anchor in ipairs(anchors) do
           local point = anchor.points[1]
           dx, dy = candidate.x - point.x, candidate.y - point.y
@@ -734,8 +766,7 @@ return function(Harness, fixtures, loadAddonChunk)
           actualIsStarter = true
         end
       end
-      local dx, dy = actualPoint.x - playerPoint.x, actualPoint.y - playerPoint.y
-      actualDistanceSquared = math.min(actualDistanceSquared, dx * dx + dy * dy)
+      local dx, dy
       for _, anchor in ipairs(anchors) do
         local point = anchor.points[1]
         dx, dy = actualPoint.x - point.x, actualPoint.y - point.y
@@ -788,7 +819,7 @@ return function(Harness, fixtures, loadAddonChunk)
           context.ToDo.QuestieSources.CollectSkillStops(
           context.api,
           {
-            sources = {
+            taskFilters = {
               cookingSkill = true,
               cookingRecipes = false,
               classSkills = false,
@@ -914,7 +945,7 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
-    name = "projected movement reanchors the production optional-quest collector",
+    name = "projected movement does not remove available quest tasks",
     callback = function()
       local context = makeContext()
       local questIDs = { 7001, 7002, 7003, 7004, 7005, 7006, 7007 }
@@ -987,7 +1018,7 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       Harness.assertEqual(2, #trace)
       Harness.assertNotNil(findStep(trace[1], "availableQuest", 7001))
-      Harness.assertNil(findStep(trace[2], "availableQuest", 7001))
+      Harness.assertNotNil(findStep(trace[2], "availableQuest", 7001))
       Harness.assertEqual(0, visibleRouteCalculations)
       Harness.assertEqual(0.1, initial.position.x)
       Harness.assertEqual(20, context.player.level)

@@ -25,7 +25,7 @@ local TAB_SOURCE_NOTES = {
   flight = "Character-specific saved flight-master snapshots; only captured paths are listed",
   quests = "QuestieDB catalog + WoW log; excludes done and known faction/race/class locks, retains future level/prerequisite quests",
   books = "Master: OneForAll book list | Character: ownership + turn-in state",
-  skills = "WoW skill APIs: learned profession/skill ranks only; QuestieDB trainer/upgrade sources are not shown",
+  skills = "WoW skill APIs + QuestieDB trainer and recipe tasks, based on current skill state",
 }
 local STATUS_LABELS = {
   discovered = "Discovered",
@@ -39,6 +39,7 @@ local STATUS_LABELS = {
   manual = "Marked complete",
   questflag = "Quest complete",
   missing = "Missing",
+  blacklisted = "Blacklisted",
 }
 
 local function wow()
@@ -858,12 +859,22 @@ local function questRows()
   end
 
   local rows, included = {}, {}
+  local function applyBlacklistStatus(row)
+    local blacklist = ToDo.AvailableQuest
+    if type(blacklist) == "table" and type(blacklist.IsBlacklisted) == "function"
+      and blacklist.IsBlacklisted(row.questID) then
+      row.status = "blacklisted"
+      row.statusText = "Blacklisted"
+      row.characterState = "Blacklisted"
+    end
+  end
   for _, questID in ipairs(potential.questIDs) do
     local record = potential.records[questID]
     local activeRow = activeRows[questID]
     local level = displayQuestLevel(record, activeRow)
     if activeRow then
       activeRow.questLevel = level
+      applyBlacklistStatus(activeRow)
       addXP(activeRow)
       rows[#rows + 1] = activeRow
     else
@@ -882,6 +893,7 @@ local function questRows()
         characterState = isAvailable and "Available now | Not accepted"
           or "Future | Not currently available",
       }
+      applyBlacklistStatus(rows[#rows])
       addXP(rows[#rows])
     end
     included[questID] = true
@@ -889,6 +901,7 @@ local function questRows()
 
   for questID, activeRow in pairs(activeRows) do
     if not included[questID] and not completed[questID] then
+      applyBlacklistStatus(activeRow)
       addXP(activeRow)
       rows[#rows + 1] = activeRow
       included[questID] = true
@@ -993,6 +1006,45 @@ local function skillRows()
       and tostring(row.rank) .. " / " .. stringValue(row.maxRank)
       or "Unavailable"
   end
+  local taskCatalog = ToDo.SkillTaskCatalog
+  if type(taskCatalog) == "table" and type(taskCatalog.GetCurrentTasks) == "function" then
+    local callOK, tasks, taskWarning = pcall(taskCatalog.GetCurrentTasks)
+    if not callOK or type(tasks) ~= "table" then
+      warnings[#warnings + 1] = "Could not read possible skill tasks: "
+        .. tostring(callOK and taskWarning or tasks)
+    else
+      if taskWarning then warnings[#warnings + 1] = tostring(taskWarning) end
+      for _, task in ipairs(tasks) do
+        local title = type(task.questTitle) == "string" and task.questTitle
+          or "Skill task"
+        local details = {}
+        for _, detail in ipairs(type(task.details) == "table" and task.details or {}) do
+          if type(detail) == "string" and detail ~= "" then
+            details[#details + 1] = detail
+          end
+        end
+        local characterState = task.objectiveText or "Available skill task"
+        local requiredLevel = tonumber(task.requiredPlayerLevel)
+        local playerLevel = type(api.UnitLevel) == "function"
+          and tonumber(api.UnitLevel("player")) or nil
+        if requiredLevel and playerLevel and requiredLevel > playerLevel then
+          characterState = string.format("Available at level %d; %s",
+            requiredLevel, characterState)
+        end
+        rows[#rows + 1] = {
+          skill = title,
+          rank = task.objectiveText or "-",
+          source = "Planner task",
+          masterData = table.concat(details, " | "),
+          characterState = characterState,
+          status = "available",
+        }
+      end
+    end
+  end
+  table.sort(rows, function(first, second)
+    return first.skill:lower() < second.skill:lower()
+  end)
   return rows, #warnings > 0 and table.concat(warnings, " ") or nil
 end
 
@@ -1483,6 +1535,8 @@ Explorer.FilterQuestRows = filterQuestRows
 
 local activeTab = "flight"
 local rowFrames = {}
+local blacklistWindow
+local showBlacklist
 local ROW_HEIGHT = 42
 local QUEST_DETAIL_ROW_HEIGHT = 32
 local lastRows, lastWarning, lastError, lastRefreshedAt
@@ -1574,6 +1628,70 @@ local function updateTabs()
         and { 0.45, 0.9, 0.8 } or { 0.82, 0.85, 0.88 })
     end
   end
+end
+
+local function updateTaskFilters()
+  local options = ToDo.TaskFilters.GetExplorerOptions(activeTab)
+  local perRow = 4
+  local cellWidth = math.max(150, (window.filterPanel:GetWidth() - 12) / perRow)
+  local rowCount = math.max(1, math.ceil(#options / perRow))
+  window.filterPanel:SetHeight(rowCount * 24)
+  for index, option in ipairs(options) do
+    local check = window.filterChecks[index]
+    if not check then
+      check = CreateFrame("CheckButton", nil, window.filterPanel, "UICheckButtonTemplate")
+      check:SetSize(22, 22)
+      check.label = check:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      check.label:SetPoint("LEFT", check, "RIGHT", 1, 0)
+      check.label:SetJustifyH("LEFT")
+      check:SetScript("OnClick", function(self)
+        local filterID = self.filterID
+        local changed, reason =
+          ToDo.TaskFilters.SetEnabled(filterID, self:GetChecked() == true)
+        if changed == nil then
+          self:SetChecked(ToDo.TaskFilters.IsEnabled(filterID))
+          window.status:SetText(tostring(reason))
+          return
+        end
+        if activeTab == "quests" then
+          Explorer.Refresh()
+        else
+          Explorer.Refresh()
+        end
+      end)
+      window.filterChecks[index] = check
+    end
+    local column = (index - 1) % perRow
+    local row = math.floor((index - 1) / perRow)
+    check.filterID = option.id
+    check:ClearAllPoints()
+    check:SetPoint("TOPLEFT", window.filterPanel, "TOPLEFT",
+      column * cellWidth, -row * 24)
+    check.label:SetWidth(cellWidth - 26)
+    check.label:SetText(option.label)
+    check:SetChecked(ToDo.TaskFilters.IsEnabled(option.id))
+    check:Show()
+  end
+  for index = #options + 1, #window.filterChecks do
+    window.filterChecks[index]:Hide()
+  end
+
+  local headerOffset = 126 + rowCount * 24 + 4
+  window.columnHeader:ClearAllPoints()
+  window.columnHeader:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -headerOffset)
+  window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
+  window.scroll:ClearAllPoints()
+  window.scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -(headerOffset + 24))
+  window.scroll:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -30, 14)
+
+  for _, button in pairs(window.probeButtons) do button:Hide() end
+  window.viewBlacklistButton:SetShown(activeTab == "quests")
+  local catalog = ToDo.MasterDataCatalog
+  local snapshot = type(catalog) == "table" and catalog.GetSnapshot()
+  local status = type(snapshot) == "table" and snapshot.status or "notStarted"
+  window.loadAllButton:SetShown(status == "notStarted")
+  window.loadAllButton:SetEnabled(status ~= "loading")
+  window.loadAllButton:SetText(status == "loading" and "Loading..." or "Load all")
 end
 
 local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height)
@@ -1705,6 +1823,7 @@ end
 local function render()
   if not window then return end
   updateTabs()
+  updateTaskFilters()
   local isQuestPage = activeTab == "quests"
   if isQuestPage then
     window.questSearchLabel:Show()
@@ -1738,9 +1857,6 @@ local function render()
   end
   window.sourceNote:SetText(sourceNote)
   window.sourceNote:Show()
-  for _, button in pairs(window.probeButtons) do
-    if activeTab == "flight" then button:Show() else button:Hide() end
-  end
   for _, rowFrame in ipairs(rowFrames) do rowFrame:Hide() end
   if not lastRows then
     window.status:SetText("Could not read " .. TAB_LABELS[activeTab] .. " state: "
@@ -1852,6 +1968,100 @@ local function refresh()
   render()
 end
 
+local function renderBlacklist()
+  if not blacklistWindow then return end
+  local blacklist = ToDo.AvailableQuest
+  if type(blacklist) ~= "table" or type(blacklist.GetBlacklistRows) ~= "function" then
+    blacklistWindow.status:SetText("Quest blacklist is unavailable.")
+    return
+  end
+  local entries = blacklist.GetBlacklistRows()
+  for index, entry in ipairs(entries) do
+    local row = blacklistWindow.rows[index]
+    if not row then
+      row = CreateFrame("Frame", nil, blacklistWindow.content)
+      row:SetHeight(26)
+      row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      row.label:SetJustifyH("LEFT")
+      row.remove = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+      row.remove:SetSize(64, 20)
+      row.remove:SetText("Remove")
+      blacklistWindow.rows[index] = row
+    end
+    row.questID = entry.questID
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", blacklistWindow.content, "TOPLEFT", 4, -(index - 1) * 26)
+    row:SetPoint("RIGHT", blacklistWindow.content, "RIGHT", -4, 0)
+    row.label:ClearAllPoints()
+    row.label:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.label:SetPoint("RIGHT", row.remove, "LEFT", -6, 0)
+    row.label:SetText(string.format("%s (#%d)", entry.title, entry.questID))
+    row.remove:ClearAllPoints()
+    row.remove:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+    row.remove:SetScript("OnClick", function(self)
+      local selectedID = self:GetParent().questID
+      local removed, reason = blacklist.RemoveBlacklist(selectedID)
+      if not removed then
+        blacklistWindow.status:SetText(tostring(reason or "Quest was not blacklisted."))
+        return
+      end
+      local routeAnalysis = ToDo.RouteAnalysis
+      if type(routeAnalysis) == "table" and type(routeAnalysis.BuildRoute) == "function" then
+        routeAnalysis.BuildRoute()
+      end
+      Explorer.Refresh()
+      renderBlacklist()
+    end)
+    row:Show()
+  end
+  for index = #entries + 1, #blacklistWindow.rows do
+    blacklistWindow.rows[index]:Hide()
+  end
+  blacklistWindow.content:SetHeight(math.max(1, #entries * 26))
+  blacklistWindow.empty:SetShown(#entries == 0)
+  blacklistWindow.status:SetText(tostring(#entries) .. " blacklisted quests")
+end
+
+showBlacklist = function()
+  if not blacklistWindow then
+    local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
+    blacklistWindow = CreateFrame("Frame", "ToDoTrackerQuestBlacklist", UIParent, template)
+    blacklistWindow:SetSize(460, 390)
+    blacklistWindow:SetFrameStrata("DIALOG")
+    blacklistWindow:SetClampedToScreen(true)
+    createBackdrop(blacklistWindow)
+    blacklistWindow:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+    blacklistWindow.title = blacklistWindow:CreateFontString(
+      nil, "OVERLAY", "GameFontNormalLarge")
+    blacklistWindow.title:SetPoint("TOPLEFT", blacklistWindow, "TOPLEFT", 14, -14)
+    blacklistWindow.title:SetText("Available Quest Blacklist")
+    colorText(blacklistWindow.title, { 0.45, 0.9, 0.8 })
+    local close = CreateFrame("Button", nil, blacklistWindow, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", blacklistWindow, "TOPRIGHT", -3, -3)
+    blacklistWindow.status = blacklistWindow:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    blacklistWindow.status:SetPoint("TOPLEFT", blacklistWindow, "TOPLEFT", 14, -42)
+    blacklistWindow.status:SetPoint("RIGHT", blacklistWindow, "RIGHT", -14, 0)
+    blacklistWindow.status:SetJustifyH("LEFT")
+    blacklistWindow.scroll = CreateFrame(
+      "ScrollFrame", nil, blacklistWindow, "UIPanelScrollFrameTemplate")
+    blacklistWindow.scroll:SetPoint("TOPLEFT", blacklistWindow, "TOPLEFT", 12, -62)
+    blacklistWindow.scroll:SetPoint("BOTTOMRIGHT", blacklistWindow, "BOTTOMRIGHT", -30, 12)
+    blacklistWindow.content = CreateFrame("Frame", nil, blacklistWindow.scroll)
+    blacklistWindow.content:SetSize(410, 1)
+    blacklistWindow.scroll:SetScrollChild(blacklistWindow.content)
+    blacklistWindow.rows = {}
+    blacklistWindow.empty = blacklistWindow.content:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    blacklistWindow.empty:SetPoint("TOPLEFT", blacklistWindow.content, "TOPLEFT", 6, -8)
+    blacklistWindow.empty:SetText("No quests are blacklisted.")
+    colorText(blacklistWindow.empty, { 0.7, 0.75, 0.8 })
+  end
+  renderBlacklist()
+  blacklistWindow:Show()
+  blacklistWindow:Raise()
+end
+
 local function createWindow()
   local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
   window = CreateFrame("Frame", "ToDoTrackerTaskExplorer", UIParent, template)
@@ -1898,11 +2108,55 @@ local function createWindow()
     end)
     window.tabs[tabID] = button
   end
+  window.filterPanel = CreateFrame("Frame", nil, window)
+  window.filterPanel:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -124)
+  window.filterPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
+  window.filterChecks = {}
   window.refreshButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-  window.refreshButton:SetSize(82, 24)
+  window.refreshButton:SetSize(72, 24)
   window.refreshButton:SetPoint("TOPRIGHT", window, "TOPRIGHT", -38, -52)
   window.refreshButton:SetText("Refresh")
   window.refreshButton:SetScript("OnClick", refresh)
+  window.buildRouteButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.buildRouteButton:SetSize(100, 24)
+  window.buildRouteButton:SetPoint("RIGHT", window.refreshButton, "LEFT", -4, 0)
+  window.buildRouteButton:SetText("Build route")
+  window.buildRouteButton:SetScript("OnClick", function()
+    local routeAnalysis = ToDo.RouteAnalysis
+    if type(routeAnalysis) ~= "table" or type(routeAnalysis.BuildRoute) ~= "function" then
+      window.status:SetText("Route building is unavailable.")
+      return
+    end
+    routeAnalysis.BuildRoute()
+  end)
+  window.viewBlacklistButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.viewBlacklistButton:SetSize(108, 24)
+  window.viewBlacklistButton:SetPoint("RIGHT", window.buildRouteButton, "LEFT", -4, 0)
+  window.viewBlacklistButton:SetText("View blacklist")
+  window.viewBlacklistButton:SetScript("OnClick", function()
+    if showBlacklist then showBlacklist() end
+  end)
+  window.loadAllButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.loadAllButton:SetSize(74, 24)
+  window.loadAllButton:SetPoint("RIGHT", window.viewBlacklistButton, "LEFT", -4, 0)
+  window.loadAllButton:SetText("Load all")
+  window.loadAllButton:SetScript("OnClick", function()
+    local catalog = ToDo.MasterDataCatalog
+    if type(catalog) ~= "table" or type(catalog.Initialize) ~= "function" then
+      window.status:SetText("The master catalog loader is unavailable.")
+      return
+    end
+    window.loadAllButton:SetEnabled(false)
+    window.loadAllButton:SetText("Loading...")
+    local loaded, message = catalog.Initialize()
+    if not loaded then
+      window.status:SetText("Catalog load failed: " .. tostring(message))
+    else
+      window.status:SetText("Catalogs loaded: " .. tostring(message))
+      refresh()
+    end
+    if window:IsShown() then render() end
+  end)
   window.probeButtons = {}
   local probeSpecs = {
     { key = "taxiNodes", label = "Taxi API", width = 78, action = Explorer.ProbeTaxiNodes },

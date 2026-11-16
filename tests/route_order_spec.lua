@@ -27,6 +27,18 @@ return function(Harness, fixtures, loadAddonChunk)
   load("FlowUpPlanner.lua")
 
   local routeOrdering = ToDo.RouteOrdering
+  local function noQuestTaskFilters()
+    return {
+      quests = false,
+      availableQuests = false,
+      availableQuestNPC = false,
+      availableQuestMobDrops = false,
+      availableQuestOther = false,
+      turnIns = false,
+      pvpQuests = false,
+    }
+  end
+
   if type(routeOrdering) ~= "table" or type(routeOrdering.OrderStops) ~= "function" then
     Harness.test("route optimizer exposes a testable ordering function", function()
       error("EXPECTED RED: FlowUpPlanner must expose its route-ordering core.", 0)
@@ -111,11 +123,8 @@ return function(Harness, fixtures, loadAddonChunk)
 
   Harness.test("headless route snapshot restores addon state after building", function()
     local settings = {
-      sources = {
-        quests = "off",
-        turnIns = "off",
-        pvpQuests = "off",
-      },
+      taskFilters = noQuestTaskFilters(),
+      availableQuestBlacklist = {},
     }
     local previousDB = player.FlowUpPlannerDB
     local previousHeadless = ToDo._headlessRouteBuild
@@ -131,11 +140,7 @@ return function(Harness, fixtures, loadAddonChunk)
 
   Harness.test("headless route snapshot clears when the selected goal is already met", function()
     local snapshot, snapshotError = ToDo.RouteAnalysis.BuildSnapshot({
-      sources = {
-        quests = "off",
-        turnIns = "off",
-        pvpQuests = "off",
-      },
+      taskFilters = noQuestTaskFilters(),
       routeDisplays = {
         blizzardWaypoint = false,
         mapWiseRoute = false,
@@ -1107,6 +1112,39 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("inside dungeon", route[2].point.name)
   end)
 
+  Harness.test("tasks with missing prerequisites are reported without blocking unrelated tasks", function()
+    local independent = { kind = "objective", routeKey = "independent" }
+    local blockedRoot = {
+      kind = "availableQuest",
+      routeKey = "blocked-root",
+      requiredStopKeys = { "missing-root" },
+    }
+    local blockedChild = {
+      kind = "objective",
+      routeKey = "blocked-child",
+      requiredStopKeys = { "blocked-root" },
+    }
+    local validRoot = { kind = "availableQuest", routeKey = "valid-root" }
+    local validChild = {
+      kind = "objective",
+      routeKey = "valid-child",
+      requiredStopKeys = { "valid-root" },
+    }
+
+    local retained, blocked = routeOrdering.PruneBlockedPrerequisiteStops({
+      independent, blockedRoot, blockedChild, validRoot, validChild,
+    })
+
+    Harness.assertEqual(3, #retained)
+    Harness.assertEqual(2, #blocked)
+    Harness.assertEqual(blockedRoot, blocked[1].stop)
+    Harness.assertEqual("missing-root", blocked[1].missingKeys[1])
+    Harness.assertEqual(blockedChild, blocked[2].stop)
+    Harness.assertEqual("blocked-root", blocked[2].blockedKeys[1])
+    Harness.assertEqual(validRoot, retained[2])
+    Harness.assertEqual(validChild, retained[3])
+  end)
+
   Harness.test("future quest hand-ins stay after every objective prerequisite", function()
     local objectiveOne = { c = 0, x = 10, y = 0, name = "objective one" }
     local objectiveTwo = { c = 0, x = 20, y = 0, name = "objective two" }
@@ -1643,46 +1681,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(pickupIndex < turnInIndex)
   end)
 
-  Harness.test("an optional book pickup retains its distant planned hand-in", function()
-    local previousDB = player.FlowUpPlannerDB
-    local initialized, initializeError =
-      ToDo.RouteAnalysis.InitializeSavedVariables({
-        sources = {},
-        optionalTaskRadius = 10,
-      })
-    Harness.assertNotNil(initialized, tostring(initializeError))
-
-    local pickupKey = "book-pickup:1235"
-    local turnInKey = "book-turn-in:1235"
-    local filtered = ToDo.SourceModes.FilterOptional({
-      {
-        kind = "bookPickup",
-        routeKey = pickupKey,
-        followupStopKeys = { turnInKey },
-        points = { { c = 0, x = 5, y = 0 } },
-      },
-      {
-        kind = "bookTurnIn",
-        routeKey = turnInKey,
-        requiredStopKeys = { pickupKey },
-        points = { { c = 0, x = 100, y = 0 } },
-      },
-    }, {
-      { kind = "objective", point = { c = 0, x = 0, y = 0 } },
-    }, {})
-
-    local retained = {}
-    for _, stop in ipairs(filtered) do
-      retained[stop.routeKey] = true
-    end
-    Harness.assertTrue(retained[pickupKey])
-    Harness.assertTrue(retained[turnInKey])
-    local restored, restoreError =
-      ToDo.RouteAnalysis.InitializeSavedVariables(previousDB or {})
-    Harness.assertNotNil(restored, tostring(restoreError))
-  end)
-
-  Harness.test("XP routing accounts for level-scaled turn-ins and projected level-ups", function()
+  Harness.test("quest XP is projected without an XP-per-time route objective", function()
     local projection = ToDo.QuestXPProjection
     Harness.assertEqual("travelTime", ToDo.RouteObjective.Normalize(nil))
     Harness.assertEqual(320, projection.AdjustReward(315, 40, 40, 60),
@@ -1817,13 +1816,13 @@ return function(Harness, fixtures, loadAddonChunk)
     local xpRoute, _, _, xpError = routeOrdering.OrderStops({
       lowQuest, highQuest,
     }, origin, planner, routeTime, nil, true, true, nil,
-    "xpPerTravelTime", xpState)
+    "travelTime", xpState)
     Harness.assertNotNil(xpRoute, xpError)
-    Harness.assertEqual("Lower-level turn-in", xpRoute[1].questTitle)
-    Harness.assertEqual(15000, xpRoute.projectedQuestXP)
+    Harness.assertEqual("Higher-level turn-in", xpRoute[1].questTitle)
+    Harness.assertEqual(14000, xpRoute.projectedQuestXP)
     Harness.assertEqual(31, xpRoute.projectedPlayerLevelAfter)
     Harness.assertStringContains(
-      xpRoute[1].details[1], "5000 XP at player level 30")
+      xpRoute[1].details[1], "10000 XP at player level 30")
     for _, step in ipairs(xpRoute) do
       Harness.assertNotNil(step.estimatedTravelSeconds)
       Harness.assertNotNil(step.estimatedTaskSeconds)
@@ -1864,7 +1863,7 @@ return function(Harness, fixtures, loadAddonChunk)
     local taskAwareRoute, _, _, taskAwareError = routeOrdering.OrderStops({
       lowQuest, highQuest, activityStop,
     }, origin, planner, taskAwareTravelTime, nil, true, true, nil,
-    "xpPerTravelTime", xpState)
+    "travelTime", xpState)
     Harness.assertNotNil(taskAwareRoute, taskAwareError)
     local firstTurnIn
     for _, step in ipairs(taskAwareRoute) do
@@ -1873,8 +1872,7 @@ return function(Harness, fixtures, loadAddonChunk)
         break
       end
     end
-    Harness.assertEqual("Lower-level turn-in", firstTurnIn.questTitle,
-      "estimated activity time participates in the XP-per-time route score")
+    Harness.assertEqual("Higher-level turn-in", firstTurnIn.questTitle)
     Harness.assertEqual(100 * 60, taskAwareRoute.estimatedTaskSeconds)
 
     local missingXPRoute, _, _, missingXPError = routeOrdering.OrderStops({
@@ -1884,12 +1882,11 @@ return function(Harness, fixtures, loadAddonChunk)
         points = { { c = 0, x = 1, y = 0 } },
       },
     }, origin, planner, routeTime, nil, true, true, nil,
-    "xpPerTravelTime", xpState)
-    Harness.assertNil(missingXPRoute)
-    Harness.assertStringContains(missingXPError, "Quest XP data is unavailable")
+    "travelTime", xpState)
+    Harness.assertNotNil(missingXPRoute, missingXPError)
   end)
 
-  Harness.test("XP routing turns in existing quests before level-up objectives when valuable", function()
+  Harness.test("shortest-time ordering is independent of XP rewards", function()
     local projection = ToDo.QuestXPProjection
     local xpState = projection.CreateState(30, 47000, 47400, 60)
     local objective = {
@@ -1935,16 +1932,15 @@ return function(Harness, fixtures, loadAddonChunk)
     local xpRoute, _, _, xpError = routeOrdering.OrderStops({
       objective, turnIn,
     }, origin, planner, travelTime, nil, true, true, nil,
-    "xpPerTravelTime", xpState)
+    "travelTime", xpState)
     Harness.assertNotNil(xpRoute, xpError)
-    Harness.assertEqual("Already completed quest", xpRoute[1].questTitle,
-      "XP-per-time mode should protect the completed quest reward from a level-up")
-    Harness.assertEqual(5537, xpRoute.projectedRouteXP)
-    Harness.assertEqual(5000, xpRoute.projectedQuestXP)
-    Harness.assertEqual(537, xpRoute.projectedMobXP)
+    Harness.assertEqual("Nearby kill objective", xpRoute[1].questTitle)
+    Harness.assertEqual(4585, xpRoute.projectedRouteXP)
+    Harness.assertEqual(4000, xpRoute.projectedQuestXP)
+    Harness.assertEqual(585, xpRoute.projectedMobXP)
   end)
 
-  Harness.test("XP routing considers level-ups accumulated across separate objectives", function()
+  Harness.test("route order does not maximize XP per estimated hour", function()
     local xpState = ToDo.QuestXPProjection.CreateState(30, 47000, 47400, 60)
     local firstObjective = {
       kind = "objective",
@@ -1993,16 +1989,13 @@ return function(Harness, fixtures, loadAddonChunk)
     local route, _, _, routeError = routeOrdering.OrderStops({
       firstObjective, secondObjective, turnIn,
     }, origin, planner, travelTime, nil, true, true, nil,
-    "xpPerTravelTime", xpState)
+    "travelTime", xpState)
 
     Harness.assertNotNil(route, routeError)
     Harness.assertEqual("First nearby objective", route[1].questTitle)
-    Harness.assertEqual("Completed lower-level quest", route[2].questTitle,
-      "the XP optimizer should turn in before the remaining objective causes a level-up")
-    Harness.assertEqual("Second nearby objective", route[3].questTitle)
-    Harness.assertEqual(5748, route.projectedRouteXP)
-    Harness.assertEqual(5000, route.projectedQuestXP)
-    Harness.assertEqual(748, route.projectedMobXP)
+    Harness.assertEqual("Second nearby objective", route[2].questTitle)
+    Harness.assertEqual("Completed lower-level quest", route[3].questTitle)
+    Harness.assertEqual(4764, route.projectedRouteXP)
   end)
 
   Harness.test("mob XP estimates objective kills and item farming before turn-ins", function()
@@ -2124,7 +2117,7 @@ return function(Harness, fixtures, loadAddonChunk)
         points = { { c = 0, x = 1, y = 0 } },
       },
     }, origin, planner, function(from, to) return math.abs(from.x - to.x) end,
-    nil, true, true, nil, "xpPerTravelTime", xpState)
+    nil, true, true, nil, "travelTime", xpState)
     Harness.assertNotNil(objectiveOnlyRoute, routeError)
     Harness.assertEqual(390, objectiveOnlyRoute.projectedRouteXP,
       "objective-only routes still project and score mob XP")
@@ -2178,6 +2171,32 @@ return function(Harness, fixtures, loadAddonChunk)
     clockClient.NowMilliseconds = originalClock
     Harness.assertTrue(yields > 1,
       "optimization must yield after route setup, not only before it")
+  end)
+
+  Harness.test("no-location skill targets preserve the current route position", function()
+    local route, _, _, failure = routeOrdering.OrderStops({
+      {
+        kind = "skillTarget",
+        questTitle = "Get Cooking to 150",
+        noLocation = true,
+      },
+      {
+        kind = "objective",
+        questTitle = "Nearby objective",
+        points = { { c = 0, x = 5, y = 0 } },
+      },
+    }, origin, planner, function(from, to)
+      if type(from) ~= "table" or type(to) ~= "table" then
+        error("travel-time calculations require two world points")
+      end
+      return math.abs(from.x - to.x)
+    end, nil, true, true)
+
+    Harness.assertNotNil(route, failure)
+    Harness.assertEqual("skillTarget", route[1].kind)
+    Harness.assertEqual(0, route[1].point.x)
+    Harness.assertEqual(0, route[1].point.y)
+    Harness.assertEqual("Nearby objective", route[2].questTitle)
   end)
 
 end

@@ -121,6 +121,7 @@ local PROFESSION_CAPS = {
   { cap = 225, level = 20, title = "Expert", trainerAliases = { "expert", "superior" } },
   { cap = 300, level = 35, title = "Artisan", trainerAliases = { "artisan", "master" }, questSkillRequirement = 225 },
 }
+local SKILL_SECONDS_PER_POINT = 120
 
 local function number(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -727,6 +728,7 @@ local function currentProfessionStates(projectedState)
         key = key, name = name or key,
         skill = number(skill) and skill or nil,
         maxSkill = number(maxSkill) and maxSkill or nil,
+        skillLine = number(skillLine) and skillLine or nil,
       }
     end
   end
@@ -798,13 +800,13 @@ local function selectedProfessions(db, states, projectedState)
 
   for _, key in ipairs(SHARED_PROFESSION_ORDER) do
     local sources = SHARED_PROFESSION_SOURCES[key]
-    add(key, db.sources[sources.skill], db.sources[sources.recipes])
+    add(key, db.taskFilters[sources.skill], db.taskFilters[sources.recipes])
   end
 
   local indexes = type(api.GetProfessions) == "function" and { api.GetProfessions() } or {}
   for slot = 1, 2 do
-    local skillEnabled = db.sources["profession" .. slot .. "Skill"] == true
-    local recipesEnabled = db.sources["profession" .. slot .. "Recipes"] == true
+    local skillEnabled = db.taskFilters["profession" .. slot .. "Skill"] == true
+    local recipesEnabled = db.taskFilters["profession" .. slot .. "Recipes"] == true
     local index = indexes[slot]
     if (skillEnabled or recipesEnabled) and type(index) == "number"
       and type(api.GetProfessionInfo) == "function" then
@@ -820,6 +822,48 @@ local function selectedProfessions(db, states, projectedState)
     end
   end
   return selected
+end
+
+local function professionSkillTargetStops(selected, playerLevel, includeFuture)
+  local stops = {}
+  for _, spec in ipairs(selected) do
+    if spec.skillEnabled then
+      local skillID = tonumber(spec.state.skillLine
+        or spec.definition and spec.definition.skillLine)
+      local currentSkill = tonumber(spec.state.skill) or 0
+      local profession = spec.state.name or spec.key
+      if skillID then
+        for _, tier in ipairs(PROFESSION_CAPS) do
+          if tier.cap > currentSkill
+            and (includeFuture or not number(playerLevel) or playerLevel >= tier.level) then
+            local pointsNeeded = tier.cap - currentSkill
+            stops[#stops + 1] = {
+              kind = "skillTarget",
+              sourceKind = spec.skillKind,
+              routeKey = "skill-target:" .. tostring(skillID) .. ":" .. tostring(tier.cap),
+              questTitle = "Get " .. profession .. " to " .. tostring(tier.cap),
+              objectiveText = string.format("Raise skill from %d to %d",
+                currentSkill, tier.cap),
+              details = {
+                string.format("%d skill points at 2 minutes per point.",
+                  pointsNeeded),
+                "No travel location; this task can be completed anywhere.",
+              },
+              noLocation = true,
+              skillID = skillID,
+              profession = profession,
+              professionSkillLine = skillID,
+              skillTarget = tier.cap,
+              requiredPlayerLevel = tier.level,
+              skillSecondsPerPoint = SKILL_SECONDS_PER_POINT,
+              estimatedTaskSeconds = pointsNeeded * SKILL_SECONDS_PER_POINT,
+            }
+          end
+        end
+      end
+    end
+  end
+  return stops
 end
 
 local function recipeLearned(spellID, projectedState)
@@ -992,6 +1036,12 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
                 questTitle = spec.state.name .. " skill cap",
                 objectiveText = useItem and "Use the skill manual from your inventory"
                   or "Unlock the " .. manualTier.cap .. " skill cap",
+                skillID = tonumber(spec.state.skillLine
+                  or spec.definition and spec.definition.skillLine),
+                profession = spec.state.name or spec.key,
+                professionSkillLine = tonumber(spec.state.skillLine
+                  or spec.definition and spec.definition.skillLine),
+                skillCapTarget = manualTier.cap,
                 details = {
                   tostring(item.name or "Skill manual"),
                   string.format("Current skill: %d/%d; next cap: %d",
@@ -1031,6 +1081,7 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
             end
             stops[#stops + 1] = {
               kind = spec.recipeKind, sourceKind = spec.recipeKind,
+              teachesSpell = item.teachesSpell,
               questTitle = spec.state.name .. " recipe",
               objectiveText = "Get recipe item",
               details = { tostring(item.name or "Recipe"), spellName and ("Teaches " .. spellName) or nil },
@@ -1112,6 +1163,12 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
             questStart = true,
             questTitle = spec.state.name .. " skill cap",
             objectiveText = "Start a quest to unlock the " .. spec.nextTier.cap .. " skill cap",
+            skillID = tonumber(spec.state.skillLine
+              or spec.definition and spec.definition.skillLine),
+            profession = spec.state.name or spec.key,
+            professionSkillLine = tonumber(spec.state.skillLine
+              or spec.definition and spec.definition.skillLine),
+            skillCapTarget = spec.nextTier.cap,
             details = {
               string.format("Requires %d %s skill", spec.nextTier.questSkillRequirement, spec.state.name),
               #questNames > 0 and ("Available quests: " .. table.concat(questNames, ", ")) or nil,
@@ -1150,6 +1207,12 @@ local function professionSourceStops(api, lib, areaMap, selected, trainers, chec
             kind = spec.skillKind, sourceKind = spec.skillKind,
             questTitle = spec.state.name .. " skill trainer",
             objectiveText = "Unlock the " .. spec.nextTier.cap .. " skill cap",
+            skillID = tonumber(spec.state.skillLine
+              or spec.definition and spec.definition.skillLine),
+            profession = spec.state.name or spec.key,
+            professionSkillLine = tonumber(spec.state.skillLine
+              or spec.definition and spec.definition.skillLine),
+            skillCapTarget = spec.nextTier.cap,
             details = {
               string.format("Current skill: %d/%d; next cap: %d",
                 skill, maxSkill, spec.nextTier.cap),
@@ -1824,10 +1887,8 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   if #result.questieMobDropPoints > 0 then
     result.details[1] = result.questieMobDropUsesDungeonEntrance
       and "QuestieDB mob drops include known dungeon entrances."
-      or "QuestieDB mob-drop locations take priority for this quest item."
-    return result
-  end
-  if result.questieMobDropKnown then
+      or "QuestieDB mob-drop locations are included as one item-source option."
+  elseif result.questieMobDropKnown then
     result.details[1] = "QuestieDB lists mob drops, but no Questie mob coordinates are available."
   end
 
@@ -1838,11 +1899,6 @@ local function itemObjectiveSources(api, itemID, progress, categories)
     end
   else
     for category in pairs(selectedCategories) do selectedCategories[category] = true end
-  end
-  if result.questieMobDropKnown then
-    selectedCategories.auctionHouse = false
-    selectedCategories.farming = true
-    selectedCategories.crafting = false
   end
   if selectedCategories.auctionHouse then
     local auctionable, auctionabilityConfirmed = itemAuctionable(lib, itemID)
@@ -1873,6 +1929,9 @@ local function itemObjectiveSources(api, itemID, progress, categories)
   end
 
   if selectedCategories.farming then
+    for _, point in ipairs(result.questieMobDropPoints) do
+      addPoint("farming", point)
+    end
     local oneForAll = port("oneForAll")
     local reagentSources = type(oneForAll) == "table" and oneForAll.REAGENT_SOURCES
     local reagentMobs = type(oneForAll) == "table" and oneForAll.REAGENT_MOBS
@@ -1996,35 +2055,43 @@ local function itemObjectiveSources(api, itemID, progress, categories)
 end
 
 local function collectQuestieSkillStops(api, db, progress, projectedState)
+  if type(db) ~= "table" or type(db.taskFilters) ~= "table" then
+    return nil, 0, "Skill task filters are not initialized.", {}
+  end
+  local professionStates = currentProfessionStates(projectedState)
+  local selected = selectedProfessions(db, professionStates, projectedState)
+  local game = wow(projectedState)
+  local playerLevel = type(game.UnitLevel) == "function"
+    and game.UnitLevel("player") or nil
+  local skillTargets = professionSkillTargetStops(
+    selected, playerLevel, db.includeFutureSkillTargets == true)
   local lib, errorMessage = questieDB()
   if not lib then
-    return {}, 0, errorMessage, {
+    return skillTargets, 0, errorMessage, {
       { source = "Skill tasks", title = "QuestieDB sources", reason = errorMessage },
     }
   end
   local areaMap, mapError = questieAreaMap(lib)
   if not areaMap then
-    return {}, 0, mapError, {
+    return skillTargets, 0, mapError, {
       { source = "Skill tasks", title = "Trainer and vendor locations", reason = mapError },
     }
   end
   local trainers, trainerError = collectTrainerNPCs(lib, progress)
   if not trainers then
-    return {}, 0, trainerError, {
+    return skillTargets, 0, trainerError, {
       { source = "Skill tasks", title = "Trainer locations", reason = trainerError },
     }
   end
   if type(ToDo.RouteGeometry) ~= "table"
     or type(ToDo.RouteGeometry.World) ~= "function" then
     local reason = "ToDo Tracker world-coordinate conversion is unavailable."
-    return {}, 0, reason, {
+    return skillTargets, 0, reason, {
       { source = "Skill tasks", title = "World-coordinate conversion", reason = reason },
     }
   end
 
-  local professionStates = currentProfessionStates(projectedState)
-  local selected = selectedProfessions(db, professionStates, projectedState)
-  local stops, missing, warnings, unmapped = {}, 0, {}, {}
+  local stops, missing, warnings, unmapped = skillTargets, 0, {}, {}
   local classSkillBlacklist = type(db.classSkillBlacklist) == "table"
     and db.classSkillBlacklist or {}
   local checks
@@ -2036,7 +2103,7 @@ local function collectQuestieSkillStops(api, db, progress, projectedState)
     _, checks = trainerCheckState(db)
   end
 
-  if db.sources.classSkills then
+  if db.taskFilters.classSkills then
     local localizedClass, classToken, classID = playerClass(projectedState)
     classID = tonumber(classID)
     local className = CLASS_NAMES[classID]
@@ -2563,6 +2630,8 @@ Q.QuestStarterPoints = function(api, questID)
 end
 Q.QuestTaskPlan = questTaskPlan
 Q.CollectSkillStops = collectQuestieSkillStops
+Q.CurrentProfessionStates = currentProfessionStates
+Q.IsRecipeLearned = recipeLearned
 Q.MarkTrainerReview = markTrainerReview
 Q.ItemObjectiveSources = itemObjectiveSources
 Q.IsPrecollectableItem = function(itemID)

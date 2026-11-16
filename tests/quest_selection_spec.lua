@@ -2,7 +2,7 @@ return function(Harness, loadAddonChunk)
   local ToDo = {}
   local loaded, loadError = pcall(loadAddonChunk, "QuestSelection.lua", ToDo)
   if not loaded then
-    Harness.test("QuestSelection exposes the pure source-filter contract", function()
+    Harness.test("QuestSelection exposes the boolean task-filter contract", function()
       error("EXPECTED RED: QuestSelection.lua is missing or failed to load: "
         .. tostring(loadError), 0)
     end)
@@ -14,7 +14,7 @@ return function(Harness, loadAddonChunk)
     return selection.Select(rows, options)
   end
 
-  Harness.test("Quest source modes partition pending, turn-in, and PvP quests", function()
+  Harness.test("boolean task filters partition objectives, turn-ins, and PvP quests", function()
     local rows = {
       { id = 1, complete = false, level = 10 },
       { id = 2, complete = true, level = 40 },
@@ -22,13 +22,11 @@ return function(Harness, loadAddonChunk)
       { id = 4, complete = false, level = 10 },
     }
     local options = {
-      sources = {
-        quests = "required",
-        turnIns = "off",
-        pvpQuests = "optional",
+      taskFilters = {
+        quests = true,
+        turnIns = false,
+        pvpQuests = true,
       },
-      playerLevel = 40,
-      levelGap = 2,
       includeDungeons = true,
       pvpOnly = nil,
       pvpStatus = function(id)
@@ -46,7 +44,7 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(0, #turnIns)
     Harness.assertEqual(1, stats.pvpUnclassified)
 
-    options.sources.turnIns = "required"
+    options.taskFilters.turnIns = true
     objectives, turnIns = select(rows, options)
     Harness.assertEqual(3, #objectives)
     Harness.assertEqual(1, #turnIns)
@@ -59,7 +57,7 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(0, #turnIns)
   end)
 
-  Harness.test("level-gap boundary retains one-below and removes at-boundary quests", function()
+  Harness.test("quest task selection does not apply the path-level constraint", function()
     local rows = {
       { id = 11, complete = false, level = 41 },
       { id = 12, complete = false, level = 42 },
@@ -67,25 +65,19 @@ return function(Harness, loadAddonChunk)
       { id = 14, complete = true, level = 80 },
     }
     local options = {
-      sources = { quests = "required", turnIns = "required" },
-      playerLevel = 40,
-      levelGap = 2,
+      taskFilters = { quests = true, turnIns = true },
       includeDungeons = true,
       pvpStatus = function() return false end,
     }
 
     local objectives, turnIns, stats = select(rows, options)
-    Harness.assertEqual(2, #objectives)
+    Harness.assertEqual(3, #objectives)
     Harness.assertEqual(11, objectives[1])
-    Harness.assertEqual(13, objectives[2])
+    Harness.assertEqual(12, objectives[2])
+    Harness.assertEqual(13, objectives[3])
     Harness.assertEqual(1, #turnIns)
     Harness.assertEqual(14, turnIns[1])
-    Harness.assertEqual(1, stats.excludedByLevel)
-
-    options.levelGap = 0
-    objectives = select(rows, options)
-    Harness.assertEqual(3, #objectives)
-    Harness.assertEqual(12, objectives[2])
+    Harness.assertNil(stats.excludedByLevel)
   end)
 
   Harness.test("dungeon filter keeps unclassified quests with an explicit warning count", function()
@@ -95,9 +87,7 @@ return function(Harness, loadAddonChunk)
       { id = 23, complete = false, level = 10 },
     }
     local options = {
-      sources = { quests = "required", turnIns = "required" },
-      playerLevel = 20,
-      levelGap = 2,
+      taskFilters = { quests = true, turnIns = true },
       includeDungeons = false,
       pvpStatus = function() return false end,
       dungeonStatus = function(id)

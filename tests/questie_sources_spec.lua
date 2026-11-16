@@ -142,7 +142,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
 
   local function skillStops(context, projectedState)
     return context.sources.CollectSkillStops(context.api, {
-      sources = {
+      taskFilters = {
         cookingSkill = true,
         cookingRecipes = false,
         classSkills = false,
@@ -312,6 +312,65 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   }
 
   specs[#specs + 1] = {
+    name = "quest item source alternatives coexist and crafting requires a profession",
+    callback = function()
+      local context = makeContext()
+      local originalNPCGetAll = context.questieDB.Npc.GetAll
+      context.questieDB.Enum.npcFlags.AUCTIONEER = 4096
+      context.questieDB.Npc.GetAllIds = function()
+        return { 301, 302, 303, 304, 305 }
+      end
+      context.questieDB.Npc.GetAll = function(npcID, fields)
+        if tonumber(npcID) == 305 then
+          return {
+            "Auctioneer",
+            "",
+            "AH",
+            4096,
+            { [100] = { { 25, 25 } } },
+          }
+        end
+        return originalNPCGetAll(npcID, fields)
+      end
+      context.questieDB.Item.GetAll = function(itemID, fields)
+        if tonumber(itemID) ~= 6011 then return nil end
+        local values = {}
+        for index, field in ipairs(fields) do
+          if field == "name" then values[index] = "Craftable Quest Item"
+          elseif field == "npcDrops" then values[index] = { 303 }
+          elseif field == "class" then values[index] = 15
+          elseif field == "flags" then values[index] = 0 end
+        end
+        return values
+      end
+      context.ToDo.Ports.Set("oneForAll", {
+        REAGENT_SOURCES = { [6011] = { d = { 303 } } },
+        REAGENT_MOBS = { [303] = { "Sand Crawler", 100, 60, 60 } },
+        PROFESSION_RECIPES = {
+          Cooking = {
+            { i = 6011, n = "Craftable Quest Item", req = 1, s = 9001, reagents = {} },
+          },
+        },
+      })
+
+      context.player.GetProfessions = function() return nil end
+      local withoutProfession = context.sources.ItemObjectiveSources(
+        context.api, 6011, function() end)
+      Harness.assertTrue(#withoutProfession.auctionHousePoints > 0)
+      Harness.assertTrue(#withoutProfession.farmingPoints > 0)
+      Harness.assertEqual(0, #withoutProfession.craftingPoints)
+
+      context.player.GetProfessions = function() return 1 end
+      context.player.IsPlayerSpell = function() return false end
+      local withProfession = context.sources.ItemObjectiveSources(
+        context.api, 6011, function() end)
+      Harness.assertTrue(#withProfession.auctionHousePoints > 0)
+      Harness.assertTrue(#withProfession.farmingPoints > 0)
+      Harness.assertTrue(#withProfession.craftingPoints > 0)
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "profession cap eligibility responds to level-up state",
     callback = function()
       local context = makeContext()
@@ -329,22 +388,68 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertEqual(35, eventObserved)
 
       stops, missing = skillStops(context)
-      Harness.assertEqual(1, #stops)
-      Harness.assertEqual("cookingSkill", stops[1].kind)
-      Harness.assertEqual("Cooking skill trainer", stops[1].questTitle)
+      Harness.assertEqual(2, #stops)
+      Harness.assertEqual("skillTarget", stops[1].kind)
+      Harness.assertEqual(300, stops[1].skillTarget)
+      Harness.assertTrue(stops[1].noLocation)
+      Harness.assertEqual("cookingSkill", stops[2].kind)
+      Harness.assertEqual("Cooking skill trainer", stops[2].questTitle)
+      Harness.assertEqual(185, stops[2].skillID)
+      Harness.assertEqual("Cooking", stops[2].profession)
+      Harness.assertEqual(300, stops[2].skillCapTarget)
       Harness.assertEqual(0, missing)
     end,
   }
 
   specs[#specs + 1] = {
-    name = "below-cap profession skill does not create an upgrade task",
+    name = "future profession targets exclude achieved tiers",
     callback = function()
       local context = makeContext()
       context.player.profession.skill = 224
       context.player:LevelUp(35)
 
       local stops, missing = skillStops(context)
-      Harness.assertEqual(0, #stops)
+      Harness.assertEqual(2, #stops)
+      Harness.assertEqual("skillTarget", stops[1].kind)
+      Harness.assertEqual(225, stops[1].skillTarget)
+      Harness.assertEqual("skillTarget", stops[2].kind)
+      Harness.assertEqual(300, stops[2].skillTarget)
+      Harness.assertEqual(0, missing)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "future profession targets use two minutes per remaining skill point",
+    callback = function()
+      local context = makeContext()
+      local projected = ToDo.SimulationState.Create({
+        level = 20,
+        faction = "Alliance",
+        professions = {
+          Cooking = { name = "Cooking", skillLine = 185, skill = 100, maxSkill = 150 },
+        },
+      })
+      local stops, missing = context.sources.CollectSkillStops(context.api, {
+        taskFilters = {
+          cookingSkill = true,
+          cookingRecipes = false,
+          classSkills = false,
+        },
+        trainerChecks = {},
+        includeFutureSkillTargets = true,
+      }, function() end, projected)
+
+      Harness.assertEqual(3, #stops)
+      Harness.assertEqual(150, stops[1].skillTarget)
+      Harness.assertEqual(6000, stops[1].estimatedTaskSeconds)
+      Harness.assertEqual(225, stops[2].skillTarget)
+      Harness.assertEqual(15000, stops[2].estimatedTaskSeconds)
+      Harness.assertEqual(300, stops[3].skillTarget)
+      Harness.assertEqual(24000, stops[3].estimatedTaskSeconds)
+      for _, stop in ipairs(stops) do
+        Harness.assertTrue(stop.noLocation)
+        Harness.assertNil(stop.points)
+      end
       Harness.assertEqual(0, missing)
     end,
   }
@@ -384,7 +489,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       local context = makeContext()
       context.player:LevelUp(35)
       local stops, missing, warning = skillStops(context)
-      Harness.assertEqual(1, #stops)
+      Harness.assertEqual(2, #stops)
 
       local replacement = {
         Npc = {},
@@ -413,7 +518,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
 
       context.ToDo.Ports.Set("questieDB", replacement)
       stops, missing, warning = skillStops(context)
-      Harness.assertEqual(0, #stops)
+      Harness.assertEqual(1, #stops)
+      Harness.assertEqual("skillTarget", stops[1].kind)
       Harness.assertTrue(missing > 0)
       Harness.assertStringContains(warning, "rank-specific")
     end,
@@ -432,8 +538,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       })
 
       local stops, missing = skillStops(context, projected)
-      Harness.assertEqual(1, #stops)
-      Harness.assertEqual("Cooking skill trainer", stops[1].questTitle)
+      Harness.assertEqual(2, #stops)
+      Harness.assertEqual("skillTarget", stops[1].kind)
+      Harness.assertEqual(300, stops[1].skillTarget)
+      Harness.assertEqual("Cooking skill trainer", stops[2].questTitle)
       Harness.assertEqual(0, missing)
       Harness.assertEqual(20, context.player.level)
       Harness.assertEqual(225, context.player.profession.skill)
@@ -473,7 +581,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         classTrainerSpellsDue = { { 10, 8888, "Frostbolt", 1 } },
       })
       local db = {
-        sources = {
+        taskFilters = {
           classSkills = true,
         },
         trainerChecks = {},
@@ -515,7 +623,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         },
       })
       local db = {
-        sources = { classSkills = true },
+        taskFilters = { classSkills = true },
         trainerChecks = {},
         classSkillBlacklist = { [8888] = "Learn Frostbolt (Rank 1)" },
       }

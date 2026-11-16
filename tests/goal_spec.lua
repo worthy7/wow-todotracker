@@ -125,6 +125,19 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual(1, #removed.goals)
   end)
 
+  Harness.test("quest level constraints use the simulated player level", function()
+    local plan = {
+      constraints = { questLevelGap = 2 },
+      goals = { { id = 1, type = Goals.TYPE_LEVEL, target = 50 } },
+    }
+    Harness.assertFalse(Goals.AllowsQuestLevel(plan, { level = 20 }, 22))
+    Harness.assertTrue(Goals.AllowsQuestLevel(plan, { level = 21 }, 22))
+    Harness.assertTrue(Goals.AllowsQuestLevel(plan, { level = 22 }, 22))
+
+    local disabled = Goals.SetQuestLevelGap(plan, 0)
+    Harness.assertTrue(Goals.AllowsQuestLevel(disabled, { level = 20 }, 22))
+  end)
+
   Harness.test("goal model evaluates all and any goal completion", function()
     local plan = {
       mode = Goals.MODE_ALL,
@@ -538,6 +551,105 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual(20, searched[2].questID)
     Harness.assertEqual("objective", searched[3].kind)
     Harness.assertEqual("turnin", searched[4].kind)
+  end)
+
+  Harness.test("skill targets require training the cap and can unlock quest goals", function()
+    local state, stateError = Planner.HydrateState({
+      level = 20,
+      faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      quests = {},
+      completedQuests = { [200] = false },
+      questObjectives = {},
+      questReadyToTurnIn = {},
+      bags = {},
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+      skills = { [185] = { value = 150, maxValue = 150 } },
+      professions = {
+        Cooking = { name = "Cooking", skillLine = 185, skill = 150, maxSkill = 150 },
+      },
+    }, { level = 20, completedQuests = { [200] = false } })
+    Harness.assertNotNil(state, stateError)
+    local plan = {
+      goals = { { id = 1, type = Goals.TYPE_QUEST, target = 200 } },
+    }
+    local capUnlock = {
+      kind = "cookingSkill",
+      routeKey = "skill-cap:185:225",
+      skillID = 185,
+      profession = "Cooking",
+      professionSkillLine = 185,
+      skillCapTarget = 225,
+      point = { c = 0, x = 1, y = 0 },
+    }
+    local skillTarget = {
+      kind = "skillTarget",
+      routeKey = "skill-target:185:225",
+      skillID = 185,
+      profession = "Cooking",
+      professionSkillLine = 185,
+      skillTarget = 225,
+      requiredPlayerLevel = 20,
+      skillSecondsPerPoint = 120,
+      noLocation = true,
+    }
+    local filtered = Planner.FilterStops({ capUnlock, skillTarget }, plan, state)
+    Harness.assertEqual(2, #filtered)
+
+    local searched, info, searchError = Planner.SearchRoute({
+      capUnlock,
+      skillTarget,
+    }, plan, state, { c = 0, x = 0, y = 0 }, function(from, to)
+      return math.abs(to.x - from.x)
+    end, {
+      initialAvailability = { available = { [200] = false } },
+      discoverStops = function(projectedState, previousAvailability)
+        local cooking = projectedState.professions.Cooking
+        local unlocked = cooking.skill >= 225
+        local availability = { available = { [200] = unlocked } }
+        if not unlocked or previousAvailability.available[200] then
+          return {}, availability
+        end
+        return {
+          {
+            kind = "availableQuest",
+            questID = 200,
+            routeKey = "quest-accept:200",
+            goalAvailabilityQuestID = 200,
+            point = { c = 0, x = 2, y = 0 },
+          },
+          {
+            kind = "objective",
+            questID = 200,
+            questObjectiveIndex = 1,
+            objectiveRequired = 1,
+            routeKey = "quest-objective:200:1",
+            requiredStopKeys = { "quest-accept:200" },
+            point = { c = 0, x = 3, y = 0 },
+          },
+          {
+            kind = "turnin",
+            questID = 200,
+            routeKey = "quest-turnin:200",
+            requiredStopKeys = { "quest-objective:200:1" },
+            point = { c = 0, x = 4, y = 0 },
+          },
+        }, availability
+      end,
+    })
+
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual("optimalWithinCandidates", info.status)
+    Harness.assertEqual(5, #searched)
+    Harness.assertEqual("cookingSkill", searched[1].kind)
+    Harness.assertEqual("skillTarget", searched[2].kind)
+    Harness.assertEqual(9000, searched[2].estimatedTaskSeconds)
+    Harness.assertEqual(0, searched[2].estimatedTravelSeconds)
+    Harness.assertEqual("availableQuest", searched[3].kind)
+    Harness.assertEqual("objective", searched[4].kind)
+    Harness.assertEqual("turnin", searched[5].kind)
   end)
 
   Harness.test("goal optimizer chooses the cheaper any-of Questie prerequisite", function()
@@ -956,11 +1068,11 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual(60, trimmed.estimatedTotalSeconds)
   end)
 
-  Harness.test("level goals select XP-aware ordering", function()
+  Harness.test("all goals use shortest estimated-time ordering", function()
     local plan = {
       goals = { { id = 1, type = Goals.TYPE_LEVEL, target = 50 } },
     }
-    Harness.assertEqual("xpPerTravelTime",
+    Harness.assertEqual("travelTime",
       Planner.RecommendedRouteObjective(plan, "travelTime"))
   end)
 

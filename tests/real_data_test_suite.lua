@@ -312,6 +312,7 @@ end
 for _, fileName in ipairs({
   "QuestSelection.lua",
   "RouteEventPolicy.lua",
+  "RouteEventDiagnostics.lua",
   "RouteActionConfirmation.lua",
   "RouteBuildLifecycle.lua",
   "RouteRefreshCoordinator.lua",

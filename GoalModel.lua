@@ -11,6 +11,8 @@ GoalModel.TYPE_QUEST = "completeQuest"
 GoalModel.TYPE_BOOKS = "handInBooks"
 
 local MAX_LEVEL = 60
+local DEFAULT_QUEST_LEVEL_GAP = 2
+local MAX_QUEST_LEVEL_GAP = 60
 
 local function number(value)
   return type(value) == "number" and value == value
@@ -33,6 +35,12 @@ function GoalModel.NormalizePlan(value)
     mode = value.mode == GoalModel.MODE_ANY and GoalModel.MODE_ANY or GoalModel.MODE_ALL,
     goals = {},
     nextID = 1,
+  }
+  local constraints = type(value.constraints) == "table" and value.constraints or {}
+  local questLevelGap = tonumber(constraints.questLevelGap)
+  plan.constraints = {
+    questLevelGap = integer(questLevelGap, 0, MAX_QUEST_LEVEL_GAP)
+      and questLevelGap or DEFAULT_QUEST_LEVEL_GAP,
   }
   local seen, warnings, maximumID = {}, {}, 0
   for _, goal in ipairs(type(value.goals) == "table" and value.goals or {}) do
@@ -113,6 +121,28 @@ function GoalModel.SetMode(plan, mode)
   end
   plan.mode = mode
   return plan
+end
+
+function GoalModel.SetQuestLevelGap(plan, value)
+  plan = GoalModel.NormalizePlan(plan)
+  value = tonumber(value)
+  if not integer(value, 0, MAX_QUEST_LEVEL_GAP) then
+    return nil, "Quest level gap must be a whole number from 0 to 60."
+  end
+  plan.constraints.questLevelGap = value
+  return plan
+end
+
+function GoalModel.AllowsQuestLevel(plan, state, questLevel)
+  plan = GoalModel.NormalizePlan(plan)
+  questLevel = tonumber(questLevel)
+  local playerLevel = type(state) == "table" and tonumber(state.level)
+  local gap = plan.constraints.questLevelGap
+  if gap == 0 or not integer(playerLevel, 1, MAX_LEVEL)
+    or not integer(questLevel, 1, MAX_LEVEL) then
+    return true
+  end
+  return questLevel - playerLevel < gap
 end
 
 function GoalModel.Describe(goal)

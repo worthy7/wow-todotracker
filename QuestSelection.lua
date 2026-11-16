@@ -9,19 +9,17 @@ local function number(value)
     and value ~= math.huge and value ~= -math.huge
 end
 
-local function sourceEnabled(sources, sourceID, includeDisabled)
+local function filterEnabled(taskFilters, filterID, includeDisabled)
   if includeDisabled then return true end
-  local mode = sources[sourceID]
-  return mode ~= nil and mode ~= false and mode ~= "off"
+  return taskFilters[filterID] == true
 end
 
 function Selection.Select(rows, options)
   options = type(options) == "table" and options or {}
   rows = type(rows) == "table" and rows or {}
-  local sources = type(options.sources) == "table" and options.sources or {}
+  local taskFilters = type(options.taskFilters) == "table" and options.taskFilters or {}
   local objectives, turnIns = {}, {}
   local stats = {
-    excludedByLevel = 0,
     excludedDungeons = 0,
     dungeonUnknown = 0,
     pvpUnclassified = 0,
@@ -41,9 +39,10 @@ function Selection.Select(rows, options)
       local groupMatches = options.pvpOnly == nil
         or options.pvpOnly == true and isPvP == true
         or options.pvpOnly == false and isPvP ~= true
-      local sourceID = isPvP == true and "pvpQuests"
+      local filterID = isPvP == true and "pvpQuests"
         or quest.complete == false and "quests" or "turnIns"
-      if groupMatches and sourceEnabled(sources, sourceID, options.includeDisabledSources == true) then
+      if groupMatches and filterEnabled(taskFilters, filterID,
+          options.includeDisabledSources == true) then
         local isDungeon, classified = false, true
         if options.includeDungeons == false and type(options.dungeonStatus) == "function" then
           isDungeon, classified = options.dungeonStatus(quest.id)
@@ -54,10 +53,6 @@ function Selection.Select(rows, options)
 
         if isDungeon then
           stats.excludedDungeons = stats.excludedDungeons + 1
-        elseif quest.complete == false and number(options.levelGap) and options.levelGap > 0
-          and number(options.playerLevel) and number(quest.level)
-          and quest.level - options.playerLevel >= options.levelGap then
-          stats.excludedByLevel = stats.excludedByLevel + 1
         elseif quest.complete == false then
           objectives[#objectives + 1] = quest.id
         else

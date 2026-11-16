@@ -294,7 +294,7 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
       end,
     },
     {
-      name = "Quest 95789 orders its unmapped objective after dungeon entry",
+      name = "Quest 95789 maps a zone-gated objective after dungeon entry",
       callback = function()
         local questID = 95789
         Harness.assertTrue(questieDB.Quest.Exists(questID), "QuestieDB quest 95789")
@@ -309,8 +309,17 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         local stops, missing, collectionError, unmapped =
           ToDo.QuestObjectiveProgress.CollectStops(mapwise, { questID }, {}, function() end)
         Harness.assertNil(collectionError)
-        Harness.assertEqual(1, #stops)
-        local entryStop = stops[1]
+        Harness.assertEqual(0, missing)
+        Harness.assertEqual(0, #unmapped)
+        local entryStop, objectiveStop, handInStop
+        for _, stop in ipairs(stops) do
+          if stop.kind == "dungeonEntry" then entryStop = stop
+          elseif stop.kind == "objective" then objectiveStop = stop
+          elseif stop.kind == "turnin" then handInStop = stop end
+        end
+        Harness.assertTrue(type(entryStop) == "table")
+        Harness.assertTrue(type(objectiveStop) == "table")
+        Harness.assertTrue(type(handInStop) == "table")
         Harness.assertEqual("dungeonEntry", entryStop.kind)
         Harness.assertEqual("Enter The Drowned City", entryStop.objectiveText)
         Harness.assertEqual(1, #entryStop.routeCandidates)
@@ -319,22 +328,24 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertTrue(math.abs(entryStop.routeCandidates[1].my - 0.279) < 0.000001)
         Harness.assertStringContains(table.concat(entryStop.details or {}, " "),
           "coordinates are unverified")
-        Harness.assertEqual(2, missing)
-        Harness.assertEqual(2, #unmapped)
-        local unmappedObjective, blockedHandIn
-        for _, row in ipairs(unmapped) do
-          if row.task.kind == "objective" then unmappedObjective = row end
-          if row.task.kind == "turnin" and row.task.futureTurnIn then
-            blockedHandIn = row
-          end
-        end
-        Harness.assertTrue(type(unmappedObjective) == "table")
-        Harness.assertTrue(type(blockedHandIn) == "table",
-          "the future hand-in remains visible but blocked by the unmapped objective")
-        Harness.assertEqual(entryStop.routeKey, unmappedObjective.task.afterRouteKey)
-        Harness.assertStringContains(unmappedObjective.reason,
-          "Use the dungeon-entry task to enter")
-        Harness.assertStringContains(unmappedObjective.reason, "no in-dungeon coordinates")
+        Harness.assertEqual("objective", objectiveStop.kind)
+        Harness.assertTrue(objectiveStop.noLocation,
+          "the objective has no invented in-dungeon coordinates")
+        Harness.assertEqual("drowned", objectiveStop.requiredDungeonKey)
+        Harness.assertEqual("The Drowned City", objectiveStop.requiredZoneName)
+        Harness.assertEqual(entryStop.routeKey, objectiveStop.requiredStopKeys[1],
+          "the objective requires entering its dungeon zone")
+        Harness.assertEqual(objectiveStop.routeKey, handInStop.requiredStopKeys[1],
+          "the quest hand-in follows the mapped objective")
+
+        local origin = { c = 0, x = 0, y = 0 }
+        local route, _, _, orderingError = ToDo.RouteOrdering.OrderStops(
+          stops, origin, mapwise.RoutePlanner, function() return 1 end, nil, true, true)
+        Harness.assertNotNil(route, orderingError)
+        local routeIndexes = {}
+        for index, stop in ipairs(route) do routeIndexes[stop] = index end
+        Harness.assertTrue(routeIndexes[entryStop] < routeIndexes[objectiveStop])
+        Harness.assertTrue(routeIndexes[objectiveStop] < routeIndexes[handInStop])
       end,
     },
     {
@@ -455,8 +466,6 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
           },
           { [1022] = { complete = true } })
         Harness.assertEqual("confirmed", completed.status)
-        Harness.assertTrue(ToDo.RouteActionConfirmation.RequiresFullRouteRefresh(completed),
-          "completed quest objectives must recollect sources to add the turn-in task")
 
         completeQuests[1022] = true
         local completedStops, _, completedError =

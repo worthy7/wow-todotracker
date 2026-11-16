@@ -239,20 +239,16 @@ settings. JSON is written to stdout unless `--output` is supplied.
   drops and that an already-active chapter is not added twice. Quest 1022
   verifies an unaccepted objective plan shares stable route keys with its live
   tasks after acceptance.
-- Matching quest-objective, quest-acceptance, quest-turn-in, and flight-path
-  events reconcile the active route step and insert newly available turn-in or
-  follow-up tasks without recollecting unrelated sources. Incomplete progress
-  updates the matching objective task in place, even when it is not the first
-  route task, without rebuilding or reordering the list. Completing the first
-  objective step advances the existing list without rebuilding; later
-  objective completions and other confirmed actions retain the conservative
-  refresh/reorder behavior. Active quests add a visibly gated future hand-in
-  after all routeable objectives and required child-quest hand-ins; completing
-  a quest upgrades that stop rather than duplicating it. Available-quest
-  pickups carry gated future objective and hand-in stages; confirmed acceptance
-  activates matching tasks in place without reordering. Capacity-deferred
-  pickups defer their planned stages too. A future hand-in with
-  unresolved prerequisites stays visible as blocked instead of becoming
+- Quest-objective, quest-acceptance, quest-turn-in, item, book, skill, recipe,
+  and already-planned flight-path events update existing route tasks in place;
+  completed tasks are hidden and the optimizer's original ordering is
+  preserved. Quest acceptance activates only its preplanned objective and
+  hand-in stages, and quest completion activates an already-planned hand-in.
+  Newly available non-flight tasks are not appended: they produce an
+  actionable warning naming the unplanned task. Newly discovered flight paths
+  are the sole catalog-change exception and may trigger a route refresh.
+  Capacity-deferred pickups defer their planned stages too. A future hand-in
+  with unresolved prerequisites stays visible as blocked instead of becoming
   navigable.
 - Quest-related task buttons resolve quest IDs for objective, available-quest,
   book-pickup, and grouped book-turn-in tasks, using the modern quest-details

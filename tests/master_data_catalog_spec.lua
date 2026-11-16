@@ -189,11 +189,11 @@ return function(Harness, fixtures, loadAddonChunk)
       "a Questie quest record is read once and reused across consumers")
 
     local configured = ToDo.QuestAvailability.FromPorts({
-      availableQuestLevelGap = 5,
+      factionRaceMasks = { Alliance = 1, Horde = 2 },
     })
     Harness.assertFalse(configured == first,
       "evaluation options get a separate provider")
-    Harness.assertEqual(5, configured.options.availableQuestLevelGap)
+    Harness.assertEqual(1, configured.options.factionRaceMasks.Alliance)
     Harness.assertEqual("Quest 801", configured:GetQuest(801).name)
     Harness.assertEqual(1, getAllIDsCalls)
     Harness.assertEqual(1, getAllCalls[801],

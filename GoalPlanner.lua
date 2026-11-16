@@ -345,7 +345,9 @@ function GoalPlanner.FilterStops(stops, plan, state, relevantQuestIDs)
     if not (status and status.complete) then
       for _, stop in ipairs(stops or {}) do
         local matches = false
-        if goal.type == ToDo.GoalModel.TYPE_LEVEL then
+        if stop.kind == "skillTarget" or stop.skillCapTarget ~= nil then
+          matches = goal.type == ToDo.GoalModel.TYPE_QUEST
+        elseif goal.type == ToDo.GoalModel.TYPE_LEVEL then
           matches = stop.kind == "turnin"
             or stop.kind == "objective" and type(stop.mobXPTargets) == "table"
               and #stop.mobXPTargets > 0
@@ -643,6 +645,70 @@ function GoalPlanner.ApplyStop(state, stop, xpState, catalog, suppressStopMutati
         if not ok then return nil, nil, nil, reason end
       end
     end
+  elseif stop.skillCapTarget ~= nil then
+    local skillID = tonumber(stop.skillID)
+    local target = tonumber(stop.skillCapTarget)
+    if not number(skillID) or skillID <= 0 or skillID ~= math.floor(skillID)
+      or not number(target) or target <= 0 or target ~= math.floor(target) then
+      return nil, nil, nil, "A profession skill cap is missing a valid skill ID or target."
+    end
+    local profession = type(stop.profession) == "string" and stop.profession or nil
+    local professions = type(nextState.professions) == "table"
+      and nextState.professions or {}
+    local skills = type(nextState.skills) == "table" and nextState.skills or {}
+    local professionState = profession and professions[profession]
+    local skillState = skills[skillID]
+    local currentSkill = math.max(
+      tonumber(type(professionState) == "table"
+        and (professionState.skill or professionState.value)) or 0,
+      tonumber(type(skillState) == "table"
+        and (skillState.value or skillState.skill)) or tonumber(skillState) or 0)
+    local currentMaxSkill = math.max(
+      tonumber(type(professionState) == "table"
+        and (professionState.maxSkill or professionState.maxValue)) or 0,
+      tonumber(type(skillState) == "table"
+        and (skillState.maxSkill or skillState.maxValue)) or 0)
+    local ok, reason = apply({
+      type = "train",
+      skillID = skillID,
+      profession = profession,
+      professionSkillLine = tonumber(stop.professionSkillLine) or skillID,
+      value = currentSkill,
+      maxValue = math.max(currentMaxSkill, target),
+    })
+    if not ok then return nil, nil, nil, reason end
+  elseif stop.kind == "skillTarget" then
+    local skillID = tonumber(stop.skillID)
+    local target = tonumber(stop.skillTarget)
+    if not number(skillID) or skillID <= 0 or skillID ~= math.floor(skillID)
+      or not number(target) or target < 0 then
+      return nil, nil, nil, "A profession skill target is missing a valid skill ID or target."
+    end
+    local profession = type(stop.profession) == "string" and stop.profession or nil
+    local professions = type(nextState.professions) == "table"
+      and nextState.professions or {}
+    local skills = type(nextState.skills) == "table" and nextState.skills or {}
+    local professionState = profession and professions[profession]
+    local skillState = skills[skillID]
+    local currentSkill = math.max(
+      tonumber(type(professionState) == "table"
+        and (professionState.skill or professionState.value)) or 0,
+      tonumber(type(skillState) == "table"
+        and (skillState.value or skillState.skill)) or tonumber(skillState) or 0)
+    local currentMaxSkill = math.max(
+      tonumber(type(professionState) == "table"
+        and (professionState.maxSkill or professionState.maxValue)) or 0,
+      tonumber(type(skillState) == "table"
+        and (skillState.maxSkill or skillState.maxValue)) or 0)
+    local ok, reason = apply({
+      type = "train",
+      skillID = skillID,
+      profession = profession,
+      professionSkillLine = tonumber(stop.professionSkillLine) or skillID,
+      value = math.max(currentSkill, target),
+      maxValue = math.max(currentMaxSkill, target),
+    })
+    if not ok then return nil, nil, nil, reason end
   end
 
   if projectedState and projectedState.level > nextState.level then
@@ -712,9 +778,29 @@ local function searchStateKey(done, stopCount, lastIndex, state, xpState, hearth
   local xpLevel = xpState and xpState.level or ""
   local xp = xpState and xpState.xp or ""
   local books = tonumber(state.booksHandedIn) or ""
+  local skillStates = {}
+  for skillID, skill in pairs(type(state.skills) == "table" and state.skills or {}) do
+    local value = type(skill) == "table" and (skill.value or skill.skill) or skill
+    local maximum = type(skill) == "table"
+      and (skill.maxValue or skill.maxSkill) or nil
+    skillStates[#skillStates + 1] = table.concat({
+      tostring(skillID), tostring(value or ""), tostring(maximum or ""),
+    }, ":")
+  end
+  for name, profession in pairs(
+      type(state.professions) == "table" and state.professions or {}) do
+    if type(profession) == "table" then
+      skillStates[#skillStates + 1] = table.concat({
+        tostring(name), tostring(profession.skill or profession.value or ""),
+        tostring(profession.maxSkill or profession.maxValue or ""),
+      }, ":")
+    end
+  end
+  table.sort(skillStates)
   return table.concat(doneIndices, ",") .. "|" .. tostring(lastIndex or 0)
     .. "|" .. tostring(state.level) .. "|" .. tostring(xpLevel) .. "|"
     .. tostring(xp) .. "|" .. tostring(books) .. "|" .. tostring(hearthstoneUsed == true)
+    .. "|" .. table.concat(skillStates, ",")
 end
 
 function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
@@ -722,7 +808,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   options = type(options) == "table" and options or {}
   local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
   local maxStops = tonumber(options.maxStops) or 96
-  local maxExpansions = tonumber(options.maxExpansions) or 10000
+  local maxExpansions = tonumber(options.maxExpansions)
   if not evaluation.active then
     return nil, { status = "inactive" }, "No active goal plan was supplied."
   end
@@ -745,10 +831,10 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       "Goal-directed search requires route tasks, an origin, and a travel-time model."
   end
   if not number(maxStops) or maxStops < 1 or maxStops ~= math.floor(maxStops)
-    or not number(maxExpansions) or maxExpansions < 1
-    or maxExpansions ~= math.floor(maxExpansions) then
+    or maxExpansions ~= nil and (not number(maxExpansions) or maxExpansions < 1
+      or maxExpansions ~= math.floor(maxExpansions)) then
     return nil, { status = "invalidBounds" },
-      "Goal-directed search bounds must be positive integers."
+      "Goal search task bounds and any explicit expansion limit must be positive integers."
   end
   if #route > maxStops then
     return nil, {
@@ -801,6 +887,62 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     and number(hearthstoneDestination.x)
     and number(hearthstoneDestination.y)
 
+  local function skillValue(state, stop)
+    local skillID = tonumber(stop.skillID)
+    local professions = type(state.professions) == "table" and state.professions or {}
+    local skills = type(state.skills) == "table" and state.skills or {}
+    local profession = type(stop.profession) == "string"
+      and professions[stop.profession] or nil
+    local skill = skillID and skills[skillID]
+    local professionValue = tonumber(type(profession) == "table"
+      and (profession.skill or profession.value)) or 0
+    local skillValue = tonumber(type(skill) == "table"
+      and (skill.value or skill.skill)) or tonumber(skill) or 0
+    return math.max(professionValue, skillValue, tonumber(stop.skillStart) or 0)
+  end
+
+  local function skillCapValue(state, stop)
+    local skillID = tonumber(stop.skillID)
+    local professions = type(state.professions) == "table" and state.professions or {}
+    local skills = type(state.skills) == "table" and state.skills or {}
+    local profession = type(stop.profession) == "string"
+      and professions[stop.profession] or nil
+    local skill = skillID and skills[skillID]
+    local professionCap = tonumber(type(profession) == "table"
+      and (profession.maxSkill or profession.maxValue)) or 0
+    local skillCap = tonumber(type(skill) == "table"
+      and (skill.maxValue or skill.maxSkill)) or 0
+    return math.max(professionCap, skillCap)
+  end
+
+  local function skillTargetCapReady(state, stop)
+    if stop.kind ~= "skillTarget" then return true end
+    local target = tonumber(stop.skillTarget)
+    if not number(target) then return false end
+    if skillCapValue(state, stop) >= target then return true end
+    local skillID = tonumber(stop.skillID)
+    for _, candidate in ipairs(route) do
+      if (tonumber(candidate.skillCapTarget) or 0) >= target
+        and tonumber(candidate.skillID) == skillID
+        and candidate.profession == stop.profession then
+        return false
+      end
+    end
+    return true
+  end
+
+  local function skillTargetSatisfied(state, stop)
+    local target = tonumber(stop.skillTarget)
+    return stop.kind == "skillTarget" and target ~= nil
+      and skillValue(state, stop) >= target
+  end
+
+  local function markSatisfiedSkillTargets(done, state)
+    for index, stop in ipairs(route) do
+      if skillTargetSatisfied(state, stop) then done[index] = true end
+    end
+  end
+
   local catalog = objectiveCatalog(route)
   local routeKeyIndices = {}
   for index, stop in ipairs(route) do
@@ -808,7 +950,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       routeKeyIndices[stop.routeKey] = routeKeyIndices[stop.routeKey] or index
     end
   end
-  local startKey = searchStateKey({}, #route, nil, initialState, xpState, false)
+  local startDone = {}
+  markSatisfiedSkillTargets(startDone, initialState)
+  local startKey = searchStateKey(startDone, #route, nil, initialState, xpState, false)
   local queue, bestCosts, insertionOrder = {}, { [startKey] = 0 }, 1
   local startNode = {
     cost = 0,
@@ -818,7 +962,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     state = initialState,
     xpState = xpState,
     point = origin,
-    done = {},
+    done = startDone,
     sequence = {},
     sequenceHearthstone = {},
     hearthstoneUsed = false,
@@ -843,6 +987,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       discoveryWarnings[#discoveryWarnings + 1] = warning
     end
   end
+  addDiscoveryWarning(options.initialDiscoveryWarning)
   local function discoveryWarningText()
     return #discoveryWarnings > 0 and table.concat(discoveryWarnings, " ") or nil
   end
@@ -856,7 +1001,13 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return true
   end
 
-  local function candidateTaskSeconds(stop)
+  local function candidateTaskSeconds(stop, state)
+    if stop.kind == "skillTarget" then
+      local target = tonumber(stop.skillTarget)
+      local rate = tonumber(stop.skillSecondsPerPoint)
+      if not number(target) or not number(rate) or rate < 0 then return nil end
+      return math.max(0, target - skillValue(state, stop)) * rate
+    end
     local seconds = stop.estimatedTaskSeconds
     if seconds == nil then return 0 end
     seconds = tonumber(seconds)
@@ -898,11 +1049,17 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     for index, stop in ipairs(node.sequence) do
       local useHearthstone = node.sequenceHearthstone[index] == true
       local fromPoint = useHearthstone and hearthstoneDestination or previousPoint
-      local ok, seconds = pcall(travelTime, fromPoint, stop.point)
-      if not ok or not number(seconds) or seconds < 0 or seconds >= 1000000000 then
-        return nil, "Could not validate estimated travel time for "
-          .. tostring(stop.questTitle or stop.kind) .. ": "
-          .. tostring(ok and seconds or seconds)
+      local seconds = 0
+      if stop.noLocation then
+        stop.point = previousPoint
+      else
+        local ok
+        ok, seconds = pcall(travelTime, fromPoint, stop.point)
+        if not ok or not number(seconds) or seconds < 0 or seconds >= 1000000000 then
+          return nil, "Could not validate estimated travel time for "
+            .. tostring(stop.questTitle or stop.kind) .. ": "
+            .. tostring(ok and seconds or seconds)
+        end
       end
       if useHearthstone then
         seconds = seconds + 10
@@ -910,7 +1067,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       else
         stop.hearthstoneBefore = nil
       end
-      local activity = candidateTaskSeconds(stop)
+      local activity = candidateTaskSeconds(stop, currentState)
       if activity == nil then
         return nil, "The estimated task duration is invalid for "
           .. tostring(stop.questTitle or stop.kind) .. "."
@@ -928,7 +1085,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       currentState = nextState
       if nextXPState then currentXPState = nextXPState end
       result[index] = stop
-      previousPoint = stop.point
+      if not stop.noLocation then previousPoint = stop.point end
     end
     local finalEvaluation = ToDo.GoalModel.EvaluatePlan(plan, currentState)
     if not finalEvaluation.complete then
@@ -987,6 +1144,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       fallback.sequenceHearthstone[index] = seed.sequenceHearthstone[index]
     end
 
+    local fallbackDone = copyDoneSet(seed.done)
+    markSatisfiedSkillTargets(fallbackDone, seed.state)
     local rejected, lastTransitionError = {}, nil
     while #fallback.sequence < maxStops do
       local fallbackEvaluation = ToDo.GoalModel.EvaluatePlan(plan, fallback.state)
@@ -1010,7 +1169,15 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
 
       local selectedIndex
       for index, stop in ipairs(route) do
-        if not fallback.done[index] and not rejected[index] then
+        local withinQuestLevelConstraint = not stop.questLevel
+          or ToDo.GoalModel.AllowsQuestLevel(plan, fallback.state, stop.questLevel)
+        local requiredLevel = tonumber(stop.requiredPlayerLevel)
+        local levelReady = not requiredLevel
+          or (tonumber(fallback.state.level) or 0) >= requiredLevel
+        if not fallback.done[index] and not fallbackDone[index] and not rejected[index]
+          and levelReady
+          and skillTargetCapReady(fallback.state, stop)
+          and withinQuestLevelConstraint then
           local availabilityQuestID = tonumber(stop.goalAvailabilityQuestID)
           local stopAvailable = not availabilityQuestID
             or fallback.availability
@@ -1057,17 +1224,37 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
             #route, tonumber(xpState and xpState.level) or 0, targetLevel or 0, remainingXP),
             true, tonumber(xpState and xpState.level)
         end
-        return nil, "The ordered fallback found no remaining available task sequence."
-          .. string.format(" (%d route tasks, %d done, %d remaining, %d available, "
-              .. "%d dependency-blocked).",
-            #route, doneCount, remaining, availableCount, dependencyBlocked)
-          .. (lastTransitionError and (" " .. tostring(lastTransitionError)) or "")
+        local targetLevel = tonumber(plan.goals[1].target)
+        local xpState = fallback.xpState
+        local remainingXP = 0
+        if type(xpState) == "table" and targetLevel then
+          for level = xpState.level, targetLevel - 1 do
+            remainingXP = remainingXP
+              + (ToDo.QuestXPProjection.XPToNextLevel(level) or 0)
+          end
+          remainingXP = math.max(0, remainingXP - (tonumber(xpState.xp) or 0))
+        end
+        return nil, string.format(
+          "The ordered fallback could not continue at level %d; reaching level %d still requires %d XP. "
+            .. "(%d route tasks, %d done, %d remaining, %d available, %d dependency-blocked).",
+          tonumber(xpState and xpState.level) or 0, targetLevel or 0, remainingXP,
+          #route, doneCount, remaining, availableCount, dependencyBlocked)
+          .. (lastTransitionError and (" " .. tostring(lastTransitionError)) or ""),
+          true, tonumber(xpState and xpState.level), remainingXP, true
       end
 
       local stop = route[selectedIndex]
-      local taskSeconds = candidateTaskSeconds(stop)
-      local travelOK, travelSeconds = pcall(travelTime, fallback.point, stop.point)
-      if not taskSeconds or not travelOK or not number(travelSeconds)
+      local taskSeconds = candidateTaskSeconds(stop, fallback.state)
+      local withinQuestLevelConstraint = not stop.questLevel
+        or ToDo.GoalModel.AllowsQuestLevel(plan, fallback.state, stop.questLevel)
+      local travelOK, travelSeconds = true, 0
+      if not stop.noLocation then
+        travelOK, travelSeconds = pcall(travelTime, fallback.point, stop.point)
+      end
+      if not withinQuestLevelConstraint then
+        rejected[selectedIndex] = true
+        lastTransitionError = "The quest is outside the configured level constraint."
+      elseif not taskSeconds or not travelOK or not number(travelSeconds)
         or travelSeconds < 0 or travelSeconds >= 1000000000 then
         rejected[selectedIndex] = true
         lastTransitionError = not taskSeconds
@@ -1075,7 +1262,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           or "A candidate task has no usable travel-time connection."
       else
         local travelChoice = { seconds = travelSeconds, hearthstone = false }
-        if hearthstoneAvailable and not fallback.hearthstoneUsed then
+        if not stop.noLocation and hearthstoneAvailable and not fallback.hearthstoneUsed then
           local hearthstoneOK, hearthstoneTravel =
             pcall(travelTime, hearthstoneDestination, stop.point)
           if hearthstoneOK and number(hearthstoneTravel)
@@ -1096,17 +1283,19 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         else
           local previousLevel = fallback.state.level
           fallback.done[selectedIndex] = true
+          fallbackDone[selectedIndex] = true
           fallback.sequence[#fallback.sequence + 1] = stop
           fallback.sequenceHearthstone[#fallback.sequenceHearthstone + 1] =
             travelChoice.hearthstone
           fallback.state = nextState
           fallback.xpState = nextXPState or fallback.xpState
-          fallback.point = stop.point
+          if not stop.noLocation then fallback.point = stop.point end
+          markSatisfiedSkillTargets(fallbackDone, fallback.state)
           fallback.hearthstoneUsed =
             fallback.hearthstoneUsed or travelChoice.hearthstone
           rejected = {}
 
-          if discoverStops and (stop.kind == "turnin"
+          if discoverStops and (stop.kind == "turnin" or stop.kind == "skillTarget"
             or nextState.level ~= previousLevel) then
             local newStops, availability, discoveryError, discoveryWarning =
               discoverStops(fallback.state, fallback.availability, stop)
@@ -1158,7 +1347,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   end
 
   while #queue > 0 do
-    if expanded >= maxExpansions then
+    if maxExpansions and expanded >= maxExpansions then
       if bestProgressNode then
         local fallback, fallbackInfoOrError = orderedFallback(bestProgressNode)
         if fallback then return fallback, fallbackInfoOrError end
@@ -1266,10 +1455,20 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         local availabilityQuestID = tonumber(stop.goalAvailabilityQuestID)
         local stopAvailable = not availabilityQuestID
           or node.availability and node.availability.available[availabilityQuestID] == true
-        if not node.done[index] and stopAvailable and dependenciesReady(node, stop) then
-          local taskSeconds = candidateTaskSeconds(stop)
+        local requiredLevel = tonumber(stop.requiredPlayerLevel)
+        local levelReady = not requiredLevel
+          or (tonumber(node.state.level) or 0) >= requiredLevel
+        local withinQuestLevelConstraint = not stop.questLevel
+          or ToDo.GoalModel.AllowsQuestLevel(plan, node.state, stop.questLevel)
+        if not node.done[index] and stopAvailable and levelReady and withinQuestLevelConstraint
+          and skillTargetCapReady(node.state, stop)
+          and dependenciesReady(node, stop) then
+          local taskSeconds = candidateTaskSeconds(stop, node.state)
           if taskSeconds then
-            local travelOK, travelSeconds = pcall(travelTime, node.point, stop.point)
+            local travelOK, travelSeconds = true, 0
+            if not stop.noLocation then
+              travelOK, travelSeconds = pcall(travelTime, node.point, stop.point)
+            end
             if travelOK and number(travelSeconds) and travelSeconds >= 0
               and travelSeconds < 1000000000 then
               local nextState, nextXPState, _, transitionError =
@@ -1278,7 +1477,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
                 local travelChoices = {
                   { seconds = travelSeconds, hearthstone = false },
                 }
-                if hearthstoneAvailable and not node.hearthstoneUsed then
+                if not stop.noLocation and hearthstoneAvailable and not node.hearthstoneUsed then
                   local hearthstoneOK, hearthstoneTravel =
                     pcall(travelTime, hearthstoneDestination, stop.point)
                   if hearthstoneOK and number(hearthstoneTravel)
@@ -1296,6 +1495,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
                   local cost = node.cost + travelChoice.seconds + taskSeconds
                   local done = copyDoneSet(node.done)
                   done[index] = true
+                  markSatisfiedSkillTargets(done, nextState)
                   local hearthstoneUsed = node.hearthstoneUsed or travelChoice.hearthstone
                   local key = searchStateKey(done, #route, index, nextState,
                     nextXPState, hearthstoneUsed)
@@ -1318,13 +1518,14 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
                       key = key,
                       state = nextState,
                       xpState = nextXPState,
-                      point = stop.point,
+                      point = stop.noLocation and node.point or stop.point,
                       done = done,
                       sequence = sequence,
                       sequenceHearthstone = sequenceHearthstone,
                       hearthstoneUsed = hearthstoneUsed,
                       availability = node.availability,
                       availabilityDirty = stop.kind == "turnin"
+                        or stop.kind == "skillTarget"
                         or nextState.level ~= node.state.level,
                       lastStop = stop,
                     })
@@ -1459,12 +1660,7 @@ function GoalPlanner.TrimRoute(route, plan, state, initialXPState)
 end
 
 function GoalPlanner.RecommendedRouteObjective(plan, currentObjective, state)
-  plan = ToDo.GoalModel.NormalizePlan(plan)
-  local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
-  if hasLevelGoal(plan, evaluation) then
-    return ToDo.RouteObjective.XP_PER_TRAVEL_TIME
-  end
-  return currentObjective
+  return ToDo.RouteObjective.TRAVEL_TIME
 end
 
 return GoalPlanner

@@ -473,6 +473,18 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   end)
 
   Harness.test("Task Explorer lists profession and non-header skill lines", function()
+    local previousSkillTaskCatalog = ToDo.SkillTaskCatalog
+    ToDo.SkillTaskCatalog = {
+      GetCurrentTasks = function()
+        return {
+          {
+            questTitle = "Get Fishing to 225",
+            objectiveText = "Current skill: 150/225",
+            details = { "Future skill target" },
+          },
+        }
+      end,
+    }
     local game = {}
     function game.GetProfessions() return 1, nil, nil, nil, 2 end
     function game.GetProfessionInfo(index)
@@ -489,23 +501,27 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     ToDo.Ports.Reset()
     ToDo.Ports.Set("wow", game)
     local rows, warning = ToDo.TaskExplorer.GetSnapshot("skills")
+    ToDo.SkillTaskCatalog = previousSkillTaskCatalog
     local found = {}
     for _, row in ipairs(rows) do found[row.skill] = row end
 
-    Harness.assertEqual(3, #rows)
+    Harness.assertEqual(4, #rows)
     Harness.assertEqual(250, found.Cooking.rank)
     Harness.assertEqual("Profession", found.Cooking.source)
     Harness.assertStringContains(found.Cooking.masterData, "Cooking")
     Harness.assertStringContains(found.Cooking.characterState, "250 / 300")
     Harness.assertEqual(50, found.Defense.rank)
     Harness.assertNil(found["Weapon Skills"])
+    Harness.assertEqual("available", found["Get Fishing to 225"].status)
+    Harness.assertStringContains(found["Get Fishing to 225"].masterData, "Future skill target")
     Harness.assertNil(warning)
   end)
 
-  Harness.test("Task Explorer lists only paths captured at flight masters", function()
-    local flightToDo = {}
+  Harness.test("gameplay state changes check projected quest coverage without rebuilding", function()
+    local projectionToDo = {}
     for _, fileName in ipairs({
       "IntegrationPorts.lua",
+      "ActionState.lua",
       "QuestSelection.lua",
       "RouteEventPolicy.lua",
       "RouteBuildLifecycle.lua",
@@ -513,6 +529,99 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "QuestieSources.lua",
       "BookSources.lua",
       "WalkRouteRefinement.lua",
+      "RouteActionConfirmation.lua",
+    }) do
+      loadAddonChunk(fileName, projectionToDo)
+    end
+    local game = fixtures.FakeWoWClient.new()
+    game.C_Map.GetBestMapForUnit = function(unit)
+      Harness.assertEqual("player", unit)
+      return 12
+    end
+    game.C_Map.GetPlayerMapPosition = function(mapID, unit)
+      Harness.assertEqual(12, mapID)
+      Harness.assertEqual("player", unit)
+      return { GetXY = function() return 0.4, 0.6 end }
+    end
+    game.GetRealZoneText = function() return "Test Zone" end
+    game.SlashCmdList = {}
+    projectionToDo.Ports.Reset()
+    projectionToDo.Ports.Set("wow", game)
+    loadAddonChunk("FlowUpPlanner.lua", projectionToDo)
+
+    local position, positionError =
+      projectionToDo.RouteActionIntegration.CurrentSimulationPosition()
+    Harness.assertTrue(type(position) == "table", positionError)
+    Harness.assertEqual(12, position.mapID)
+    Harness.assertEqual(0.4, position.x)
+    Harness.assertEqual(0.6, position.y)
+    Harness.assertEqual("Test Zone", position.zone)
+
+    local projection = projectionToDo.AvailableQuest.projection
+    projection.state = {
+      level = 20,
+      skills = {},
+      position = { mapID = 1, x = 0.1, y = 0.1, zone = "Start" },
+    }
+    projection.availability = { available = {} }
+    projection.provider = {
+      Evaluate = function(_, state)
+        local available = {}
+        if state.level >= 21 then available[9001] = true end
+        if state.skills[185] then available[9002] = true end
+        if state.position.mapID == 2 then available[9003] = true end
+        return { available = available }
+      end,
+    }
+    local reports = {}
+    projectionToDo.RouteActionIntegration.ReportUnplannedEventTask = function(
+        _, eventName, taskIdentity)
+      reports[#reports + 1] = { event = eventName, task = taskIdentity }
+    end
+
+    Harness.assertTrue(
+      projectionToDo.RouteActionIntegration.ReconcileAvailableQuestCoverage(
+        "PLAYER_LEVEL_UP", { { type = "levelUp", level = 21 } }))
+    Harness.assertEqual(21, projection.state.level)
+    Harness.assertEqual("available quest #9001", reports[1].task)
+
+    Harness.assertTrue(
+      projectionToDo.RouteActionIntegration.ReconcileAvailableQuestCoverage(
+        "SKILL_LINES_CHANGED", {
+          {
+            type = "train",
+            skillID = 185,
+            professionSkillLine = 185,
+            profession = "Cooking",
+            value = 1,
+            maxValue = 75,
+          },
+        }))
+    Harness.assertEqual(1, projection.state.skills[185].value)
+    Harness.assertEqual("available quest #9002", reports[2].task)
+
+    Harness.assertTrue(
+      projectionToDo.RouteActionIntegration.ReconcileAvailableQuestCoverage(
+        "ZONE_CHANGED_NEW_AREA", {
+          { type = "move", position = { mapID = 2, x = 0.5, y = 0.5, zone = "Next" } },
+        }))
+    Harness.assertEqual(2, projection.state.position.mapID)
+    Harness.assertEqual("available quest #9003", reports[3].task)
+  end)
+
+  Harness.test("Task Explorer lists only paths captured at flight masters", function()
+    local flightToDo = {}
+    for _, fileName in ipairs({
+      "IntegrationPorts.lua",
+      "ActionState.lua",
+      "QuestSelection.lua",
+      "RouteEventPolicy.lua",
+      "RouteBuildLifecycle.lua",
+      "RouteRefreshCoordinator.lua",
+      "QuestieSources.lua",
+      "BookSources.lua",
+      "WalkRouteRefinement.lua",
+      "RouteActionConfirmation.lua",
     }) do
       loadAddonChunk(fileName, flightToDo)
     end
@@ -868,9 +977,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         goals = { { id = 1, type = "completeQuest", target = 705 } },
       },
       sources = {
-        availableQuests = "required",
-        availableQuestNPC = false,
-        availableQuestMobDrops = true,
+        availableQuests = "optional",
+        availableQuestNPC = "off",
+        availableQuestMobDrops = "required",
         availableQuestOther = false,
       },
     })
@@ -882,7 +991,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(0, snapshot.worldPosition.c)
     Harness.assertEqual(-11526.8, snapshot.worldPosition.x)
     Harness.assertEqual(705, snapshot.plannerSettings.goalPlan.goals[1].target)
-    Harness.assertEqual("required", snapshot.plannerSettings.sources.availableQuests)
+    Harness.assertTrue(snapshot.plannerSettings.taskFilters.availableQuests)
+    Harness.assertFalse(snapshot.plannerSettings.taskFilters.availableQuestNPC)
+    Harness.assertTrue(snapshot.plannerSettings.taskFilters.availableQuestMobDrops)
+    Harness.assertNil(snapshot.plannerSettings.sources)
 
     local encoded, encodeError = captureToDo.FakeWoWState.Encode(snapshot)
     Harness.assertTrue(type(encoded) == "string", encodeError)

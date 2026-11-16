@@ -15,6 +15,40 @@ from typing import Any
 from questie_db_test_support import CborDecoder
 
 
+def report_saved_route(result: dict[str, Any]) -> bool:
+    summary = result.get("summary", {})
+    unmapped = result.get("unmapped")
+    if not isinstance(unmapped, list):
+        return False
+    print(
+        "Saved route evidence: "
+        f"{summary.get('orderedObjectiveTaskCount', 0)} mapped objective tasks "
+        "were ordered; "
+        f"{summary.get('finalRouteObjectiveTaskCount', 0)} remain in the final route; "
+        f"{summary.get('unmappedObjectiveTaskCount', 0)} objective tasks are unmapped "
+        f"({summary.get('unmappedTaskCount', 0)} unmapped tasks total)."
+    )
+    by_source = summary.get("unmappedBySource", {})
+    if isinstance(by_source, dict):
+        for source, count in sorted(by_source.items()):
+            print(f"  {source}: {count}")
+    for group in unmapped:
+        if not isinstance(group, dict):
+            continue
+        title = group.get("title", "Unmapped tasks")
+        for item in group.get("items", []):
+            if isinstance(item, dict):
+                print(
+                    f"  [{title}] {item.get('title', 'Unknown task')}: "
+                    f"{item.get('reason', 'No mapping reason was provided.')}"
+                )
+    return (
+        summary.get("orderedObjectiveTaskCount", 0) > 0
+        and summary.get("unmappedTaskCount", 0) > 0
+        and summary.get("unmappedObjectiveTaskCount", 0) > 0
+    )
+
+
 def run_saved_route_regression(tests_dir: Path) -> bool:
     command = [
         sys.executable,
@@ -52,6 +86,12 @@ def run_saved_route_regression(tests_dir: Path) -> bool:
     message = summary.get("statusMessage")
     if status == "rebuilt" and isinstance(message, str) \
             and "The selected goal plan is reached." in message:
+        if summary.get("finalRouteObjectiveTaskCount", 0) <= 0:
+            print("Saved route reached its goal without any mapped objective tasks.", file=sys.stderr)
+            return False
+        if not report_saved_route(result):
+            print("Saved route omitted mapped-objective or unmapped-task evidence.", file=sys.stderr)
+            return False
         print("Saved route regression v2_obres_issue: goal reached.")
         return True
 
@@ -64,6 +104,9 @@ def run_saved_route_regression(tests_dir: Path) -> bool:
         and len(message) < 1000
     )
     if expected_failure:
+        if not report_saved_route(result):
+            print("Saved route omitted mapped-objective or unmapped-task evidence.", file=sys.stderr)
+            return False
         print("Saved route regression v2_obres_issue: incomplete discovery reported clearly.")
         return True
 
