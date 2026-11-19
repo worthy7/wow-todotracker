@@ -10,6 +10,35 @@ return function(Harness, ToDo, fixtures)
     Harness.assertStringContains(ToDo.AddonEventLog.entries[500], "EVENT_501")
   end)
 
+  Harness.test("AddonEventLog does not subscribe just because its chat tab exists", function()
+    local previousWow = ToDo.Ports.Get("wow")
+    local previousFrame = ToDo.AddonEventLog.eventFrame
+    local previousChatFrame = ToDo.AddonEventLog.chatFrame
+    local createFrameCalls = 0
+    ToDo.AddonEventLog.eventFrame = nil
+    ToDo.AddonEventLog.chatFrame = nil
+    ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({
+      api = {
+        NUM_CHAT_WINDOWS = 1,
+        ChatFrame1 = {},
+        CreateFrame = function()
+          createFrameCalls = createFrameCalls + 1
+          return {}
+        end,
+        FCF_GetChatWindowInfo = function() return "ToDoTracker Events" end,
+      },
+    }))
+
+    local attached = ToDo.AddonEventLog.AttachExisting()
+
+    Harness.assertFalse(attached)
+    Harness.assertEqual(0, createFrameCalls)
+    Harness.assertNil(ToDo.AddonEventLog.eventFrame)
+    ToDo.AddonEventLog.eventFrame = previousFrame
+    ToDo.AddonEventLog.chatFrame = previousChatFrame
+    ToDo.Ports.Set("wow", previousWow)
+  end)
+
   Harness.test("AddonEventLog registers QuestieTrace events and streams payloads", function()
     local selectedFrame
     local eventFrame = {
@@ -67,9 +96,9 @@ return function(Harness, ToDo, fixtures)
     Harness.assertTrue(eventFrame.registered.TAXI_NODE_STATUS_CHANGED)
     Harness.assertNil(eventFrame.registered.QUEST_POI_UPDATE)
     Harness.assertNil(eventFrame.registered.MAP_EXPLORATION_UPDATED)
-    Harness.assertTrue(eventFrame.registered.TRAINER_UPDATE)
-    Harness.assertTrue(eventFrame.registered.CHAT_MSG_SKILL)
-    Harness.assertTrue(eventFrame.registered.NEW_RECIPE_LEARNED)
+    Harness.assertNil(eventFrame.registered.TRAINER_UPDATE)
+    Harness.assertNil(eventFrame.registered.CHAT_MSG_SKILL)
+    Harness.assertNil(eventFrame.registered.NEW_RECIPE_LEARNED)
     Harness.assertTrue(eventFrame.registered.UNIT_SPELLCAST_SUCCEEDED)
     Harness.assertNil(eventFrame.registered.ADDON_LOADED)
     Harness.assertNil(eventFrame.registered.CHAT_MSG_LOOT)
@@ -133,6 +162,8 @@ return function(Harness, ToDo, fixtures)
       },
     }))
 
+    local started, startError = ToDo.AddonEventLog.Start()
+    Harness.assertTrue(started, startError)
     local attached, reason = ToDo.AddonEventLog.AttachExisting()
     Harness.assertTrue(attached, reason)
     Harness.assertEqual(currentFrame, ToDo.AddonEventLog.chatFrame)
@@ -192,6 +223,8 @@ return function(Harness, ToDo, fixtures)
     ToDo.AddonEventLog.Clear()
     ToDo.AddonEventLog.Record("EXISTING_TAB_EVENT")
 
+    local started, startError = ToDo.AddonEventLog.Start()
+    Harness.assertTrue(started, startError)
     local attached, reason = ToDo.AddonEventLog.AttachExisting()
     Harness.assertTrue(attached, reason)
     Harness.assertEqual(chatFrame, ToDo.AddonEventLog.chatFrame)

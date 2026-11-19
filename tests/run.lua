@@ -10,29 +10,104 @@ local PORT_NAMES = {
   "oneForAll",
 }
 
+local function resolveAddonPath(fileName)
+  if fileName:find("\\", 1, true) then
+    return ADDON_DIR .. "\\" .. fileName
+  end
+  for _, folder in ipairs({ "core", "game" }) do
+    local candidate = ADDON_DIR .. "\\" .. folder .. "\\" .. fileName
+    local file = io.open(candidate, "r")
+    if file then
+      file:close()
+      return candidate
+    end
+  end
+  return ADDON_DIR .. "\\" .. fileName
+end
+
 local function loadAddonChunk(fileName, ToDo)
-  if fileName == "SimulationState.lua" and type(ToDo.ActionState) ~= "table" then
-    loadAddonChunk("ActionState.lua", ToDo)
+  if fileName == "GoalPlanner.lua" then
+    if type(ToDo.GoalActionModel) ~= "table" then
+      loadAddonChunk("GoalActionModel.lua", ToDo)
+    end
+    if type(ToDo.GoalActionProvider) ~= "table" then
+      loadAddonChunk("GoalActionProvider.lua", ToDo)
+    end
+    if type(ToDo.GoalActionCost) ~= "table" then
+      loadAddonChunk("GoalActionCost.lua", ToDo)
+    end
+    if type(ToDo.GoalSearchOrder) ~= "table" then
+      loadAddonChunk("GoalSearchOrder.lua", ToDo)
+    end
   end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.RouteEventDiagnostics) ~= "table" then
     loadAddonChunk("RouteEventDiagnostics.lua", ToDo)
   end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.TravelTimeModel) ~= "table" then
+    loadAddonChunk("TravelTimeModel.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.RouteOptimizer) ~= "table" then
+    loadAddonChunk("RouteOptimizer.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua"
+    and type(ToDo.HearthstoneAvailability) ~= "table" then
+    loadAddonChunk("HearthstoneAvailability.lua", ToDo)
+  end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.FakeWoWState) ~= "table" then
     loadAddonChunk("FakeWoWState.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.CharacterSnapshot) ~= "table" then
+    loadAddonChunk("WoW\\CharacterSnapshot.lua", ToDo)
   end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.MasterDataCatalog) ~= "table" then
     loadAddonChunk("MasterDataCatalog.lua", ToDo)
   end
+  if (fileName == "GoalModel.lua" or fileName == "FlowUpPlanner.lua"
+    or fileName == "PlanTarget.lua")
+    and type(ToDo.RouteConstraints) ~= "table" then
+    loadAddonChunk("RouteConstraints.lua", ToDo)
+  end
+  if fileName == "PlanTarget.lua" and type(ToDo.GoalModel) ~= "table" then
+    loadAddonChunk("GoalModel.lua", ToDo)
+  end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.GoalModel) ~= "table" then
     loadAddonChunk("GoalModel.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.PlanTarget) ~= "table" then
+    loadAddonChunk("PlanTarget.lua", ToDo)
   end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.QuestXPProjection) ~= "table" then
     loadAddonChunk("QuestXPProjection.lua", ToDo)
   end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.QuestObjectiveRules) ~= "table" then
+    loadAddonChunk("QuestObjectiveRules.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.QuestStopCollector) ~= "table" then
+    loadAddonChunk("QuestStopCollector.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.RouteInputs) ~= "table" then
+    loadAddonChunk("RouteInputs.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.QuestieSources) ~= "table" then
+    loadAddonChunk("QuestieSources.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.GoalXPGrind) ~= "table" then
+    loadAddonChunk("GoalXPGrind.lua", ToDo)
+  end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.GoalPlanner) ~= "table" then
     loadAddonChunk("GoalPlanner.lua", ToDo)
   end
-  local path = ADDON_DIR .. "\\" .. fileName
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.GoalQuestDiscovery) ~= "table" then
+    loadAddonChunk("GoalQuestDiscovery.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" and type(ToDo.PlayerStateProvider) ~= "table" then
+    loadAddonChunk("PlayerStateProvider.lua", ToDo)
+  end
+  if fileName == "FlowUpPlanner.lua" then
+    loadAddonChunk("RouteSettings.lua", ToDo)
+    loadAddonChunk("PlannerWindows.lua", ToDo)
+  end
+  local path = resolveAddonPath(fileName)
   local chunk, loadError = loadfile(path)
   if not chunk then
     error(
@@ -48,6 +123,9 @@ local function loadAddonChunk(fileName, ToDo)
 
   -- WoW passes the addon name and namespace to every TOC chunk as (..., ToDo).
   local result = chunk("ToDoTracker", ToDo)
+  if fileName == "FlowUpPlanner.lua" then
+    loadAddonChunk("PlannerBindings.lua", ToDo)
+  end
   if fileName == "ActionState.lua"
     and type(fixtures.FakeWoWClient.ActionState) ~= "table" then
     fixtures.FakeWoWClient.SetActionState(ToDo.ActionState)
@@ -55,17 +133,21 @@ local function loadAddonChunk(fileName, ToDo)
   if fileName == "IntegrationPorts.lua" then
     loadAddonChunk("AddonEventLog.lua", ToDo)
     loadAddonChunk("TargetMacroSync.lua", ToDo)
-    loadAddonChunk("RouteGeometry.lua", ToDo)
+    loadAddonChunk("WorldGeometry.lua", ToDo)
+    loadAddonChunk("WoW\\WorldContext.lua", ToDo)
   end
   return result
 end
 
 loadAddonChunk("ActionState.lua", ToDo)
+loadAddonChunk("TaskActionSimulator.lua", ToDo)
+loadAddonChunk("RouteConstraints.lua", ToDo)
 loadAddonChunk("GoalModel.lua", ToDo)
-loadAddonChunk("SimulationState.lua", ToDo)
+loadAddonChunk("PlanTarget.lua", ToDo)
 loadAddonChunk("FakeWoWState.lua", ToDo)
 loadAddonChunk("QuestXPProjection.lua", ToDo)
 loadAddonChunk("GoalPlanner.lua", ToDo)
+loadAddonChunk("PlayerStateProvider.lua", ToDo)
 local testStates = dofile(TESTS_DIR .. "\\test_state_fixtures.lua")(ToDo, fixtures)
 
 local buildFakeWoWStateSpecs = dofile(TESTS_DIR .. "\\fakewow_state_spec.lua")
@@ -129,6 +211,39 @@ Harness.test("FakeWoWClient mutates state before emitting WoW-shaped events", fu
   Harness.assertEqual(2, #bagCountsObserved)
   Harness.assertEqual(1, bagCountsObserved[1])
   Harness.assertEqual(0, bagCountsObserved[2])
+  local completedQuestIDs = client.C_QuestLog.GetAllCompletedQuestIDs()
+  Harness.assertEqual(1, #completedQuestIDs)
+  Harness.assertEqual(7001, completedQuestIDs[1])
+end)
+
+Harness.test("FakeWoWClient preserves exported quest objective progress", function()
+  local client = fixtures.FakeWoWClient.new({
+    quests = { [7001] = { active = true } },
+    questObjectives = {
+      [7001] = {
+        [1] = {
+          text = "1/3 Arathi Basin Marks of Honor",
+          numFulfilled = 1,
+          numRequired = 3,
+          finished = false,
+        },
+        [2] = {
+          text = "Friendly / Friendly Gelkis Clan Centaur",
+          numFulfilled = 1,
+          numRequired = 1,
+          finished = true,
+        },
+      },
+    },
+  })
+
+  local objectives = client.C_QuestLog.GetQuestObjectives(7001)
+  Harness.assertEqual(1, objectives[1].numFulfilled)
+  Harness.assertEqual(3, objectives[1].numRequired)
+  Harness.assertFalse(objectives[1].finished)
+  Harness.assertEqual(1, objectives[2].numFulfilled)
+  Harness.assertEqual(1, objectives[2].numRequired)
+  Harness.assertTrue(objectives[2].finished)
 end)
 
 Harness.test("live WoW client snapshots stack counts across player bags", function()
@@ -188,7 +303,6 @@ Harness.test("FakeWoWClient uses shared action transitions and event delivery", 
 
   client:TurnInQuest(7001, 7002, 40, 5)
 
-  Harness.assertEqual(actionState, ToDo.SimulationState)
   Harness.assertEqual(actionState, fixtures.FakeWoWClient.ActionState)
   Harness.assertNil(client.quests[7001])
   Harness.assertEqual(expectedState.completedQuests[7001], client.completedQuests[7001])
@@ -577,7 +691,7 @@ Harness.test("IntegrationPorts treats numeric zero as out of combat", function()
   Harness.assertTrue(ToDo.Ports.InCombat())
 end)
 
-Harness.test("RouteGeometry converts and measures points through WoW map APIs", function()
+Harness.test("world context resolves locations through WoW map APIs", function()
   local worldCalls = {}
   ToDo.Ports.Reset()
   ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({
@@ -603,7 +717,7 @@ Harness.test("RouteGeometry converts and measures points through WoW map APIs", 
     },
   }))
 
-  local point = ToDo.RouteGeometry.World(101, 0.2, 0.3, "Quest target")
+  local point = ToDo.WorldContext.World(101, 0.2, 0.3, "Quest target")
   Harness.assertEqual(2, point.c)
   Harness.assertEqual(101.2, point.x)
   Harness.assertEqual(3, point.y)
@@ -611,19 +725,88 @@ Harness.test("RouteGeometry converts and measures points through WoW map APIs", 
   Harness.assertEqual(0.2, point.mx)
   Harness.assertEqual("Quest target", point.n)
 
-  local player = ToDo.RouteGeometry.Player()
+  local player = ToDo.WorldContext.Player()
   Harness.assertEqual(2, player.c)
   Harness.assertEqual(102.25, player.x)
   Harness.assertEqual(7.5, player.y)
   Harness.assertEqual(2, #worldCalls)
-  Harness.assertEqual(5, ToDo.RouteGeometry.Distance(
+  ToDo.Ports.Reset()
+end)
+
+Harness.test("world geometry and candidate points need no client context", function()
+  local domain = {}
+  loadAddonChunk("WorldGeometry.lua", domain)
+  loadAddonChunk("QuestObjectiveRules.lua", domain)
+  Harness.assertEqual(5, domain.WorldGeometry.Distance(
     { c = 1, x = 0, y = 0 }, { c = 1, x = 3, y = 4 }))
-  local seconds = ToDo.RouteGeometry.WalkTime(10, {
+  local seconds = domain.WorldGeometry.WalkTime(10, {
     { name = "Walk", speed = 2, cast = 0 },
     { name = "Mount", speed = 10, cast = 2 },
   })
   Harness.assertEqual(3, seconds)
-  ToDo.Ports.Reset()
+  local supplied = { c = 1, x = 3, y = 4 }
+  local point = domain.QuestObjectiveRules.CandidatePoint(supplied, "Destination")
+  Harness.assertEqual(3, point.x)
+  Harness.assertEqual("Destination", point.name)
+  Harness.assertEqual(nil, supplied.name)
+  local unresolved, reason = domain.QuestObjectiveRules.CandidatePoint({
+    mapID = 101, x = 0.2, y = 0.3,
+  })
+  Harness.assertEqual(nil, unresolved)
+  Harness.assertStringContains(reason, "not been resolved")
+end)
+
+Harness.test("world context captures travel inputs without rescanning master data", function()
+  local faction, profileReads = "Alliance", 0
+  local game = fixtures.FakeWoWClient.new({
+    api = { UnitFactionGroup = function() return faction end },
+  })
+  local mapwise = { RoutePlanner = {
+    Data = function() error("Travel capture must not rescan master data") end,
+  } }
+  local transport, savedProfile = { nodes = {} }, { nodes = {} }
+  local domain = {
+    Ports = {
+      Get = function(name)
+        if name == "wow" then return game end
+        if name == "mapwise" then return mapwise end
+        error("Unexpected port: " .. tostring(name))
+      end,
+    },
+    MasterDataCatalog = {
+      GetMapWiseData = function(provider)
+        Harness.assertEqual(mapwise, provider)
+        return transport
+      end,
+    },
+    FlightPathKnowledge = {
+      GetProfile = function()
+        profileReads = profileReads + 1
+        return savedProfile
+      end,
+    },
+  }
+  loadAddonChunk("WoW\\WorldContext.lua", domain)
+  local captured, reason = domain.WorldContext.CaptureTravel()
+  Harness.assertNotNil(captured, reason)
+  Harness.assertEqual(transport, captured.mapWiseData)
+  Harness.assertEqual("Alliance", captured.playerFaction)
+  Harness.assertEqual(savedProfile, captured.flightPathProfile)
+  Harness.assertEqual(7, captured.movement[1].speed)
+
+  local projectedProfile = { knownFlightPaths = { [101] = true } }
+  faction = "Horde"
+  local projected = domain.WorldContext.CaptureTravel(projectedProfile)
+  Harness.assertEqual("Horde", projected.playerFaction)
+  Harness.assertEqual(projectedProfile, projected.flightPathProfile)
+  Harness.assertEqual(1, profileReads,
+    "an explicit character snapshot must bypass the saved live profile")
+  Harness.assertEqual("Alliance", captured.playerFaction)
+
+  faction = nil
+  local missing, captureError = domain.WorldContext.CaptureTravel()
+  Harness.assertEqual(nil, missing)
+  Harness.assertStringContains(captureError, "valid player faction")
 end)
 
 Harness.test("integration environment resolves bare WoW and addon globals through ports", function()
@@ -662,7 +845,7 @@ local buildQuestSelectionSpecs = dofile(TESTS_DIR .. "\\quest_selection_spec.lua
 buildQuestSelectionSpecs(Harness, loadAddonChunk)
 
 local buildRouteEventSpecs = dofile(TESTS_DIR .. "\\route_event_policy_spec.lua")
-buildRouteEventSpecs(Harness, loadAddonChunk)
+buildRouteEventSpecs(Harness, loadAddonChunk, fixtures)
 
 local buildRouteEventDiagnosticsSpecs =
   dofile(TESTS_DIR .. "\\route_event_diagnostics_spec.lua")
@@ -736,19 +919,39 @@ local buildSimulationSpecs = dofile(TESTS_DIR .. "\\simulation_spec.lua")
 buildSimulationSpecs(Harness, fixtures, loadAddonChunk)
 local buildGoalSpecs = dofile(TESTS_DIR .. "\\goal_spec.lua")
 buildGoalSpecs(Harness, ToDo, loadAddonChunk, testStates)
+local buildGoalActionComponentsSpecs =
+  dofile(TESTS_DIR .. "\\goal_action_components_spec.lua")
+buildGoalActionComponentsSpecs(Harness, ToDo)
 local buildTaskExplorerSpecs = dofile(TESTS_DIR .. "\\task_explorer_spec.lua")
 buildTaskExplorerSpecs(Harness, fixtures, ToDo, loadAddonChunk)
+local buildTaskGoalPipelineSpecs = dofile(TESTS_DIR .. "\\task_goal_pipeline_spec.lua")
+buildTaskGoalPipelineSpecs(Harness, ToDo, loadAddonChunk)
 
 local buildMasterDataCatalogSpecs =
   dofile(TESTS_DIR .. "\\master_data_catalog_spec.lua")
 buildMasterDataCatalogSpecs(Harness, fixtures, loadAddonChunk)
 
-local registerRealDataTestSuite =
-  dofile(TESTS_DIR .. "\\real_data_test_suite.lua")
-registerRealDataTestSuite(Harness)
+if RUN_REAL_DATA_TESTS == true then
+  local registerRealDataTestSuite =
+    dofile(TESTS_DIR .. "\\real_data_test_suite.lua")
+  registerRealDataTestSuite(Harness)
+else
+  Harness.skip("real QuestieDB integration tests",
+    "run lua tests\\run_lua.lua without --unit-only to load QuestieDB and MapWise")
+end
 
 local registerFakeQuestieTestSuite =
   dofile(TESTS_DIR .. "\\fake_questie_test_suite.lua")
 registerFakeQuestieTestSuite(Harness, fixtures)
 
-Harness.run()
+local registerOfflineServiceSpecs =
+  dofile(TESTS_DIR .. "\\offline_service_spec.lua")
+registerOfflineServiceSpecs(Harness)
+
+local registerOfflineWebServerSpecs =
+  dofile(TESTS_DIR .. "\\offline_web_server_spec.lua")
+registerOfflineWebServerSpecs(Harness)
+
+if not Harness.run(TEST_FILTER) then
+  error("Lua test run failed.", 0)
+end

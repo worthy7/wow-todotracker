@@ -1,0 +1,146 @@
+local _, ToDo = ...
+
+local Snapshot = {}
+ToDo.CharacterSnapshot = Snapshot
+
+local function Number(value)
+  return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+local function HasWorldPoint(point)
+  return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
+end
+
+function Snapshot.ReadBagItems(game)
+  if type(game) ~= "table" or type(game.GetBagItemCounts) ~= "function" then
+    return nil, "The WoW client does not expose a bag inventory snapshot."
+  end
+  local ok, counts, reason = pcall(game.GetBagItemCounts, game)
+  if not ok then return nil, "Bag inventory snapshot failed: " .. tostring(counts) end
+  if type(counts) ~= "table" then
+    return nil, tostring(reason or "The WoW client returned invalid bag inventory data.")
+  end
+  return counts
+end
+
+function Snapshot.Capture(game, readers)
+  if type(game) ~= "table" then
+    return nil, "The WoW client API is unavailable."
+  end
+  if type(game.UnitLevel) ~= "function" or type(game.UnitFactionGroup) ~= "function" then
+    return nil, "The WoW client does not expose character level and faction."
+  end
+
+  local levelOK, level = pcall(game.UnitLevel, "player")
+  if not levelOK or not Number(level) or level < 1 then
+    return nil, "Could not read the character level: " .. tostring(level)
+  end
+  local factionOK, faction = pcall(game.UnitFactionGroup, "player")
+  if not factionOK or type(faction) ~= "string" then
+    return nil, "Could not read the character faction: " .. tostring(faction)
+  end
+  if type(readers.worldPosition) ~= "function" then
+    return nil, "ToDo Tracker's player-position API is unavailable."
+  end
+  local positionOK, position = pcall(readers.worldPosition)
+  if not positionOK or not HasWorldPoint(position) then
+    return nil, "Could not read a routeable player position: " .. tostring(position)
+  end
+
+  local quests, questLogReason = readers.questLog(game)
+  if type(quests) ~= "table" then
+    return nil, "Could not capture the quest log: " .. tostring(questLogReason)
+  end
+  local bags, inventoryReason = Snapshot.ReadBagItems(game)
+  if type(bags) ~= "table" then
+    return nil, "Could not capture bag inventory: " .. tostring(inventoryReason)
+  end
+
+  local zone
+  if type(game.GetZoneText) == "function" then
+    local zoneOK, value = pcall(game.GetZoneText)
+    if zoneOK and type(value) == "string" then zone = value end
+  end
+  local mapPosition
+  local mapAPI = game.C_Map
+  if type(mapAPI) == "table"
+    and type(mapAPI.GetBestMapForUnit) == "function"
+    and type(mapAPI.GetPlayerMapPosition) == "function" then
+    local mapOK, mapID = pcall(mapAPI.GetBestMapForUnit, "player")
+    if mapOK and Number(mapID) and mapID > 0 then
+      local positionOK, mapPoint =
+        pcall(mapAPI.GetPlayerMapPosition, mapID, "player")
+      if positionOK and mapPoint ~= nil then
+        local coordinatesOK, x, y = pcall(function()
+          if type(mapPoint) == "table" and Number(mapPoint.x) and Number(mapPoint.y) then
+            return mapPoint.x, mapPoint.y
+          end
+          return mapPoint:GetXY()
+        end)
+        if coordinatesOK and Number(x) and Number(y)
+          and x >= 0 and x <= 1 and y >= 0 and y <= 1 then
+          mapPosition = { mapID = mapID, x = x, y = y, zone = zone }
+        end
+      end
+    end
+  end
+  local state = {
+    level = level,
+    faction = faction,
+    mapPosition = mapPosition,
+    worldPosition = {
+      c = position.c, x = position.x, y = position.y, zone = zone,
+    },
+    quests = {},
+    completedQuests = {},
+    questObjectives = {},
+    questReadyToTurnIn = {},
+    bags = bags,
+    knownFlightPaths = {},
+    flightPathStatuses = {},
+  }
+  if readers.xpState then
+    local xpState, xpError = readers.xpState(game)
+    if xpState then state.xpState = xpState
+    elseif type(xpError) == "string" then state.xpCaptureWarning = xpError end
+  end
+  if type(game.InCombat) == "function" then
+    local combatOK, inCombat = pcall(game.InCombat, game)
+    if not combatOK then return nil, "Could not read combat state: " .. tostring(inCombat) end
+    state.inCombat = inCombat == true
+  end
+  if type(game.UnitClassBase) == "function" then
+    local classOK, class = pcall(game.UnitClassBase, "player")
+    if classOK and type(class) == "string" then state.class = class end
+  end
+  if type(game.UnitRace) == "function" then
+    local raceOK, _, race = pcall(game.UnitRace, "player")
+    if raceOK and type(race) == "string" then state.race = race end
+  end
+  for questID, quest in pairs(quests) do
+    state.quests[questID] = { active = true, complete = quest.complete == true }
+    state.questObjectives[questID] = quest.objectives
+    if quest.complete == true then state.questReadyToTurnIn[questID] = true end
+  end
+  local questLog = game.C_QuestLog
+  local completedFunction = type(questLog) == "table" and questLog.GetAllCompletedQuestIDs
+  if type(completedFunction) == "function" then
+    local completedOK, completed = pcall(completedFunction)
+    if not completedOK or type(completed) ~= "table" then
+      return nil, "Could not read completed quest IDs: " .. tostring(completed)
+    end
+    for _, questID in ipairs(completed) do
+      questID = tonumber(questID)
+      if Number(questID) and questID > 0 then state.completedQuests[questID] = true end
+    end
+  end
+  local nodes = readers.flightNodes()
+  for nodeID, knowledge in pairs(nodes) do
+    local numericNodeID = tonumber(nodeID)
+    state.flightPathStatuses[nodeID] = knowledge
+    if type(knowledge) == "table" and knowledge.status == "discovered" then
+      state.knownFlightPaths[numericNodeID or nodeID] = true
+    end
+  end
+  return state
+end

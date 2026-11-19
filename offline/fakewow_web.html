@@ -1,0 +1,2277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FakeWoW Scenario Explorer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px/1.45 "Segoe UI", sans-serif;
+      background: #10151b;
+      color: #e6edf3;
+    }
+    body { margin: 0 auto; max-width: 1600px; padding: 24px; }
+    h1, h2 { line-height: 1.2; }
+    h1 { margin-bottom: 4px; }
+    h2 { margin-top: 0; }
+    p { color: #b7c3cf; }
+    section {
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      margin: 16px 0;
+      padding: 16px;
+    }
+    .collapsible-section {
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    .collapsible-section > summary {
+      font-size: 1.25rem;
+      line-height: 1.2;
+    }
+    .collapsible-section[open] > summary { margin-bottom: 16px; }
+    button {
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #263b51;
+      color: #e6edf3;
+      cursor: pointer;
+      font: inherit;
+      padding: 9px 12px;
+    }
+    button:hover:enabled { background: #315372; }
+    button:disabled { cursor: wait; opacity: .55; }
+    .template-buttons, .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+    .template-button.active { border-color: #9ecbff; background: #315372; }
+    .filter-options {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 8px;
+    }
+    .filter-options label {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 5px;
+      padding: 8px;
+    }
+    .filter-options input { margin-top: 4px; }
+    .task-search {
+      box-sizing: border-box;
+      width: 100%;
+      margin: 10px 0;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      color: #e6edf3;
+      font: inherit;
+      padding: 9px 10px;
+    }
+    .state-export-input {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 84px;
+      margin: 8px 0;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      color: #e6edf3;
+      font: 13px/1.4 Consolas, monospace;
+      padding: 9px 10px;
+      overflow-wrap: anywhere;
+    }
+    .constraint-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin: 12px 0;
+    }
+    .constraint-grid label { display: grid; gap: 5px; }
+    .constraint-input {
+      width: 120px;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      color: #e6edf3;
+      font: inherit;
+      padding: 7px 9px;
+    }
+    .task-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .action-choice-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .action-choice-list li { margin: 0; }
+    .action-choice {
+      box-sizing: border-box;
+      width: min(100%, 420px);
+      padding: 4px 8px;
+      font-size: 12px;
+      line-height: 1.35;
+      text-align: left;
+      white-space: normal;
+    }
+    .task-item {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .task-item h3 { margin: 0; font-size: 1rem; line-height: 1.3; }
+    .task-item button { align-self: flex-start; max-width: 100%; text-align: left; }
+    .task-item p { margin: 0; }
+    .task-item .action-meta { color: #9ecbff; font-size: 13px; }
+    .task-item .action-context, .task-item ul { color: #b7c3cf; font-size: 13px; }
+    .task-item ul { margin: 0; padding-left: 20px; }
+    .task-item li { margin: 2px 0; }
+    .task-item .route-warning { color: #ffd27f; font-size: 13px; }
+    .muted { color: #93a4b5; font-size: 13px; }
+    .status { min-height: 1.5em; color: #8bd5a5; white-space: pre-wrap; }
+    .status.warning { color: #ffd27f; }
+    .status.error { color: #ff9a9a; }
+    .result-diagnostics { white-space: normal; }
+    .state-summary { color: #9ecbff; }
+    .search-tree-toggle { display: flex; align-items: center; gap: 6px; }
+    .search-tree-node {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 5px;
+      margin: 5px 0;
+      padding: 6px 9px;
+    }
+    .search-tree-node summary { overflow-wrap: anywhere; }
+    .search-tree-children { margin-left: 12px; }
+    .search-tree-meta { color: #93a4b5; font-size: 13px; }
+    .controls { margin: 12px 0; }
+    ol { padding-left: 24px; }
+    li { margin: 5px 0; }
+    .goal-controls {
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      margin: 16px 0;
+      padding: 16px;
+    }
+    .explorer-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      align-items: start;
+      gap: 16px;
+    }
+    .route-column, .state-column {
+      min-width: 0;
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .state-column {
+      position: sticky;
+      top: 16px;
+      box-sizing: border-box;
+      max-height: calc(100dvh - 32px);
+      overflow: auto;
+      overscroll-behavior-y: contain;
+      z-index: 1;
+    }
+    .column-heading, .modal-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .column-heading h2, .modal-heading h2 { margin: 0; }
+    .route-list, .state-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .route-list { display: flex; flex-direction: column; gap: 8px; }
+    .route-state-button {
+      width: 100%;
+      text-align: left;
+      background: #111820;
+    }
+    .route-state-button.selected {
+      border-color: #9ecbff;
+      background: #253f56;
+    }
+    .route-action {
+      margin-left: 20px;
+      padding: 8px 12px;
+      border-left: 2px solid #536474;
+      color: #d3dee8;
+    }
+    .route-action-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .route-action-icon {
+      display: inline-grid;
+      place-items: center;
+      flex: 0 0 26px;
+      height: 26px;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      line-height: 1;
+    }
+    .route-action-icon.quest-marker {
+      color: #ffdb66;
+      border-color: #8d7440;
+      font-size: 20px;
+      font-weight: 800;
+    }
+    .route-action-meta { color: #9ecbff; font-size: 13px; }
+    .route-action-description { color: #b7c3cf; font-size: 13px; }
+    .route-action-description p { margin: 3px 0 0; }
+    .state-column details {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      margin: 10px 0;
+      padding: 10px 12px;
+    }
+    .state-list { display: grid; gap: 6px; margin-top: 8px; }
+    .state-list li { overflow-wrap: anywhere; }
+    .item-label { display: flex; justify-content: space-between; gap: .75em; }
+    .item-quantity { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .quest-objectives { margin: 4px 0; padding-left: 1.5em; }
+    .quest-log-status { margin-left: .5em; }
+    dialog {
+      width: min(760px, calc(100vw - 48px));
+      max-height: 85vh;
+      color: #e6edf3;
+      background: #18212b;
+      border: 1px solid #536474;
+      border-radius: 8px;
+      padding: 18px;
+    }
+    dialog::backdrop { background: rgb(0 0 0 / 65%); }
+    pre {
+      background: #111820;
+      border-radius: 5px;
+      overflow: auto;
+      padding: 12px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    @media (max-width: 900px) {
+      body { padding: 12px; }
+      .explorer-layout { grid-template-columns: minmax(0, 1fr); }
+      .column-heading { align-items: flex-start; flex-direction: column; }
+      .state-column {
+        grid-row: 1;
+        top: 0;
+        max-height: 45dvh;
+      }
+      .route-column :focus { scroll-margin-top: 45dvh; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>FakeWoW Scenario Explorer</h1>
+    <p>Choose a starting state, inspect the actions available there, and optionally build a full plan from that same simulated state.</p>
+    <p class="muted">Route optimization uses GoalPlanner. Tree capture runs with the expansion limit below and may return an unproven partial result; uncheck it for an unlimited search. All changes stay in FakeWoW and never affect the live WoW character.</p>
+    <div id="status" class="status" role="status">Loading state templates...</div>
+  </header>
+
+  <section>
+    <h2>Starting state</h2>
+    <label for="state-export-input" class="muted">Or paste a TTFW1/TTFW2 state export</label>
+    <textarea id="state-export-input" class="state-export-input" rows="3"
+      maxlength="2097160" spellcheck="false"
+      aria-describedby="state-input-status"></textarea>
+    <div class="controls">
+      <button id="load-state" type="button">Load pasted state</button>
+    </div>
+    <div id="state-input-status" class="status" role="status"></div>
+    <div id="input-storage-status" class="status warning" role="status" hidden></div>
+    <div id="template-buttons" class="template-buttons" role="group" aria-label="Starting state templates"></div>
+  </section>
+
+  <section id="simulator" hidden>
+    <section class="goal-controls">
+      <h2>Path constraints</h2>
+      <p class="muted">The quest-level gap is checked against the player level at each simulated step.</p>
+      <div class="constraint-grid">
+        <label for="quest-level-gap">
+          Exclude quests this many or more levels above the simulated player
+          <input id="quest-level-gap" class="constraint-input" type="number"
+            min="0" max="60" step="1" value="2">
+          <span class="muted">0 disables this constraint; 2 excludes quests 2+ levels above.</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="goal-controls">
+      <h2>Quest and task filters</h2>
+      <p class="muted">After changing a source checkbox, refresh candidates or optimize again.</p>
+      <div id="goal-filters" class="filter-options"></div>
+      <div class="constraint-grid">
+        <label for="planning-horizon-levels">
+          Quest planning horizon above the starting level
+          <input id="planning-horizon-levels" class="constraint-input" type="number"
+            min="1" max="60" step="1" value="4">
+          <span class="muted">Caps the quest levels included in the plan. The cap stays fixed as you level up along the route.</span>
+        </label>
+      </div>
+      <div class="controls">
+        <button id="apply-path-constraints" type="button" disabled>Apply horizon and level gap</button>
+      </div>
+      <div id="constraint-status" class="status" role="status">Load a starting state to edit the horizon and level gap.</div>
+      <button id="get-goals" type="button">Find goal candidates</button>
+      <div id="goal-filter-status" class="status" role="status">Choose task sources for discovery, actions, and optimization.</div>
+    </section>
+
+    <div class="explorer-layout">
+      <section class="route-column">
+        <div class="column-heading">
+          <h2>Route</h2>
+          <div class="controls">
+            <button id="build-plan" type="button" disabled>Optimize route</button>
+            <button id="cancel-plan" type="button" hidden>Cancel optimization</button>
+            <label class="search-tree-toggle muted">
+              <input id="capture-search-tree" type="checkbox" checked>
+              Capture up to 1,000 trace entries
+            </label>
+            <label class="search-tree-toggle muted" for="search-expansion-limit">
+              Stop diagnostic run after
+              <input id="search-expansion-limit" class="constraint-input"
+                type="number" min="1" max="1000000" step="1000" value="10000">
+              states
+            </label>
+            <button id="get-tasks" type="button" disabled>Refresh candidates</button>
+            <button id="unmapped-open" type="button" disabled>Unmapped planner items</button>
+          </div>
+        </div>
+        <div id="plan-status" class="status" role="status">Choose a starting state to build a route.</div>
+        <ol id="route-nodes" class="route-list"></ol>
+
+        <h3>Available actions at selected state</h3>
+        <p class="muted">These are the optimizer's available actions, not its recommended route or the full task catalog. Actions are shown nearest first by estimated travel time, with unknown estimates last. Task duration is shown separately. Applying an action simulates travel to its destination and completion.</p>
+        <label for="task-search" class="muted">Search candidate actions</label>
+        <input id="task-search" class="task-search" type="search" autocomplete="off">
+        <div id="task-status" class="status" role="status">Choose a starting state to inspect optimizer candidates.</div>
+        <ul id="task-options" class="action-choice-list"></ul>
+
+        <details id="goal-data-section" class="collapsible-section">
+          <summary>Goal candidates and breakdowns</summary>
+          <details id="goal-results-section">
+            <summary>Goal candidates at this state</summary>
+            <label for="goal-search" class="muted">Search by goal, quest, or ID</label>
+            <input id="goal-search" class="task-search" type="search" autocomplete="off">
+            <div id="goal-status" class="status" role="status">Find goal candidates to see matching goals.</div>
+            <ul id="goal-options" class="task-list"></ul>
+          </details>
+          <p class="muted">Build breakdowns to inspect quest requirements and prerequisites for the discovered goals.</p>
+          <button id="convert-goals" type="button" disabled>Build goal breakdowns</button>
+          <h3>Goal breakdowns</h3>
+          <label for="objective-search" class="muted">Search by goal, quest, requirement, or ID</label>
+          <input id="objective-search" class="task-search" type="search" autocomplete="off">
+          <div id="objective-status" class="status" role="status">Build goal breakdowns to inspect quest requirements and prerequisites.</div>
+          <ul id="objective-options" class="task-list"></ul>
+        </details>
+
+        <details id="plan-summary-details" hidden>
+          <summary>Plan metadata</summary>
+          <pre id="plan-summary"></pre>
+        </details>
+        <details id="search-tree-details" hidden>
+          <summary>Explored search tree</summary>
+          <p class="muted">A diagnostic run stopped at its expansion limit is incomplete and does not prove an optimal route. Uncheck tree capture for an unlimited optimization run.</p>
+          <p id="search-tree-summary" class="muted"></p>
+          <button id="download-search-tree" type="button">Download captured tree JSON</button>
+          <div id="search-tree"></div>
+        </details>
+      </section>
+
+      <section class="state-column" aria-labelledby="selected-state-heading" tabindex="0">
+        <div class="column-heading">
+          <h2 id="selected-state-heading">Selected state</h2>
+          <div class="controls">
+            <button id="undo" type="button" disabled>Undo route step</button>
+            <button id="restart" type="button" disabled>Restart starting state</button>
+          </div>
+        </div>
+        <p id="state-summary" class="state-summary"></p>
+        <details id="quest-log-section" open>
+          <summary>Quest log</summary>
+          <ul id="quest-log" class="state-list"></ul>
+        </details>
+        <details id="inventory-section">
+          <summary>Inventory</summary>
+          <ul id="inventory" class="state-list"></ul>
+        </details>
+        <details id="bank-section">
+          <summary>Bank</summary>
+          <ul id="bank" class="state-list"></ul>
+        </details>
+        <details id="skills-section">
+          <summary>Skills and professions</summary>
+          <ul id="skills" class="state-list"></ul>
+        </details>
+        <details id="state-data-section">
+          <summary>Full state data</summary>
+          <pre id="state-data"></pre>
+        </details>
+      </section>
+    </div>
+
+    <dialog id="unmapped-dialog" aria-labelledby="unmapped-title">
+      <div class="modal-heading">
+        <h2 id="unmapped-title">Unmapped actions</h2>
+        <button id="unmapped-close" type="button">Close</button>
+      </div>
+      <p id="unmapped-summary" class="muted"></p>
+      <ul id="unmapped-options" class="task-list"></ul>
+    </dialog>
+  </section>
+
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const INPUT_STORAGE_PREFIX = "todoTracker.fakewow.input.";
+    const templateButtons = [];
+    let activeTemplate = null;
+    let rootStateExport = "";
+    let activePlannerSettings = null;
+    let constraintsDirty = false;
+    let currentStateSnapshot = null;
+    let currentCandidatePreview = null;
+    let routeStates = [];
+    let routeSteps = [];
+    let selectedRouteStateIndex = 0;
+    let activeSearchTree = null;
+    let currentFilters = null;
+    let currentGoalIDs = [];
+    let availableGoals = [];
+    let availableObjectives = [];
+    let unmappedTasks = [];
+    let goalWarnings = [];
+    let objectiveWarnings = [];
+    let requestID = 0;
+    let activeScenarioRequests = 0;
+    let savedScenarioControlStates = null;
+
+    const TEMPLATE_LABELS = {
+      "43to44": "Level 43 to 44",
+      "level1": "Level 1 Human Paladin",
+      "toomanyunmapped": "Many unmapped tasks",
+      "v2_obres_issue": "v2 objective issue",
+      "wont_finish_build_issue": "Route build issue"
+    };
+    const FILTER_OPTIONS = [
+      { id: "quests", label: "Active quests" },
+      { id: "turnIns", label: "Quest turn-ins" },
+      { id: "availableQuests", label: "Available quests" },
+      { id: "availableQuestNPC", label: "NPC-started quests" },
+      { id: "availableQuestMobDrops", label: "Mob-drop quests" },
+      { id: "availableQuestOther", label: "Other quest starters" },
+      { id: "pvpQuests", label: "PvP quests" },
+      { id: "includeDungeons", label: "Include dungeon quests" },
+      { id: "bookQuests", label: "Book quests" },
+      { id: "classSkills", label: "Class skills" },
+      { id: "flightPathsUndiscovered", label: "Undiscovered flight paths" }
+    ];
+    const DEFAULT_GOAL_FILTERS = {
+      ...Object.fromEntries(FILTER_OPTIONS.map(({ id }) => [id, true])),
+      classSkills: false,
+      flightPathsUndiscovered: false
+    };
+    const TASK_KIND_LABELS = {
+      availableQuest: "Quest pickup",
+      objective: "Quest progress task",
+      turnin: "Quest turn-in",
+      dungeonEntry: "Dungeon entry",
+      bookPickup: "Book pickup",
+      bookTurnIn: "Book turn-in",
+      classSkill: "Class skill",
+      flightPath: "Flight path",
+      xpGrind: "XP grind"
+    };
+    const ROUTE_ACTION_ICONS = {
+      availableQuest: "!",
+      turnin: "?",
+      objective: "\u{1F5FA}\uFE0F",
+      objectiveKill: "\u2694\uFE0F",
+      objectiveCollect: "\u{1F45D}",
+      dungeonEntry: "\u{1F6AA}",
+      bookPickup: "\u{1F4D6}",
+      bookTurnIn: "\u{1F4D5}",
+      classSkill: "\u{1F4DC}",
+      flightPath: "\u{1F985}",
+      xpGrind: "\u2B06\uFE0F"
+    };
+
+    function makeElement(tag, text, className) {
+      const element = document.createElement(tag);
+      if (text !== undefined) element.textContent = text;
+      if (className) element.className = className;
+      return element;
+    }
+
+    function setStatus(message, kind = "") {
+      $("status").textContent = message;
+      $("status").className = kind ? `status ${kind}` : "status";
+    }
+
+    function renderResultStatus(id, message, warnings = [], isError = false) {
+      const status = $(id);
+      status.textContent = message;
+      status.className = isError ? "status error" : "status";
+      const notes = [...new Set(warnings)].filter((note) =>
+        typeof note === "string" && note.trim() && note !== message);
+      if (!notes.length) return;
+      const details = makeElement("details", undefined, "muted result-diagnostics");
+      const list = makeElement("ul");
+      notes.forEach((note) => list.append(makeElement("li", note)));
+      details.append(makeElement("summary", "Diagnostics"), list);
+      status.append(details);
+    }
+
+    function savedInput(id) {
+      try {
+        return sessionStorage.getItem(INPUT_STORAGE_PREFIX + id);
+      } catch {
+        warnInputStorage();
+        return null;
+      }
+    }
+
+    function saveInput(id, value) {
+      try {
+        sessionStorage.setItem(INPUT_STORAGE_PREFIX + id, value);
+      } catch {
+        warnInputStorage();
+      }
+    }
+
+    function warnInputStorage() {
+      const status = $("input-storage-status");
+      status.textContent = "Some inputs could not be saved or restored in this tab.";
+      status.hidden = false;
+    }
+
+    function rememberInput(id, onInput, checkbox = false) {
+      const input = $(id);
+      const property = checkbox ? "checked" : "value";
+      const saved = savedInput(id);
+      if (saved !== null) input[property] = checkbox ? saved === "true" : saved;
+      input.addEventListener(checkbox ? "change" : "input", () => {
+        saveInput(id, input[property]);
+        onInput?.();
+      });
+    }
+
+    function pathConstraintValues() {
+      const questLevelGap = Number($("quest-level-gap").value);
+      const planningHorizonLevels = Number($("planning-horizon-levels").value);
+      if (!Number.isInteger(questLevelGap) || questLevelGap < 0 || questLevelGap > 60) {
+        return { error: "Quest-level gap must be a whole number from 0 to 60." };
+      }
+      if (!Number.isInteger(planningHorizonLevels)
+        || planningHorizonLevels < 1 || planningHorizonLevels > 60) {
+        return { error: "Planning horizon must be a whole number from 1 to 60." };
+      }
+      return { questLevelGap, planningHorizonLevels };
+    }
+
+    function settingsWithSourceFilters(base = {}) {
+      const settings = JSON.parse(JSON.stringify(base));
+      if (currentFilters) {
+        const { includeDungeons, ...goalFilters } = currentFilters;
+        settings.goalFilters = { ...(settings.goalFilters || {}), ...goalFilters };
+        settings.includeDungeons = includeDungeons;
+      }
+      return settings;
+    }
+
+    function settingsWithPathConstraints() {
+      const values = pathConstraintValues();
+      if (values.error) throw new Error(values.error);
+      const base = activePlannerSettings
+        || currentStateSnapshot?.state?.plannerSettings
+        || {};
+      const settings = settingsWithSourceFilters(base);
+      settings.constraints = {
+        ...(settings.constraints || {}),
+        questLevelGap: values.questLevelGap,
+        planningHorizonLevels: values.planningHorizonLevels
+      };
+      return settings;
+    }
+
+    function syncPathConstraints(snapshot) {
+      activePlannerSettings = snapshot?.state?.plannerSettings
+        && typeof snapshot.state.plannerSettings === "object"
+        ? JSON.parse(JSON.stringify(snapshot.state.plannerSettings))
+        : null;
+      const constraints = activePlannerSettings?.constraints
+        || activePlannerSettings?.goalPlan?.constraints || {};
+      const questLevelGap = Number(constraints.questLevelGap
+        ?? activePlannerSettings?.questLevelGap);
+      const planningHorizonLevels = Number(constraints.planningHorizonLevels
+        ?? activePlannerSettings?.goalPlan?.planningHorizonLevels);
+      $("quest-level-gap").value = savedInput("quest-level-gap") ?? (Number.isInteger(questLevelGap)
+        && questLevelGap >= 0 && questLevelGap <= 60 ? questLevelGap : 2);
+      $("planning-horizon-levels").value = savedInput("planning-horizon-levels")
+        ?? (Number.isInteger(planningHorizonLevels)
+        && planningHorizonLevels >= 1 && planningHorizonLevels <= 60
+        ? planningHorizonLevels : 4);
+      renderGoalFilters({
+        ...DEFAULT_GOAL_FILTERS,
+        ...activePlannerSettings?.goalFilters,
+        includeDungeons: activePlannerSettings?.includeDungeons !== false
+      });
+      updatePathConstraintStatus();
+    }
+
+    function updatePathConstraintStatus() {
+      const values = pathConstraintValues();
+      const original = activePlannerSettings?.constraints
+        || activePlannerSettings?.goalPlan?.constraints || {};
+      const originalGap = Number(original.questLevelGap
+        ?? activePlannerSettings?.questLevelGap ?? 2);
+      const originalHorizon = Number(original.planningHorizonLevels
+        ?? activePlannerSettings?.goalPlan?.planningHorizonLevels ?? 4);
+      constraintsDirty = Boolean(values.error)
+        || values.questLevelGap !== originalGap
+        || values.planningHorizonLevels !== originalHorizon;
+      const needsApply = Boolean(values.error) || constraintsDirty;
+      $("apply-path-constraints").disabled =
+        !currentStateSnapshot || Boolean(values.error) || !constraintsDirty;
+      $("get-goals").disabled = needsApply || !currentStateSnapshot;
+      $("convert-goals").disabled = needsApply || currentGoalIDs.length === 0;
+      $("get-tasks").disabled = needsApply || !currentStateSnapshot;
+      $("build-plan").disabled = needsApply || !currentStateSnapshot;
+      if (values.error) {
+        $("constraint-status").textContent = values.error;
+        $("constraint-status").className = "status error";
+      } else {
+        $("constraint-status").textContent = constraintsDirty
+          ? "Path constraints changed; apply them before exploring or optimizing."
+          : "Path constraints are applied to the selected state.";
+        $("constraint-status").className = "status";
+      }
+    }
+
+    function encodeStateExport(state) {
+      const payload = {
+        format: "ToDoTracker-FakeWoW-State",
+        version: 2,
+        state
+      };
+      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      }
+      return `TTFW2:${btoa(binary)}`;
+    }
+
+    function levelOneTemplate() {
+      return encodeStateExport({
+        level: 1,
+        faction: "Alliance",
+        class: "PALADIN",
+        race: "Human",
+        inCombat: false,
+        worldPosition: {
+          c: 0,
+          x: -8940.701171875,
+          y: -129.85125732421875,
+          zone: "Elwynn Forest"
+        },
+        quests: {},
+        completedQuests: {},
+        questObjectives: {},
+        questReadyToTurnIn: {},
+        bags: {},
+        bank: {},
+        knownFlightPaths: {},
+        skills: {},
+        knownSpells: {},
+        knownRecipes: {},
+        professions: {},
+        professionSlots: {},
+        xpState: { level: 1, xp: 0, maxLevel: 60 },
+        plannerSettings: {
+          planTarget: { mode: "reachLevel", level: 2 },
+          constraints: { questLevelGap: 2, planningHorizonLevels: 4 },
+          goalFilters: {
+            quests: true,
+            turnIns: true,
+            availableQuests: true,
+            availableQuestNPC: true,
+            availableQuestMobDrops: true,
+            availableQuestOther: true,
+            pvpQuests: true,
+            bookQuests: false,
+            classSkills: false,
+            flightPathsUndiscovered: false
+          },
+        }
+      });
+    }
+
+    function normalizeArray(value) {
+      if (Array.isArray(value)) return value;
+      if (!value || typeof value !== "object") return [];
+      return Object.keys(value)
+        .sort((left, right) => Number(left) - Number(right))
+        .map((key) => value[key]);
+    }
+
+    function isStateSnapshot(value) {
+      return value !== null
+        && typeof value === "object"
+        && value.state !== null
+        && typeof value.state === "object"
+        && typeof value.stateExport === "string";
+    }
+
+    // Every scenario request carries the state export it operates on; the
+    // server keeps no session. The browser owns history and undo.
+    function scenarioRequest(body = {}) {
+      const request = { ...body };
+      request.state = currentStateSnapshot?.stateExport || rootStateExport;
+      request.settings = settingsWithSourceFilters(request.settings
+        || activePlannerSettings || currentStateSnapshot?.state?.plannerSettings || {});
+      return request;
+    }
+
+    function displayTemplateName(name) {
+      return TEMPLATE_LABELS[name] || name.replaceAll("_", " ");
+    }
+
+    function addTemplate(name, state) {
+      const button = makeElement("button", displayTemplateName(name), "template-button");
+      button.type = "button";
+      button.addEventListener("click", () => selectTemplate(name, state));
+      $("template-buttons").append(button);
+      templateButtons.push({ name, button });
+    }
+
+    function setScenarioRequestPending(pending) {
+      if (pending) {
+        if (activeScenarioRequests === 0) {
+          const controls = [
+            ...document.querySelectorAll(
+              "#simulator button, #simulator input, #load-state, #state-export-input, .template-button"
+            )
+          ];
+          savedScenarioControlStates = new Map(
+            controls.map((control) => [control, control.disabled])
+          );
+          controls.forEach((control) => { control.disabled = true; });
+        }
+        activeScenarioRequests += 1;
+          return;
+        }
+
+      activeScenarioRequests = Math.max(0, activeScenarioRequests - 1);
+      if (activeScenarioRequests !== 0 || !savedScenarioControlStates) return;
+      savedScenarioControlStates.forEach((disabled, control) => {
+        if (control.isConnected) control.disabled = disabled;
+      });
+      savedScenarioControlStates = null;
+    }
+
+    async function postJSON(path, body) {
+      setScenarioRequestPending(true);
+      try {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result.error || `Request failed (${response.status}).`);
+        }
+        return result;
+      } finally {
+        setScenarioRequestPending(false);
+      }
+    }
+
+    async function selectTemplate(name, state) {
+      activeTemplate = name;
+      rootStateExport = state;
+      activePlannerSettings = null;
+      constraintsDirty = false;
+      currentCandidatePreview = null;
+      routeStates = [];
+      routeSteps = [];
+      selectedRouteStateIndex = 0;
+      currentStateSnapshot = null;
+      currentFilters = { ...DEFAULT_GOAL_FILTERS };
+      currentGoalIDs = [];
+      availableGoals = [];
+      availableObjectives = [];
+      unmappedTasks = [];
+      const thisRequest = ++requestID;
+      $("simulator").hidden = false;
+      templateButtons.forEach(({ name: templateName, button }) => {
+        button.classList.toggle("active", templateName === activeTemplate);
+      });
+      $("state-summary").textContent = "Initializing simulated state...";
+      $("state-data").textContent = "";
+      $("goal-filters").replaceChildren();
+      $("goal-options").replaceChildren();
+      $("objective-options").replaceChildren();
+      $("task-options").replaceChildren();
+      $("route-nodes").replaceChildren();
+      $("unmapped-options").replaceChildren();
+      $("plan-summary-details").hidden = true;
+      $("plan-status").textContent = "Initializing simulated state...";
+      $("goal-status").textContent = "";
+      $("objective-status").textContent = "";
+      $("task-status").textContent = "";
+      $("goal-data-section").open = false;
+      $("goal-results-section").open = false;
+      $("convert-goals").disabled = true;
+      $("get-tasks").disabled = true;
+      $("unmapped-open").disabled = true;
+      $("build-plan").disabled = true;
+      $("get-goals").disabled = true;
+      $("undo").disabled = true;
+      $("restart").disabled = true;
+      if ($("unmapped-dialog").open) $("unmapped-dialog").close();
+      try {
+        const result = await postJSON("/api/state", { state });
+        if (thisRequest !== requestID) return;
+        const stateSnapshot = result.stateSnapshot;
+        if (!isStateSnapshot(stateSnapshot)) {
+          throw new Error("The API returned an invalid state snapshot.");
+        }
+        routeStates = [stateSnapshot];
+        currentStateSnapshot = stateSnapshot;
+        renderState(stateSnapshot);
+        syncPathConstraints(stateSnapshot);
+        $("goal-status").textContent = "Choose source filters, then find goal candidates.";
+        $("objective-status").textContent =
+          "Build goal breakdowns to inspect quest requirements and prerequisites.";
+        $("task-status").textContent = constraintsDirty
+          ? "Apply your path constraints to load available actions."
+          : "Loading the optimizer's candidates...";
+        $("plan-status").textContent =
+          "State initialized. Manually traverse optimizer candidates or optimize a route.";
+        $("plan-status").className = "status";
+        $("restart").disabled = false;
+        renderRoute();
+        if (name === "custom") {
+          $("state-input-status").textContent = "Pasted state loaded.";
+          $("state-input-status").className = "status";
+        }
+        await getTasks();
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("state-summary").textContent = "";
+        $("goal-status").textContent = error.message;
+        $("goal-status").className = "status error";
+        $("plan-status").textContent = `State initialization failed: ${error.message}`;
+        $("plan-status").className = "status error";
+        if (name === "custom") {
+          $("state-input-status").textContent = error.message;
+          $("state-input-status").className = "status error";
+        }
+      }
+    }
+
+    async function loadPastedState() {
+      const state = $("state-export-input").value.trim();
+      if (!state) {
+        $("state-input-status").textContent = "Paste a TTFW1/TTFW2 state export first.";
+        $("state-input-status").className = "status error";
+        return;
+      }
+      if (!state.startsWith("TTFW1:") && !state.startsWith("TTFW2:")) {
+        $("state-input-status").textContent =
+          "State export must begin with TTFW1: or TTFW2:.";
+        $("state-input-status").className = "status error";
+        return;
+      }
+      $("state-input-status").textContent = "Loading pasted state...";
+      $("state-input-status").className = "status";
+      await selectTemplate("custom", state);
+    }
+
+    function locationText(point, name, space = "world") {
+      point = point || {};
+      const zoneIsMapID = /^\d+$/.test(String(point.zone ?? ""));
+      const label = name || point.name || point.n || (!zoneIsMapID && point.zone);
+      const parts = label ? [label] : [];
+      const mapID = point.mapID ?? (zoneIsMapID ? point.zone : null);
+      const mapX = space === "map" ? point.x : point.mx;
+      const mapY = space === "map" ? point.y : point.my;
+      const hasMapCoordinates = Number.isFinite(mapX) && Number.isFinite(mapY);
+      if ((mapID !== null && mapID !== undefined) || hasMapCoordinates) {
+        parts.push(`UI map #${mapID ?? "unknown"}${hasMapCoordinates
+          ? `: ${(mapX * 100).toFixed(2)}, ${(mapY * 100).toFixed(2)} (%)` : ""}`);
+      }
+      const hasWorldCoordinates = space === "world" && Number.isFinite(point.c)
+        && Number.isFinite(point.x) && Number.isFinite(point.y);
+      if (hasWorldCoordinates) {
+        parts.push(`World (continent ${point.c}): ${point.x.toFixed(3)}, ${point.y.toFixed(3)}`);
+      }
+      if (!hasMapCoordinates && !hasWorldCoordinates) parts.push("coordinates unavailable");
+      return parts.join(" | ");
+    }
+
+    function taskLocationText(task) {
+      return locationText(task.point || task.stop?.point, task.locationName);
+    }
+
+    function stateSummary(state) {
+      const activeQuests = state.quests || state.activeQuests || {};
+      const bagItems = state.bags || state.bagItems || {};
+      const locations = [];
+      if (state.mapPosition) locations.push(locationText(state.mapPosition, null, "map"));
+      if (state.worldPosition) locations.push(locationText(state.worldPosition));
+      if (!locations.length) {
+        locations.push(locationText(state.position, null,
+          Number.isFinite(state.position?.c) ? "world" : "map"));
+      }
+      const location = locations.join(" | ");
+      const identity = [state.race, state.class, state.faction]
+        .filter(Boolean).join(" ");
+      return `${identity ? `${identity} | ` : ""}Level ${state.level ?? "?"}; `
+        + `${Object.keys(activeQuests).length} active quest(s); `
+        + `${Object.keys(bagItems).length} bag item stack(s); `
+        + `${location}.`;
+    }
+
+    function stateEntries(value) {
+      return value && typeof value === "object" && !Array.isArray(value)
+        ? Object.entries(value) : [];
+    }
+
+    function renderStateList(sectionID, listID, title, entries, formatEntry) {
+      const list = $(listID);
+      list.replaceChildren();
+      const summary = $(`${sectionID}`).querySelector("summary");
+      summary.textContent = `${title} (${entries.length})`;
+      if (!entries.length) {
+        list.append(makeElement("li", "None"));
+        return;
+      }
+      entries.forEach(([id, value]) => {
+        const row = makeElement("li");
+        row.append(formatEntry(id, value));
+        list.append(row);
+      });
+    }
+
+    function renderItemList(id, title, items, itemNames) {
+      const entries = stateEntries(items).map(([itemID, value]) => {
+        const record = value && typeof value === "object" ? value : {};
+        const count = typeof value === "number" ? value : record.count ?? record.quantity;
+        const name = record.name || record.title || itemNames?.[itemID];
+        return [itemID, { count, name }];
+      }).sort(([idA, a], [idB, b]) =>
+        Number(!a.name) - Number(!b.name)
+        || (a.name || "").localeCompare(b.name || "") || Number(idA) - Number(idB));
+      renderStateList(`${id}-section`, id, title, entries, (itemID, { name, count }) => {
+        const label = makeElement("div", undefined, "item-label");
+        const identity = makeElement("div");
+        identity.append(makeElement("strong", name || `Item #${itemID}`));
+        if (name) identity.append(makeElement("div", `Item #${itemID}`, "muted"));
+        label.append(identity);
+        if (count !== undefined) label.append(makeElement("span", `× ${count}`, "item-quantity"));
+        return label;
+      });
+    }
+
+    function renderQuestLog(snapshot, state) {
+      const log = snapshot?.questLog;
+      const entries = log ? normalizeArray(log.entries) : stateEntries(state.quests || state.activeQuests)
+        .filter(([, quest]) => Boolean(quest))
+        .map(([questID, quest]) => ({
+          questID,
+          title: quest.title || quest.name,
+          readyToTurnIn: (state.questReadyToTurnIn?.[questID] ?? quest.complete) === true,
+          objectives: stateEntries(state.questObjectives?.[questID]).map(([id, progress]) => ({
+            id, text: progress.text,
+            current: progress.current ?? progress.numFulfilled,
+            required: progress.required ?? progress.numRequired,
+            complete: progress.complete === true || progress.finished === true
+          }))
+        }));
+      const slots = Number.isFinite(log?.capacity) ? `${entries.length}/${log.capacity}` : entries.length;
+      $("quest-log-section").querySelector("summary").textContent = `Quest log (${slots})`;
+      const list = $("quest-log");
+      list.replaceChildren();
+      if (!entries.length) list.append(makeElement("li", "No active quests"));
+      for (const quest of entries) {
+        const row = makeElement("li");
+        row.append(makeElement("strong", quest.title
+          ? `${quest.title} (#${quest.questID})` : `Quest #${quest.questID}`));
+        row.append(makeElement("span", quest.readyToTurnIn ? "Ready to turn in" : "In progress",
+          "muted quest-log-status"));
+        const objectives = makeElement("ul", undefined, "quest-objectives");
+        for (const objective of normalizeArray(quest.objectives)) {
+          let text = objective.text || `Objective ${objective.id}`;
+          if (Number.isFinite(objective.current) && Number.isFinite(objective.required)
+              && objective.required > 0) {
+            const count = `${objective.current}/${objective.required}`;
+            text = /\b\d+\s*\/\s*\d+\b/.test(text)
+              ? text.replace(/\b\d+\s*\/\s*\d+\b/, count) : `${text} (${count})`;
+          }
+          if (objective.complete) text += " — Complete";
+          objectives.append(makeElement("li", text));
+        }
+        if (objectives.children.length) row.append(objectives);
+        else if (!quest.readyToTurnIn) row.append(makeElement("div", "No objective details available", "muted"));
+        list.append(row);
+      }
+    }
+
+    function renderState(snapshot) {
+      currentStateSnapshot = snapshot;
+      const state = snapshot?.state || {};
+      $("state-summary").textContent = stateSummary(state);
+      $("state-data").textContent = JSON.stringify(state, null, 2);
+
+      renderQuestLog(snapshot, state);
+      renderItemList("inventory", "Inventory", state.bags || state.bagItems, snapshot?.itemNames);
+      renderItemList("bank", "Bank", state.bank || state.bankItems, snapshot?.itemNames);
+      const skills = [
+        ...stateEntries(state.skills).map(([id, value]) => [`Skill ${id}`, value]),
+        ...stateEntries(state.professions).map(([id, value]) => [`Profession ${id}`, value])
+      ];
+      renderStateList("skills-section", "skills", "Skills and professions",
+        skills,
+        (id, value) => {
+          const record = value && typeof value === "object" ? value : {};
+          const rank = record.rank ?? record.value ?? record.skill;
+          return `${record.name || id}${rank === undefined ? "" : ` — ${rank}`}`;
+        });
+    }
+
+    function renderGoalFilters(filters) {
+      const container = $("goal-filters");
+      container.replaceChildren();
+      currentFilters = { ...filters };
+      FILTER_OPTIONS.forEach(({ id, label }) => {
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        const key = `source.${id}`;
+        const saved = savedInput(key);
+        input.checked = saved === null ? filters[id] === true : saved === "true";
+        currentFilters[id] = input.checked;
+        input.addEventListener("change", () => {
+          currentFilters[id] = input.checked;
+          saveInput(key, input.checked);
+          invalidateSourceFilters();
+        });
+        const text = makeElement("span", label);
+        const wrapper = makeElement("label");
+        wrapper.append(input, text);
+        container.append(wrapper);
+      });
+    }
+
+    function invalidateSourceFilters() {
+      ++requestID;
+      currentGoalIDs = [];
+      availableGoals = [];
+      availableObjectives = [];
+      goalWarnings = [];
+      objectiveWarnings = [];
+      $("goal-options").replaceChildren();
+      $("objective-options").replaceChildren();
+      $("goal-status").textContent = "Source filters changed. Find goal candidates to refresh discovery.";
+      $("goal-status").className = "status";
+      $("objective-status").textContent =
+        "Build goal breakdowns for the updated candidates.";
+      $("objective-status").className = "status";
+      $("goal-filter-status").textContent = "Source filters apply to discovery, available actions, and optimization.";
+      $("goal-filter-status").className = "status";
+      $("convert-goals").disabled = true;
+      currentCandidatePreview = null;
+      unmappedTasks = [];
+      renderCandidateList();
+      $("task-status").textContent = "Source filters changed. Refresh candidates to see matching actions.";
+      $("get-tasks").disabled = constraintsDirty || !currentStateSnapshot;
+      $("plan-summary-details").hidden = true;
+      $("search-tree-details").hidden = true;
+      activeSearchTree = null;
+      $("plan-status").textContent =
+        "Source filters changed. Existing route history is kept; optimize again to use the new filters.";
+      $("plan-status").className = "status";
+    }
+
+    function appendTaskDetails(card, task) {
+      const details = task.details || {};
+      const meta = [TASK_KIND_LABELS[task.kind] || task.kind];
+      const relatedObjective = task.objectiveID
+        ? availableObjectives.find((objective) => objective.id === task.objectiveID)
+        : null;
+      if (relatedObjective) meta.push(`Goal: ${relatedObjective.title}`);
+      else if (task.objectiveID) meta.push(`Goal: ${task.objectiveID}`);
+      else if (!task.goalID && task.id) meta.push("Standalone task");
+      const questID = task.questID || details.questID;
+      if (questID) meta.push(`Quest #${questID}`);
+      if (details.questLevel !== undefined && details.questLevel !== null) {
+        meta.push(`Quest level ${details.questLevel}`);
+      }
+      if (details.requiredPlayerLevel !== undefined && details.requiredPlayerLevel !== null) {
+        meta.push(`Requires level ${details.requiredPlayerLevel}`);
+      }
+      if (task.status === "blacklisted") meta.push("Blacklisted");
+      card.append(makeElement("p", meta.join(" | "), "action-meta"));
+      if (task.point || task.locationName) {
+        card.append(makeElement("p", `Destination: ${taskLocationText(task)}`, "action-context"));
+      }
+
+      if (Number.isFinite(task.travelTimeSeconds)) {
+        const totalSeconds = Math.round(task.travelTimeSeconds);
+        const minutes = Math.floor(totalSeconds / 60);
+        const seconds = totalSeconds % 60;
+        const duration = minutes
+          ? `${minutes}m${seconds ? ` ${seconds}s` : ""}`
+          : `${seconds}s`;
+        const location = task.locationName ? ` to ${task.locationName}` : "";
+        card.append(makeElement(
+          "p", `Estimated travel time: ${duration}${location}`, "action-context"
+        ));
+      } else if (task.locationStatus === "unmapped") {
+        card.append(makeElement(
+          "p",
+          `No travel-time estimate: ${task.unmappedReason || "Location is unmapped."}`,
+          "route-warning"
+        ));
+        if (task.locationDiagnostics) {
+          const diagnostics = document.createElement("details");
+          diagnostics.append(makeElement("summary", "Location resolution details"));
+          diagnostics.append(makeElement(
+            "pre", JSON.stringify(task.locationDiagnostics, null, 2)
+          ));
+          card.append(diagnostics);
+        }
+      }
+
+      const objectives = normalizeArray(details.objectives);
+      if (objectives.length) {
+        card.append(makeElement("strong", "Quest requirements", "action-context"));
+        const list = makeElement("ul");
+        objectives.forEach((objective) => {
+          const progress = objective.current !== undefined
+            ? ` (${objective.current}/${objective.required})` : "";
+          list.append(makeElement("li", `${objective.text || "Requirement"}${progress}`));
+        });
+        card.append(list);
+      }
+
+      for (const [label, locations] of [
+        ["Starts", details.starts],
+        ["Turn-in", details.turnIns]
+      ]) {
+        const names = normalizeArray(locations)
+          .map((location) => location?.name)
+          .filter((name) => typeof name === "string" && name !== "");
+        if (names.length) {
+          card.append(makeElement("p", `${label}: ${[...new Set(names)].join(", ")}`, "action-context"));
+        }
+      }
+
+      if (details.itemID) {
+        card.append(makeElement("p", `Item #${details.itemID}`, "action-context"));
+      }
+      if (details.location) {
+        card.append(makeElement("p", `Location: ${details.location}`, "action-context"));
+      }
+      if (Array.isArray(details) && details.length) {
+        card.append(makeElement("p", details.join(" | "), "action-context"));
+      }
+      if (details.prerequisites && Object.keys(details.prerequisites).length) {
+        const expandable = document.createElement("details");
+        expandable.append(makeElement("summary", "Quest requirements"));
+        expandable.append(makeElement("pre", JSON.stringify(details.prerequisites, null, 2)));
+        card.append(expandable);
+      }
+    }
+
+    function actionTooltip(task) {
+      const details = task.details || {};
+      const title = task.title || task.id || "Action";
+      const lines = [title, TASK_KIND_LABELS[task.kind] || task.kind || "Action"];
+      const relatedObjective = task.objectiveID
+        ? availableObjectives.find((objective) => objective.id === task.objectiveID)
+        : null;
+      if (relatedObjective) lines.push(`Goal: ${relatedObjective.title}`);
+      else if (task.objectiveID) lines.push(`Goal: ${task.objectiveID}`);
+
+      const questID = task.questID || details.questID;
+      if (questID) {
+        const quest = [`Quest #${questID}`];
+        if (details.questLevel !== undefined && details.questLevel !== null) {
+          quest.push(`level ${details.questLevel}`);
+        }
+        if (details.requiredPlayerLevel !== undefined
+          && details.requiredPlayerLevel !== null) {
+          quest.push(`requires player level ${details.requiredPlayerLevel}`);
+        }
+        lines.push(quest.join(" | "));
+      }
+
+      if (Number.isFinite(task.travelTimeSeconds)) {
+        const seconds = Math.round(task.travelTimeSeconds);
+        const travel = `Estimated travel: ${seconds}s`;
+        lines.push(task.locationName ? `${travel} to ${task.locationName}` : travel);
+      }
+      if (!task.noLocation) lines.push(`Destination: ${taskLocationText(task)}`);
+      for (const [label, locations] of [
+        ["Starts", details.starts],
+        ["Turn-in", details.turnIns]
+      ]) {
+        const names = normalizeArray(locations)
+          .map((location) => location?.name)
+          .filter((name) => typeof name === "string" && name !== "");
+        if (names.length) lines.push(`${label}: ${[...new Set(names)].join(", ")}`);
+      }
+
+      normalizeArray(details.objectives).forEach((objective) => {
+        const progress = objective.current !== undefined
+          ? ` (${objective.current}/${objective.required})` : "";
+        lines.push(`- ${objective.text || "Requirement"}${progress}`);
+      });
+      if (details.itemID) lines.push(`Item #${details.itemID}`);
+      if (details.location) lines.push(`Location: ${details.location}`);
+      return lines.join("\n");
+    }
+
+    function renderGoals(snapshot, stateSnapshot = snapshot) {
+      renderState(stateSnapshot);
+      renderGoalFilters(snapshot.filters || currentFilters || DEFAULT_GOAL_FILTERS);
+      availableGoals = normalizeArray(snapshot.goals);
+      currentGoalIDs = availableGoals
+        .map((goal) => goal.id)
+        .filter((id) => typeof id === "string" && id !== "");
+      goalWarnings = normalizeArray(snapshot.warnings)
+        .filter((warning) => typeof warning === "string" && warning !== "");
+      renderGoalList();
+      $("convert-goals").disabled = currentGoalIDs.length === 0;
+    }
+
+    function renderGoalList() {
+      const search = $("goal-search").value.trim().toLowerCase();
+      const goals = availableGoals.filter((goal) => {
+        if (!search) return true;
+        const searchable = [
+          goal.title,
+          goal.id,
+          goal.kind,
+          goal.status,
+          JSON.stringify(goal.details || {})
+        ].join(" ").toLowerCase();
+        return searchable.includes(search);
+      });
+      const summary = search
+        ? `${goals.length} goal(s) match; showing all matches out of ${availableGoals.length} discovered.`
+        : `Showing all ${goals.length} discovered goal(s).`;
+      renderResultStatus("goal-status",
+        goals.length ? summary : "No goals match these filters or this search.", goalWarnings);
+
+      const options = $("goal-options");
+      options.replaceChildren();
+      goals.forEach((goal) => {
+        const item = makeElement("li", undefined, "task-item");
+        item.append(makeElement("h3", goal.title || goal.id || "Goal"));
+        const meta = [goal.kind || "Goal", goal.status || "available"];
+        if (goal.details?.questID) meta.push(`Quest #${goal.details.questID}`);
+        if (goal.details?.questLevel !== undefined) {
+          meta.push(`Quest level ${goal.details.questLevel}`);
+        }
+        if (goal.details?.requiredPlayerLevel !== undefined) {
+          meta.push(`Requires level ${goal.details.requiredPlayerLevel}`);
+        }
+        item.append(makeElement("p", meta.join(" | "), "action-meta"));
+        if (goal.selectable === false) {
+          item.append(makeElement("p", "This quest is blacklisted.", "muted"));
+        }
+        options.append(item);
+      });
+    }
+
+    function renderObjectives(snapshot, stateSnapshot = snapshot) {
+      renderState(stateSnapshot);
+      availableObjectives = normalizeArray(snapshot.objectives);
+      objectiveWarnings = normalizeArray(snapshot.warnings)
+        .filter((warning) => typeof warning === "string" && warning !== "");
+      renderObjectiveList();
+    }
+
+    function renderObjectiveList() {
+      const search = $("objective-search").value.trim().toLowerCase();
+      const objectives = availableObjectives.filter((objective) => {
+        if (!search) return true;
+        const searchable = [
+          objective.title,
+          objective.id,
+          objective.kind,
+          objective.goalTitle,
+          objective.goalID,
+          objective.questID,
+          JSON.stringify(objective.details || {})
+        ].join(" ").toLowerCase();
+        return searchable.includes(search);
+      });
+      const goalCount = new Set(objectives.map((objective) => objective.goalID)).size;
+      const summary = search
+        ? `${objectives.length} goal breakdown(s) match across ${goalCount} goal(s).`
+        : `Showing ${objectives.length} goal breakdown(s) across ${goalCount} goal(s).`;
+      renderResultStatus("objective-status", objectives.length ? summary
+        : "No goal breakdowns are available for these candidates at this state.", objectiveWarnings);
+
+      const options = $("objective-options");
+      options.replaceChildren();
+      const groups = new Map();
+      objectives.forEach((objective) => {
+        const key = objective.goalID || objective.id;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(objective);
+      });
+      groups.forEach((items, goalID) => {
+        const group = makeElement("li", undefined, "task-item");
+        group.append(makeElement("h3", items[0].title || goalID));
+        const list = makeElement("ul");
+        items.forEach((objective) => {
+          const item = makeElement("li", undefined, "objective-item");
+          item.append(makeElement("h4", objective.title || objective.id || "Goal breakdown"));
+          appendTaskDetails(item, objective);
+          list.append(item);
+        });
+        group.append(list);
+        options.append(group);
+      });
+    }
+
+    function routeStepTitle(step, index) {
+      return step.title || step.questTitle || step.objectiveText || step.name
+        || `Route step ${index + 1}`;
+    }
+
+    function routeActionIcon(task) {
+      const objectiveType = task.kind === "objective"
+        ? task.stop?.objectiveTaskType ?? task.objectiveTaskType
+        : null;
+      const iconKind = objectiveType === "kill" ? "objectiveKill"
+        : objectiveType === "collect" ? "objectiveCollect" : task.kind;
+      const glyph = Object.hasOwn(ROUTE_ACTION_ICONS, iconKind)
+        ? ROUTE_ACTION_ICONS[iconKind] : "\u2192";
+      const icon = makeElement("span", glyph, glyph === "!" || glyph === "?"
+        ? "route-action-icon quest-marker" : "route-action-icon");
+      icon.setAttribute("aria-hidden", "true");
+      return icon;
+    }
+
+    function taskObjective(task) {
+      if (task.kind === "turnin") {
+        return task.futureTurnIn
+          ? "Complete objectives, then turn in this quest"
+          : "Turn in this quest";
+      }
+      const defaults = {
+        availableQuest: "Pick up this quest",
+        objective: "Complete this quest objective",
+        classSkill: "Learn this class skill",
+        flightPath: "Discover this flight path",
+        bookPickup: "Collect this book",
+        bookTurnIn: "Turn in this book",
+        dungeonEntry: "Enter the dungeon",
+        xpGrind: "Defeat enemies to earn XP"
+      };
+      return task.objectiveText || defaults[task.kind] || "";
+    }
+
+    function describeSimulatedAction(action, task) {
+      const questID = action.questID ?? task.questID;
+      const questTitle = task.questTitle
+        || (questID ? `Quest #${questID}` : "this quest");
+      switch (action.type) {
+        case "acceptQuest":
+          return `Accept ${questTitle}.`;
+        case "completeQuestObjective": {
+          const objective = task.objectiveText
+            || `objective #${action.objectiveID ?? "unknown"}`;
+          const required = Number(action.required);
+          const requirement = Number.isFinite(required) && required > 0
+            && !/\d+\s*\/\s*\d+/.test(objective)
+            ? ` (${required} required)` : "";
+          return `Complete ${objective}${requirement} for ${questTitle}.`;
+        }
+        case "turnInQuest":
+          return `Turn in ${questTitle}.`;
+        case "lootItem": {
+          const itemID = action.itemID ?? task.objectiveItemID ?? task.bookItemID;
+          const count = Number(action.count);
+          const quantity = Number.isFinite(count) && count > 1 ? `${count} × ` : "";
+          return `Collect ${quantity}${task.bookName || `item #${itemID ?? "unknown"}`}.`;
+        }
+        case "handInBook": {
+          const itemID = action.itemID ?? task.bookItemID;
+          return `Hand in ${task.bookName || `book item #${itemID ?? "unknown"}`}.`;
+        }
+        case "learnFlightPath": {
+          const flightPath = task.questTitle || task.name
+            || `flight path #${action.flightPathID ?? "unknown"}`;
+          return `Discover ${flightPath}.`;
+        }
+        case "learnSpell":
+          return `Learn ${task.questTitle || `spell #${action.spellID ?? "unknown"}`}.`;
+        case "train": {
+          const skill = `skill #${action.skillID ?? "unknown"}`;
+          const value = Number(action.value);
+          return Number.isFinite(value)
+            ? `Train ${skill} to rank ${value}.`
+            : `Train ${skill}.`;
+        }
+        case "grindForXP": {
+          const kills = Number(action.kills);
+          const count = Number.isFinite(kills) && kills > 0
+            ? ` (${kills} ${kills === 1 ? "kill" : "kills"})` : "";
+          return `Earn XP by defeating NPC #${action.npcID ?? "unknown"}${count}.`;
+        }
+        case "levelUp":
+          return `Reach level ${action.level}.`;
+        default: {
+          const label = typeof action.type === "string"
+            ? action.type.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase()
+            : "planner action";
+          return `Apply ${label}.`;
+        }
+      }
+    }
+
+    function appendTaskDescription(container, task, includeActions = false, className = "action-context") {
+      const objective = taskObjective(task);
+      if (objective) {
+        const progress = typeof task.progressText === "string" && task.progressText !== ""
+          ? ` (${task.progressText})` : "";
+        container.append(makeElement("p", `Objective: ${objective}${progress}`, className));
+      }
+      normalizeArray(task.details)
+        .filter((detail) => typeof detail === "string" && detail !== "")
+        .forEach((detail) => {
+          container.append(makeElement("p", `- ${detail}`, className));
+        });
+      if (includeActions) {
+        const descriptions = normalizeArray(task.actions)
+          .map((action) => describeSimulatedAction(action, task))
+          .filter((description) => description !== "");
+        if (descriptions.length) {
+          container.append(makeElement("strong", "Simulated actions", className));
+          const list = makeElement("ul");
+          descriptions.forEach((description) => {
+            list.append(makeElement("li", description));
+          });
+          container.append(list);
+        }
+      }
+    }
+
+    function routeTravelLabel(task, from, to) {
+      const seconds = task.estimatedTravelSeconds ?? task.travelTimeSeconds;
+      const travel = Number.isFinite(seconds) && seconds >= 0
+        ? `travel ~${Math.round(seconds)}s` : "travel time unavailable";
+      const distance = from && to && from.c === to.c
+        && [from.c, from.x, from.y, to.x, to.y].every(Number.isFinite)
+        ? Math.hypot(to.x - from.x, to.y - from.y) : null;
+      const distanceLabel = Number.isFinite(distance)
+        ? `${Math.round(distance)} yd straight-line` : "straight-line distance unavailable";
+      return [travel, distanceLabel, task.hearthstone || task.hearthstoneBefore ? "via Hearthstone" : ""]
+        .filter(Boolean).join(" | ");
+    }
+
+    function renderRoute() {
+      const options = $("route-nodes");
+      options.replaceChildren();
+      routeStates.forEach((stateSnapshot, index) => {
+        const stateItem = makeElement("li");
+        const stateButton = makeElement(
+          "button",
+          `${index === 0 ? "Starting state" : `State after step ${index}`} — ${stateSummary(stateSnapshot.state || {})}`,
+          "route-state-button"
+        );
+        stateButton.type = "button";
+        stateButton.classList.toggle("selected", index === selectedRouteStateIndex);
+        stateButton.addEventListener("click", () => selectRouteState(index));
+        stateItem.append(stateButton);
+        options.append(stateItem);
+
+        if (index < routeSteps.length) {
+          const step = routeSteps[index];
+          const task = step.task || step;
+          const actionItem = makeElement("li", undefined, "route-action");
+          const title = makeElement("div", undefined, "route-action-title");
+          title.append(routeActionIcon(task), makeElement("span", routeStepTitle(task, index)));
+          actionItem.append(title);
+          const metadata = [
+            step.source === "optimized" ? "Optimized action" : "Manual action",
+            TASK_KIND_LABELS[task.kind] || task.kind,
+            Number.isFinite(step.task?.estimatedTaskSeconds)
+              ? `task ${Math.round(step.task.estimatedTaskSeconds)}s` : "",
+            routeTravelLabel(task, stateSnapshot.state?.worldPosition,
+              routeStates[index + 1]?.state?.worldPosition)
+          ].filter(Boolean);
+          if (metadata.length) {
+            actionItem.append(makeElement("div", metadata.join(" | "), "route-action-meta"));
+          }
+          appendTaskDescription(
+            actionItem,
+            task,
+            false,
+            "route-action-description"
+          );
+          if (!task.noLocation) {
+            actionItem.append(makeElement(
+              "div", `Destination: ${taskLocationText(task)}`, "route-action-description"
+            ));
+          }
+          options.append(actionItem);
+        }
+      });
+      $("undo").disabled = selectedRouteStateIndex === 0;
+      $("restart").disabled = routeStates.length <= 1;
+    }
+
+    function markGoalDiscoveryStale() {
+      currentGoalIDs = [];
+      availableGoals = [];
+      availableObjectives = [];
+      goalWarnings = [];
+      objectiveWarnings = [];
+      $("goal-options").replaceChildren();
+      $("objective-options").replaceChildren();
+      $("goal-status").textContent = "The selected state changed. Find goal candidates again.";
+      $("objective-status").textContent =
+        "Find goal candidates, then build their breakdowns for this state.";
+      $("convert-goals").disabled = true;
+    }
+
+    function renderSearchTree(goalSearch) {
+      const entries = normalizeArray(goalSearch?.searchTree);
+      const details = $("search-tree-details");
+      const container = $("search-tree");
+      container.replaceChildren();
+      activeSearchTree = entries.length ? {
+        nodes: entries,
+        limit: goalSearch.searchTreeLimit,
+        omittedNodes: goalSearch.searchTreeOmittedNodes || 0
+      } : null;
+      details.hidden = entries.length === 0;
+      if (!entries.length) return;
+
+      const omitted = activeSearchTree.omittedNodes;
+      $("search-tree-summary").textContent = omitted
+        ? `${entries.length} trace entries captured; ${omitted} later search node(s) omitted after the ${activeSearchTree.limit}-entry limit.`
+        : `${entries.length} trace entr${entries.length === 1 ? "y" : "ies"} captured.`;
+      const containers = new Map();
+      const statusText = {
+        incumbent: "New best solution",
+        goal: "Goal reached",
+        prunedlowerBound: "Pruned by lower bound",
+        prunedmemoized: "Pruned as an equal-or-cheaper duplicate",
+        prunedByIncumbent: "No viable branch beats the current best",
+        prunedByIncumbentBranch: "Pruned: branch cost already exceeds the current best",
+        deadEnd: "No viable next actions",
+        discoveryFailed: "Quest discovery failed",
+        interrupted: "Search interrupted"
+      };
+      entries.forEach((entry) => {
+        const branch = makeElement("details", undefined, "search-tree-node");
+        branch.open = entry.parentID === undefined || entry.parentID === null;
+        const status = statusText[entry.status] || entry.status || "Visited";
+        const cost = Number.isFinite(entry.costSeconds)
+          ? `${entry.costSeconds.toFixed(1)}s` : "unknown cost";
+        branch.append(makeElement("summary", `${status}: ${entry.task || "Task"} (${cost})`));
+        const body = makeElement("div", undefined, "search-tree-children");
+        const metrics = [
+          `Depth ${entry.depth}`,
+          Number.isFinite(entry.lowerBoundSeconds)
+            ? `lower bound ${entry.lowerBoundSeconds.toFixed(1)}s` : "",
+          Number.isFinite(entry.remainingTaskSeconds)
+            ? `remaining task ${entry.remainingTaskSeconds.toFixed(1)}s` : "",
+          Number.isFinite(entry.remainingTravelSeconds)
+            ? `remaining travel bound ${entry.remainingTravelSeconds.toFixed(1)}s` : "",
+          entry.taskKind || "",
+          entry.routeKey || ""
+        ];
+        if (Number.isFinite(entry.travelSeconds)) {
+          metrics.push(`travel ${entry.travelSeconds.toFixed(1)}s`);
+        }
+        if (Number.isFinite(entry.taskSeconds)) {
+          metrics.push(`task ${entry.taskSeconds.toFixed(1)}s`);
+        }
+        if (Number.isFinite(entry.candidateCount)) {
+          metrics.push(`${entry.applicableActionCount} applicable / ${entry.candidateCount} checked`);
+        }
+        if (entry.generatedBranchCount) {
+          metrics.push(`${entry.generatedBranchCount} child branch(es)`);
+        }
+        if (entry.incumbentPruneCount) {
+          metrics.push(`${entry.incumbentPruneCount} pruned by current best`);
+        }
+        body.append(makeElement("div", metrics.filter(Boolean).join(" | "), "search-tree-meta"));
+        branch.append(body);
+        const parent = containers.get(entry.parentID);
+        (parent || container).append(branch);
+        containers.set(entry.id, body);
+      });
+    }
+
+    function downloadSearchTree() {
+      if (!activeSearchTree) return;
+      const blob = new Blob([JSON.stringify(activeSearchTree, null, 2)], {
+        type: "application/json"
+      });
+      const url = URL.createObjectURL(blob);
+      const link = makeElement("a");
+      link.href = url;
+      link.download = "todotracker-search-tree.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+
+    function renderPlan(snapshot) {
+      const route = normalizeArray(snapshot.route);
+      const stateSnapshots = normalizeArray(snapshot.stateSnapshots);
+      if (stateSnapshots.length !== route.length + 1
+        || stateSnapshots.some((state) => !isStateSnapshot(state))) {
+        throw new Error("The optimizer returned incomplete state snapshots for its route.");
+      }
+      const prefixIndex = selectedRouteStateIndex;
+      const prefixHistory = normalizeArray(routeStates[prefixIndex]?.history)
+        .map((item) => ({ id: item.id, title: item.title }));
+      routeSteps = routeSteps.slice(0, prefixIndex);
+      routeStates = routeStates.slice(0, prefixIndex + 1);
+      routeStates[prefixIndex] = { ...stateSnapshots[0], history: prefixHistory };
+
+      route.forEach((step, index) => {
+        const title = routeStepTitle(step, index);
+        routeSteps.push({ source: "optimized", title, task: step });
+        const history = [
+          ...normalizeArray(routeStates[prefixIndex + index].history),
+          { id: step.taskID || step.id || step.routeKey || `route-step-${index + 1}`, title }
+        ];
+        routeStates.push({ ...stateSnapshots[index + 1], history });
+      });
+      currentStateSnapshot = routeStates[prefixIndex];
+      const summary = snapshot.summary || {};
+      const goalSearch = summary.goalSearch || {};
+      const diagnosticLimitReached = Number.isFinite(goalSearch.maxExpansions)
+        && goalSearch.expandedStates >= goalSearch.maxExpansions
+        && goalSearch.exact !== true;
+      const baseStatus = snapshot.message || snapshot.status || "Plan built.";
+      const status = diagnosticLimitReached
+        && !baseStatus.toLowerCase().includes("diagnostic limit")
+        ? `${baseStatus} Diagnostic limit reached; this route is not proven optimal.`
+        : baseStatus;
+      const metrics = [
+        `${route.length} planned task(s)`,
+        Number.isFinite(goalSearch.searchElapsedSeconds)
+          ? `search ${goalSearch.searchElapsedSeconds.toFixed(3)}s` : "",
+        summary.estimatedTaskSeconds !== undefined
+          ? `task time ${summary.estimatedTaskSeconds}s` : "",
+        summary.estimatedTravelSeconds !== undefined
+          ? `travel time ${summary.estimatedTravelSeconds}s` : ""
+      ].filter(Boolean);
+      renderResultStatus("plan-status",
+        `${status}${metrics.length ? ` | ${metrics.join(" | ")}` : ""}`,
+        [goalSearch.discoveryWarning], snapshot.status === "failed");
+      $("plan-summary").textContent = JSON.stringify(summary, null, 2);
+      $("plan-summary-details").hidden = false;
+      renderSearchTree(summary.goalSearch || {});
+      renderRoute();
+      renderState(currentStateSnapshot);
+    }
+
+    function candidatePresentation(candidate) {
+      const stop = candidate.stop || {};
+      const id = candidate.routeKey || "Unknown planner action";
+      const title = stop.questTitle || stop.name || stop.objectiveText || id;
+      return {
+        id,
+        title,
+        actionTitle: stop.kind === "availableQuest"
+          ? `Accept: ${title}`
+          : stop.kind === "turnin"
+            ? `Turn in: ${title}`
+            : stop.kind === "objective"
+              ? `Complete objective: ${stop.objectiveText || title}`
+              : stop.kind === "flightPath"
+                ? `Discover: ${title}`
+                : stop.kind === "classSkill"
+                  ? `Learn: ${title}`
+                  : stop.kind === "bookPickup"
+                    ? `Collect: ${title}`
+                    : stop.kind === "bookTurnIn"
+                      ? `Hand in: ${title}`
+                      : stop.kind === "xpGrind"
+                        ? `Earn XP: ${title}`
+                        : title,
+        kind: stop.kind || "action",
+        questID: stop.questID,
+        questTitle: stop.questTitle,
+        questLevel: stop.questLevel,
+        requiredPlayerLevel: stop.requiredPlayerLevel,
+        objectiveText: stop.objectiveText,
+        progressText: stop.progressText,
+        objectiveRequired: stop.objectiveRequired,
+        objectiveItemID: stop.objectiveItemID,
+        bookItemID: stop.bookItemID,
+        bookName: stop.bookName,
+        locationName: stop.targetName || stop.name || candidate.point?.name || candidate.point?.n,
+        point: stop.noLocation ? null : candidate.point || stop.point,
+        noLocation: stop.noLocation === true,
+        estimatedTaskSeconds: candidate.estimatedTaskSeconds,
+        estimatedTravelSeconds: candidate.estimatedTravelSeconds,
+        travelEstimateError: candidate.travelEstimateError,
+        hearthstone: candidate.hearthstone === true,
+        actions: normalizeArray(candidate.actions),
+        stop
+      };
+    }
+
+    function unmappedPlannerItems(groups) {
+      return normalizeArray(groups).flatMap((group) =>
+        normalizeArray(group?.items).map((item) => ({
+          ...item,
+          source: group?.title || "Planner tasks"
+        }))
+      );
+    }
+
+    function renderCandidates(snapshot, stateSnapshot = currentStateSnapshot) {
+      currentCandidatePreview = snapshot || {};
+      if (stateSnapshot) renderState(stateSnapshot);
+      unmappedTasks = unmappedPlannerItems(snapshot?.unmapped);
+      renderCandidateList();
+    }
+
+    function renderCandidateList() {
+      const search = $("task-search").value.trim().toLowerCase();
+      const candidates = normalizeArray(currentCandidatePreview?.candidates)
+        .map((candidate) => ({ candidate, task: candidatePresentation(candidate) }))
+        .sort((left, right) => {
+          const travelTime = ({ task }) =>
+            Number.isFinite(task.estimatedTravelSeconds) && task.estimatedTravelSeconds >= 0
+              ? task.estimatedTravelSeconds : Infinity;
+          const leftTime = travelTime(left);
+          const rightTime = travelTime(right);
+          return leftTime === rightTime ? 0 : leftTime < rightTime ? -1 : 1;
+        })
+        .filter(({ candidate, task }) => {
+        if (!search) return true;
+        const searchable = [
+          task.title,
+          task.actionTitle,
+          task.id,
+          task.kind,
+          task.questID,
+          task.locationName,
+          JSON.stringify(candidate.stop || {}),
+          JSON.stringify(candidate.actions || [])
+        ].join(" ").toLowerCase();
+        return searchable.includes(search);
+      });
+      const preview = currentCandidatePreview || {};
+      const status = preview.error
+        ? preview.error
+        : preview.complete
+          ? "The planner goal is complete; no further candidate actions are available."
+          : search
+            ? `${candidates.length} available action(s) match this search.`
+            : `${candidates.length} available action(s) at this state.`;
+      renderResultStatus("task-status", status, [
+        preview.searchInfo?.discoveryWarning,
+        preview.searchInfo?.unestimatedCandidateWarning,
+        preview.travelModelError
+      ], Boolean(preview.error));
+      $("unmapped-open").textContent = `Unmapped planner items (${unmappedTasks.length})`;
+      $("unmapped-open").disabled = unmappedTasks.length === 0;
+      $("unmapped-summary").textContent =
+        unmappedTasks.length === 1 ? "1 planner item could not be mapped to a route stop."
+          : `${unmappedTasks.length} planner items could not be mapped to route stops.`;
+
+      const options = $("task-options");
+      options.replaceChildren();
+      const unmappedOptions = $("unmapped-options");
+      unmappedOptions.replaceChildren();
+      candidates.forEach(({ candidate, task }) => {
+        const item = makeElement("li", undefined, "task-item");
+        item.append(makeElement("h3", task.title));
+
+        const metadata = [TASK_KIND_LABELS[task.kind] || task.kind];
+        if (task.questID) metadata.push(`Quest #${task.questID}`);
+        if (task.questLevel !== undefined) metadata.push(`Quest level ${task.questLevel}`);
+        if (task.requiredPlayerLevel !== undefined) {
+          metadata.push(`Requires level ${task.requiredPlayerLevel}`);
+        }
+        if (Number.isFinite(task.estimatedTaskSeconds)) {
+          metadata.push(`task ${Math.round(task.estimatedTaskSeconds)}s`);
+        }
+        if (Number.isFinite(task.estimatedTravelSeconds)) {
+          metadata.push(`travel ${Math.round(task.estimatedTravelSeconds)}s`);
+        }
+        if (task.hearthstone) metadata.push("hearthstone travel branch");
+        item.append(makeElement("p", metadata.join(" | "), "action-meta"));
+        appendTaskDescription(item, task, true);
+        if (!task.noLocation) {
+          item.append(makeElement("p", `Destination: ${taskLocationText(task)}`, "action-context"));
+        }
+        if (task.noLocation) {
+          item.append(makeElement(
+            "p", "No mapped destination; this candidate has no travel leg in the preview.",
+            "route-warning"
+          ));
+        } else if (task.travelEstimateError) {
+          item.append(makeElement(
+            "p",
+            `This action is applicable, but its travel/cost estimate is unavailable: ${task.travelEstimateError}`,
+            "route-warning"
+          ));
+        }
+        const button = makeElement("button", "Apply action", "action-choice");
+        button.type = "button";
+        button.title = actionTooltip(task);
+        button.setAttribute("aria-label", `Apply ${task.actionTitle}`);
+        button.addEventListener("click", () => applyCandidate(candidate));
+        item.append(button);
+        options.append(item);
+      });
+
+      unmappedTasks.forEach((entry) => {
+        const item = makeElement("li", undefined, "task-item");
+        const title = entry.title || entry.task?.title
+          || entry.task?.questTitle || "Unmapped planner item";
+        item.append(makeElement("h3", title));
+        item.append(makeElement("p", `Source: ${entry.source}`, "action-meta"));
+        item.append(makeElement("p", entry.reason || "No route mapping was provided.", "route-warning"));
+        if (entry.task) appendTaskDetails(item, entry.task);
+        for (const [label, values] of [
+          ["Starters checked", entry.diagnostics?.sources],
+          ["Lookup details", entry.diagnostics?.reasons]
+        ]) {
+          const lines = normalizeArray(values);
+          if (!lines.length) continue;
+          item.append(makeElement("strong", label, "action-context"));
+          const list = makeElement("ul");
+          lines.forEach((line) => list.append(makeElement("li", line)));
+          item.append(list);
+        }
+        unmappedOptions.append(item);
+      });
+    }
+
+    async function loadCandidatesForCurrentState(thisRequest) {
+      $("get-tasks").disabled = true;
+      $("task-status").textContent = "Loading available actions for this state...";
+      $("task-status").className = "status";
+      $("task-options").replaceChildren();
+      try {
+        const result = await postJSON("/api/candidates", scenarioRequest({ prefix: [] }));
+        if (thisRequest !== requestID) return;
+        if (!isStateSnapshot(result.stateSnapshot)
+          || !result.candidatePreview || typeof result.candidatePreview !== "object"
+          || !("candidates" in result.candidatePreview)) {
+          throw new Error("The API returned invalid candidate-preview data.");
+        }
+        renderCandidates(
+          result.candidatePreview,
+          currentStateSnapshot || result.stateSnapshot
+        );
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("task-status").textContent = error.message;
+        $("task-status").className = "status error";
+      } finally {
+        if (thisRequest === requestID) $("get-tasks").disabled = false;
+      }
+    }
+
+    async function selectRouteState(index) {
+      if (constraintsDirty) {
+        $("constraint-status").textContent =
+          "Apply the edited path constraints before changing the selected state.";
+        $("constraint-status").className = "status warning";
+        return;
+      }
+      const stateSnapshot = routeStates[index];
+      if (!stateSnapshot?.stateExport) return;
+      const thisRequest = ++requestID;
+      selectedRouteStateIndex = index;
+      currentStateSnapshot = stateSnapshot;
+      currentCandidatePreview = null;
+      markGoalDiscoveryStale();
+      renderRoute();
+      renderState(stateSnapshot);
+      await loadCandidatesForCurrentState(thisRequest);
+    }
+
+    async function getGoals() {
+      if (constraintsDirty) return;
+      const thisRequest = ++requestID;
+      $("get-goals").disabled = true;
+      $("convert-goals").disabled = true;
+      $("goal-filter-status").textContent = "Finding goal candidates with the selected source filters...";
+      $("goal-filter-status").className = "status";
+      $("goal-status").textContent = "Finding goal candidates...";
+      $("goal-status").className = "status";
+      $("goal-options").replaceChildren();
+      $("objective-options").replaceChildren();
+      availableObjectives = [];
+      try {
+        const result = await postJSON("/api/goals",
+          scenarioRequest({ goalFilters: currentFilters }));
+        if (thisRequest !== requestID) return;
+        renderGoals(result.goalSnapshot || {}, currentStateSnapshot || result.stateSnapshot);
+        $("goal-filter-status").textContent =
+          "Goal discovery is ready. Expand Goal candidates and breakdowns to inspect the results.";
+        $("goal-filter-status").className = "status";
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("goal-filter-status").textContent = error.message;
+        $("goal-filter-status").className = "status error";
+      } finally {
+        if (thisRequest === requestID) $("get-goals").disabled = false;
+      }
+    }
+
+    async function convertGoals() {
+      if (constraintsDirty) return;
+      if (!currentGoalIDs.length) return;
+      const thisRequest = ++requestID;
+      $("convert-goals").disabled = true;
+      $("objective-status").textContent = "Building goal breakdowns...";
+      $("objective-status").className = "status";
+      $("objective-options").replaceChildren();
+      try {
+        const result = await postJSON("/api/objectives", scenarioRequest({
+          goalIDs: currentGoalIDs,
+          goalFilters: currentFilters
+        }));
+        if (thisRequest !== requestID) return;
+        renderObjectives(result.objectiveSnapshot || {}, currentStateSnapshot || result.stateSnapshot);
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("objective-status").textContent = error.message;
+        $("objective-status").className = "status error";
+      } finally {
+        if (thisRequest === requestID) {
+          $("convert-goals").disabled = currentGoalIDs.length === 0;
+        }
+      }
+    }
+
+    async function getTasks() {
+      if (constraintsDirty) return;
+      const thisRequest = ++requestID;
+      await loadCandidatesForCurrentState(thisRequest);
+    }
+
+    async function applyCandidate(candidate) {
+      if (constraintsDirty) return;
+      if (!candidate || typeof candidate.routeKey !== "string") return;
+      const selectedTask = candidatePresentation(candidate);
+      const thisRequest = ++requestID;
+      $("task-status").textContent = "Simulating travel and completing the selected action...";
+      $("task-status").className = "status";
+      $("task-options").replaceChildren();
+      try {
+        const result = await postJSON("/api/candidate/apply", scenarioRequest({
+          routeKey: candidate.routeKey,
+          hearthstone: candidate.hearthstone === true
+        }));
+        if (thisRequest !== requestID) return;
+        if (!isStateSnapshot(result.stateSnapshot)) {
+          throw new Error("The API returned an invalid applied-candidate state.");
+        }
+        const title = selectedTask.title || candidate.routeKey;
+        const nextHistory = [
+          ...normalizeArray(routeStates[selectedRouteStateIndex].history),
+          { id: candidate.routeKey, title }
+        ];
+        const nextState = { ...result.stateSnapshot, history: nextHistory };
+        routeSteps = routeSteps.slice(0, selectedRouteStateIndex);
+        routeStates = routeStates.slice(0, selectedRouteStateIndex + 1);
+        routeSteps.push({
+          source: "manual",
+          title,
+          task: selectedTask
+        });
+        routeStates.push(nextState);
+        selectedRouteStateIndex = routeSteps.length;
+        currentStateSnapshot = routeStates[selectedRouteStateIndex];
+        markGoalDiscoveryStale();
+        renderRoute();
+        renderState(currentStateSnapshot);
+        await loadCandidatesForCurrentState(thisRequest);
+        $("plan-status").textContent =
+          "Manual planner traversal updated. Optimize from this state to compare with the best route.";
+        $("plan-status").className = "status";
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("task-status").textContent = error.message;
+        $("task-status").className = "status error";
+      }
+    }
+
+    async function undoTask() {
+      if (selectedRouteStateIndex === 0) return;
+      const targetIndex = selectedRouteStateIndex - 1;
+      routeSteps = routeSteps.slice(0, targetIndex);
+      routeStates = routeStates.slice(0, targetIndex + 1);
+      selectedRouteStateIndex = targetIndex;
+      currentStateSnapshot = routeStates[targetIndex];
+      renderRoute();
+      await selectRouteState(targetIndex);
+    }
+
+    async function restartState() {
+      if (!rootStateExport) return;
+      const thisRequest = ++requestID;
+      $("plan-status").textContent = "Restarting the template state...";
+      $("plan-status").className = "status";
+      try {
+        const result = await postJSON("/api/state", {
+          state: rootStateExport,
+          settings: settingsWithPathConstraints()
+        });
+        if (thisRequest !== requestID) return;
+        if (!isStateSnapshot(result.stateSnapshot)) {
+          throw new Error("The API returned an invalid state snapshot.");
+        }
+        routeStates = [result.stateSnapshot];
+        routeSteps = [];
+        selectedRouteStateIndex = 0;
+        currentStateSnapshot = result.stateSnapshot;
+        syncPathConstraints(result.stateSnapshot);
+        currentCandidatePreview = null;
+        availableGoals = [];
+        availableObjectives = [];
+        currentGoalIDs = [];
+        goalWarnings = [];
+        objectiveWarnings = [];
+        $("goal-options").replaceChildren();
+        $("objective-options").replaceChildren();
+        $("goal-status").textContent = "Find goal candidates to see matching goals.";
+        $("objective-status").textContent = "Build goal breakdowns to inspect quest requirements and prerequisites.";
+        $("goal-filter-status").textContent = "Template restarted. Find goal candidates to refresh discovery.";
+        $("goal-data-section").open = false;
+        $("goal-results-section").open = false;
+        $("plan-summary-details").hidden = true;
+        renderRoute();
+        renderState(currentStateSnapshot);
+        $("plan-status").textContent = "Template state restored.";
+        await loadCandidatesForCurrentState(thisRequest);
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("plan-status").textContent = error.message;
+        $("plan-status").className = "status error";
+      }
+    }
+
+    async function applyPathConstraintsToCurrentState(thisRequest, refreshCandidates) {
+      if (!currentStateSnapshot?.stateExport) {
+        throw new Error("Load a starting state before applying path constraints.");
+      }
+      const settings = settingsWithPathConstraints();
+      const result = await postJSON("/api/state", {
+        state: currentStateSnapshot.stateExport,
+        settings
+      });
+      if (thisRequest !== requestID) return false;
+      if (!isStateSnapshot(result.stateSnapshot)) {
+        throw new Error("The API returned an invalid state snapshot.");
+      }
+      activePlannerSettings = settings;
+      currentStateSnapshot = result.stateSnapshot;
+      routeStates = [currentStateSnapshot];
+      routeSteps = [];
+      selectedRouteStateIndex = 0;
+      currentCandidatePreview = null;
+      availableGoals = [];
+      availableObjectives = [];
+      currentGoalIDs = [];
+      goalWarnings = [];
+      objectiveWarnings = [];
+      $("goal-options").replaceChildren();
+      $("objective-options").replaceChildren();
+      $("task-options").replaceChildren();
+      $("route-nodes").replaceChildren();
+      $("plan-summary-details").hidden = true;
+      $("goal-status").textContent = "Find goal candidates to apply the updated path constraints.";
+      $("objective-status").textContent =
+        "Find goal candidates, then build their breakdowns for this state.";
+      $("task-status").textContent = "Loading candidates with the updated path constraints...";
+      $("plan-status").textContent =
+        "Constraints applied. Exploration restarted from the selected state.";
+      $("plan-status").className = "status";
+      $("convert-goals").disabled = true;
+      $("restart").disabled = false;
+      renderRoute();
+      renderState(currentStateSnapshot);
+      constraintsDirty = false;
+      updatePathConstraintStatus();
+      if (refreshCandidates) {
+        await loadCandidatesForCurrentState(thisRequest);
+      }
+      return true;
+    }
+
+    async function applyPathConstraints() {
+      const thisRequest = ++requestID;
+      $("constraint-status").textContent = "Applying path constraints to the selected state...";
+      $("constraint-status").className = "status";
+      try {
+        const applied = await applyPathConstraintsToCurrentState(thisRequest, true);
+        if (!applied || thisRequest !== requestID) return;
+        $("constraint-status").textContent =
+          "Path constraints applied. Exploration restarted from the selected state.";
+        $("constraint-status").className = "status";
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("constraint-status").textContent = error.message;
+        $("constraint-status").className = "status error";
+      }
+    }
+
+    async function pollPlanJob() {
+      const response = await fetch("/api/plan/job");
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || `Plan job poll failed (${response.status}).`);
+      }
+      return result.job;
+    }
+
+    async function cancelPlanJob() {
+      try {
+        await fetch("/api/plan/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+      } catch {
+        // The job poll reports the final job state.
+      }
+    }
+
+    async function buildPlan() {
+      const thisRequest = ++requestID;
+      $("build-plan").disabled = true;
+      $("plan-status").textContent = "Optimizing a route from the selected state...";
+      $("plan-status").className = "status";
+      $("plan-summary-details").hidden = true;
+      $("search-tree-details").hidden = true;
+      $("search-tree").replaceChildren();
+      activeSearchTree = null;
+      try {
+        if (constraintsDirty) {
+          const applied = await applyPathConstraintsToCurrentState(thisRequest, false);
+          if (!applied || thisRequest !== requestID) return;
+        }
+        const captureSearchTree = $("capture-search-tree").checked;
+        const planRequest = scenarioRequest({ captureSearchTree });
+        if (captureSearchTree) {
+          planRequest.maxExpansions = Number($("search-expansion-limit").value);
+        }
+        const submitted = await postJSON("/api/plan", planRequest);
+        let job = submitted.job;
+        if (!job || typeof job !== "object") {
+          throw new Error("The API did not start a plan build job.");
+        }
+        setScenarioRequestPending(true);
+        $("cancel-plan").hidden = false;
+        $("cancel-plan").disabled = false;
+        try {
+          while (job.status === "running") {
+            $("plan-status").textContent =
+              job.progress || "Optimizing a route from the selected state...";
+            await new Promise((resolve) => setTimeout(resolve, 750));
+            job = await pollPlanJob();
+          }
+        } finally {
+          $("cancel-plan").hidden = true;
+          setScenarioRequestPending(false);
+        }
+        if (thisRequest !== requestID) return;
+        if (job.status !== "done") {
+          throw new Error(job.error || `The route optimization was ${job.status}.`);
+        }
+        renderPlan(job.planSnapshot || {});
+        await loadCandidatesForCurrentState(thisRequest);
+      } catch (error) {
+        if (thisRequest !== requestID) return;
+        $("plan-status").textContent = error.message;
+        $("plan-status").className = "status error";
+      } finally {
+        if (thisRequest === requestID) $("build-plan").disabled = false;
+      }
+    }
+
+    async function loadTemplates() {
+      addTemplate("level1", levelOneTemplate());
+      const response = await fetch("/api/states");
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not load state templates.");
+      normalizeArray(result.states).forEach((entry) => addTemplate(entry.name, entry.export));
+      setStatus("Choose a starting state.");
+    }
+
+    $("undo").addEventListener("click", undoTask);
+    $("restart").addEventListener("click", restartState);
+    $("cancel-plan").addEventListener("click", cancelPlanJob);
+    $("download-search-tree").addEventListener("click", downloadSearchTree);
+    $("load-state").addEventListener("click", loadPastedState);
+    $("apply-path-constraints").addEventListener("click", applyPathConstraints);
+    rememberInput("state-export-input");
+    rememberInput("quest-level-gap", updatePathConstraintStatus);
+    rememberInput("planning-horizon-levels", updatePathConstraintStatus);
+    rememberInput("capture-search-tree", null, true);
+    rememberInput("search-expansion-limit");
+    $("get-goals").addEventListener("click", getGoals);
+    $("convert-goals").addEventListener("click", convertGoals);
+    $("get-tasks").addEventListener("click", getTasks);
+    $("build-plan").addEventListener("click", buildPlan);
+    $("unmapped-open").addEventListener("click", () => {
+      if (unmappedTasks.length) $("unmapped-dialog").showModal();
+    });
+    $("unmapped-close").addEventListener("click", () => $("unmapped-dialog").close());
+    rememberInput("goal-search", renderGoalList);
+    rememberInput("objective-search", renderObjectiveList);
+    rememberInput("task-search", renderCandidateList);
+    loadTemplates().catch((error) => setStatus(error.message, "error"));
+  </script>
+</body>
+</html>

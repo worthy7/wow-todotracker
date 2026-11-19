@@ -37,11 +37,9 @@ return function(Harness, ToDo, fixtures)
       classTrainerSpellsDue = { [42] = true },
       xpState = { level = 35, xp = 1200, maxLevel = 60 },
       plannerSettings = {
-        goalPlan = {
-          mode = "all",
-          goals = { { id = 1, type = "completeQuest", target = 705 } },
-        },
-        taskFilters = { availableQuests = true, availableQuestNPC = false },
+        planTarget = { mode = "reachLevel", level = 45 },
+        constraints = { questLevelGap = 2, planningHorizonLevels = 4 },
+        goalFilters = { availableQuests = true, availableQuestNPC = false },
       },
       characterName = "must not be exported",
       guid = "must not be exported",
@@ -65,8 +63,10 @@ return function(Harness, ToDo, fixtures)
     Harness.assertEqual(4, decoded.bags[12345])
     Harness.assertTrue(decoded.knownFlightPaths[123])
     Harness.assertEqual(1200, decoded.xpState.xp)
-    Harness.assertEqual(705, decoded.plannerSettings.goalPlan.goals[1].target)
-    Harness.assertTrue(decoded.plannerSettings.taskFilters.availableQuests)
+    Harness.assertEqual("reachLevel", decoded.plannerSettings.planTarget.mode)
+    Harness.assertEqual(45, decoded.plannerSettings.planTarget.level)
+    Harness.assertEqual(2, decoded.plannerSettings.constraints.questLevelGap)
+    Harness.assertTrue(decoded.plannerSettings.goalFilters.availableQuests)
     Harness.assertNil(decoded.characterName)
     Harness.assertNil(decoded.guid)
 
@@ -82,7 +82,7 @@ return function(Harness, ToDo, fixtures)
     Harness.assertEqual("Desolace", fake.position.zone)
     local previousWoW = ToDo.Ports.Get("wow")
     ToDo.Ports.Set("wow", fake)
-    local playerPositionOK, playerPosition = pcall(ToDo.RouteGeometry.Player)
+    local playerPositionOK, playerPosition = pcall(ToDo.WorldContext.Player)
     ToDo.Ports.Set("wow", previousWoW)
     Harness.assertTrue(playerPositionOK, playerPosition)
     Harness.assertEqual(0, playerPosition.c)

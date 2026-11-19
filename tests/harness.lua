@@ -93,18 +93,27 @@ local function traceback(message)
   return tostring(message)
 end
 
-function Harness.run()
+function Harness.run(testFilter)
   local passed, failed = 0, 0
+  local selected = 0
 
   for _, test in ipairs(Harness.tests) do
-    local ok, err = xpcall(test.callback, traceback)
-    if ok then
-      passed = passed + 1
-      io.write("PASS ", test.name, "\n")
-    else
-      failed = failed + 1
-      io.write("FAIL ", test.name, "\n", tostring(err), "\n")
+    if testFilter == nil or test.name == testFilter then
+      selected = selected + 1
+      local ok, err = xpcall(test.callback, traceback)
+      if ok then
+        passed = passed + 1
+        io.write("PASS ", test.name, "\n")
+      else
+        failed = failed + 1
+        io.write("FAIL ", test.name, "\n", tostring(err), "\n")
+      end
     end
+  end
+
+  if testFilter ~= nil and selected == 0 then
+    io.write("No Lua test matched filter ", testFilter, ".\n")
+    return false
   end
 
   for _, skipped in ipairs(Harness.skips) do

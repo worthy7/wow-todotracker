@@ -27,15 +27,16 @@ return function(Harness, fixtures)
     end
 
     loadChunk(ADDON_DIR .. "\\WoW\\WoWClient.lua", "ToDoTracker", ToDo, _G)
-    loadChunk(ADDON_DIR .. "\\IntegrationPorts.lua", "ToDoTracker", ToDo, _G)
+    loadChunk(ADDON_DIR .. "\\core\\IntegrationPorts.lua", "ToDoTracker", ToDo, _G)
     ToDo.Ports.Set("wow", wow)
 
     local environment = ToDo.Ports.Environment()
     for _, fileName in ipairs({
-      "RouteGeometry.lua",
-      "QuestAvailability.lua",
-      "MasterDataCatalog.lua",
-      "QuestieSources.lua",
+      "core\\WorldGeometry.lua",
+      "WoW\\WorldContext.lua",
+      "core\\QuestAvailability.lua",
+      "core\\MasterDataCatalog.lua",
+      "core\\QuestieSources.lua",
     }) do
       loadChunk(ADDON_DIR .. "\\" .. fileName, "ToDoTracker", ToDo, environment)
     end

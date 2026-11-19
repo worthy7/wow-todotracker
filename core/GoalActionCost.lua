@@ -1,0 +1,111 @@
+local _, ToDo = ...
+ToDo = ToDo or {}
+
+local GoalActionCost = {}
+ToDo.GoalActionCost = GoalActionCost
+
+local UNREACHABLE_TRAVEL_TIME = 1000000000
+
+local function number(value)
+  return type(value) == "number" and value == value
+    and value ~= math.huge and value ~= -math.huge
+end
+
+local function hasWorldPoint(point)
+  return type(point) == "table" and number(point.c)
+    and number(point.x) and number(point.y)
+end
+
+local function taskSeconds(stop)
+  local seconds = stop.estimatedTaskSeconds
+  if seconds == nil then return 0 end
+  seconds = tonumber(seconds)
+  if not number(seconds) or seconds < 0 then return nil end
+  return seconds
+end
+
+local function estimateTravel(travelTime, fromPoint, toPoint, title, options)
+  local seconds
+  if type(options.travelTimeForState) == "function" then
+    seconds = options.travelTimeForState(fromPoint, toPoint,
+      options.flightPathState)
+  else
+    seconds = travelTime(fromPoint, toPoint)
+  end
+  if not number(seconds) or seconds < 0 or seconds >= UNREACHABLE_TRAVEL_TIME then
+    return nil, "No usable travel-time estimate is available for "
+      .. tostring(title) .. "."
+  end
+  return seconds
+end
+
+function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
+  options = type(options) == "table" and options or {}
+  if type(stop) ~= "table" then
+    return nil, "A task action is required to estimate its cost."
+  end
+
+  local taskEstimate = taskSeconds(stop)
+  if taskEstimate == nil then
+    return nil, "The estimated task duration is invalid for "
+      .. tostring(stop.questTitle or stop.kind) .. ".", nil
+  end
+
+  local destination = stop.point
+  if stop.noLocation ~= true and not hasWorldPoint(destination)
+    and (type(options.closestStopPointForState) == "function"
+      or type(options.closestStopPoint) == "function") then
+    local resolvedPoint
+    if type(options.closestStopPointForState) == "function" then
+      resolvedPoint = options.closestStopPointForState(stop,
+        fromPoint, options.flightPathState)
+    else
+      resolvedPoint = options.closestStopPoint(stop, fromPoint)
+    end
+    destination = resolvedPoint
+  end
+
+  local travelSeconds = 0
+  if stop.noLocation ~= true then
+    if type(travelTime) ~= "function" or not hasWorldPoint(fromPoint)
+      or not hasWorldPoint(destination) then
+      return nil, "A route leg cannot be estimated for "
+        .. tostring(stop.questTitle or stop.kind) .. ".", taskEstimate,
+        hasWorldPoint(destination) and destination or nil
+    end
+    local estimate, travelError =
+      estimateTravel(travelTime, fromPoint, destination,
+        stop.questTitle or stop.kind, options)
+    if estimate == nil then
+      return nil, travelError, taskEstimate, destination
+    end
+    travelSeconds = estimate
+  end
+
+  local travelChoices = {
+    { seconds = travelSeconds, hearthstone = false },
+  }
+  local hearthstoneDestination = options.hearthstoneDestination
+  if stop.noLocation ~= true and options.hearthstoneAvailable == true
+    and options.hearthstoneUsed ~= true
+    and hasWorldPoint(hearthstoneDestination) then
+    local hearthstoneTravel =
+      estimateTravel(travelTime, hearthstoneDestination, destination,
+        stop.questTitle or stop.kind, options)
+    if hearthstoneTravel ~= nil then
+      local totalHearthstoneTravel = hearthstoneTravel + 10
+      if totalHearthstoneTravel < travelSeconds then
+        travelChoices[#travelChoices + 1] = {
+          seconds = totalHearthstoneTravel,
+          hearthstone = true,
+        }
+      end
+    end
+  end
+
+  return {
+    taskSeconds = taskEstimate,
+    travelChoices = travelChoices,
+    point = hasWorldPoint(destination) and destination or nil,
+  }
+end

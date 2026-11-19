@@ -1,5 +1,21 @@
 # ToDoTracker project instructions
 
+## Project layout
+
+- `core/` is the shared, runner-agnostic Lua library: state transitions
+  (ActionState), goal/action components, the goal planner, quest/book/skill
+  task sources, the master-data catalog, travel-time model, and the
+  integration ports.
+- `game/` is in-game-only code: addon UI and route orchestration
+  (FlowUpPlanner, TaskExplorer), live event policy/diagnostics/reconciliation,
+  and macro/log helpers.
+- `WoW/` holds the live WoW client adapter and its FakeWoW counterpart.
+- `offline/` holds the stateless planner service, local web API/server, and
+  the offline runtime harness. Requests carry TTFW state exports and return
+  the resulting export; full-plan builds run as async jobs.
+- `tests/` holds the Lua specs and runners; see
+  [tests/README.md](tests/README.md).
+
 ## Verifying live WoW API behavior
 
 - When a WoW API result is undocumented, ambiguous, or depends on live client
@@ -80,11 +96,24 @@
 ## Tests and existing project workflow
 
 - Before changing test behavior or fixtures, read [tests/README.md](tests/README.md).
-  Prefer the existing FakeWoW client and focused Lua specs; use the documented
-  Python test runner rather than introducing a separate test framework.
+  Lua 5.1 is installed in the development environment. Prefer running focused
+  Lua tests and syntax checks directly with `lua`/`luac` where practical.
+  `lua tests\run_lua.lua` runs the integrated QuestieDB/CBOR and offline
+  planner-service coverage. Prefer the existing FakeWoW client and focused Lua
+  specs; do not introduce a separate test framework.
 - Keep changes surgical and preserve the addon’s established source, cache,
   and client-port boundaries. When moving flight code into `Taxi/`, update
   addon load order and the corresponding tests/fakes along with the code.
+
+## Local web servers
+
+- Never launch a server in detached/background mode. Start one only when the
+  user explicitly asks; otherwise leave server startup to the user.
+- Before starting a server, inspect existing listeners and reuse an existing
+  instance when appropriate. Do not start duplicates or switch ports without
+  the user's approval.
+- Keep any server started by this session attached and tracked by its shell
+  session. Stop only that known session or its verified process ID.
 
 ## Architecture clarification
 

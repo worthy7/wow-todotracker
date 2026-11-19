@@ -41,17 +41,22 @@ for _, fileName in ipairs({
     oneForAllEnvironment)
 end
 
-loadChunk(ADDON_DIR .. "\\ActionState.lua", "ToDoTracker", ToDo, _G)
-loadChunk(ADDON_DIR .. "\\SimulationState.lua", "ToDoTracker", ToDo, _G)
+loadChunk(ADDON_DIR .. "\\core\\ActionState.lua", "ToDoTracker", ToDo, _G)
+loadChunk(ADDON_DIR .. "\\core\\TaskActionSimulator.lua", "ToDoTracker", ToDo, _G)
 FakeWoWClient.SetActionState(ToDo.ActionState)
 loadChunk(ADDON_DIR .. "\\WoW\\WoWClient.lua", "ToDoTracker", ToDo, _G)
-loadChunk(ADDON_DIR .. "\\IntegrationPorts.lua", "ToDoTracker", ToDo, _G)
-loadChunk(ADDON_DIR .. "\\RouteGeometry.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
-loadChunk(ADDON_DIR .. "\\QuestAvailability.lua", "ToDoTracker", ToDo,
+loadChunk(ADDON_DIR .. "\\core\\IntegrationPorts.lua", "ToDoTracker", ToDo, _G)
+loadChunk(ADDON_DIR .. "\\core\\WorldGeometry.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\WoW\\WorldContext.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\QuestAvailability.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
-loadChunk(ADDON_DIR .. "\\MasterDataCatalog.lua", "ToDoTracker", ToDo,
+loadChunk(ADDON_DIR .. "\\core\\MasterDataCatalog.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
-loadChunk(ADDON_DIR .. "\\QuestieSources.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\TaskGoalCatalog.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\TaskGoalReconciler.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\QuestieSources.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 
 local questIDs = { 1382, 95534, 2398, 1022, 338, 577, 95789 }
 local objectiveQuestIDs = { 1382, 95534, 1022, 338, 577, 95789 }
@@ -194,6 +199,7 @@ local selectedMapWiseFiles = {
   ["QuestieCatalog.lua"] = true,
   ["FishingPools.lua"] = true,
   ["RoutePlanner.lua"] = true,
+  ["RouteData.lua"] = true,
   ["QuestData.lua"] = true,
   ["QuestTargets.lua"] = true,
 }
@@ -310,23 +316,46 @@ for _, questID in ipairs(objectiveQuestIDs) do
 end
 
 for _, fileName in ipairs({
-  "QuestSelection.lua",
-  "RouteEventPolicy.lua",
-  "RouteEventDiagnostics.lua",
-  "RouteActionConfirmation.lua",
-  "RouteBuildLifecycle.lua",
-  "RouteRefreshCoordinator.lua",
-  "FakeWoWState.lua",
-  "BookSources.lua",
-  "WalkRouteRefinement.lua",
-  "GoalModel.lua",
-  "QuestXPProjection.lua",
-  "GoalPlanner.lua",
+  "core\\QuestSelection.lua",
+  "game\\RouteEventPolicy.lua",
+  "game\\RouteEventDiagnostics.lua",
+  "game\\RouteActionConfirmation.lua",
+  "game\\RouteBuildLifecycle.lua",
+  "game\\RouteRefreshCoordinator.lua",
+  "core\\FakeWoWState.lua",
+  "core\\BookSources.lua",
+  "core\\WalkRouteRefinement.lua",
+  "core\\TravelTimeModel.lua",
+  "core\\RouteOptimizer.lua",
+  "core\\RouteConstraints.lua",
+  "core\\GoalModel.lua",
+  "core\\PlanTarget.lua",
+  "core\\QuestXPProjection.lua",
+  "core\\GoalActionModel.lua",
+  "core\\GoalActionProvider.lua",
+  "core\\GoalActionCost.lua",
+  "core\\GoalSearchOrder.lua",
+  "core\\HearthstoneAvailability.lua",
+  "core\\GoalPlanner.lua",
+  "core\\PlayerStateProvider.lua",
 }) do
   loadChunk(ADDON_DIR .. "\\" .. fileName, "ToDoTracker", ToDo, ToDo.Ports.Environment())
 end
-loadChunk(ADDON_DIR .. "\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
-loadChunk(ADDON_DIR .. "\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\QuestObjectiveRules.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\QuestStopCollector.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\RouteInputs.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\GoalQuestDiscovery.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\WoW\\CharacterSnapshot.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\RouteSettings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\PlannerWindows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\PlannerBindings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 local testStates = dofile(TESTS_DIR .. "\\test_state_fixtures.lua")(ToDo, fixtures)
 ToDo.RealQuestFixture = {
   questIDs = questIDs,
@@ -350,6 +379,215 @@ local buildGoalSpecs = dofile(TESTS_DIR .. "\\real_quest_goal_spec.lua")
 for _, spec in ipairs(buildGoalSpecs(Harness, ToDo, libQuestieDB, mapwise, testStates)) do
   Harness.test("Real quest data: " .. spec.name, spec.callback)
 end
+Harness.test("Real flight data: taxi capture unlocks a newly available flight route", function()
+  local routeData = mapwise.RoutePlanner:Data()
+  Harness.assertTrue(type(routeData) == "table" and type(routeData.nodes) == "table")
+  Harness.assertTrue(type(routeData.flights) == "table")
+
+  local ports = ToDo.Ports
+  local previousWow = ports.Get("wow")
+  local previousTaskExplorer = ToDo.TaskExplorer
+  local player = testStates.load_default_human_paladin_state()
+  local profile = { nodes = {}, continents = {}, mapExploration = {} }
+  local currentContinent, currentMapID, currentNodeID = 0, 1415, 2
+  local function rowsForTaxiMap(mapID)
+    if mapID ~= currentMapID then return {} end
+    local reachable = routeData.flights[currentNodeID] or {}
+    local rows = {}
+    for nodeID, node in pairs(routeData.nodes) do
+      if tonumber(node.c) == currentContinent
+        and (node.f == nil or node.f == "A" or node.f == "N") then
+        local state = tonumber(nodeID) == currentNodeID and 0
+          or reachable[nodeID] and 1 or 2
+        rows[#rows + 1] = {
+          nodeID = nodeID,
+          name = node.n,
+          faction = node.f,
+          state = state,
+          slotIndex = #rows + 1,
+          position = { x = 0.5, y = 0.5 },
+        }
+      end
+    end
+    return rows
+  end
+
+  player.client.GetTaxiMapID = function() return currentMapID end
+  player.client.Enum = {
+    FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 },
+  }
+  player.client.C_TaxiMap = { GetAllTaxiNodes = rowsForTaxiMap }
+  ports.Set("wow", player.client)
+  ToDo.TaskExplorer = nil
+
+  local ok, testError = pcall(function()
+    local _, _, _, _, currentNodeIDs, addedNodeIDs =
+      ToDo.FlightPathKnowledge.CaptureForProfile(profile, "TAXIMAP_OPENED")
+    Harness.assertEqual(1, #currentNodeIDs)
+    Harness.assertEqual("2", currentNodeIDs[1])
+    local expectedNodeCount = 0
+    local currentNeighbors = routeData.flights[2] or {}
+    for nodeID, node in pairs(routeData.nodes) do
+      if tonumber(node.c) == currentContinent
+        and (node.f == nil or node.f == "A" or node.f == "N") then
+        expectedNodeCount = expectedNodeCount + 1
+        local expectedStatus = "notDiscovered"
+        if tonumber(nodeID) == currentNodeID or currentNeighbors[nodeID] then
+          expectedStatus = "discovered"
+        end
+        local capturedNode = profile.nodes[tostring(nodeID)]
+        Harness.assertNotNil(capturedNode,
+          "captured record for MapWise flight node " .. tostring(nodeID))
+        Harness.assertEqual(expectedStatus, capturedNode.status,
+          "captured status for MapWise flight node " .. tostring(nodeID))
+      end
+    end
+    Harness.assertEqual(expectedNodeCount, #addedNodeIDs,
+      "the first taxi-map capture adds every node record on the continent")
+    Harness.assertEqual("discovered", profile.nodes["2"].status,
+      "the current flight master is captured as discovered")
+    local initialNeighbor
+    for nodeID in pairs(routeData.flights[2] or {}) do
+      if profile.nodes[tostring(nodeID)]
+        and profile.nodes[tostring(nodeID)].status == "discovered" then
+        initialNeighbor = tonumber(nodeID)
+        break
+      end
+    end
+    Harness.assertNotNil(initialNeighbor,
+      "a reachable MapWise flight destination is captured as discovered")
+
+    local model, modelError = ToDo.TravelTimeModel.Build({
+      mapWiseData = routeData,
+      geometry = ToDo.WorldGeometry,
+      movement = ToDo.WorldContext.Movement(),
+      playerFaction = "Alliance",
+      flightPathProfile = profile,
+      nowMilliseconds = function() return 0 end,
+      eventNowMilliseconds = function() return 0 end,
+    })
+    Harness.assertNotNil(model, modelError)
+
+    local plannerPlayer = testStates.load_default_human_paladin_state()
+    local initialState = ToDo.ActionState.Create(plannerPlayer.plannerState)
+    initialState.flightPathStatuses = profile.nodes
+    initialState.knownFlightPaths = {}
+    for nodeID, knowledge in pairs(profile.nodes) do
+      if knowledge.status == "discovered" then
+        initialState.knownFlightPaths[tonumber(nodeID) or nodeID] = true
+      end
+    end
+
+    local sourceID, destinationID, sourcePoint, destinationPoint, startPoint
+    for candidateID, candidateNode in pairs(routeData.nodes) do
+      local candidateKey = tostring(candidateID)
+      if tonumber(candidateNode.c) == currentContinent
+        and profile.nodes[candidateKey]
+        and profile.nodes[candidateKey].status == "notDiscovered"
+        and candidateNode.x and candidateNode.y then
+        local destinations = routeData.flights[candidateID] or {}
+        for knownID in pairs(initialState.knownFlightPaths) do
+          local knownNode = routeData.nodes[tonumber(knownID) or knownID]
+          if destinations[tonumber(knownID) or knownID]
+            and knownNode and tonumber(knownNode.c) == currentContinent then
+            local candidatePoint = {
+              c = candidateNode.c,
+              x = candidateNode.x,
+              y = candidateNode.y,
+            }
+            local knownPoint = {
+              c = knownNode.c,
+              x = knownNode.x,
+              y = knownNode.y,
+            }
+            local beforeSeconds = model.travelTimeForState(
+              candidatePoint, knownPoint, initialState)
+            local learnedState = ToDo.ActionState.Reduce(initialState, {
+              type = "learnFlightPath",
+              flightPathID = tonumber(candidateID) or candidateID,
+            })
+            local afterSeconds = model.travelTimeForState(
+              candidatePoint, knownPoint, learnedState)
+            if afterSeconds < beforeSeconds then
+              sourceID, destinationID = tonumber(candidateID) or candidateID,
+                tonumber(knownID) or knownID
+              sourcePoint, destinationPoint = candidatePoint, knownPoint
+              startPoint = {
+                c = candidateNode.c,
+                x = candidateNode.x + 5,
+                y = candidateNode.y + 5,
+              }
+              break
+            end
+          end
+        end
+      end
+      if sourceID then break end
+    end
+    Harness.assertNotNil(sourceID,
+      "real MapWise edges include a nearby undiscovered node connected to a known path")
+
+    plannerPlayer.move_to_world_position(startPoint)
+    ports.Set("wow", plannerPlayer.client)
+    local origin, originError = ToDo.WorldContext.Player()
+    Harness.assertNotNil(origin, originError)
+    Harness.assertEqual(startPoint.x, origin.x,
+      "the test fixture can place the player at arbitrary route-world coordinates")
+    local route = {
+      {
+        kind = "flightPath",
+        flightPathID = sourceID,
+        flightPathStatus = "undiscovered",
+        point = sourcePoint,
+        routeKey = "discover-source",
+      },
+      {
+        kind = "dungeonEntry",
+        point = destinationPoint,
+        routeKey = "known-destination",
+        requiredStopKeys = { "discover-source" },
+      },
+    }
+    local planned, _, planningError = ToDo.GoalPlanner.SearchRoute(
+      route, { goals = {} }, initialState, origin, model.travelTime, {
+        requireAllTasks = true,
+        travelTimeForState = model.travelTimeForState,
+      })
+    Harness.assertNotNil(planned, planningError)
+    Harness.assertEqual(sourceID, planned[1].flightPathID)
+    Harness.assertEqual("dungeonEntry", planned[2].kind)
+    Harness.assertTrue(planned[1].estimatedTravelSeconds > 0
+      and planned[1].estimatedTravelSeconds < 30,
+      "the plan walks from the arbitrary nearby start to the new flight master")
+    local beforeFlightSeconds =
+      model.travelTimeForState(sourcePoint, destinationPoint, initialState)
+    Harness.assertTrue(planned[2].estimatedTravelSeconds < beforeFlightSeconds,
+      "after learning the new path, the planner uses the faster flight connection")
+
+    ports.Set("wow", player.client)
+    currentNodeID = sourceID
+    local statusChanged, _, _, _, _, discoveredNodeIDs =
+      ToDo.FlightPathKnowledge.CaptureForProfile(profile, "TAXI_NODE_STATUS_CHANGED")
+    Harness.assertTrue(statusChanged,
+      "opening the newly discovered master changes node status")
+    Harness.assertEqual(0, #discoveredNodeIDs,
+      "status-only discovery does not add taxi-node data or request a catalog rebuild")
+
+    currentContinent, currentMapID, currentNodeID = 1, 1414, 26
+    local _, _, _, _, _, secondContinentNodeIDs =
+      ToDo.FlightPathKnowledge.CaptureForProfile(profile, "TAXIMAP_OPENED")
+    Harness.assertTrue(#secondContinentNodeIDs > 0,
+      "opening a master on the other continent adds that continent's node records")
+    local _, _, _, _, _, repeatedNodeIDs =
+      ToDo.FlightPathKnowledge.CaptureForProfile(profile, "TAXI_NODE_STATUS_CHANGED")
+    Harness.assertEqual(0, #repeatedNodeIDs,
+      "reopening the captured continent adds no further node data")
+  end)
+
+  ports.Set("wow", previousWow)
+  ToDo.TaskExplorer = previousTaskExplorer
+  Harness.assertTrue(ok, tostring(testError))
+end)
 Harness.test("Real quest data: Quest 1175 uses objective-text kill counts for XP", function()
   local ports = ToDo.Ports
   local previous = {
@@ -394,6 +632,204 @@ Harness.test("Real quest data: Quest 1175 uses objective-text kill counts for XP
   end)
 
   for name, endpoint in pairs(previous) do ports.Set(name, endpoint) end
+  if not ok then error(testError, 0) end
+end)
+
+Harness.test("Real quest data: item source preferences keep only the nearest allowed source", function()
+  local previousSettings = ToDo.RouteAnalysis.InitializeSavedVariables()
+  local ok, testError = pcall(function()
+    for _, preference in ipairs({
+        "all", "auction_house", "farming", "crafting", "none",
+      }) do
+      local settings, settingsError = ToDo.RouteAnalysis.InitializeSavedVariables({
+        goalFilters = { quests = true, turnIns = true },
+        questObjectiveFallback = preference,
+      })
+      Harness.assertNotNil(settings, settingsError)
+      Harness.assertEqual(preference, settings.questObjectiveFallback)
+    end
+
+    local sources = {
+      auctionHousePoints = {
+        { c = 0, x = 100, y = 0, name = "Auction House" },
+      },
+      questieMobDropPoints = {
+        { c = 0, x = 5, y = 0, name = "Mob drop" },
+      },
+      craftingPoints = {
+        { c = 0, x = 20, y = 0, name = "Crafting trainer" },
+      },
+      fallbackDetails = {
+        auctionHouse = { "Buy the item." },
+        farming = { "Farm the item." },
+        crafting = { "Craft the item." },
+      },
+    }
+    local auctionCandidates = ToDo.ItemObjectiveSourceCandidates(
+      sources, { "auctionHouse" })
+    Harness.assertEqual(1, #auctionCandidates)
+    Harness.assertEqual("auctionHouse", auctionCandidates[1].itemSourceCategory)
+
+    local candidates, detailsByCategory =
+      ToDo.ItemObjectiveSourceCandidates(sources, {
+        "auctionHouse", "farming", "crafting",
+      })
+    Harness.assertEqual(3, #candidates)
+    local stop = {
+      kind = "objective",
+      points = candidates,
+      routeCandidates = candidates,
+      itemSourceBaseDetails = { "Collect the item." },
+      itemSourceDetailsByCategory = detailsByCategory,
+    }
+    local origin = { c = 0, x = 0, y = 0 }
+    local route, _, _, orderError = ToDo.RouteOrdering.OrderStops(
+      { stop }, origin, mapwise.RoutePlanner, function(from, to)
+        return math.abs(from.x - to.x) + math.abs(from.y - to.y)
+      end, nil, true, true)
+
+    Harness.assertNotNil(route, orderError)
+    Harness.assertEqual("farming", route[1].itemSourceCategory)
+    Harness.assertEqual(5, route[1].point.x)
+    local selectedDetails = table.concat(route[1].details or {}, " ")
+    Harness.assertStringContains(selectedDetails, "Farm the item.")
+    Harness.assertNil(selectedDetails:find("Buy the item.", 1, true))
+    Harness.assertNil(selectedDetails:find("Craft the item.", 1, true))
+  end)
+
+  ToDo.RouteAnalysis.InitializeSavedVariables(previousSettings)
+  if not ok then error(testError, 0) end
+end)
+
+Harness.test("Real quest data: accepting quest 94316 resolves only its item objective", function()
+  local questID, itemID = 94316, 264116
+  local starterData = libQuestieDB.Quest.Get(questID, "startedBy")
+  local startedByItem = false
+  for _, starterItemID in pairs(type(starterData) == "table"
+      and (starterData[3] or starterData.Item) or {}) do
+    if tonumber(starterItemID) == itemID then startedByItem = true end
+  end
+  Harness.assertTrue(startedByItem, "Quest 94316 is started by item 264116")
+
+  local plan, planError = ToDo.MasterDataCatalog.GetQuestTaskData(questID)
+  Harness.assertNotNil(plan, planError)
+  local objectiveRows, hasItemObjective = {}, false
+  for _, goal in ipairs(plan.goals or {}) do
+    if goal.kind == "item" then hasItemObjective = true end
+    objectiveRows[#objectiveRows + 1] = {
+      text = goal.label,
+      type = goal.kind,
+      numFulfilled = 0,
+      numRequired = goal.count or 1,
+      finished = false,
+    }
+  end
+  Harness.assertTrue(hasItemObjective, "Quest 94316 has a catalogued item objective")
+
+  local previousSettings = ToDo.RouteAnalysis.InitializeSavedVariables()
+  local previousRouteStaleReason = ToDo.RouteStaleness.GetReason()
+  local previousQuestTitle = questTitles[questID]
+  local previousObjectiveRows = objectivesByQuest[questID]
+  local previousComplete = completeQuests[questID]
+  local previousActionState, previousQuests = wow.actionState, wow.quests
+  local previousCompletedQuests = wow.completedQuests
+  local previousPosition, previousBags, previousBank =
+    wow.position, wow.bags, wow.bank
+  local previousLevel, previousFaction, previousInCombat =
+    wow.level, wow.faction, wow.inCombat
+  local previousEventCount = #wow.eventHistory
+  local originalGetQuestTaskData = ToDo.MasterDataCatalog.GetQuestTaskData
+  local originalReconcileQuest = ToDo.RouteActionIntegration.ReconcileQuest
+  local originalDiagnostic = ToDo.LogDiagnostic
+  local diagnostics = {}
+  local requestedQuestIDs = {}
+  local eventReconciliation
+  local questLogIndex
+  for index, activeQuestID in ipairs(questIDs) do
+    if activeQuestID == questID then questLogIndex = index; break end
+  end
+  Harness.assertNil(questLogIndex, "quest 94316 starts outside the quest log")
+  local acceptedEventObserved = false
+  local acceptListener = function(_, acceptedQuestID)
+    if acceptedQuestID == questID then acceptedEventObserved = true end
+  end
+  wow:On("QUEST_ACCEPTED", acceptListener)
+
+  local ok, testError = pcall(function()
+    ToDo.RouteAnalysis.InitializeSavedVariables({
+      goalFilters = { quests = true, turnIns = true },
+      questObjectiveFallback = "all",
+    })
+    ToDo.MasterDataCatalog.GetQuestTaskData = function(requestedQuestID, ...)
+      requestedQuestIDs[#requestedQuestIDs + 1] = tonumber(requestedQuestID)
+      return originalGetQuestTaskData(requestedQuestID, ...)
+    end
+    ToDo.LogDiagnostic = function(source, message)
+      diagnostics[#diagnostics + 1] = tostring(source) .. ": " .. tostring(message)
+      return true
+    end
+    ToDo.RouteActionIntegration.ReconcileQuest = function(event, ...)
+      local handled, needsRefresh, summary = originalReconcileQuest(event, ...)
+      if event == "QUEST_ACCEPTED" then
+        eventReconciliation = {
+          handled = handled,
+          needsRefresh = needsRefresh,
+          summary = summary,
+        }
+      end
+      return handled, needsRefresh, summary
+    end
+
+    questTitles[questID] = libQuestieDB.Quest.Get(questID, "name")
+    objectivesByQuest[questID] = objectiveRows
+    table.insert(questIDs, questID)
+    wow:AcceptQuest(questID, { active = true })
+    Harness.assertTrue(acceptedEventObserved, "FakeWoW emitted QUEST_ACCEPTED")
+
+    Harness.assertNotNil(eventReconciliation, "the addon reconciled the emitted event")
+    Harness.assertTrue(eventReconciliation.handled)
+    Harness.assertFalse(eventReconciliation.needsRefresh)
+    local summary = eventReconciliation.summary
+    Harness.assertEqual(1, #summary.questIDs)
+    Harness.assertEqual(questID, summary.questIDs[1])
+    local itemTask
+    for _, task in ipairs(summary.tasks) do
+      if task.questID == questID and task.kind == "objective"
+        and task.itemSourceCategory then
+        itemTask = task
+        break
+      end
+    end
+    Harness.assertNotNil(itemTask, "the item objective is mapped to a permitted source")
+    Harness.assertNotNil(itemTask.point, "the item objective has a selected location")
+    Harness.assertEqual(itemID, itemTask.objectiveItemID)
+    Harness.assertTrue(#requestedQuestIDs > 0)
+    for _, requestedQuestID in ipairs(requestedQuestIDs) do
+      Harness.assertEqual(questID, requestedQuestID,
+        "acceptance resolution does not request unrelated quest plans")
+    end
+  end)
+
+  ToDo.MasterDataCatalog.GetQuestTaskData = originalGetQuestTaskData
+  ToDo.RouteActionIntegration.ReconcileQuest = originalReconcileQuest
+  ToDo.LogDiagnostic = originalDiagnostic
+  wow:Off("QUEST_ACCEPTED", acceptListener)
+  for index = #questIDs, 1, -1 do
+    if questIDs[index] == questID then table.remove(questIDs, index) end
+  end
+  questTitles[questID] = previousQuestTitle
+  objectivesByQuest[questID] = previousObjectiveRows
+  completeQuests[questID] = previousComplete
+  wow.actionState, wow.quests = previousActionState, previousQuests
+  wow.completedQuests = previousCompletedQuests
+  wow.position, wow.bags, wow.bank = previousPosition, previousBags, previousBank
+  wow.level, wow.faction, wow.inCombat = previousLevel, previousFaction, previousInCombat
+  for index = #wow.eventHistory, previousEventCount + 1, -1 do
+    wow.eventHistory[index] = nil
+  end
+  ToDo.RouteAnalysis.InitializeSavedVariables(previousSettings)
+  ToDo.RouteStaleness.Clear()
+  if previousRouteStaleReason then ToDo.RouteStaleness.Mark(previousRouteStaleReason) end
   if not ok then error(testError, 0) end
 end)
 end

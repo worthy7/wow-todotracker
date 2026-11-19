@@ -3,7 +3,7 @@ return function(ToDo, fixtures)
 
   local function createFixture(name, snapshot)
     local client = fixtures.FakeWoWClient.new(snapshot)
-    local plannerState, stateError = ToDo.GoalPlanner.HydrateState(snapshot, {
+    local plannerState, stateError = ToDo.PlayerStateProvider.FromSnapshot(snapshot, {
       level = snapshot.level,
       completedQuests = snapshot.completedQuests or {},
       booksHandedIn = 0,
@@ -11,11 +11,15 @@ return function(ToDo, fixtures)
     if not plannerState then
       error("Could not hydrate test state '" .. name .. "': " .. tostring(stateError), 0)
     end
+    local function moveToWorldPosition(point)
+      client:SetRouteWorldPosition(point)
+    end
     return {
       name = name,
       snapshot = snapshot,
       client = client,
       plannerState = plannerState,
+      move_to_world_position = moveToWorldPosition,
     }
   end
 
@@ -33,6 +37,11 @@ return function(ToDo, fixtures)
         .. tostring(decodeError), 2)
     end
     return createFixture(name, snapshot)
+  end
+
+  local function hasState(name)
+    return type(name) == "string" and type(exports) == "table"
+      and type(exports[name]) == "string"
   end
 
   local function loadDefaultHumanPaladinState(overrides)
@@ -57,6 +66,7 @@ return function(ToDo, fixtures)
   end
 
   return {
+    has_state = hasState,
     load_state = loadState,
     load_default_human_paladin_state = loadDefaultHumanPaladinState,
   }

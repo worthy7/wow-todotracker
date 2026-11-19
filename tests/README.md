@@ -1,20 +1,89 @@
-# ToDoTracker Lua tests
+# ToDoTracker automated tests
 
 ## Run
 
-From the `ToDoTracker` repository root:
+From the `ToDoTracker` repository root, run the standard FakeWoW/Lua suite
+directly with the installed Lua 5.1 interpreter:
 
 ```powershell
-python -m pip install -r requirements-test.txt
-python tests/run_tests.py
+lua tests\run_lua.lua
 ```
 
-No standalone Lua executable is needed. The Python launcher embeds Lupa's Lua
-5.1 runtime, matching the addon's Lua language target. It runs the unit and
-real-data and FakeQuestie integration tests in one Lua test run.
-It also runs the `v2_obres_issue` named export through the production offline
-route CLI and checks that an incomplete available-quest discovery is reported
-clearly instead of surfacing a raw search-bound error.
+To run one Lua test by its exact registered name:
+
+```powershell
+lua tests\run_lua.lua "action provider exposes one fake quest action at each stage"
+```
+
+For fast planner checks, these focused tests use synthetic starting states and
+fake quest/task candidates without loading QuestieDB:
+
+```powershell
+lua tests\run_lua.lua "bounded goal search finds the cheapest feasible quest sequence"
+lua tests\run_lua.lua "goal search handles more than 96 candidate tasks exactly"
+lua tests\run_lua.lua "all-task search adds a safe remaining-travel lower bound"
+lua tests\run_lua.lua "shared route optimizer orders quest prerequisites without a client"
+lua tests\run_lua.lua "shared route inputs keep enabled tasks and report missing source data"
+lua tests\run_lua.lua "shared quest collector links future objectives and hand-in without a client"
+lua tests\run_lua.lua "projected quest discovery keeps a fixed planning window and fresh build state"
+lua tests\run_lua.lua "world geometry and candidate points need no client context"
+lua tests\run_lua.lua "travel models isolate explicit character snapshots without client globals"
+```
+
+The geometry boundary test loads a separate namespace without client ports or
+map APIs. XP-grind action tests likewise provide resolved enemy points without
+a source/client adapter. Source tests separately verify map conversion and
+preservation of cached enemy definitions. Travel-model tests reject ambient
+client/catalog/UI reads, require explicit input snapshots, and check that
+characters with different factions or discovered flights cannot contaminate
+each other through a shared cache. Adapter tests check that capture reads the
+cached transport catalog rather than rescanning MapWise and respects an
+explicit projected flight profile. Cross-continent transport coverage remains.
+
+The default Lua run includes the unit, FakeQuestie, real QuestieDB, and offline
+service integration tests. Use `--unit-only` to skip tests that load the
+installed QuestieDB and MapWise data:
+
+```powershell
+lua tests\run_lua.lua --unit-only
+```
+
+For the browser's coordinate presentation checks, use Node.js (no npm packages):
+
+```powershell
+node tests\offline_web_ui_spec.js
+```
+
+This executes the actual page script with a small DOM fake and checks state
+summaries, candidate destinations, action tooltips, and manual/optimized route
+locations. It distinguishes normalized UI-map percentages from raw world
+coordinates and covers missing locations. It also exercises source-filter
+initialization, clearing stale actions, and the actual discovery, candidate,
+action-application, and optimization request paths. Source choices must reach
+planner settings, including the addon's top-level dungeon flag. It does not
+start a server or replace live-browser validation.
+
+To run one test by its exact registered name, pass the name directly or use
+`--lua-test`:
+
+```powershell
+lua tests\run_lua.lua "action provider exposes one fake quest action at each stage"
+lua tests\run_lua.lua --lua-test "Lua service exposes quest objective after accepting its quest"
+```
+
+The `lvl1human` offline-service regressions use the saved game-shaped state
+and installed QuestieDB data. The live-coordinate regression verifies the
+user-confirmed Forever map-1429 point for Deputy Willem (north/west world
+ordering) and that his quest ranks nearest, ahead of quest 179, without
+changing the exported character position. The stepping regression accepts
+quest 33 and checks that its mapped
+objective becomes an available candidate. The integration suite also checks
+the mapping preflight and a level-2 planner search starting just below level 2;
+it does not run the prohibitively broad all-tasks search.
+
+```powershell
+lua tests\run_lua.lua --lua-test "Lua service exposes quest objective after accepting its quest"
+```
 
 Tests initialize their own state with the shared Lua fixtures:
 
@@ -23,7 +92,7 @@ local fixture = testStates.load_default_human_paladin_state()
 local namedFixture = testStates.load_state("wont_finish_build_issue")
 ```
 
-Named exports are read from `tests/test_states.json`; each loader call returns
+Named exports are read from `offline/states.json`; each loader call returns
 a fresh FakeWoW client and hydrated planner state. To make an additional
 in-game FakeWoW state export available to its focused test, save the copied
 `TTFW2:` string to a text file and pass its path. Older `TTFW1:` exports remain
@@ -31,7 +100,7 @@ readable; their captured world coordinates are migrated to the explicit
 `worldPosition` field:
 
 ```powershell
-python tests/run_tests.py --fakewow-state tests\fixtures\character_state.txt
+lua tests\run_lua.lua --fakewow-state tests\fixtures\character_state.txt
 ```
 
 The goal tests also print a level-1-to-level-3 planning witness. It starts with
@@ -41,11 +110,18 @@ another after leveling to 2, and reaches level 3. This exercises goal search
 and XP simulation; it is not a test of real Questie quest coverage or task
 mapping.
 
+When QuestieDB XP data or an individual quest XP record is unavailable, route
+projection assumes 0 XP and labels that assumption in task details. Malformed
+XP records remain errors. Quests with no objective entries are marked ready to
+turn in after acceptance; no placeholder objective task is created.
+
 The supplied-export test verifies the export and exposes its fake client as
-`ToDo.FakeWoWState.OfflineTestClient`. Exports keep WoW map coordinates and
-MapWise route-world coordinates separate. They contain current XP when
-available and route-relevant goal/source settings; character name, realm, and
-GUID are excluded.
+`ToDo.FakeWoWState.OfflineTestClient`. In-game state exports contain character
+state and current XP, not planner settings, so the same starting state can be
+tested with different planner configurations. WoW map coordinates and
+MapWise route-world coordinates remain separate; character name, realm, and
+GUID are excluded. The codec continues to accept older or explicitly supplied
+FakeWoW states that include `plannerSettings`.
 
 The real-data harness uses the fake WoW client with the installed QuestieDB and
 MapWise addon files and data from sibling addon folders; it does not mock either
@@ -55,6 +131,8 @@ locations, and NPC/item candidates. MapWise is not used to resolve quest
 definitions or locations; it remains available for transport and walking-route
 assistance. The harness covers quest 1382's QuestieDB mob fallback, quest 95534's
 native WoW quest-map marker fallback when no applicable QuestieDB coordinates exist,
+and quest 86620's clearly labeled hand-in-location fallback when its item objective
+has no coordinates. It also covers
 quest 2398's QuestieDB finisher fallback to Uldaman's known entrances, and
 quest 1022's objective-to-turn-in transition on confirmed completion. The
 Quest 705 regression uses this same runtime and real data to verify that its
@@ -64,6 +142,10 @@ chapter items rewarded by child quests expand to their actual page objectives
 instead of appearing as unmapped item drops.
 Quest 1175 verifies that mob XP uses its 10/10/6 required kill counts from
 QuestieDB objective text rather than the icon slots in the raw objective tuples.
+Quest 94316 verifies that accepting a previously unplanned, item-started quest
+resolves its mapped item objective without requesting plans for unrelated quests,
+and that item-source preferences persist while the nearest permitted source is
+the only one shown.
 The level-goal regression starts a Human Paladin at level 1, creates a level-4
 goal, and discovers eligible real QuestieDB quests as the simulated character
 levels up. It replays each acceptance, objective, and turn-in action using real
@@ -80,35 +162,26 @@ Questie objective data, and routing every configured alternative mob spawn.
 This harness does not load or query the real QuestieDB data, so synthetic cases
 remain isolated from the installed addon dataset.
 
-## Offline route CLI
+## Offline tools
 
-Build the production task list and optimized route from a copied `TTFW1:` or
-`TTFW2:` state export:
-
-```powershell
-python tests\route_cli.py --state-file saved-state.txt
-python tests\route_cli.py --state "TTFW2:..." --output route.json
-python tests\route_cli.py --state-file character_state.txt --settings-file route-settings.json
-python tests\route_cli.py --test-state wont_finish_build_issue
-```
-
-The CLI uses the real QuestieDB and MapWise data in sibling addon folders and
-the production route collector and optimizer. By default, route sources follow
-ToDoTracker's defaults; an optional settings JSON object can override any
-`FlowUpPlannerDB` fields, such as `sources`, `routeObjective`, or quest filters.
-An explicit `--settings-file` overrides settings embedded in a newer state
-export. `--test-state` selects a named export from `tests/test_states.json`.
-Older exports do not contain planner settings, so they use defaults unless
-`--settings-file` is supplied.
-The offline runtime loads QuestieDB and MapWise; sources that require the
-separate Questie or OneForAll runtime are not initialized. A route-build failure
-includes its status message in the JSON summary and returns a nonzero exit code.
-The output includes the decoded input state, a summary, one ordered task per
-entry in `tasks`, grouped and flattened unmapped-task details, and the effective
-settings. JSON is written to stdout unless `--output` is supplied.
+The browser, Lua runtime, and usage instructions live in
+[offline/](../offline/), outside the tests directory.
 
 ## Current regression coverage
 
+- Candidate stepping preserves the next quest objective, reuses previews
+  without exposing mutable cached transitions, and supports settings changes
+  and undo by explicit export. The quest-33 sequence covers acceptance,
+  objective completion, hand-in, level-2 unlocks, and undo back to level 1.
+  Static item-drop definitions are reused without retaining caller mutations
+  or selected source options; provider/converter changes invalidate them and
+  unavailable coordinates are retried. Existing item-source tests verify
+  dynamic binding/profession decisions across repeated reads.
+  Transport-matrix reuse preserves travel costs
+  and invalidates when movement speeds or transit costs change.
+- Shared task discovery uses supplied quest, skill, and flight-path readers
+  without loading the Task Explorer UI. It derives objectives from a single
+  character snapshot and keeps completed quests out of the available actions.
 - The WoW client boundary: live frame-based event registration, live aggregate
   bag snapshots (including reagent bags), fake-client event delivery, timer
   scheduling, combat state, and clock reads.
@@ -118,7 +191,7 @@ settings. JSON is written to stdout unless `--output` is supplied.
   the missing item is routed before quest acceptance, bag snapshots satisfy the
   objective, and Quest-class items remain gated until the quest is accepted.
 - Event-refresh policy for quest-log state changes (ignoring UI-only log
-  updates), bag/objective changes, books, levels, flight-path knowledge,
+  updates), bag/objective changes, levels, flight-path knowledge,
   location, and hearthstone state; source-specific invalidation and cached
   route-source reuse when unrelated events arrive. Event-triggered route
   rebuilds respect the persisted Auto preference; manual builds remain available.
@@ -128,10 +201,13 @@ settings. JSON is written to stdout unless `--output` is supplied.
   hearthstone, and spell-cast signals, in the ToDoTracker Events chat tab with
   `/todotracker events`; clear its in-memory buffer with
   `/todotracker events clear`. The addon does not automatically open or select
-  either diagnostics tab on startup.
+  either diagnostics tab or subscribe to raw event logging on startup. Logging
+  starts only when explicitly opened; an existing Events tab alone does not
+  enable it.
 - Compact `/todotracker log` event traces with inferred quest/inventory actions,
   refresh sources, actual route-change results, per-source timings, and
-  end-to-end build timings; bag updates compare item-count snapshots before
+  end-to-end build timings. Failed route-build entries include the final
+  tracker status and detailed goal-search error; bag updates compare item-count snapshots before
   scheduling source refreshes.
 - Taxi-map interaction diagnostics go to the ToDoTracker Log (not the raw
   Events tab): the `TAXIMAP_OPENED` system argument, capture scheduling/result,
@@ -139,17 +215,16 @@ settings. JSON is written to stdout unless `--output` is supplied.
   When taxi map APIs need the shared vector mixin, diagnostics also record the
   `Blizzard_SharedXML` load outcome and whether `Vector2DMixin` is installed
   directly in the API caller's environment.
-- The Task Explorer's read-only Flight, Quests, Books, and Skills snapshots,
-  with separate master-data and character-state columns. Its Quests catalog
-  combines active quest-log progress with future Questie quests, excludes
-  completed and known faction/race/class-incompatible quests, and retains
-  quests gated by future level or prerequisites. Expanding a quest lazily shows
-  pickup sources, each objective, and turn-in locations with map navigation
-  where coordinates are available.
-- The master catalog snapshots route-transport and OneForAll definitions without
-  traversing the world-map hierarchy or querying global taxi-node maps.
-  Book-stop collection reads the captured OneForAll definitions while book
-  ownership remains character state.
+- The Target Goals view loads location-resolved route-planner input steps only
+  when requested. Changing a source filter reloads that snapshot; changing
+  tabs or searching only filters the loaded rows. The live route build publishes
+  the same prepared task list it passes to planning, while catalog and
+  character-state diagnostics remain separate from this view. Location,
+  progress, level, requirements, and notes have separate columns. The Location
+  column uses planner-usable route points, and tasks without one appear first
+  so missing locations are immediately visible.
+- The master catalog snapshots route-transport data without traversing the
+  world-map hierarchy or querying global taxi-node maps.
 - Quest availability consumers share a session-cached Questie provider; its
   quest ID list and individual master records are read once and reused.
   Questie's `ObjectiveData` and QuestieDB task plan are cached once per quest
@@ -162,7 +237,11 @@ settings. JSON is written to stdout unless `--output` is supplied.
   metadata per character. The Flight state tab shows only captured nodes,
   including unknown states; routing includes only captured unreachable nodes.
   Tests ensure MapWise/global taxi candidates cannot add rows or tasks and that
-  saved positions are reused without map-wide taxi queries.
+  saved positions are reused without map-wide taxi queries. A real MapWise
+  network regression captures both continents from an initially empty profile,
+  distinguishes new node data from status-only discovery, then runs the planner
+  from an arbitrary nearby world coordinate and verifies the newly learned
+  flight connection lowers the next travel leg.
 - Task Explorer's map API probes are manual diagnostics only; their results do
   not feed flight-path state, candidates, or locations.
 - Taxi-map capture records the current flight master itself as discovered,
@@ -182,10 +261,9 @@ settings. JSON is written to stdout unless `--output` is supplied.
   positions. Redridge fixtures cover a direct link and a five-segment route,
   including duplicate node positions and small coordinate-rounding differences.
 - Questie available-quest changes after accepting/turning in a prerequisite
-  quest and after leveling up; category, blacklist, and proximity filters.
-- Optional available-quest proximity uses an exact per-map nearest-anchor
-  search; a synthetic 3,322-starter/468-anchor case checks both the selected
-  nearest result and a bounded number of distance evaluations.
+  quest and after leveling up; category and blacklist filters. All mapped
+  starter locations are passed to route ordering, independently of player or
+  main-route location, so the optimizer can select the route's best location.
 - Shared pure player-action transitions used by both the fake WoW client and
   projected route state. Tests exercise fake actions through the same reducer
   that drives optimizer projections; fake events still reach the production
@@ -198,32 +276,33 @@ settings. JSON is written to stdout unless `--output` is supplied.
   handing in a book count. The planner hydrates an `ActionState` from the live
   character snapshot, including quest objectives, bags, bank, flight paths,
   book counts, and XP where needed. It simulates quest acceptance/objectives/
-  turn-ins, book pickup/hand-in, and level transitions in a bounded
-  shortest-estimated-time search over up to 96 candidate stops and 3,000
-  expanded states, including an available Hearthstone as an optional single-use
-  travel leg. When available-quest tasks are enabled, the planner reevaluates
-  Questie eligibility after simulated quest hand-ins and level-ups, adding
-  newly eligible starters and their future objectives/hand-ins. If a bound is
-  reached, the ordered route is used only after it independently verifies the
-  goals. Questie `preQuestSingle` alternatives are searched as OR choices,
+  turn-ins, book pickup/hand-in, and level transitions in a depth-first
+  branch-and-bound shortest-estimated-time search over the collected candidate
+  stops, including an available Hearthstone as an optional single-use travel
+  leg. Production search has no expansion limit; it memoizes up to 50,000
+  states before clearing the cache, which affects pruning efficiency but not
+  completeness. The offline route runner uses a 10,000-expansion diagnostic
+  limit and reports any incumbent as unproven rather than substituting a route.
+  When available-quest tasks
+  are enabled, the planner reevaluates Questie eligibility after simulated
+  quest hand-ins and level-ups, adding newly eligible starters and their future
+  objectives/hand-ins. If a search bound is reached, it reports failure and
+  does not substitute an ordered route. Questie `preQuestSingle` alternatives
+  are searched as OR choices,
   while every `preQuestGroup` entry remains required; group prerequisites may
   also be satisfied by Questie's declared exclusive alternatives. Level goals use
   projected XP and level transitions to minimize time to the target; the
-  XP-per-estimated-time objective informs the ordered fallback. Discovery is
-  limited to newly eligible Questie quests with routeable starters.
+  XP-per-estimated-time objective informs the ordered route when no goal plan
+  is active. Discovery is limited to newly eligible Questie quests with
+  routeable starters.
 - Quest availability evaluated from Questie master records, including
   alternative and grouped prerequisites, parent/next/exclusive chains,
   available-start/until gates, required level/max level, faction/race/class,
   spell, profession skill, and reputation fields. `FromPorts()` reads the
   replaceable Questie and QuestieDB ports; `Compare()` reports differences
   against Questie's live available-ID set.
-- Book ownership through missing → bag → turn-in → done, banked/ambiguous
-  exclusions, grouped held-book turn-ins, and faction-specific librarian
-  routing when OneForAll does not expose a librarian-location API; optional
-  pickup filtering by OneForAll zone minimum level, with unknown ranges excluded.
-- Book pickup and turn-in tasks are independent in the current route: turn-ins
-  contain only books already in bags, and inventory events add the turn-in on
-  the next rebuild.
+- Quest 78124's Questie item-starter coordinates survive task-plan collection,
+  and the book-quest filter affects only quests started by NPC 211022 or 211033.
 - Quest objective completion and inventory-backed item progress; each objective's
   candidate locations are grouped within a 100-yard anchor radius.
 - QuestieDB extra-objective mob references and Questie NPC spawn records supply
@@ -244,9 +323,13 @@ settings. JSON is written to stdout unless `--output` is supplied.
   completed tasks are hidden and the optimizer's original ordering is
   preserved. Quest acceptance activates only its preplanned objective and
   hand-in stages, and quest completion activates an already-planned hand-in.
+  FakeWoW action sequences verify acceptance, numbered objective progress,
+  completion, and turn-in events reconcile only the affected quest without a
+  full quest-log scan or route rebuild.
   Newly available non-flight tasks are not appended: they produce an
-  actionable warning naming the unplanned task. Newly discovered flight paths
-  are the sole catalog-change exception and may trigger a route refresh.
+  actionable warning naming the unplanned task. Newly captured taxi-node IDs
+  add candidate tasks and travel hubs, so they trigger a route refresh;
+  status-only flight-path discovery is reconciled without a catalog rebuild.
   Capacity-deferred pickups defer their planned stages too. A future hand-in
   with unresolved prerequisites stays visible as blocked instead of becoming
   navigable.
@@ -330,15 +413,23 @@ client is strict: missing WoW APIs do not fall through to real client globals.
   `turnInQuest`, `handInBook`, `lootItem`, `consumeItem`, `setBagCount`,
   `moveToBank`, `levelUp`, `move`, `setCombat`, `train`, and `learnFlightPath`.
   The fake WoW client applies these same transitions before publishing
-  events. The `ToDo.SimulationState` name remains an alias for compatibility.
+  events.
 - `ToDo.QuestAvailability.FromPorts(options)` reads QuestieDB master data
   through the `questie` and `questieDB` ports. `Evaluate(state)` returns the
   sorted eligible quest IDs, records, and exclusion reasons.
-- `ToDo.GoalModel` normalizes saved goal plans, supports all/any completion,
-  and evaluates level, quest, and book hand-in progress. `ToDo.GoalPlanner`
-  hydrates the live snapshot into the action-state model, filters current route
-  candidates, and searches feasible dependency-respecting task sequences. The
-  search is bounded and returns its explored-state count and fallback status.
+- `ToDo.GoalActionModel` simulates task effects; `ToDo.GoalActionProvider`
+  evaluates state-dependent action eligibility. `ToDo.GoalActionCost` keeps
+  task duration and travel-leg estimates separate, while
+  `ToDo.GoalSearchOrder` orders branches without filtering them.
+  `ToDo.GoalPlanner` orchestrates those components and searches
+  dependency-respecting sequences; tests cover candidate eligibility, separate
+  cost estimates, cooperative travel callbacks, route optimality, and candidate
+  previews.
+- Quest candidates use a fixed planning window through the real player's build-time
+  level plus four levels by default. Newly discovered Questie quests use that same
+  ceiling even after simulated level-ups; the separate quest-level path constraint
+  continues to evaluate each action against the simulated level. A real level-up
+  rebuilds the plan with a new window.
 - `ToDo.RouteSimulation.Run(initialState, actions, availabilityProvider,
   dependencies)` evaluates the initial route and then recollects/reoptimizes
   after each action by default. Incremental update callbacks can handle other
@@ -352,6 +443,8 @@ client is strict: missing WoW APIs do not fall through to real client globals.
 The test suite includes an end-to-end simulation through the production
 available-quest collector, book collector, and route optimizer, plus a
 projected profession trainer task and a flight-path-dependent ordering case.
+It also uses the actual MapWise flight graph to exercise first-continent capture,
+walking to a newly catalogued flight master, and state-dependent taxi routing.
 
 These are component and integration-contract tests, not a full WoW UI runtime.
 In-game waypoint display, secure-frame behavior, live Questie refresh timing,

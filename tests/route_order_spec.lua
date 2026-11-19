@@ -1,33 +1,138 @@
 return function(Harness, fixtures, loadAddonChunk)
-  local ToDo = {}
+  local function loadPlanner(player)
+    local namespace = {}
+    for _, fileName in ipairs({
+      "IntegrationPorts.lua",
+      "ActionState.lua",
+      "GoalModel.lua",
+      "QuestSelection.lua",
+      "RouteEventPolicy.lua",
+      "RouteBuildLifecycle.lua",
+      "RouteRefreshCoordinator.lua",
+      "QuestXPProjection.lua",
+      "QuestieSources.lua",
+      "BookSources.lua",
+      "WalkRouteRefinement.lua",
+    }) do
+      loadAddonChunk(fileName, namespace)
+    end
+    namespace.Ports.Set("wow", player)
+    namespace.Ports.Set("questie", {})
+    namespace.Ports.Set("questieDB", {})
+    namespace.Ports.Set("mapwise", {})
+    namespace.Ports.Set("oneForAll", {})
+    loadAddonChunk("FlowUpPlanner.lua", namespace)
+    return namespace
+  end
   local player = fixtures.FakeWoWClient.new()
+  local ToDo = loadPlanner(player)
   local function load(fileName)
     return loadAddonChunk(fileName, ToDo)
   end
-  for _, fileName in ipairs({
-    "IntegrationPorts.lua",
-    "ActionState.lua",
-    "GoalModel.lua",
-    "QuestSelection.lua",
-    "RouteEventPolicy.lua",
-    "RouteBuildLifecycle.lua",
-    "RouteRefreshCoordinator.lua",
-    "QuestXPProjection.lua",
-    "QuestieSources.lua",
-    "BookSources.lua",
-    "WalkRouteRefinement.lua",
-  }) do
-    load(fileName)
-  end
-  ToDo.Ports.Set("wow", player)
-  ToDo.Ports.Set("questie", {})
-  ToDo.Ports.Set("questieDB", {})
-  ToDo.Ports.Set("mapwise", {})
-  ToDo.Ports.Set("oneForAll", {})
-  load("FlowUpPlanner.lua")
+
+  Harness.test("Plan window creates both target controls", function()
+    local function newWidget()
+      return setmetatable({
+        CreateTexture = newWidget,
+        CreateFontString = newWidget,
+        GetWidth = function() return 400 end,
+        GetHeight = function() return 400 end,
+        SetScript = function(self, event, handler) self[event] = handler end,
+        SetText = function(self, text) self.text = text end,
+      }, {
+        __index = function(_, key)
+          if key:match("^[A-Z]") then return function() end end
+        end,
+      })
+    end
+    local client = fixtures.FakeWoWClient.new()
+    client.CreateFrame, client.UIParent = newWidget, newWidget()
+    local ui = loadPlanner(client)
+    ui.PlanUI.Create()
+    local window = ui.PlanUI.frame
+    Harness.assertEqual("Complete all selected tasks", window.allTasksRadio.label.text)
+    Harness.assertEqual("Reach level", window.reachLevelRadio.label.text)
+    local modes = {}
+    ui.PlanUI.ApplyTargetMode = function(mode) modes[#modes + 1] = mode end
+    window.allTasksRadio.OnClick()
+    window.reachLevelRadio.OnClick()
+    Harness.assertEqual(ui.PlanTarget.ALL_TASKS, modes[1])
+    Harness.assertEqual(ui.PlanTarget.REACH_LEVEL, modes[2])
+  end)
+
+  Harness.test("shared route inputs keep enabled tasks and report missing source data", function()
+    local library = {}
+    for _, file in ipairs({ "QuestObjectiveRules.lua", "QuestStopCollector.lua", "RouteInputs.lua" }) do
+      loadAddonChunk(file, library)
+    end
+    local pickup = { kind = "availableQuest", questID = 33 }
+    local objective = { kind = "objective", questID = 33, futureQuestStage = true }
+    local result, reason = library.RouteInputs.Collect({
+      {
+        id = "questObjectives", enabled = true,
+        collect = function() return { { kind = "turnin" } }, 0 end,
+        filter = function() return "turnIns" end,
+      }, {
+        id = "availableQuests", enabled = true,
+        collect = function()
+          local rows = library.RouteInputs.UnmappedQuestStarters({
+            { questID = 34, questTitle = "Missing starter", status = "NO_USABLE_COORDINATES",
+              sources = { "direct NPC #123" }, reasons = { "direct NPC #123: no coordinates" } },
+            { questID = 35, status = "STARTER_CATEGORIES_FILTERED" },
+            { questID = 36, status = "PARTIAL_STARTER_DATA" },
+            { questID = 37, status = "NO_STARTER_RECORDS" },
+            { questID = 38, status = "NO_STARTER_COORDINATES" },
+          })
+          return { pickup }, 0, "Book-giver status was unavailable", rows
+        end,
+      }, {
+        id = "classSkills", title = "Class skills", enabled = true,
+        warningLabel = "Class-skill source",
+        collect = function() return {}, 1, "Trainer lookup unavailable" end,
+      },
+    }, function(_, _, collect) return collect() end, function(id) return id ~= "turnIns" end,
+    function(pickups)
+      Harness.assertEqual(pickup, pickups[1])
+      return { pickup, objective }, 0, "One chain starter was unmapped"
+    end)
+    Harness.assertNotNil(result, reason)
+    Harness.assertEqual(2, #result.stops)
+    Harness.assertEqual(pickup, result.stops[1])
+    Harness.assertEqual(objective, result.stops[2])
+    Harness.assertEqual(1, result.missing)
+    Harness.assertEqual(2, #result.unmapped)
+    Harness.assertEqual(34, result.unmapped[1].task.questID)
+    Harness.assertEqual("direct NPC #123: no coordinates", result.unmapped[1].diagnostics.reasons[1])
+    Harness.assertEqual("Trainer lookup unavailable", result.unmapped[2].reason)
+    Harness.assertEqual("Book-giver status was unavailable One chain starter was unmapped",
+      result.warnings.availableQuests)
+  end)
+
+  Harness.test("shared route optimizer orders quest prerequisites without a client", function()
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local start = { c = 0, x = 0, y = 0 }
+    local acceptPoint = { c = 0, x = 30, y = 0 }
+    local near = { c = 0, x = 1, y = 0 }
+    local far = { c = 0, x = 32, y = 0 }
+    local accept = { kind = "availableQuest", routeKey = "accept", points = { acceptPoint } }
+    local objective = { kind = "objective", requiredStopKeys = { "accept" },
+      points = { near, far } }
+    local route, _, _, reason = library.RouteOptimizer.OrderStops({ objective, accept }, start, {
+      questLogCount = 0,
+      travelTime = function(from, to) return math.abs(from.x - to.x) end,
+    })
+    Harness.assertNotNil(route, reason)
+    Harness.assertEqual(accept, route[1])
+    Harness.assertEqual(objective, route[2])
+    Harness.assertEqual(far, route[2].point)
+    Harness.assertEqual(32, route.estimatedTravelSeconds)
+  end)
 
   local routeOrdering = ToDo.RouteOrdering
-  local function noQuestTaskFilters()
+  local function noQuestGoalFilters()
     return {
       quests = false,
       availableQuests = false,
@@ -45,6 +150,145 @@ return function(Harness, fixtures, loadAddonChunk)
     end)
     return
   end
+
+  Harness.test("travel model progress restores background refinement progress", function()
+    local progress = ToDo.RouteProgress
+    progress.SetRefinement(3, 10)
+    progress.SetTravelModel(4, 20)
+    Harness.assertTrue(progress.travelModelActive)
+    Harness.assertEqual(4, progress.travelModelCompleted)
+    Harness.assertEqual(20, progress.travelModelTotal)
+
+    progress.SetOrdering(2, 8)
+    Harness.assertTrue(progress.orderingActive)
+    Harness.assertEqual(2, progress.orderingCompleted)
+    Harness.assertEqual(8, progress.orderingTotal)
+    progress.ClearOrdering()
+    Harness.assertFalse(progress.orderingActive)
+    Harness.assertTrue(progress.travelModelActive)
+
+    progress.ClearTravelModel()
+    Harness.assertFalse(progress.travelModelActive)
+    Harness.assertTrue(progress.active)
+    Harness.assertEqual(3, progress.completed)
+    Harness.assertEqual(10, progress.total)
+    progress.ClearRefinement()
+  end)
+
+  Harness.test("goal search progress clears after reporting exact state counts", function()
+    local progress = ToDo.RouteProgress
+    progress.SetGoalSearch({
+      currentBranchDepth = 4,
+      currentBranchTaskCount = 9,
+      completedGoals = 1,
+      goalCount = 2,
+      expandedStates = 150,
+      rootBranchesCompleted = 3,
+      rootBranchCount = 5,
+    })
+    Harness.assertTrue(progress.goalSearchActive)
+    Harness.assertEqual(4, progress.goalSearchDepth)
+    Harness.assertEqual(9, progress.goalSearchTaskCount)
+    Harness.assertEqual(1, progress.goalSearchCompletedGoals)
+    Harness.assertEqual(2, progress.goalSearchGoalCount)
+    Harness.assertEqual(150, progress.goalSearchExpandedStates)
+    Harness.assertEqual(3, progress.goalSearchRootBranchesCompleted)
+    Harness.assertEqual(5, progress.goalSearchRootBranchCount)
+
+    progress.ClearGoalSearch()
+    Harness.assertFalse(progress.goalSearchActive)
+    Harness.assertNil(progress.goalSearchDepth)
+    Harness.assertNil(progress.goalSearchExpandedStates)
+    Harness.assertNil(progress.goalSearchRootBranchesCompleted)
+    Harness.assertNil(progress.goalSearchRootBranchCount)
+  end)
+
+  Harness.test("legacy profession skill filters are removed from saved settings", function()
+    local settings = ToDo.RouteAnalysis.InitializeSavedVariables({
+      goalFilters = {
+        skillUpgrades = true,
+        classSkills = true,
+        firstAidSkill = true,
+        firstAidRecipes = true,
+        cookingSkill = true,
+        cookingRecipes = true,
+        fishingSkill = true,
+        fishingRecipes = true,
+        profession1Skill = true,
+        profession1Recipes = true,
+        profession2Skill = true,
+        profession2Recipes = true,
+      },
+      trainerChecks = { stale = true },
+      includeFutureSkillTargets = true,
+    })
+    Harness.assertTrue(settings.goalFilters.classSkills)
+    for _, id in ipairs({
+        "skillUpgrades", "firstAidSkill", "firstAidRecipes",
+        "cookingSkill", "cookingRecipes", "fishingSkill", "fishingRecipes",
+        "profession1Skill", "profession1Recipes", "profession2Skill",
+        "profession2Recipes",
+      }) do
+      Harness.assertNil(settings.goalFilters[id], id)
+    end
+    Harness.assertNil(settings.trainerChecks)
+    Harness.assertNil(settings.includeFutureSkillTargets)
+
+    local options = ToDo.GoalFilters.GetExplorerOptions("skills")
+    Harness.assertEqual(1, #options)
+    Harness.assertEqual("classSkills", options[1].id)
+  end)
+
+  Harness.test("legacy book-task filters cannot enable separate book routing", function()
+    local settings = ToDo.RouteAnalysis.InitializeSavedVariables({
+      goalFilters = {
+        books = true,
+        bookPickups = true,
+        bookTurnIns = true,
+      },
+    })
+    Harness.assertTrue(settings.goalFilters.bookQuests)
+    Harness.assertNil(settings.goalFilters.books)
+    Harness.assertNil(settings.goalFilters.bookPickups)
+    Harness.assertNil(settings.goalFilters.bookTurnIns)
+    local options = ToDo.GoalFilters.GetExplorerOptions("quests")
+    local foundBookQuestFilter = false
+    for _, option in ipairs(options) do
+      if option.id == "bookQuests" then foundBookQuestFilter = true end
+    end
+    Harness.assertTrue(foundBookQuestFilter)
+  end)
+
+  Harness.test("legacy single-level goals migrate to plan targets and constraints", function()
+    local library = {}
+    for _, file in ipairs({
+      "RouteConstraints.lua", "PlanTarget.lua", "QuestObjectiveRules.lua",
+      "WalkRouteRefinement.lua", "RouteSettings.lua",
+    }) do
+      loadAddonChunk(file, library)
+    end
+    local settings = library.RouteSettings.NormalizeInPlace({
+      goalPlan = {
+        goals = { { id = 1, type = "reachLevel", target = 42 } },
+        constraints = { questLevelGap = 5, planningHorizonLevels = 3 },
+      },
+      taskFilters = {
+        availableQuests = true,
+        availableQuestNPC = false,
+      },
+    })
+    Harness.assertEqual("reachLevel", settings.planTarget.mode)
+    Harness.assertEqual(42, settings.planTarget.level)
+    Harness.assertEqual(5, settings.constraints.questLevelGap)
+    Harness.assertEqual(3, settings.constraints.planningHorizonLevels)
+    Harness.assertTrue(settings.goalFilters.availableQuests)
+    Harness.assertFalse(settings.goalFilters.availableQuestNPC)
+    Harness.assertNil(settings.goalPlan)
+    Harness.assertNil(settings.taskFilters)
+    local blank = library.RouteSettings.NormalizeInPlace({})
+    Harness.assertTrue(blank.goalFilters.availableQuestNPC)
+    Harness.assertFalse(settings.goalFilters.availableQuestNPC)
+  end)
 
   local function setDiscoveredFlightPaths(nodeIDs)
     player.UnitGUID = function() return "route-order-test" end
@@ -121,9 +365,145 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(relevant[30])
   end)
 
+  Harness.test("projected quest discovery keeps a fixed planning window and fresh build state", function()
+    local library = {}
+    for _, file in ipairs({ "GoalModel.lua", "GoalPlanner.lua", "GoalQuestDiscovery.lua" }) do
+      loadAddonChunk(file, library)
+    end
+    local records = {
+      [10] = { questLevel = 4 }, [11] = { questLevel = 5 },
+      [12] = {}, [13] = { questLevel = 4 },
+    }
+    local provider = {
+      GetQuest = function(_, id) return records[id] end,
+      GetQuestIDs = function() return { 10, 11, 12, 13 } end,
+      Evaluate = function(_, state)
+        return { questIDs = state.level == 2 and { 11, 12, 13 } or { 10, 13 } }
+      end,
+    }
+    local player = { level = 1 }
+    local starterReads, stageReads = 0, 0
+    local sources = {
+      collectStarters = function(_, ids)
+        starterReads = starterReads + 1
+        Harness.assertEqual(2, #ids, "Only in-window quests should be mapped")
+        local stops = {}
+        for _, id in ipairs(ids) do
+          stops[#stops + 1] = { kind = "availableQuest", questID = id,
+            questLevel = records[id].questLevel }
+        end
+        return stops
+      end,
+      attachFutureStages = function(stops)
+        stageReads = stageReads + 1
+        stops[#stops + 1] = {
+          kind = "dungeonEntry", routeKey = "dungeon-entry:1", questID = 10, questLevel = 4,
+        }
+        stops[#stops + 1] = {
+          kind = "objective", questID = 13, questLevel = 4,
+          requiredStopKeys = { "dungeon-entry:1" },
+        }
+        return stops
+      end,
+    }
+    local function newBuild()
+      return library.GoalQuestDiscovery.ForBuild({}, player, { planningHorizonLevels = 3 },
+        provider, { questIDs = {}, records = records }, 4, true, sources)
+    end
+    for pass = 1, 2 do
+      local build, reason = newBuild()
+      Harness.assertNotNil(build, reason)
+      Harness.assertEqual(pass, starterReads)
+      Harness.assertEqual(pass, stageReads)
+      Harness.assertEqual("Quest levels unavailable for planning horizon (quest IDs: 12).",
+        build.initialWarning)
+      local stops, _, discoverError, warning = build.discoverStops({ level = 2 })
+      Harness.assertNotNil(stops, discoverError)
+      Harness.assertEqual(3, #stops)
+      Harness.assertEqual(13, stops[1].questID)
+      Harness.assertEqual("dungeon-entry:1", stops[2].routeKey,
+        "A shared dungeon entrance must be present even when its owning quest is locked")
+      Harness.assertEqual(13, stops[3].questID)
+      Harness.assertNil(warning)
+      Harness.assertEqual(2, #build.discoverStops({ level = 3 }))
+      Harness.assertEqual(0, #build.discoverStops({ level = 3 }))
+      Harness.assertEqual(pass, starterReads)
+      Harness.assertEqual(pass, stageReads)
+    end
+  end)
+
+  Harness.test("projected quest discovery shortlists quests by required player level", function()
+    local library = {}
+    for _, file in ipairs({
+      "GoalModel.lua", "GoalPlanner.lua", "GoalQuestDiscovery.lua", "QuestAvailability.lua",
+    }) do
+      loadAddonChunk(file, library)
+    end
+    local questIDs = { 12, 10, 11 }
+    local records = {
+      [10] = { id = 10, questLevel = 4 },
+      [11] = { id = 11, questLevel = 4, requiredLevel = 1, preQuestSingle = { 10 } },
+      [12] = { id = 12, questLevel = 2, requiredLevel = "3", preQuestSingle = { 10 } },
+    }
+    for id = 13, 112 do
+      questIDs[#questIDs + 1] = id
+      records[id] = { id = id, questLevel = 4, requiredLevel = 4 }
+    end
+    local provider = library.QuestAvailability.New({
+      GetQuest = function(_, id) return records[id] end,
+      GetQuestIDs = function() return questIDs end,
+    })
+    local evaluatedIDs = {}
+    local evaluateIDs = provider.EvaluateQuestIDs
+    function provider:EvaluateQuestIDs(state, ids)
+      evaluatedIDs[#evaluatedIDs + 1] = ids
+      return evaluateIDs(self, state, ids)
+    end
+    local sources = {
+      collectStarters = function(_, ids)
+        local stops = {}
+        for _, id in ipairs(ids) do
+          stops[#stops + 1] = { kind = "availableQuest", questID = id,
+            questLevel = records[id].questLevel }
+        end
+        return stops
+      end,
+      attachFutureStages = function(stops) return stops end,
+    }
+    local player = { level = 1 }
+    local build, buildError = library.GoalQuestDiscovery.ForBuild(
+      { { kind = "availableQuest", questID = 10, questLevel = 4 } },
+      player, { planningHorizonLevels = 3 }, provider, provider:Evaluate(player), 4, true, sources)
+    Harness.assertNotNil(build, buildError)
+
+    local function discover(state, previous)
+      local stops, availability, discoverError = build.discoverStops(state, previous)
+      Harness.assertNotNil(stops, discoverError)
+      return stops, availability
+    end
+    local stops, accepted = discover({ level = 1, activeQuests = { [10] = true } },
+      build.initialAvailability)
+    Harness.assertEqual(0, #stops)
+    local completed = { [10] = true }
+    local unlocked
+    stops, unlocked = discover({ level = 1, completedQuests = completed }, accepted)
+    Harness.assertEqual(1, #stops)
+    Harness.assertEqual(11, stops[1].questID)
+    Harness.assertEqual(2, #evaluatedIDs[1], "Above-level quests must not reach eligibility evaluation.")
+    Harness.assertEqual(evaluatedIDs[1], evaluatedIDs[2], "Same-level branches should reuse the shortlist.")
+
+    -- A different branch reaches level 3 without satisfying the prerequisite.
+    stops = discover({ level = 3 }, build.initialAvailability)
+    Harness.assertEqual(0, #stops)
+    stops = discover({ level = 3, completedQuests = completed }, unlocked)
+    Harness.assertEqual(1, #stops)
+    Harness.assertEqual(12, stops[1].questID)
+    Harness.assertEqual(3, #evaluatedIDs[4])
+  end)
+
   Harness.test("headless route snapshot restores addon state after building", function()
     local settings = {
-      taskFilters = noQuestTaskFilters(),
+      goalFilters = noQuestGoalFilters(),
       availableQuestBlacklist = {},
     }
     local previousDB = player.FlowUpPlannerDB
@@ -138,16 +518,96 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(previousHeadless, ToDo._headlessRouteBuild)
   end)
 
+  Harness.test("headless planner-input capture publishes the prepared task list", function()
+    local service = ToDo.RoutePlannerInputSnapshot
+    local previousSnapshot = service.current
+    local previousRevision = service.revision
+    local previousReason = service.reason
+    local snapshot, snapshotError = ToDo.RouteAnalysis.BuildPlannerInputSnapshot({
+      goalFilters = noQuestGoalFilters(),
+      availableQuestBlacklist = {},
+    })
+    local published = service.Get()
+    local publishedTaskCount = type(published) == "table"
+      and type(published.tasks) == "table" and #published.tasks or nil
+    local taskCount = type(snapshot) == "table"
+      and type(snapshot.tasks) == "table" and #snapshot.tasks or nil
+    local warnings = type(snapshot) == "table" and snapshot.warnings
+
+    service.current = previousSnapshot
+    service.revision = previousRevision
+    service.reason = previousReason
+
+    Harness.assertTrue(type(snapshot) == "table", tostring(snapshotError))
+    Harness.assertEqual(0, taskCount)
+    Harness.assertEqual(taskCount, publishedTaskCount)
+    Harness.assertTrue(type(warnings) == "table")
+  end)
+
+  Harness.test("mapping preflight reports unresolved sources before route ordering", function()
+    local summary, message = ToDo.RouteAnalysis.BuildMappingPreflight(
+      { { kind = "objective" }, { kind = "turnin" } },
+      {
+        {
+          title = "Quest objectives",
+          items = {
+            {
+              title = "Missing objective",
+              task = { kind = "objective", questID = 501 },
+            },
+          },
+        },
+        {
+          title = "Available quests",
+          items = {
+            {
+              title = "Missing pickup",
+              task = { kind = "availableQuest", questID = 502 },
+            },
+          },
+        },
+      })
+
+    Harness.assertEqual("unresolved", summary.status)
+    Harness.assertEqual(2, summary.mappedTaskCount)
+    Harness.assertEqual(2, summary.unmappedTaskCount)
+    Harness.assertEqual(1, summary.unmappedBySource["Quest objectives"])
+    Harness.assertEqual(1, summary.unmappedBySource["Available quests"])
+    Harness.assertStringContains(message, "Starting route ordering")
+    Harness.assertStringContains(message, "Quest objectives: 1")
+    Harness.assertStringContains(message, "Available quests: 1")
+
+    local mappedSummary, mappedMessage =
+      ToDo.RouteAnalysis.BuildMappingPreflight({ { kind = "objective" } }, {})
+    Harness.assertEqual("ready", mappedSummary.status)
+    Harness.assertEqual(1, mappedSummary.mappedTaskCount)
+    Harness.assertEqual(0, mappedSummary.unmappedTaskCount)
+    Harness.assertStringContains(mappedMessage, "preflight complete")
+
+    local warningSummary, warningMessage =
+      ToDo.RouteAnalysis.BuildMappingPreflight({}, {
+        {
+          title = "Available quests",
+          items = {
+            { title = "Starter source warning", reason = "Book-giver data unavailable." },
+          },
+        },
+      })
+    Harness.assertEqual("ready", warningSummary.status)
+    Harness.assertEqual(0, warningSummary.unmappedTaskCount)
+    Harness.assertNil(warningSummary.unmappedBySource["Available quests"])
+    Harness.assertStringContains(warningMessage, "preflight complete")
+  end)
+
   Harness.test("headless route snapshot clears when the selected goal is already met", function()
     local snapshot, snapshotError = ToDo.RouteAnalysis.BuildSnapshot({
-      taskFilters = noQuestTaskFilters(),
+      goalFilters = noQuestGoalFilters(),
       routeDisplays = {
         blizzardWaypoint = false,
         mapWiseRoute = false,
         tomTomArrow = false,
       },
       goalPlan = {
-        mode = "all",
         goals = {
           { id = 1, type = ToDo.GoalModel.TYPE_LEVEL, target = player.level },
         },
@@ -157,8 +617,9 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(type(snapshot) == "table", tostring(snapshotError))
     Harness.assertEqual("cleared-goals", snapshot.status)
     Harness.assertEqual(0, #snapshot.route)
-    Harness.assertStringContains(snapshot.message, "already satisfied")
-    Harness.assertEqual(player.level, snapshot.settings.goalPlan.goals[1].target)
+    Harness.assertStringContains(snapshot.message, "already reached")
+    Harness.assertEqual("reachLevel", snapshot.settings.planTarget.mode)
+    Harness.assertEqual(player.level, snapshot.settings.planTarget.level)
   end)
 
   Harness.test("route evaluation orders only when task or planning state changed", function()
@@ -648,6 +1109,16 @@ return function(Harness, fixtures, loadAddonChunk)
       },
     }
     local mapwise = {
+      Data = {
+        records = {
+          {
+            en = "Thelsamar",
+            exactText = "thelsamar|thelsamarlochmodan",
+            services = { "flightmaster" },
+            positions = { { zone = 1432, x = 0.33, y = 0.5 } },
+          },
+        },
+      },
       RoutePlanner = {
         Data = function()
           return {
@@ -663,8 +1134,18 @@ return function(Harness, fixtures, loadAddonChunk)
     local previousWow = ToDo.Ports.Get("wow")
     local previousMapWise = ToDo.Ports.Get("mapwise")
     local previousCatalog = ToDo.MasterDataCatalog
+    local previousNearestEnemyNPCLevels =
+      ToDo.QuestieSources.NearestEnemyNPCLevels
     ToDo.Ports.Set("wow", game)
     ToDo.Ports.Set("mapwise", mapwise)
+    ToDo.QuestieSources.NearestEnemyNPCLevels = function(locations, faction)
+      Harness.assertEqual("Alliance", faction)
+      Harness.assertEqual(1, #locations)
+      Harness.assertEqual(1432, locations[1].mapID)
+      Harness.assertEqual(33, locations[1].x)
+      Harness.assertEqual(50, locations[1].y)
+      return { 35 }
+    end
     ToDo.MasterDataCatalog = {
       GetSnapshot = function()
         return {
@@ -710,6 +1191,13 @@ return function(Harness, fixtures, loadAddonChunk)
     }
     local stops, missing, warning, unmapped =
       ToDo.FlightPathKnowledge.CollectStopsForProfile(mapwise, profile)
+    ToDo.QuestieSources.NearestEnemyNPCLevels = function()
+      return {}, { "simulated nearby-level lookup failure" }
+    end
+    local unresolvedStops, unresolvedCount, _, unresolved =
+      ToDo.FlightPathKnowledge.CollectStopsForProfile(mapwise, profile)
+    ToDo.QuestieSources.NearestEnemyNPCLevels =
+      previousNearestEnemyNPCLevels
     ToDo.Ports.Set("wow", previousWow)
     ToDo.Ports.Set("mapwise", previousMapWise)
     ToDo.MasterDataCatalog = previousCatalog
@@ -720,6 +1208,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(0, #unmapped)
     Harness.assertEqual(1, #stops)
     Harness.assertEqual("undiscovered", stops[1].flightPathStatus)
+    Harness.assertEqual(35, stops[1].taskLevel)
     Harness.assertEqual(9002, stops[1].points[1].nodeID)
     Harness.assertEqual(1415, stops[1].points[1].c)
     Harness.assertEqual(0.41, stops[1].points[1].x)
@@ -731,6 +1220,11 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(profile.nodes["9003"],
       "a captured but unclassified node remains out of the route")
     Harness.assertStringContains(stops[1].details[1], "unreachable")
+    Harness.assertEqual(0, #unresolvedStops)
+    Harness.assertEqual(1, unresolvedCount)
+    Harness.assertEqual(1, #unresolved)
+    Harness.assertStringContains(
+      unresolved[1].reason, "simulated nearby-level lookup failure")
   end)
 
   Harness.test("TAXIMAP_OPENED dispatches its UI-map system to flight-path capture", function()
@@ -1301,6 +1795,247 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(travelTime(origin, route[1].point) > 0)
   end)
 
+  Harness.test("travel-time model can be built without route ordering", function()
+    local model, modelError = ToDo.TravelTimeModel.Build({
+      mapWiseData = { nodes = {}, flights = {}, ships = {} },
+      geometry = ToDo.WorldGeometry,
+      movement = { { name = "Walk", speed = 7, cast = 0 } },
+      playerFaction = "Alliance",
+      flightPathProfile = { nodes = {} },
+      nowMilliseconds = function() return 0 end,
+      eventNowMilliseconds = function() return 0 end,
+    })
+
+    Harness.assertNotNil(model, modelError)
+    local destination = { c = origin.c, x = origin.x + 100, y = origin.y }
+    Harness.assertTrue(model.travelTime(origin, destination) > 0)
+    Harness.assertTrue(model.walkingTime(origin, destination) > 0)
+    Harness.assertEqual(0, #model.travelPath(origin, destination))
+    Harness.assertTrue(model.distanceSpeedCeiling >= 7)
+    local missing, reason = ToDo.TravelTimeModel.Build({
+      mapWiseData = { nodes = {}, flights = {}, ships = {} },
+    })
+    Harness.assertEqual(nil, missing)
+    Harness.assertStringContains(reason, "captured movement snapshot")
+  end)
+
+  Harness.test("travel models isolate explicit character snapshots without client globals", function()
+    local function ambientRead()
+      error("The travel library must not read client, catalog, or UI state")
+    end
+    local library = {
+      Ports = { Get = ambientRead, Environment = ambientRead },
+      MasterDataCatalog = { GetMapWiseData = ambientRead },
+      FlightPathKnowledge = { GetProfile = ambientRead },
+      RouteEventTraceState = { NowMilliseconds = ambientRead },
+    }
+    loadAddonChunk("WorldGeometry.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    local from, to = { c = 0, x = 0, y = 0 }, { c = 0, x = 700, y = 0 }
+    local inputs = {
+      mapWiseData = {
+        nodes = {
+          [101] = { c = 0, x = 0, y = 0, z = 1, f = "A" },
+          [102] = { c = 0, x = 700, y = 0, z = 1, f = "A" },
+        },
+        flights = { [101] = { [102] = { s = 10 } } },
+      },
+      movement = { { name = "Walk", speed = 7, cast = 0 } },
+      playerFaction = "Alliance",
+      flightPathProfile = { knownFlightPaths = { [101] = true, [102] = true } },
+      networkCache = {},
+    }
+    local first, reason = library.TravelTimeModel.Build(inputs)
+    Harness.assertNotNil(first, reason)
+    Harness.assertEqual(20, first.travelTime(from, to))
+    Harness.assertEqual("flight", first.travelPath(from, to)[1].k)
+
+    local function changed(field, value)
+      local copy = {}
+      for key, entry in pairs(inputs) do copy[key] = entry end
+      copy[field] = value
+      return copy
+    end
+    local undiscovered, discoveryError = library.TravelTimeModel.Build(
+      changed("flightPathProfile", { knownFlightPaths = { [101] = true } }))
+    Harness.assertNotNil(undiscovered, discoveryError)
+    Harness.assertEqual(100, undiscovered.travelTime(from, to))
+    local opposing, factionError = library.TravelTimeModel.Build(changed("playerFaction", "Horde"))
+    Harness.assertNotNil(opposing, factionError)
+    Harness.assertEqual(100, opposing.travelTime(from, to))
+    Harness.assertEqual(20, first.travelTime(from, to),
+      "building other characters with the same cache must not change an existing model")
+    Harness.assertEqual(true, inputs.flightPathProfile.knownFlightPaths[102])
+
+    for _, missing in ipairs({
+      { "mapWiseData", "transport snapshot" },
+      { "movement", "movement snapshot" },
+      { "playerFaction", "valid player faction" },
+      { "flightPathProfile", "Flight-path knowledge" },
+    }) do
+      local model, inputError = library.TravelTimeModel.Build(changed(missing[1], nil))
+      Harness.assertEqual(nil, model)
+      Harness.assertStringContains(inputError, missing[2])
+    end
+  end)
+
+  Harness.test("travel network cache reuses hubs but respects movement and transit changes", function()
+    local distanceCalls = 0
+    local geometry = {
+      Distance = function(a, b)
+        distanceCalls = distanceCalls + 1
+        return math.abs(b.x - a.x)
+      end,
+      WalkTime = function(distance, movement) return distance / movement[1].speed end,
+    }
+    local from, to = { c = 0, x = 0, y = 0 }, { c = 0, x = 100, y = 0 }
+    local ship = { id = "test", stops = { from, to }, s = { 200, 200 }, w = 0 }
+    local options = {
+      geometry = geometry,
+      movement = { { speed = 1, cast = 0 } },
+      mapWiseData = { nodes = {}, ships = { ship } },
+      playerFaction = "Alliance",
+      flightPathProfile = { nodes = {} },
+      networkCache = {},
+    }
+    local function build()
+      local model, reason = ToDo.TravelTimeModel.Build(options)
+      Harness.assertNotNil(model, reason)
+      return model
+    end
+    local cold = build()
+    local coldCalls = distanceCalls
+    distanceCalls = 0
+    local warm = build()
+    Harness.assertTrue(distanceCalls < coldCalls)
+    Harness.assertEqual(100, cold.travelTime(from, to))
+    Harness.assertEqual(100, warm.travelTime(from, to))
+    options.movement = { { speed = 2, cast = 0 } }
+    Harness.assertEqual(50, build().travelTime(from, to))
+    ship.s = { 1, 1 }
+    local changed = build()
+    Harness.assertEqual(1, changed.travelTime(from, to))
+    Harness.assertEqual(1, #changed.travelPath(from, to))
+    options.movement = { { speed = 200, cast = 0 } }
+    Harness.assertEqual(0.5, build().travelTime(from, to))
+  end)
+
+  Harness.test("travel-time model bounds cross-continent transit optimistically", function()
+    local model, modelError = ToDo.TravelTimeModel.Build({
+      mapWiseData = {
+        nodes = {},
+        flights = {},
+        ships = {
+          {
+            id = "cross-continent",
+            stops = {
+              { c = 0, x = 0, y = 0 },
+              { c = 1, x = 100000, y = 100000 },
+            },
+            s = { 10, 10 },
+            w = 0,
+          },
+        },
+      },
+      geometry = ToDo.WorldGeometry,
+      movement = ToDo.WorldContext.Movement(),
+      playerFaction = "Alliance",
+      flightPathProfile = { nodes = {} },
+      nowMilliseconds = function() return 0 end,
+      eventNowMilliseconds = function() return 0 end,
+    })
+
+    Harness.assertNotNil(model, modelError)
+    Harness.assertNotNil(model.distanceSpeedCeiling)
+    Harness.assertEqual(10, model.fastestCrossContinentTransitSeconds,
+      "the bound must account for the fastest cross-continent shortcut")
+  end)
+
+  Harness.test("greedy task location scoring includes discovered flight paths", function()
+    setDiscoveredFlightPaths({ 9801, 9802 })
+    local restoreCatalog = setCatalogRouteData({
+      nodes = {
+        [9801] = { c = 0, x = 100, y = 0, z = 1, n = "West flight master", f = "A" },
+        [9802] = { c = 0, x = 10000, y = 0, z = 2, n = "East flight master", f = "A" },
+      },
+      flights = {
+        [9801] = { [9802] = { s = 40 } },
+      },
+      ships = {},
+    })
+    ToDo.Ports.Set("mapwise", { RoutePlanner = {} })
+    local walkingPoint = { c = 0, x = 1000, y = 0, name = "walking option" }
+    local flightPoint = { c = 0, x = 10010, y = 0, name = "flight option" }
+    local route, _, travelTime, failure = routeOrdering.OrderStops({
+      {
+        kind = "objective",
+        questTitle = "Choose a task location",
+        points = { walkingPoint, flightPoint },
+        routeCandidates = { flightPoint },
+      },
+    }, origin, {}, nil, nil, true, true)
+
+    Harness.assertNotNil(route, failure)
+    Harness.assertEqual(flightPoint, route[1].point,
+      "the greedy scorer should choose the farther point when its flight route is faster")
+    Harness.assertTrue(travelTime(origin, flightPoint) < travelTime(origin, walkingPoint))
+    restoreCatalog()
+  end)
+
+  Harness.test("simulated flight-path discovery enables later flight travel", function()
+    local model, modelError = ToDo.TravelTimeModel.Build({
+      mapWiseData = {
+        nodes = {
+          [9801] = { c = 0, x = 100, y = 0, z = 1, n = "West flight master", f = "A" },
+          [9802] = { c = 0, x = 5000, y = 0, z = 2, n = "Middle flight master", f = "A" },
+          [9803] = { c = 0, x = 9900, y = 0, z = 3, n = "East flight master", f = "A" },
+        },
+        flights = {
+          [9801] = { [9802] = { s = 30 } },
+          [9802] = { [9803] = { s = 30 } },
+        },
+        ships = {},
+      },
+      geometry = ToDo.WorldGeometry,
+      movement = ToDo.WorldContext.Movement(),
+      playerFaction = "Alliance",
+      flightPathProfile = {
+        nodes = {
+          ["9801"] = { status = "discovered" },
+          ["9803"] = { status = "discovered" },
+        },
+      },
+      nowMilliseconds = function() return 0 end,
+      eventNowMilliseconds = function() return 0 end,
+    })
+    Harness.assertNotNil(model, modelError)
+    Harness.assertTrue(model.distanceSpeedCeiling >= 122,
+      "the ceiling must include undiscovered flight-path edges")
+
+    local start = { c = 0, x = 100, y = 0 }
+    local destination = { c = 0, x = 9900, y = 0 }
+    local beforeDiscovery = {
+      knownFlightPaths = { [9801] = true, [9803] = true },
+      flightPathStatuses = { [9801] = "discovered", [9803] = "discovered" },
+    }
+    local afterDiscovery = {
+      knownFlightPaths = { [9801] = true, [9802] = true, [9803] = true },
+      flightPathStatuses = {
+        [9801] = "discovered",
+        [9802] = "discovered",
+        [9803] = "discovered",
+      },
+    }
+
+    local beforeSeconds =
+      model.travelTimeForState(start, destination, beforeDiscovery)
+    local afterSeconds =
+      model.travelTimeForState(start, destination, afterDiscovery)
+    Harness.assertEqual(model.travelTime(start, destination), beforeSeconds)
+    Harness.assertTrue(afterSeconds < beforeSeconds,
+      "the newly discovered intermediate flight path should enable the multi-hop route")
+  end)
+
   Harness.test("collected mount makes walking preferable to a slower flight", function()
     setDiscoveredFlightPaths({ 9801, 9802 })
     local data = {
@@ -1844,6 +2579,81 @@ return function(Harness, fixtures, loadAddonChunk)
         estimatedTotalSeconds = 60,
       }),
       "XP estimate unavailable")
+    local heading, travelEstimate = routeOrdering.FormatRouteHeader({
+      routeBuildProvisional = true,
+      routeBuildPhase = "improving",
+      routeBuildGoalUnverified = false,
+      estimatedTravelSeconds = 3665,
+    }, 3)
+    Harness.assertEqual(
+      "ROUTE TASKS (3) - FINDING A BETTER SOLUTION", heading)
+    Harness.assertEqual("Estimated total travel: 1h 01m", travelEstimate)
+
+    heading = routeOrdering.FormatRouteHeader({
+      routeBuildProvisional = true,
+      routeBuildPhase = "firstSolution",
+      routeBuildGoalUnverified = true,
+    }, 3)
+    Harness.assertEqual(
+      "ROUTE TASKS (3) - SEARCHING FOR GOAL-COMPLETE ROUTE", heading)
+
+    heading = routeOrdering.FormatRouteHeader({
+      routeBuildProvisional = true,
+      routeBuildPhase = "orderingPreview",
+      routeBuildGoalUnverified = true,
+    }, 3)
+    Harness.assertEqual(
+      "ROUTE TASKS (3) - ORDERING PREVIEW (GOAL NOT VERIFIED)", heading)
+
+    heading = routeOrdering.FormatRouteHeader({
+      routeBuildProvisional = true,
+      routeBuildPhase = "ordering",
+      routeBuildGoalUnverified = false,
+    }, 3)
+    Harness.assertEqual("ROUTE TASKS (3) - ROUTE ORDERING", heading)
+
+    heading, travelEstimate = routeOrdering.FormatRouteHeader({
+      goalSearch = { status = "optimalWithinCandidates", exact = true },
+      estimatedTravelSeconds = 125,
+      projectedRouteXP = 12345,
+      projectedPlayerLevelAfter = 2,
+      {},
+    }, 2)
+    Harness.assertEqual("ROUTE TASKS (2) - BEST ROUTE (OPTIMAL)", heading)
+    Harness.assertEqual(
+      "Estimated total travel: 2m 05s · Projected path XP: 12345",
+      travelEstimate)
+
+    heading = routeOrdering.FormatRouteHeader({
+      goalSearch = { status = "bestFound", exact = false },
+      {},
+    }, 1)
+    Harness.assertEqual("ROUTE TASKS (1) - BEST ROUTE (NOT PROVEN OPTIMAL)", heading)
+
+    local unavailableXP
+    heading, unavailableXP = routeOrdering.FormatRouteHeader({
+      estimatedTravelSeconds = 60,
+      {},
+    }, 1)
+    Harness.assertEqual(
+      "Estimated total travel: 1m 00s · Projected path XP unavailable",
+      unavailableXP)
+
+    local xpOnlyEstimate
+    heading, xpOnlyEstimate = routeOrdering.FormatRouteHeader({
+      projectedRouteXP = 500,
+      projectedPlayerLevelAfter = 3,
+      {},
+    }, 1)
+    Harness.assertEqual("Projected path XP: 500", xpOnlyEstimate)
+
+    heading = routeOrdering.FormatRouteHeader({
+      routeBuildProvisional = true,
+      routeBuildPhase = "improving",
+      routeBuildGoalUnverified = false,
+    }, 4)
+    Harness.assertEqual(
+      "ROUTE TASKS (4) - FINDING A BETTER SOLUTION", heading)
     Harness.assertTrue(xpRoute.xpPerEstimatedHour > 0)
 
     local activityStop = {
@@ -2136,13 +2946,17 @@ return function(Harness, fixtures, loadAddonChunk)
   Harness.test("route optimization yields between bounded work slices", function()
     local clockClient = ToDo.Ports.Get("wow")
     local originalClock = clockClient.NowMilliseconds
+    local originalTraceClock = ToDo.RouteEventTraceState.NowMilliseconds
     local elapsed = 0
+    local clockReads = 0
     clockClient.NowMilliseconds = function()
+      clockReads = clockReads + 1
       elapsed = elapsed + 5
       return elapsed
     end
+    ToDo.RouteEventTraceState.NowMilliseconds = function() return elapsed end
     local stops = {}
-    for index = 1, 5 do
+    for index = 1, 10 do
       stops[index] = {
         kind = "objective",
         points = { { c = 0, x = index * 10, y = 0 } },
@@ -2158,45 +2972,94 @@ return function(Harness, fixtures, loadAddonChunk)
       local resumed, result = coroutine.resume(worker)
       if not resumed then
         clockClient.NowMilliseconds = originalClock
+        ToDo.RouteEventTraceState.NowMilliseconds = originalTraceClock
         error(result)
       end
       if coroutine.status(worker) ~= "dead" then
         yields = yields + 1
         if yields > 200 then
           clockClient.NowMilliseconds = originalClock
+          ToDo.RouteEventTraceState.NowMilliseconds = originalTraceClock
           error("route optimizer yielded excessively")
         end
       end
     end
     clockClient.NowMilliseconds = originalClock
+    ToDo.RouteEventTraceState.NowMilliseconds = originalTraceClock
     Harness.assertTrue(yields > 1,
       "optimization must yield after route setup, not only before it")
+    Harness.assertTrue(clockReads < 50,
+      "the optimizer should throttle clock reads in nested candidate scans")
   end)
 
-  Harness.test("no-location skill targets preserve the current route position", function()
+  Harness.test("route ordering publishes a complete travel-valid incumbent", function()
+    local published = {}
     local route, _, _, failure = routeOrdering.OrderStops({
       {
-        kind = "skillTarget",
-        questTitle = "Get Cooking to 150",
-        noLocation = true,
+        kind = "objective",
+        routeKey = "incumbent:first",
+        questTitle = "First objective",
+        points = { { c = 0, x = 10, y = 0 } },
       },
       {
         kind = "objective",
-        questTitle = "Nearby objective",
-        points = { { c = 0, x = 5, y = 0 } },
+        routeKey = "incumbent:second",
+        questTitle = "Second objective",
+        points = { { c = 0, x = 20, y = 0 } },
       },
     }, origin, planner, function(from, to)
-      if type(from) ~= "table" or type(to) ~= "table" then
-        error("travel-time calculations require two world points")
-      end
       return math.abs(from.x - to.x)
-    end, nil, true, true)
+    end, nil, true, true, nil, "travelTime", nil, function(candidate)
+      local keys = {}
+      for _, stop in ipairs(candidate) do
+        keys[#keys + 1] = stop.routeKey
+      end
+      published[#published + 1] = {
+        keys = keys,
+        travelSeconds = candidate.estimatedTravelSeconds,
+      }
+    end)
 
     Harness.assertNotNil(route, failure)
-    Harness.assertEqual("skillTarget", route[1].kind)
-    Harness.assertEqual(0, route[1].point.x)
-    Harness.assertEqual(0, route[1].point.y)
-    Harness.assertEqual("Nearby objective", route[2].questTitle)
+    Harness.assertTrue(#published > 0,
+      "the first complete valid route should be published before optimization returns")
+    Harness.assertEqual(2, #published[1].keys,
+      "incumbents must contain the complete route, not a greedy prefix")
+    Harness.assertNotNil(published[1].travelSeconds,
+      "the published route must have validated travel-time estimates")
+  end)
+
+  Harness.test("large route-location sets retain exact nearest-point selection", function()
+    local restoreCatalog = setCatalogRouteData({
+      nodes = {},
+      flights = {},
+      ships = {},
+    })
+    local function selectedPoint(points)
+      return routeOrdering.OrderStops({
+        { kind = "objective", points = points },
+      }, origin, planner, nil, nil, true, true)
+    end
+    local points = {}
+    for index = 1, 40 do
+      points[index] = { c = 0, x = 100 + index, y = 100 + index }
+    end
+    points[1] = { c = 0, x = 10, y = 0 }
+    points[2] = { c = 0, x = 0.25, y = 0 }
+    local expectedNearest = points[2]
+    local nearestRoute, _, _, nearestFailure = selectedPoint(points)
+
+    points[1] = { c = 0, x = -1, y = 0 }
+    points[2] = { c = 0, x = 1, y = 0 }
+    local tiedRoute, _, _, tiedFailure = selectedPoint(points)
+    restoreCatalog()
+
+    Harness.assertNotNil(nearestRoute, nearestFailure)
+    Harness.assertEqual(expectedNearest, nearestRoute[1].point,
+      "the spatial index must return the nearest candidate")
+    Harness.assertNotNil(tiedRoute, tiedFailure)
+    Harness.assertEqual(points[1], tiedRoute[1].point,
+      "equal-distance candidates must preserve their original order")
   end)
 
 end

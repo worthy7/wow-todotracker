@@ -7,7 +7,7 @@ return function(Harness, fixtures, loadAddonChunk)
       return loadAddonChunk(fileName, ToDo)
     end
     load("IntegrationPorts.lua")
-    load("SimulationState.lua")
+    load("ActionState.lua")
     load("QuestAvailability.lua")
     load("RouteSimulation.lua")
     load("QuestSelection.lua")
@@ -241,6 +241,7 @@ return function(Harness, fixtures, loadAddonChunk)
     local oneForAll = {
       BOOKS = { book },
       MAP_IDS = { ["Test Zone"] = 101 },
+      ZONE_LEVELS = { [101] = { 1, 60 } },
     }
     function oneForAll:GetBookState(candidate)
       if player.completedQuests[candidate.questId] then return "done" end
@@ -321,6 +322,7 @@ return function(Harness, fixtures, loadAddonChunk)
       ToDo = ToDo,
       api = endpoints.mapwise,
       available = availableModule,
+      questieDB = questieDB,
       masterQuestRows = questRows,
       questRows = questRows,
       npcRows = npcRows,
@@ -334,9 +336,7 @@ return function(Harness, fixtures, loadAddonChunk)
   local function collect(context, settings)
     return context.ToDo.AvailableQuest.CollectStops(
       context.api,
-      {},
       function() end,
-      true,
       false,
       { npc = true, mobDrops = false, other = false },
       nil,
@@ -396,6 +396,42 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
+    name = "PvP filter excludes available PvP quests",
+    callback = function()
+      local context = makeContext()
+      context.available.__availableQuests = { [7001] = true, [7002] = true }
+      context.questieDB.questTagIds = { PVP = 41 }
+      context.questieDB.GetQuestTagInfo = function(questID)
+        if questID == 7001 then return 41, "PvP" end
+      end
+      local settings = {
+        availableQuestLevelGap = 0,
+        availableQuestBlacklist = {},
+        goalFilters = { pvpQuests = false },
+      }
+
+      local stops = collect(context, settings)
+      Harness.assertEqual(1, #stops)
+      Harness.assertEqual(7002, stops[1].questID)
+
+      settings.goalFilters.pvpQuests = true
+      stops = collect(context, settings)
+      Harness.assertEqual(2, #stops)
+
+      local initialized, initializeError =
+        context.ToDo.RouteAnalysis.InitializeSavedVariables({
+          goalFilters = { pvpQuests = true },
+        })
+      Harness.assertNotNil(initialized, initializeError)
+      context.ToDo.RouteSourceCache.pending = {}
+      local toggled, toggleError = context.ToDo.GoalFilters.SetEnabled("pvpQuests", false)
+      Harness.assertTrue(toggled, toggleError)
+      Harness.assertTrue(context.ToDo.RouteSourceCache.pending.availableQuests,
+        "changing the PvP filter must invalidate cached available quests")
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "available quests follow accept, turn-in chain, and level changes",
     callback = function()
       local context = makeContext()
@@ -403,7 +439,6 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertNotNil(loadedQuestieDB.GetQuest(7001), "QuestieDB port lookup")
       local settings = {
         availableQuestLevelGap = 2,
-        optionalTaskRadius = 500,
         availableQuestBlacklist = {},
       }
       local stops, stats, warning = collect(context, settings)
@@ -489,7 +524,6 @@ return function(Harness, fixtures, loadAddonChunk)
 
       local settings = {
         availableQuestLevelGap = 2,
-        optionalTaskRadius = 100000,
         availableQuestBlacklist = {},
       }
       local function plannedRoute()
@@ -635,7 +669,6 @@ return function(Harness, fixtures, loadAddonChunk)
       local context = makeContext()
       local settings = {
         availableQuestLevelGap = 0,
-        optionalTaskRadius = 500,
         availableQuestBlacklist = { [7001] = true },
       }
       local stops, stats, warning = collect(context, settings)
@@ -650,9 +683,7 @@ return function(Harness, fixtures, loadAddonChunk)
       settings.availableQuestBlacklist[7001] = nil
       stops = context.ToDo.AvailableQuest.CollectStops(
         context.api,
-        {},
         function() end,
-        true,
         false,
         { npc = false, mobDrops = true, other = false },
         nil,
@@ -664,20 +695,17 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
-    name = "available quest task eligibility does not use player proximity",
+    name = "available quest eligibility does not depend on player location",
     callback = function()
       local context = makeContext()
       local settings = {
         availableQuestLevelGap = 0,
-        optionalTaskRadius = 500,
         availableQuestBlacklist = {},
       }
-      local function collectOptional()
+      local function collectAvailable()
         return context.ToDo.AvailableQuest.CollectStops(
           context.api,
-          {},
           function() end,
-          false,
           false,
           { npc = true, mobDrops = false, other = false },
           nil,
@@ -685,22 +713,59 @@ return function(Harness, fixtures, loadAddonChunk)
         )
       end
 
-      local stops = collectOptional()
+      local stops = collectAvailable()
       local ids = questIDs(stops)
       Harness.assertTrue(ids[7001])
+      local originalPoint = stops[1].points[1]
 
       context.player:SetPosition(101, 0.2, 0, "Test Zone")
-      stops = collectOptional()
+      stops = collectAvailable()
       ids = questIDs(stops)
       Harness.assertTrue(ids[7001])
+      Harness.assertEqual(originalPoint.x, stops[1].points[1].x)
+      Harness.assertEqual(originalPoint.y, stops[1].points[1].y)
     end,
   }
 
   specs[#specs + 1] = {
-    name = "available quests retain all candidate tasks and choose a nearby starter",
+    name = "available quest horizon is applied before starter classification and mapping",
     callback = function()
       local context = makeContext()
-      local questID, candidateCount, anchorCount = 7990, 64, 16
+      local questID = 7810
+      context.questRows[questID] = {
+        name = "Arena Master", level = 55, requiredLevel = 1,
+        Starts = { Item = { 18706 } },
+      }
+      context.available.__availableQuests = { [questID] = true, [7001] = true }
+      local classified, itemLookups = {}, 0
+      context.ToDo.TaskGoalCatalog = {
+        IsBookQuest = function(id)
+          classified[id] = true
+          return false
+        end,
+      }
+      local getItem = context.questieDB.GetItem
+      context.questieDB.GetItem = function(...)
+        itemLookups = itemLookups + 1
+        return getItem(...)
+      end
+      local stops, stats = context.ToDo.AvailableQuest.CollectStops(
+        context.api, function() end, true, { npc = true, other = true }, nil,
+        { availableQuestBlacklist = {} }, nil, 5)
+      Harness.assertEqual(1, #stops)
+      Harness.assertEqual(7001, stops[1].questID)
+      Harness.assertTrue(classified[7001])
+      Harness.assertNil(classified[questID])
+      Harness.assertEqual(0, itemLookups)
+      Harness.assertEqual(1, stats.excludedByLevel)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "available quests retain all candidate starter locations",
+    callback = function()
+      local context = makeContext()
+      local questID, candidateCount = 7990, 64
       local starterIDs = {}
       local candidatePoints = {}
       for index = 1, candidateCount do
@@ -722,26 +787,14 @@ return function(Harness, fixtures, loadAddonChunk)
       }
       context.available.__availableQuests = { [questID] = true }
 
-      local anchors = {}
-      for index = 1, anchorCount do
-        local candidate = candidatePoints[index]
-        anchors[index] = {
-          kind = "objective",
-          questTitle = "Anchor " .. tostring(index),
-          points = { { c = 0, x = candidate.x + 30, y = candidate.y + 40 } },
-        }
-      end
       local stops, stats = context.ToDo.AvailableQuest.CollectStops(
         context.api,
-        anchors,
         function() end,
         false,
-        false,
         { npc = true, mobDrops = false, other = false },
-        "Nearest-anchor stress test",
+        "Starter-location collection test",
         {
           availableQuestLevelGap = 0,
-          optionalTaskRadius = 500,
           availableQuestBlacklist = {},
         }
       )
@@ -749,34 +802,46 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual(1, #stops)
       Harness.assertEqual(questID, stops[1].questID)
       Harness.assertEqual(1, stats.candidateCount)
-
-      local expectedDistanceSquared = math.huge
-      local actualDistanceSquared = math.huge
-      local actualPoint = stops[1].points[1]
-      local actualIsStarter = false
+      Harness.assertEqual(candidateCount, #stops[1].points)
+      local actualPoints = {}
+      for _, point in ipairs(stops[1].points) do
+        actualPoints[tostring(point.x) .. ":" .. tostring(point.y)] = true
+      end
       for _, candidate in ipairs(candidatePoints) do
-        local dx, dy
-        for _, anchor in ipairs(anchors) do
-          local point = anchor.points[1]
-          dx, dy = candidate.x - point.x, candidate.y - point.y
-          expectedDistanceSquared = math.min(expectedDistanceSquared, dx * dx + dy * dy)
-        end
-        if math.abs(candidate.x - actualPoint.x) < 0.001
-          and math.abs(candidate.y - actualPoint.y) < 0.001 then
-          actualIsStarter = true
-        end
+        Harness.assertTrue(actualPoints[tostring(candidate.x) .. ":" .. tostring(candidate.y)],
+          "all Questie starter locations should reach the route optimizer")
       end
-      local dx, dy
-      for _, anchor in ipairs(anchors) do
-        local point = anchor.points[1]
-        dx, dy = actualPoint.x - point.x, actualPoint.y - point.y
-        actualDistanceSquared = math.min(actualDistanceSquared, dx * dx + dy * dy)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "live Questie pickups exclude repeatable quests",
+    callback = function()
+      local context = makeContext()
+      context.available.__availableQuests = { [8863] = true }
+      context.questRows[8863] = {
+        name = "Repeatable quest",
+        requiredLevel = 1,
+        level = 1,
+        IsRepeatable = true,
+        Starts = { NPC = { 8863 } },
+      }
+      context.npcRows[8863] = {
+        name = "Repeatable quest giver",
+        friendlyToFaction = "AH",
+        spawns = { [100] = { { 10, 10 } } },
+      }
+      function context.questieDB.IsRepeatable(questID)
+        return questID == 8863
       end
-      Harness.assertTrue(actualIsStarter, string.format(
-        "selected point %.3f,%.3f did not match generated starter coordinates",
-        actualPoint.x, actualPoint.y))
-      Harness.assertTrue(math.abs(expectedDistanceSquared - actualDistanceSquared) < 0.001,
-        "the selected starter must still be globally closest to an anchor")
+
+      local stops, stats = collect(context, {
+        availableQuestLevelGap = 0,
+        availableQuestBlacklist = {},
+      })
+
+      Harness.assertEqual(0, #stops)
+      Harness.assertEqual(0, stats.candidateCount)
     end,
   }
 
@@ -799,45 +864,19 @@ return function(Harness, fixtures, loadAddonChunk)
 
       local settings = {
         availableQuestLevelGap = 2,
-        optionalTaskRadius = 500,
         availableQuestBlacklist = {},
       }
       local replanCount = 0
       local function collectTasks(state, availability)
         local stops = context.ToDo.AvailableQuest.CollectStops(
           context.api,
-          {},
           function() end,
-          true,
           false,
           { npc = true, mobDrops = false, other = false },
           nil,
           settings,
           { state = state, availability = availability }
         )
-        local skillStops, skillMissing, skillWarning =
-          context.ToDo.QuestieSources.CollectSkillStops(
-          context.api,
-          {
-            taskFilters = {
-              cookingSkill = true,
-              cookingRecipes = false,
-              classSkills = false,
-            },
-            trainerChecks = {},
-          },
-          function() end,
-          state
-        )
-        local cooking = state.professions and state.professions.Cooking
-        if state.level >= 35 and cooking and cooking.skill < 300
-          and #skillStops == 0 then
-          error("projected profession stops missing: " .. tostring(skillWarning)
-            .. "; missing=" .. tostring(skillMissing)
-            .. "; cooking=" .. tostring(cooking and cooking.skill)
-            .. "/" .. tostring(cooking and cooking.maxSkill))
-        end
-        for _, stop in ipairs(skillStops) do stops[#stops + 1] = stop end
         local pickups, turnIns = context.ToDo.BookSources.CollectStops(
           context.api,
           true,
@@ -859,7 +898,7 @@ return function(Harness, fixtures, loadAddonChunk)
           stops, origin, planner, travelTime, nil, true, true)
       end
 
-      local initial = context.ToDo.SimulationState.Create({
+      local initial = context.ToDo.ActionState.Create({
         level = 20,
         faction = "Alliance",
         raceMask = 2,
@@ -931,7 +970,6 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertNil(findStep(trace[6], "bookTurnIn"))
       Harness.assertEqual(300, trace[7].state.professions.Cooking.skill)
       Harness.assertEqual(300, trace[7].state.professions.Cooking.maxSkill)
-      Harness.assertNil(findStep(trace[7], "cookingSkill"))
       Harness.assertNotNil(findStep(trace[7], "availableQuest", 7006))
       Harness.assertNotNil(findStep(trace[7], "availableQuest", 7007))
       Harness.assertEqual(9, replanCount)
@@ -963,15 +1001,12 @@ return function(Harness, fixtures, loadAddonChunk)
 
       local settings = {
         availableQuestLevelGap = 2,
-        optionalTaskRadius = 500,
         availableQuestBlacklist = {},
       }
       local function collectTasks(state, availability)
         return context.ToDo.AvailableQuest.CollectStops(
           context.api,
-          {},
           function() end,
-          false,
           false,
           { npc = true, mobDrops = false, other = false },
           nil,
@@ -989,7 +1024,7 @@ return function(Harness, fixtures, loadAddonChunk)
           stops, origin, planner, travelTime, nil, true, true)
       end
 
-      local initial = context.ToDo.SimulationState.Create({
+      local initial = context.ToDo.ActionState.Create({
         level = 20,
         faction = "Alliance",
         raceMask = 2,
@@ -1040,16 +1075,13 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       local settings = {
         availableQuestLevelGap = 0,
-        optionalTaskRadius = 500,
         availableQuestBlacklist = {},
       }
 
       local function collectTasks(state, availability)
         return context.ToDo.AvailableQuest.CollectStops(
           context.api,
-          {},
           function() end,
-          true,
           false,
           { npc = true, mobDrops = false, other = false },
           nil,
@@ -1071,7 +1103,7 @@ return function(Harness, fixtures, loadAddonChunk)
           stops, origin, planner, travelTime, nil, true, true)
       end
 
-      local initial = context.ToDo.SimulationState.Create({
+      local initial = context.ToDo.ActionState.Create({
         level = 35,
         faction = "Alliance",
         raceMask = 2,
@@ -1098,6 +1130,58 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual(7006, trace[2].route[2].questID)
       Harness.assertEqual(0, visibleRouteCalculations)
       Harness.assertNil(initial.knownFlightPaths[11])
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "repeatable Questie quests are excluded from available pickups",
+    callback = function()
+      local ToDo = {}
+      loadAddonChunk("QuestAvailability.lua", ToDo)
+      local requestedFields = {}
+      local libQuestieDB = {
+        Enum = { specialFlags = { REPEATABLE = 1 } },
+        Quest = {
+          GetAllIds = function() return { 8863, 8864 } end,
+          GetAll = function(questID, fields)
+            local values = {}
+            for index, field in ipairs(fields) do
+              requestedFields[field] = true
+              if field == "name" then
+                values[index] = "Repeatable quest " .. tostring(questID)
+              elseif field == "requiredLevel" then
+                values[index] = 1
+              elseif field == "specialFlags" and questID == 8864 then
+                values[index] = 1
+              end
+            end
+            return values
+          end,
+        },
+      }
+      local questieDB = {
+        GetQuest = function(questID)
+          return questID == 8863 and { IsRepeatable = true } or {}
+        end,
+      }
+      local provider = ToDo.QuestAvailability.FromQuestie(
+        questieDB, libQuestieDB)
+      local state = {
+        level = 60,
+        faction = "Alliance",
+        activeQuests = {},
+        completedQuests = {},
+      }
+      local available = provider:Evaluate(state)
+      local potential = provider:EvaluatePotential(state)
+
+      Harness.assertTrue(requestedFields.specialFlags)
+      for _, questID in ipairs({ 8863, 8864 }) do
+        Harness.assertFalse(available.available[questID])
+        Harness.assertEqual("repeatable", available.excluded[questID])
+        Harness.assertFalse(potential.potential[questID])
+        Harness.assertEqual("repeatable", potential.excluded[questID])
+      end
     end,
   }
 

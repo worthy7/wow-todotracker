@@ -22,7 +22,7 @@ return function(Harness, loadAddonChunk)
       { id = 4, complete = false, level = 10 },
     }
     local options = {
-      taskFilters = {
+      goalFilters = {
         quests = true,
         turnIns = false,
         pvpQuests = true,
@@ -44,7 +44,7 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(0, #turnIns)
     Harness.assertEqual(1, stats.pvpUnclassified)
 
-    options.taskFilters.turnIns = true
+    options.goalFilters.turnIns = true
     objectives, turnIns = select(rows, options)
     Harness.assertEqual(3, #objectives)
     Harness.assertEqual(1, #turnIns)
@@ -65,7 +65,7 @@ return function(Harness, loadAddonChunk)
       { id = 14, complete = true, level = 80 },
     }
     local options = {
-      taskFilters = { quests = true, turnIns = true },
+      goalFilters = { quests = true, turnIns = true },
       includeDungeons = true,
       pvpStatus = function() return false end,
     }
@@ -87,7 +87,7 @@ return function(Harness, loadAddonChunk)
       { id = 23, complete = false, level = 10 },
     }
     local options = {
-      taskFilters = { quests = true, turnIns = true },
+      goalFilters = { quests = true, turnIns = true },
       includeDungeons = false,
       pvpStatus = function() return false end,
       dungeonStatus = function(id)

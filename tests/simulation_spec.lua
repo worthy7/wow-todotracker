@@ -1,10 +1,10 @@
 return function(Harness, fixtures, loadAddonChunk)
   local ToDo = {}
   loadAddonChunk("IntegrationPorts.lua", ToDo)
-  local loaded, loadError = pcall(loadAddonChunk, "SimulationState.lua", ToDo)
+  local loaded, loadError = pcall(loadAddonChunk, "ActionState.lua", ToDo)
   if not loaded then
-    Harness.test("SimulationState exposes a pure action reducer", function()
-      error("EXPECTED RED: SimulationState.lua is missing or failed to load: "
+    Harness.test("ActionState exposes a pure action reducer", function()
+      error("EXPECTED RED: ActionState.lua is missing or failed to load: "
         .. tostring(loadError), 0)
     end)
     Harness.test("QuestAvailability evaluates Questie master records", function()
@@ -21,10 +21,10 @@ return function(Harness, fixtures, loadAddonChunk)
   local simulationLoaded, simulationLoadError =
     pcall(loadAddonChunk, "RouteSimulation.lua", ToDo)
 
-  Harness.test("SimulationState exposes a pure action reducer", function()
+  Harness.test("ActionState exposes a pure action reducer", function()
     Harness.assertTrue(availabilityLoaded, availabilityLoadError)
     Harness.assertTrue(simulationLoaded, simulationLoadError)
-    local Simulation = ToDo.SimulationState
+    local Simulation = ToDo.ActionState
     Harness.assertNotNil(Simulation)
 
     local initial = Simulation.Create({
@@ -112,6 +112,8 @@ return function(Harness, fixtures, loadAddonChunk)
     })
     Harness.assertEqual(true, learned.knownFlightPaths[15])
     Harness.assertEqual("TAXI_NODE_STATUS_CHANGED", flightEvents[1].name)
+    Harness.assertEqual(15, flightEvents[1].args[1])
+    Harness.assertEqual("discovered", flightEvents[1].args[2])
     Harness.assertEqual(1, #flightEvents)
 
     local objectiveState = Simulation.Create({
@@ -209,7 +211,7 @@ return function(Harness, fixtures, loadAddonChunk)
         })[questID]
       end,
     })
-    local state = ToDo.SimulationState.Create({
+    local state = ToDo.ActionState.Create({
       level = 20,
       faction = "Alliance",
       raceMask = 2,
@@ -288,7 +290,7 @@ return function(Harness, fixtures, loadAddonChunk)
     }, {
       factionRaceMasks = { Alliance = 2, Horde = 4 },
     })
-    local state = ToDo.SimulationState.Create({
+    local state = ToDo.ActionState.Create({
       level = 10,
       faction = "Alliance",
       raceMask = 2,
@@ -311,6 +313,34 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("class", result.excluded[103])
     Harness.assertEqual("race", result.excluded[104])
     Harness.assertTrue(result.missingRecords[107])
+  end)
+
+  Harness.test("QuestAvailability can evaluate a prefiltered quest ID list", function()
+    Harness.assertTrue(simulationLoaded, simulationLoadError)
+    local reads = {}
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 201, 202, 203, 204 } end,
+      GetQuest = function(_, questID)
+        reads[questID] = (reads[questID] or 0) + 1
+        return questID == 201 and { requiredLevel = 1 }
+          or questID == 202 and { requiredLevel = 60 }
+      end,
+    })
+    local state = ToDo.ActionState.Create({ level = 10 })
+
+    local result = provider:EvaluateQuestIDs(state, { 202, 201, 203, 202 })
+
+    Harness.assertEqual(1, #result.questIDs)
+    Harness.assertEqual(201, result.questIDs[1])
+    Harness.assertTrue(result.available[201])
+    Harness.assertFalse(result.available[202])
+    Harness.assertFalse(result.available[203])
+    Harness.assertTrue(result.missingRecords[203])
+    Harness.assertNil(result.available[204])
+    Harness.assertEqual(1, reads[201])
+    Harness.assertEqual(1, reads[202])
+    Harness.assertEqual(1, reads[203])
+    Harness.assertNil(reads[204])
   end)
 
   Harness.test("QuestAvailability matches Questie master-data adapter fields", function()
@@ -424,11 +454,11 @@ return function(Harness, fixtures, loadAddonChunk)
       },
     }
     local adapter = ToDo.QuestAvailability.FromQuestie(nil, libQuestieDB)
-    local result = adapter:Evaluate(ToDo.SimulationState.Create({ level = 10 }))
+    local result = adapter:Evaluate(ToDo.ActionState.Create({ level = 10 }))
     Harness.assertEqual(1, #result.questIDs)
     Harness.assertTrue(result.available[201])
     Harness.assertFalse(result.available[202])
-    local withPrereq = ToDo.SimulationState.Create({
+    local withPrereq = ToDo.ActionState.Create({
       level = 10,
       completedQuests = { [201] = true },
     })
@@ -443,11 +473,11 @@ return function(Harness, fixtures, loadAddonChunk)
     })
     ToDo.Ports.Set("questieDB", libQuestieDB)
     local portAdapter = ToDo.QuestAvailability.FromPorts()
-    result = portAdapter:Evaluate(ToDo.SimulationState.Create({ level = 10 }))
+    result = portAdapter:Evaluate(ToDo.ActionState.Create({ level = 10 }))
     Harness.assertEqual(1, #result.questIDs)
     Harness.assertTrue(result.available[201])
 
-    local initialState = ToDo.SimulationState.Create({ level = 10 })
+    local initialState = ToDo.ActionState.Create({ level = 10 })
     local parity = portAdapter:Compare(initialState, { [201] = true })
     Harness.assertTrue(parity.inParity)
     Harness.assertEqual(1, #parity.matched)
@@ -513,7 +543,7 @@ return function(Harness, fixtures, loadAddonChunk)
       end)
       return copy
     end
-    local initialState = ToDo.SimulationState.Create({
+    local initialState = ToDo.ActionState.Create({
       level = 20,
       position = { continent = 0, mapID = 1, x = 0, y = 0, zone = "Start" },
     })

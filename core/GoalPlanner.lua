@@ -1,0 +1,1725 @@
+local _, ToDo = ...
+ToDo = ToDo or {}
+
+local GoalPlanner = {}
+ToDo.GoalPlanner = GoalPlanner
+local GoalActionModel = ToDo.GoalActionModel
+local GoalActionProvider = ToDo.GoalActionProvider
+local GoalActionCost = ToDo.GoalActionCost
+local GoalSearchOrder = ToDo.GoalSearchOrder
+
+local function number(value)
+  return type(value) == "number" and value == value
+    and value ~= math.huge and value ~= -math.huge
+end
+
+local function goalQuestID(goal)
+  return goal.type == ToDo.GoalModel.TYPE_QUEST and tonumber(goal.target)
+end
+
+local function hasLevelGoal(plan, evaluation)
+  for index, goal in ipairs(plan.goals or {}) do
+    local result = evaluation.goals[index]
+    if goal.type == ToDo.GoalModel.TYPE_LEVEL
+      and not (result and result.complete) then
+      return true
+    end
+  end
+  return false
+end
+
+local function addDependencies(selected, stopsByKey, stop)
+  for _, key in ipairs(stop.requiredStopKeys or {}) do
+    local dependency = stopsByKey[key]
+    if dependency and not selected[dependency] then
+      selected[dependency] = true
+      addDependencies(selected, stopsByKey, dependency)
+    end
+  end
+end
+
+function GoalPlanner.HasLevelGoal(plan, evaluation)
+  plan = ToDo.GoalModel.NormalizePlan(plan)
+  evaluation = evaluation or ToDo.GoalModel.EvaluatePlan(plan, {})
+  return hasLevelGoal(plan, evaluation)
+end
+
+function GoalPlanner.FilterStops(stops, plan, state, relevantQuestIDs)
+  plan = ToDo.GoalModel.NormalizePlan(plan)
+  local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
+  if not evaluation.active then return stops or {}, evaluation end
+  if evaluation.complete then return {}, evaluation end
+
+  local availableStages = {}
+  for _, stop in ipairs(stops or {}) do
+    if stop.futureQuestStage and tonumber(stop.plannedForAvailableQuestID) then
+      availableStages[tonumber(stop.plannedForAvailableQuestID)] = true
+    end
+  end
+
+  local selected, stopsByKey = {}, {}
+  for _, stop in ipairs(stops or {}) do
+    if type(stop.routeKey) == "string" then stopsByKey[stop.routeKey] = stop end
+  end
+  for index, goal in ipairs(plan.goals) do
+    local status = evaluation.goals[index]
+    if not (status and status.complete) then
+      for _, stop in ipairs(stops or {}) do
+        local matches = false
+        if goal.type == ToDo.GoalModel.TYPE_LEVEL then
+          matches = stop.kind == "turnin"
+            or stop.kind == "objective" and type(stop.mobXPTargets) == "table"
+              and #stop.mobXPTargets > 0
+            or stop.kind == "availableQuest"
+              and availableStages[tonumber(stop.questID)] == true
+        elseif goal.type == ToDo.GoalModel.TYPE_QUEST then
+          local questID = goalQuestID(goal)
+          local stopQuestID = tonumber(stop.questID)
+          local plannedQuestID = tonumber(stop.plannedForAvailableQuestID)
+          if type(relevantQuestIDs) == "table" then
+            matches = stopQuestID ~= nil and relevantQuestIDs[stopQuestID] == true
+              or plannedQuestID ~= nil and relevantQuestIDs[plannedQuestID] == true
+          else
+            matches = questID ~= nil and (stopQuestID == questID
+              or plannedQuestID == questID)
+          end
+          if not matches and type(state) == "table"
+            and type(state.activeQuests) == "table" then
+            matches = stopQuestID ~= nil and state.activeQuests[stopQuestID] ~= nil
+          end
+        elseif goal.type == ToDo.GoalModel.TYPE_BOOKS then
+          matches = stop.kind == "bookPickup" or stop.kind == "bookTurnIn"
+        end
+        if matches then selected[stop] = true end
+      end
+    end
+  end
+
+  for stop in pairs(selected) do addDependencies(selected, stopsByKey, stop) end
+  local filtered = {}
+  for _, stop in ipairs(stops or {}) do
+    if selected[stop] then filtered[#filtered + 1] = stop end
+  end
+  return filtered, evaluation
+end
+
+function GoalPlanner.FilterStopsByPlanningHorizon(stops, plan, realPlayerLevel)
+  plan = ToDo.GoalModel.NormalizePlan(plan)
+  local maximumQuestLevel, levelError =
+    ToDo.GoalModel.PlanningLevelCeiling(plan, realPlayerLevel)
+  if not maximumQuestLevel then return nil, nil, levelError end
+
+  local filtered, excluded = {}, {}
+  for _, stop in ipairs(stops or {}) do
+    local questStage = stop.kind == "availableQuest"
+      or stop.kind == "objective" or stop.kind == "turnin"
+    if not questStage and stop.questLevel == nil then
+      filtered[#filtered + 1] = stop
+    else
+      local questLevel = tonumber(stop.questLevel)
+      local withinWindow = ToDo.RouteConstraints.WithinPlanningWindow(questLevel, maximumQuestLevel)
+      if withinWindow == nil then
+        excluded[#excluded + 1] = {
+          stop = stop,
+          reason = "The quest level is unavailable for the planning window.",
+        }
+      elseif not withinWindow then
+        excluded[#excluded + 1] = {
+          stop = stop,
+          reason = string.format("Quest level %d is beyond the planning window (through %d).",
+            questLevel, maximumQuestLevel),
+        }
+      else
+        filtered[#filtered + 1] = stop
+      end
+    end
+  end
+  return filtered, excluded, maximumQuestLevel
+end
+
+local function copyRouteMetadata(route, count)
+  local result = {}
+  for key, value in pairs(route) do
+    if type(key) ~= "number" then result[key] = value end
+  end
+  for index = 1, count do result[index] = route[index] end
+  return result
+end
+
+local function updateRouteTotals(route, xpFinalState)
+  local travelSeconds, taskSeconds = 0, 0
+  local questXP, mobXP = 0, 0
+  local hasTravel, hasTask = true, true
+  for _, stop in ipairs(route) do
+    if number(stop.estimatedTravelSeconds) and stop.estimatedTravelSeconds >= 0 then
+      travelSeconds = travelSeconds + stop.estimatedTravelSeconds
+    else
+      hasTravel = false
+    end
+    if number(stop.estimatedTaskSeconds) and stop.estimatedTaskSeconds >= 0 then
+      taskSeconds = taskSeconds + stop.estimatedTaskSeconds
+    else
+      hasTask = false
+    end
+    if number(stop.projectedXP) then
+      if stop.kind == "objective" then mobXP = mobXP + stop.projectedXP
+      else questXP = questXP + stop.projectedXP end
+    end
+  end
+  route.estimatedTravelSeconds = hasTravel and travelSeconds or nil
+  route.estimatedTaskSeconds = hasTask and taskSeconds or nil
+  route.estimatedTotalSeconds = hasTravel and hasTask and travelSeconds + taskSeconds or nil
+  local projection = ToDo.QuestXPProjection
+  if type(projection) == "table" and type(projection.EstimateTaskSeconds) == "function" then
+    local _, approximateCount = projection.EstimateTaskSeconds(route, false)
+    route.approximateTaskCounts = approximateCount
+  else
+    route.approximateTaskCounts = nil
+  end
+  route.projectedQuestXP = questXP
+  route.projectedMobXP = mobXP
+  route.projectedRouteXP = questXP + mobXP
+  route.projectedPlayerLevelAfter = xpFinalState and xpFinalState.level
+    or route[#route] and route[#route].projectedPlayerLevelAfter
+  route.xpPerEstimatedHour = number(route.estimatedTotalSeconds)
+      and route.estimatedTotalSeconds > 0
+    and route.projectedRouteXP * 3600 / route.estimatedTotalSeconds or nil
+end
+
+GoalPlanner.ApplyStop = GoalActionModel.ApplyStop
+
+local function searchLess(left, right)
+  if left.cost ~= right.cost then return left.cost < right.cost end
+  if left.depth ~= right.depth then return left.depth < right.depth end
+  return left.order < right.order
+end
+
+local function heapPush(heap, value)
+  local index = #heap + 1
+  while index > 1 do
+    local parent = math.floor(index / 2)
+    if not searchLess(value, heap[parent]) then break end
+    heap[index] = heap[parent]
+    index = parent
+  end
+  heap[index] = value
+end
+
+local function heapPop(heap)
+  local first = heap[1]
+  local last = table.remove(heap)
+  if #heap > 0 then
+    local index = 1
+    while true do
+      local left = index * 2
+      if left > #heap then break end
+      local right = left + 1
+      local child = right <= #heap and searchLess(heap[right], heap[left])
+        and right or left
+      if not searchLess(heap[child], last) then break end
+      heap[index] = heap[child]
+      index = child
+    end
+    heap[index] = last
+  end
+  return first
+end
+
+local function isDone(done, index)
+  local bitValue = 2 ^ ((index - 1) % 8)
+  local byte = string.byte(done, math.floor((index - 1) / 8) + 1)
+  return byte ~= nil and byte % (bitValue * 2) >= bitValue
+end
+
+local function markDone(done, index)
+  local byteIndex = math.floor((index - 1) / 8) + 1
+  local bitValue = 2 ^ ((index - 1) % 8)
+  local byte = string.byte(done, byteIndex) or 0
+  if byte % (bitValue * 2) >= bitValue then return done end
+  local prefix = string.sub(done, 1, byteIndex - 1)
+  if #prefix < byteIndex - 1 then
+    prefix = prefix .. string.rep("\0", byteIndex - 1 - #prefix)
+  end
+  return prefix .. string.char(byte + bitValue) .. string.sub(done, byteIndex + 1)
+end
+
+local function allTasksDone(done, route, requiredTaskCount)
+  for index = 1, requiredTaskCount do
+    local stop = route[index]
+    if stop.goalOptional ~= true and not isDone(done, index) then return false end
+  end
+  return true
+end
+
+local function searchStateKey(done, discoveryIdentity, availabilityIdentity,
+    state, xpState, point, hearthstoneUsed, routeVersion)
+  local xpLevel = xpState and xpState.level or ""
+  local xp = xpState and xpState.xp or ""
+  local books = tonumber(state.booksHandedIn) or ""
+  local pointKey = table.concat({
+    string.format("%.17g", point.c),
+    string.format("%.17g", point.x),
+    string.format("%.17g", point.y),
+  }, ",")
+  return tostring(#done) .. ":" .. done .. "|"
+    .. tostring(discoveryIdentity or "") .. "|"
+    .. tostring(availabilityIdentity or "") .. "|"
+    .. tostring(routeVersion or 0)
+    .. "|" .. tostring(state.level) .. "|" .. tostring(xpLevel) .. "|"
+    .. tostring(xp) .. "|" .. tostring(books) .. "|" .. pointKey
+    .. "|" .. tostring(hearthstoneUsed == true)
+end
+
+local function hasRoutePoint(point)
+  return type(point) == "table" and number(point.c)
+    and number(point.x) and number(point.y)
+end
+
+local function stopWithPoint(stop, point)
+  if not hasRoutePoint(point) or stop.point == point then return stop end
+  local resolved = {}
+  for key, value in pairs(stop) do resolved[key] = value end
+  resolved.point = point
+  if resolved.targetName == nil and point.targetName ~= nil then
+    resolved.targetName = point.targetName
+  end
+  return resolved
+end
+
+local function previewStop(stop)
+  local summary = {}
+  for _, key in ipairs({
+    "routeKey", "kind", "questID", "questTitle", "questLevel", "taskLevel",
+    "requiredPlayerLevel", "objectiveText", "objectiveTaskType",
+    "objectiveItemID", "objectiveRequired", "bookItemID", "bookName",
+    "bookQuestID", "questObjectiveTexts", "targetName", "name",
+    "estimatedTaskSeconds",
+  }) do
+    if stop[key] ~= nil then summary[key] = stop[key] end
+  end
+  if type(stop.point) == "table" then
+    summary.point = {
+      c = stop.point.c,
+      x = stop.point.x,
+      y = stop.point.y,
+    }
+  end
+  if stop.noLocation then
+    summary.noLocation = true
+  elseif not hasRoutePoint(stop.point) then
+    summary.locationUnavailable = true
+  end
+  return summary
+end
+
+local function previewPath(node)
+  local path, cursor = {}, node.path
+  while cursor do
+    path[#path + 1] = {
+      routeKey = cursor.stop.routeKey,
+      hearthstone = cursor.hearthstone == true,
+      stop = previewStop(cursor.stop),
+      estimatedTravelSeconds = cursor.travelSeconds,
+      estimatedTaskSeconds = cursor.taskSeconds,
+      travelEstimateError = cursor.travelEstimateError,
+    }
+    cursor = cursor.previous
+  end
+  for index = 1, math.floor(#path / 2) do
+    local opposite = #path - index + 1
+    path[index], path[opposite] = path[opposite], path[index]
+  end
+  return path
+end
+
+function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
+  plan = ToDo.GoalModel.NormalizePlan(plan)
+  options = type(options) == "table" and options or {}
+  local requireAllTasks = options.requireAllTasks == true
+  local getXPGrindAction = type(options.getXPGrindAction) == "function"
+    and options.getXPGrindAction or nil
+  if type(GoalActionModel) ~= "table"
+    or type(GoalActionProvider) ~= "table"
+    or type(GoalActionCost) ~= "table"
+    or type(GoalSearchOrder) ~= "table" then
+    return nil, { status = "missingModule" },
+      "Goal planning action modules are unavailable."
+  end
+  local candidatePreview = options.candidatePreview == true
+  local captureSearchTree = options.captureSearchTree == true
+  local searchTreeLimit = 1000
+  local candidatePreviewPrefix = options.candidatePreviewPrefix or {}
+  if candidatePreview and type(candidatePreviewPrefix) ~= "table" then
+    return nil, { status = "invalidInput" },
+      "Goal candidate preview prefix must be a list."
+  end
+  if candidatePreview then
+    for index, choice in ipairs(candidatePreviewPrefix) do
+      if type(choice) ~= "table" or type(choice.routeKey) ~= "string"
+        or choice.routeKey == "" or type(choice.hearthstone) ~= "boolean" then
+        return nil, { status = "invalidInput" },
+          "Goal candidate preview choice " .. tostring(index) .. " is invalid."
+      end
+    end
+  end
+  local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
+  local maxExpansions = tonumber(options.maxExpansions)
+  local maxMemoizedStates = tonumber(options.maxMemoizedStates) or 50000
+  if not evaluation.active and not requireAllTasks then
+    return nil, { status = "inactive" }, "No active goal plan was supplied."
+  end
+  if evaluation.complete and not requireAllTasks then
+    local empty = copyRouteMetadata(type(route) == "table" and route or {}, 0)
+    return empty, {
+      status = "alreadyComplete",
+      candidateCount = 0,
+      expandedStates = 0,
+      exact = true,
+    }
+  end
+  if type(state) ~= "table" or state.simulationReady ~= true then
+    return nil, { status = "invalidState" },
+      "Goal-directed search requires a successfully hydrated character state."
+  end
+  if type(route) ~= "table" or type(travelTime) ~= "function"
+    or type(origin) ~= "table" then
+    return nil, { status = "invalidInput" },
+      "Goal-directed search requires route tasks, an origin, and a travel-time model."
+  end
+  if options.maxExpansions ~= nil and (not number(maxExpansions)
+    or maxExpansions < 1 or maxExpansions ~= math.floor(maxExpansions)) then
+    return nil, { status = "invalidBounds" },
+      "The goal search expansion limit must be a positive integer."
+  end
+  if options.maxMemoizedStates ~= nil and (not number(maxMemoizedStates)
+      or maxMemoizedStates < 1 or maxMemoizedStates ~= math.floor(maxMemoizedStates)) then
+    return nil, { status = "invalidBounds" },
+      "The goal search memoization limit must be a positive integer."
+  end
+  route = copyRouteMetadata(route, #route)
+  local requiredTaskCount = #route
+  if not number(origin.c) or not number(origin.x) or not number(origin.y) then
+    return nil, { status = "invalidInput", candidateCount = #route },
+      "Goal-directed search received an invalid route origin."
+  end
+  if hasLevelGoal(plan, evaluation) and type(state.xpState) ~= "table"
+    and type(options.initialXPState) ~= "table" then
+    return nil, { status = "invalidState", candidateCount = #route },
+      "Current XP is unavailable for the level goal."
+  end
+  local copiedState, stateError = pcall(ToDo.ActionState.Create, state)
+  if not copiedState then
+    return nil, { status = "invalidState", candidateCount = #route },
+      "Could not initialize goal search state: " .. tostring(stateError)
+  end
+  local initialState = stateError
+  local xpState = state.xpState or options.initialXPState
+  if xpState then
+    local copiedXP, copyError = ToDo.QuestXPProjection.CopyState(xpState)
+    if not copiedXP then
+      return nil, { status = "invalidState", candidateCount = #route }, copyError
+    end
+    xpState = copiedXP
+  end
+
+  local initialAvailability = options.initialAvailability
+  local discoverStops = type(options.discoverStops) == "function"
+    and options.discoverStops or nil
+  if discoverStops and (type(initialAvailability) ~= "table"
+    or type(initialAvailability.available) ~= "table") then
+    return nil, { status = "invalidInput", candidateCount = #route },
+      "Dynamic quest discovery requires an initial availability snapshot."
+  end
+
+  local hearthstoneDestination = options.hearthstoneDestination
+  local hearthstoneAvailable = options.hearthstoneAvailable == true
+    and type(hearthstoneDestination) == "table"
+    and number(hearthstoneDestination.c)
+    and number(hearthstoneDestination.x)
+    and number(hearthstoneDestination.y)
+  local closestStopPoint = type(options.closestStopPoint) == "function"
+    and options.closestStopPoint or nil
+  local travelTimeForState = type(options.travelTimeForState) == "function"
+    and options.travelTimeForState or nil
+  local closestStopPointForState =
+    type(options.closestStopPointForState) == "function"
+    and options.closestStopPointForState or nil
+
+  local actionContext = GoalActionProvider.CreateContext(route)
+  local function estimateActionSeconds(stop)
+    local estimate = GoalActionCost.Estimate(stop, origin, travelTime, {
+      hearthstoneAvailable = hearthstoneAvailable,
+      hearthstoneDestination = hearthstoneDestination,
+      closestStopPoint = closestStopPoint,
+      travelTimeForState = travelTimeForState,
+      closestStopPointForState = closestStopPointForState,
+      flightPathState = initialState,
+    })
+    if type(estimate) ~= "table" then return nil end
+
+    local fastestTravelSeconds = math.huge
+    for _, choice in ipairs(estimate.travelChoices or {}) do
+      if number(choice.seconds) and choice.seconds >= 0
+        and choice.seconds < fastestTravelSeconds then
+        fastestTravelSeconds = choice.seconds
+      end
+    end
+    if fastestTravelSeconds == math.huge
+      or not number(estimate.taskSeconds) or estimate.taskSeconds < 0 then
+      return nil
+    end
+    return fastestTravelSeconds + estimate.taskSeconds
+  end
+  local function orderCandidates()
+    if requireAllTasks then
+      local indices = {}
+      for index = 1, #route do
+        indices[index] = index
+      end
+      return indices
+    end
+    return GoalSearchOrder.Order(route, plan, estimateActionSeconds)
+  end
+  local function remainingTaskSeconds(done)
+    local remaining = 0
+    for index = 1, requiredTaskCount do
+      local stop = route[index]
+      if stop.goalOptional ~= true and not isDone(done, index) then
+        local seconds = tonumber(stop.estimatedTaskSeconds)
+        if number(seconds) and seconds > 0 then remaining = remaining + seconds end
+      end
+    end
+    return remaining
+  end
+  local geometry = ToDo.WorldGeometry
+  local distanceSpeedCeiling = tonumber(options.distanceSpeedCeiling)
+  if not number(distanceSpeedCeiling) or distanceSpeedCeiling <= 0 then
+    distanceSpeedCeiling = nil
+  end
+  local fastestCrossContinentTransitSeconds =
+    tonumber(options.fastestCrossContinentTransitSeconds)
+  if not number(fastestCrossContinentTransitSeconds)
+    or fastestCrossContinentTransitSeconds < 0 then
+    fastestCrossContinentTransitSeconds = nil
+  end
+  local function lowerBoundTravelEdge(from, to, canUseHearthstone)
+    if not hasRoutePoint(from) or not hasRoutePoint(to) then return 0 end
+    local seconds
+    if from.c ~= to.c then
+      seconds = fastestCrossContinentTransitSeconds or 0
+    elseif distanceSpeedCeiling
+      and type(geometry) == "table" and type(geometry.Distance) == "function" then
+      local distance = geometry.Distance(from, to)
+      seconds = number(distance) and distance >= 0
+        and distance / distanceSpeedCeiling or 0
+      if fastestCrossContinentTransitSeconds then
+        seconds = math.min(seconds, 2 * fastestCrossContinentTransitSeconds)
+      end
+    else
+      seconds = 0
+    end
+    if canUseHearthstone then seconds = math.min(seconds, 10) end
+    return seconds
+  end
+  local function stopPointOptions(stop)
+    if stop.noLocation == true then return nil end
+    if hasRoutePoint(stop.point) then return { stop.point } end
+    if type(stop.points) ~= "table" then return nil end
+    local points = {}
+    for _, point in ipairs(stop.points) do
+      if hasRoutePoint(point) then points[#points + 1] = point end
+    end
+    return #points > 0 and points or nil
+  end
+  local requiredPointOptions, pairwiseTravelBounds = {}, {}
+  for index = 1, requiredTaskCount do
+    requiredPointOptions[index] = stopPointOptions(route[index])
+    pairwiseTravelBounds[index] = {}
+  end
+  local function pointGroupTravelBound(leftPoints, rightPoints, canUseHearthstone)
+    if type(leftPoints) ~= "table" or type(rightPoints) ~= "table" then return 0 end
+    local best = math.huge
+    for _, left in ipairs(leftPoints) do
+      for _, right in ipairs(rightPoints) do
+        best = math.min(best, lowerBoundTravelEdge(left, right, canUseHearthstone))
+      end
+    end
+    return best < math.huge and best or 0
+  end
+  if not candidatePreview or captureSearchTree then
+    for left = 1, requiredTaskCount do
+      for right = left + 1, requiredTaskCount do
+        local bound = pointGroupTravelBound(requiredPointOptions[left],
+          requiredPointOptions[right], false)
+        pairwiseTravelBounds[left][right] = bound
+        pairwiseTravelBounds[right][left] = bound
+      end
+    end
+  end
+  local pointToTaskBounds = setmetatable({}, { __mode = "k" })
+  local function boundsFromPoint(point)
+    local bounds = pointToTaskBounds[point]
+    if bounds then return bounds end
+    bounds = {}
+    for index = 1, requiredTaskCount do
+      bounds[index] = pointGroupTravelBound({ point },
+        requiredPointOptions[index], false)
+    end
+    pointToTaskBounds[point] = bounds
+    return bounds
+  end
+  local function minimumSpanningTravelSeconds(done, point, hearthstoneUsed)
+    local canUseHearthstone = hearthstoneAvailable and not hearthstoneUsed
+    local fromPoint = boundsFromPoint(point)
+    local included, bestEdges, inTree = {}, {}, {}
+    for index = 1, requiredTaskCount do
+      local stop = route[index]
+      if stop.goalOptional ~= true and not isDone(done, index)
+        and requiredPointOptions[index] then
+        included[#included + 1] = index
+        local edge = fromPoint[index] or 0
+        bestEdges[index] = canUseHearthstone and math.min(edge, 10) or edge
+      end
+    end
+
+    local total = 0
+    for _ = 1, #included do
+      local selected, selectedCost
+      for _, index in ipairs(included) do
+        local edge = bestEdges[index]
+        if not inTree[index] and (selectedCost == nil or edge < selectedCost) then
+          selected, selectedCost = index, edge
+        end
+      end
+      if not selected then return 0 end
+      total = total + selectedCost
+      inTree[selected] = true
+      for _, index in ipairs(included) do
+        if not inTree[index] then
+          local edge = pairwiseTravelBounds[selected][index] or 0
+          if canUseHearthstone then edge = math.min(edge, 10) end
+          if edge < bestEdges[index] then bestEdges[index] = edge end
+        end
+      end
+    end
+    return total
+  end
+  local function remainingTravelSeconds(done, point, hearthstoneUsed)
+    if not distanceSpeedCeiling
+      and (not fastestCrossContinentTransitSeconds
+        or fastestCrossContinentTransitSeconds == 0) then
+      return 0
+    end
+    if type(geometry) ~= "table" or type(geometry.Distance) ~= "function" then
+      return 0
+    end
+    local canUseHearthstone = hearthstoneAvailable and not hearthstoneUsed
+
+    local furthestTravelSeconds = 0
+    local function taskDistance(index)
+      local points = requiredPointOptions[index]
+      if not points then return 0 end
+      local closestDistance = math.huge
+      for _, candidate in ipairs(points) do
+        if candidate.c ~= point.c then return 0 end
+        local distance = geometry.Distance(point, candidate)
+        if not number(distance) or distance < 0 then return 0 end
+        if distance < closestDistance then closestDistance = distance end
+      end
+      if closestDistance == math.huge then return 0 end
+      local lowerBound = distanceSpeedCeiling
+        and closestDistance / distanceSpeedCeiling or 0
+      if fastestCrossContinentTransitSeconds then
+        lowerBound = math.min(lowerBound, fastestCrossContinentTransitSeconds)
+      end
+      if canUseHearthstone then lowerBound = math.min(lowerBound, 10) end
+      return lowerBound
+    end
+
+    for index = 1, requiredTaskCount do
+      local stop = route[index]
+      if stop.goalOptional ~= true and not isDone(done, index) then
+        furthestTravelSeconds = math.max(furthestTravelSeconds,
+          taskDistance(index))
+      end
+    end
+    return math.max(furthestTravelSeconds,
+      minimumSpanningTravelSeconds(done, point, hearthstoneUsed))
+  end
+  local lowerBoundCache, lowerBoundCacheSize = {}, 0
+  local function lowerBoundSeconds(node)
+    if not requireAllTasks then return node.cost, 0, 0 end
+    local cacheByDone = lowerBoundCache[node.done]
+    if cacheByDone then
+      local cacheByPoint = cacheByDone[node.point]
+      local cached = cacheByPoint
+        and cacheByPoint[node.hearthstoneUsed == true]
+      if cached then
+        return node.cost + cached.taskSeconds + cached.travelSeconds,
+          cached.taskSeconds, cached.travelSeconds
+      end
+    end
+    local taskSeconds = remainingTaskSeconds(node.done)
+    local travelSeconds = remainingTravelSeconds(node.done, node.point,
+      node.hearthstoneUsed)
+    if lowerBoundCacheSize < maxMemoizedStates then
+      cacheByDone = cacheByDone or {}
+      lowerBoundCache[node.done] = cacheByDone
+      local cacheByPoint = cacheByDone[node.point] or {}
+      cacheByDone[node.point] = cacheByPoint
+      cacheByPoint[node.hearthstoneUsed == true] = {
+        taskSeconds = taskSeconds,
+        travelSeconds = travelSeconds,
+      }
+      lowerBoundCacheSize = lowerBoundCacheSize + 1
+    end
+    return node.cost + taskSeconds + travelSeconds, taskSeconds, travelSeconds
+  end
+  local routeVersion = 0
+  local availabilityIDs = setmetatable({}, { __mode = "k" })
+  local nextAvailabilityID = 0
+  local function availabilityIdentity(availability)
+    if not discoverStops or type(availability) ~= "table" then return nil end
+    local id = availabilityIDs[availability]
+    if not id then
+      nextAvailabilityID = nextAvailabilityID + 1
+      id = nextAvailabilityID
+      availabilityIDs[availability] = id
+    end
+    return id
+  end
+  local function childStateKey(done, stop, index, state, nextXPState, point,
+      hearthstoneUsed, availability, availabilityDirty)
+    local discoveryIdentity
+    if availabilityDirty and discoverStops then
+      discoveryIdentity = tostring(index or "")
+        .. ":" .. tostring(stop.routeKey or stop.kind or "")
+    end
+    return searchStateKey(done, discoveryIdentity,
+      availabilityIdentity(availability), state, nextXPState, point,
+      hearthstoneUsed, routeVersion)
+  end
+  local orderedCandidateIndices = orderCandidates()
+  local xpProjectionCache = {}
+  local searchTree = captureSearchTree and {} or nil
+  local searchTreeOmittedNodes = 0
+  local searchTreeSequence = 0
+  local function recordSearchTreeNode(node, status, lowerBoundSeconds,
+      remainingTaskSeconds, remainingTravelSeconds)
+    if not searchTree then return nil end
+    if #searchTree >= searchTreeLimit then
+      searchTreeOmittedNodes = searchTreeOmittedNodes + 1
+      return nil
+    end
+    searchTreeSequence = searchTreeSequence + 1
+    local path = node.path
+    local stop = type(path) == "table" and path.stop or nil
+    local entry = {
+      id = searchTreeSequence,
+      parentID = node.parentSearchTreeID,
+      depth = node.depth,
+      status = status,
+      task = type(stop) == "table"
+        and (stop.questTitle or stop.objectiveText or stop.name or stop.routeKey)
+        or "Start",
+      taskKind = type(stop) == "table" and stop.kind or nil,
+      routeKey = type(stop) == "table" and stop.routeKey or nil,
+      costSeconds = node.cost,
+      lowerBoundSeconds = lowerBoundSeconds,
+      remainingTaskSeconds = remainingTaskSeconds,
+      remainingTravelSeconds = remainingTravelSeconds,
+      taskSeconds = type(path) == "table" and path.taskSeconds or nil,
+      travelSeconds = type(path) == "table" and path.travelSeconds or nil,
+      hearthstone = type(path) == "table" and path.hearthstone or nil,
+    }
+    searchTree[#searchTree + 1] = entry
+    node.searchTreeID = entry.id
+    return entry
+  end
+  local actionEligibilityOptions = {
+    captureActions = false,
+    xpProjectionCache = xpProjectionCache,
+  }
+  local startDone = ""
+  local startKey = searchStateKey(startDone, nil,
+    availabilityIdentity(initialAvailability), initialState, xpState, origin,
+    false, routeVersion)
+  local bestCosts, memoizedStateCount = {}, 0
+  local memoizationResets = 0
+  local startNode = {
+    cost = 0,
+    depth = 0,
+    key = startKey,
+    state = initialState,
+    xpState = xpState,
+    point = origin,
+    done = startDone,
+    lastIndex = nil,
+    path = nil,
+    hearthstoneUsed = false,
+    availability = initialAvailability,
+    availabilityDirty = false,
+  }
+
+  local expanded, firstTransitionError = 0, nil
+  local unestimatedCandidateCount = 0
+  local visitedStates, activeStates, peakActiveStates = 0, 0, 0
+  local rootBranchesCompleted, rootBranchCount = 0, 0
+  local bestRoute, bestInfo, bestCost, bestHearthstoneUsed =
+    nil, nil, math.huge, false
+  local candidatePreviewResult
+  local function searchMetrics(node, nodeEvaluation)
+    local metrics = {
+      candidateCount = #route,
+      expandedStates = expanded,
+      visitedStates = visitedStates,
+      bestEstimatedSeconds = bestCost < math.huge and bestCost or nil,
+      queuedStates = 0,
+      peakQueuedStates = 0,
+      activeStates = activeStates,
+      peakActiveStates = peakActiveStates,
+      memoizedStates = memoizedStateCount,
+      memoizationResets = memoizationResets,
+      unestimatedCandidateCount = unestimatedCandidateCount,
+      maxExpansions = maxExpansions,
+      maxMemoizedStates = maxMemoizedStates,
+      rootBranchesCompleted = rootBranchesCompleted,
+      rootBranchCount = rootBranchCount,
+    }
+    if type(node) == "table" then
+      local completedGoals = 0
+      for _, goal in ipairs(nodeEvaluation and nodeEvaluation.goals or {}) do
+        if goal.complete then completedGoals = completedGoals + 1 end
+      end
+      metrics.currentBranchDepth = node.depth
+      metrics.currentBranchTaskCount = #route
+      metrics.completedGoals = completedGoals
+      metrics.goalCount = #plan.goals
+      metrics.lowerBoundSeconds, metrics.remainingTaskLowerBoundSeconds,
+        metrics.remainingTravelLowerBoundSeconds = lowerBoundSeconds(node)
+    end
+    return metrics
+  end
+  local discoveredQuestIDs = {}
+  local discoveryWarnings = {}
+  local discoveryWarningSet = {}
+  local function discoveredQuestCount()
+    local count = 0
+    for _ in pairs(discoveredQuestIDs) do count = count + 1 end
+    return count
+  end
+  local function addDiscoveryWarning(warning)
+    if type(warning) == "string" and warning ~= ""
+      and not discoveryWarningSet[warning] then
+      discoveryWarningSet[warning] = true
+      discoveryWarnings[#discoveryWarnings + 1] = warning
+    end
+  end
+  addDiscoveryWarning(options.initialDiscoveryWarning)
+  local function discoveryWarningText()
+    return #discoveryWarnings > 0 and table.concat(discoveryWarnings, " ") or nil
+  end
+  local function searchInfo(status, exact)
+    local metrics = searchMetrics()
+    metrics.status = status
+    metrics.exact = exact == true
+    metrics.discoveredQuestCount = discoveredQuestCount()
+    metrics.discoveryWarning = discoveryWarningText()
+    metrics.taskSearch = requireAllTasks
+    if unestimatedCandidateCount > 0 then
+      metrics.unestimatedCandidateWarning = string.format(
+        "%d applicable action transition(s) could not be costed.",
+        unestimatedCandidateCount)
+    end
+    if searchTree then
+      metrics.searchTree = searchTree
+      metrics.searchTreeLimit = searchTreeLimit
+      metrics.searchTreeOmittedNodes = searchTreeOmittedNodes
+    end
+    return metrics
+  end
+  local function limitError()
+    return maxExpansions and string.format(
+      "Goal search reached its %d-expansion diagnostic limit.", maxExpansions)
+      or nil
+  end
+  local reportProgress = type(options.onProgress) == "function"
+    and options.onProgress or nil
+  local function appendDiscoveredStops(stops)
+    local appended, appendError, newQuestIDs =
+      GoalActionProvider.AppendDiscoveredStops(route, actionContext, stops)
+    if not appended then return nil, appendError end
+    for questID in pairs(newQuestIDs or {}) do
+      discoveredQuestIDs[questID] = true
+    end
+    if appended > 0 then
+      routeVersion = routeVersion + 1
+      orderedCandidateIndices = orderCandidates()
+    end
+    return appended
+  end
+
+  local function nodeComplete(node, nodeEvaluation)
+    if requireAllTasks then
+      return allTasksDone(node.done, route, requiredTaskCount)
+    end
+    return nodeEvaluation.complete
+  end
+
+  local function materialize(node, searchInfo)
+    local result = copyRouteMetadata(route, 0)
+    local sequence = {}
+    local path = node.path
+    while path do
+      sequence[#sequence + 1] = path
+      path = path.previous
+    end
+    for index = 1, math.floor(#sequence / 2) do
+      local opposite = #sequence - index + 1
+      sequence[index], sequence[opposite] =
+        sequence[opposite], sequence[index]
+    end
+    local currentState = initialState
+    local currentXPState = xpState
+    local previousPoint = origin
+    local travelSeconds, taskSeconds = 0, 0
+    for index, pathStep in ipairs(sequence) do
+      local sourceStop = pathStep.stop
+      local stop = {}
+      for key, value in pairs(sourceStop) do stop[key] = value end
+      if stop.noLocation then
+        stop.point = previousPoint
+      end
+      if pathStep.hearthstone then
+        stop.hearthstoneBefore = true
+      else
+        stop.hearthstoneBefore = nil
+      end
+      stop.estimatedTravelSeconds = pathStep.travelSeconds
+      stop.estimatedTaskSeconds = pathStep.taskSeconds
+      stop.goalAvailabilityQuestID = nil
+      travelSeconds = travelSeconds + pathStep.travelSeconds
+      taskSeconds = taskSeconds + pathStep.taskSeconds
+      local nextState, nextXPState, _, transitionError =
+        GoalActionModel.ApplyStop(currentState, stop, currentXPState,
+          actionContext.catalog)
+      if not nextState then
+        return nil, transitionError or "A selected goal action could not be simulated."
+      end
+      currentState = nextState
+      if nextXPState then currentXPState = nextXPState end
+      result[index] = stop
+      if not stop.noLocation then previousPoint = stop.point end
+    end
+    local finalEvaluation = not requireAllTasks
+      and ToDo.GoalModel.EvaluatePlan(plan, currentState) or nil
+    if (requireAllTasks
+      and not allTasksDone(node.done, route, requiredTaskCount))
+      or (not requireAllTasks and not finalEvaluation.complete) then
+      return nil, "The selected search path did not satisfy the goal after replay."
+    end
+    searchInfo.estimatedSeconds = travelSeconds + taskSeconds
+    result.goalSearch = searchInfo
+    result.estimatedTravelSeconds = travelSeconds
+    result.estimatedTaskSeconds = taskSeconds
+    result.estimatedTotalSeconds = travelSeconds + taskSeconds
+    return result
+  end
+
+  local reportSolution = type(options.onSolution) == "function"
+    and options.onSolution or nil
+  local shouldCancel = type(options.shouldCancel) == "function"
+    and options.shouldCancel or nil
+  local onSearchWork = type(options.onSearchWork) == "function"
+    and options.onSearchWork or nil
+  local limitReached, searchFailure
+  local workSinceYield = 0
+  local function searchCheckpoint(force)
+    if shouldCancel and shouldCancel() then
+      limitReached = true
+      return true
+    end
+    workSinceYield = workSinceYield + 1
+    if onSearchWork and (force or workSinceYield >= 8) then
+      workSinceYield = 0
+      if onSearchWork() == true then
+        limitReached = true
+        return true
+      end
+      if shouldCancel and shouldCancel() then
+        limitReached = true
+        return true
+      end
+    end
+    return false
+  end
+  local function rememberState(node, nodeLowerBound)
+    if bestCost < math.huge then
+      nodeLowerBound = nodeLowerBound or lowerBoundSeconds(node)
+      if nodeLowerBound >= bestCost then
+        return false, "lowerBound", nodeLowerBound
+      end
+    end
+    local previousCost = bestCosts[node.key]
+    if previousCost ~= nil and previousCost <= node.cost then
+      return false, "memoized", nodeLowerBound
+    end
+    if previousCost == nil then
+      if memoizedStateCount >= maxMemoizedStates then
+        bestCosts = {}
+        memoizedStateCount = 0
+        memoizationResets = memoizationResets + 1
+      end
+      memoizedStateCount = memoizedStateCount + 1
+      visitedStates = visitedStates + 1
+    end
+    bestCosts[node.key] = node.cost
+    return true, nil, nodeLowerBound
+  end
+
+  local function explore(node)
+    if limitReached or searchFailure then return end
+    if searchCheckpoint(true) then return end
+    if maxExpansions and expanded >= maxExpansions then
+      limitReached = true
+      return
+    end
+
+    expanded = expanded + 1
+    activeStates = activeStates + 1
+    if activeStates > peakActiveStates then peakActiveStates = activeStates end
+    local nodeEvaluation
+    if not requireAllTasks or #plan.goals > 0 then
+      nodeEvaluation = ToDo.GoalModel.EvaluatePlan(plan, node.state)
+    end
+    local nodeLowerBound, remainingTasks, remainingTravel
+    if searchTree then
+      nodeLowerBound, remainingTasks, remainingTravel = lowerBoundSeconds(node)
+    end
+    local treeNode = recordSearchTreeNode(node, "exploring", nodeLowerBound,
+      remainingTasks, remainingTravel)
+    if reportProgress and expanded % 10 == 0 then
+      reportProgress(expanded, searchMetrics(node, nodeEvaluation))
+    end
+
+    if nodeComplete(node, nodeEvaluation) then
+      if candidatePreview and node.depth == #candidatePreviewPrefix then
+        candidatePreviewResult = {
+          complete = true,
+          state = node.state,
+          xpState = node.xpState,
+          point = node.point,
+          selectedPath = previewPath(node),
+          candidates = {},
+        }
+      end
+      if candidatePreview then
+        if treeNode then treeNode.status = "candidatePreviewComplete" end
+        activeStates = activeStates - 1
+        return
+      end
+      if node.cost < bestCost then
+        local info = searchInfo("bestFound", false)
+        info.bestEstimatedSeconds = node.cost
+        local result, materializeError = materialize(node, info)
+        if not result then
+          searchFailure = {
+            status = "materializeFailed",
+            message = materializeError,
+          }
+        else
+          bestCost, bestRoute, bestInfo, bestHearthstoneUsed =
+            node.cost, result, info, node.hearthstoneUsed
+          if treeNode then treeNode.status = "incumbent" end
+          if reportSolution then reportSolution(result, info) end
+        end
+      end
+      if treeNode and treeNode.status == "exploring" then
+        treeNode.status = "goal"
+      end
+      activeStates = activeStates - 1
+      return
+    end
+
+    local remembered, pruneReason =
+      rememberState(node, nodeLowerBound)
+    if not remembered then
+      if treeNode then treeNode.status = "pruned" .. pruneReason end
+      activeStates = activeStates - 1
+      return
+    end
+
+    if node.availabilityDirty and discoverStops then
+      local newStops, availability, discoveryError, discoveryWarning =
+        discoverStops(node.state, node.availability, node.lastStop)
+      if discoveryError then
+        searchFailure = {
+          status = "discoveryFailed",
+          message = tostring(discoveryError),
+        }
+        if treeNode then treeNode.status = "discoveryFailed" end
+        activeStates = activeStates - 1
+        return
+      end
+      if type(availability) ~= "table" or type(availability.available) ~= "table" then
+        searchFailure = {
+          status = "discoveryFailed",
+          message = "Dynamic quest discovery returned an invalid availability snapshot.",
+        }
+        if treeNode then treeNode.status = "discoveryFailed" end
+        activeStates = activeStates - 1
+        return
+      end
+      addDiscoveryWarning(discoveryWarning)
+      local appended, appendError = appendDiscoveredStops(newStops)
+      if not appended then
+        searchFailure = {
+          status = "discoveryFailed",
+          message = appendError,
+        }
+        if treeNode then treeNode.status = "discoveryFailed" end
+        activeStates = activeStates - 1
+        return
+      end
+      node.availability = availability
+      node.availabilityDirty = false
+    end
+
+    local captureCandidates = candidatePreview
+      and node.depth == #candidatePreviewPrefix
+    if captureCandidates then
+      candidatePreviewResult = {
+        complete = false,
+        state = node.state,
+        xpState = node.xpState,
+        point = node.point,
+        selectedPath = previewPath(node),
+        candidates = {},
+      }
+    end
+    local forcedChoice = candidatePreview
+      and candidatePreviewPrefix[node.depth + 1] or nil
+    local nodeCandidateOrder = orderedCandidateIndices
+    if node.depth == 0 then
+      rootBranchCount = #nodeCandidateOrder
+      if reportProgress then
+        reportProgress(expanded, searchMetrics(node, nodeEvaluation))
+      end
+    end
+    local hasActionCandidate, levelBlocked = false, false
+    local applicableActionCount, generatedBranchCount, incumbentPruneCount = 0, 0, 0
+    local rootXPGrindBranchPending = false
+    local orderPosition = 1
+    while orderPosition <= #nodeCandidateOrder do
+      if searchCheckpoint(false) then break end
+      local index = nodeCandidateOrder[orderPosition]
+      local stop = route[index]
+      local selectedCandidate = not candidatePreview or captureCandidates
+        or forcedChoice and stop.routeKey == forcedChoice.routeKey
+      if selectedCandidate then
+        actionEligibilityOptions.done = node.done
+        actionEligibilityOptions.captureActions = captureCandidates
+        local actionCandidate, candidateError, ineligibility =
+          GoalActionProvider.GetApplicableAction(stop, index, node, plan,
+            actionContext, actionEligibilityOptions)
+        if ineligibility == "levelBlocked" then levelBlocked = true end
+        if candidateError and not firstTransitionError then
+          firstTransitionError = candidateError
+        end
+        if actionCandidate then
+          hasActionCandidate = true
+          applicableActionCount = applicableActionCount + 1
+          local costEstimate, costError, availableTaskSeconds, resolvedPoint =
+            GoalActionCost.Estimate(stop, node.point,
+            travelTime, {
+              hearthstoneAvailable = hearthstoneAvailable,
+              hearthstoneDestination = hearthstoneDestination,
+              hearthstoneUsed = node.hearthstoneUsed,
+              closestStopPoint = closestStopPoint,
+              travelTimeForState = travelTimeForState,
+              closestStopPointForState = closestStopPointForState,
+              flightPathState = node.state,
+            })
+          local actionStop = stopWithPoint(stop,
+            costEstimate and costEstimate.point or resolvedPoint)
+          if not costEstimate then
+            unestimatedCandidateCount = unestimatedCandidateCount + 1
+            if not firstTransitionError then firstTransitionError = costError end
+            if candidatePreview then
+              local previewCandidate = {
+                routeKey = stop.routeKey,
+                stop = previewStop(actionStop),
+                actions = actionCandidate.actions,
+                state = actionCandidate.state,
+                xpState = actionCandidate.xpState,
+                point = node.point,
+                hearthstone = false,
+                estimatedTaskSeconds = availableTaskSeconds,
+                travelEstimateError = costError,
+              }
+              if captureCandidates then
+                candidatePreviewResult.candidates[
+                  #candidatePreviewResult.candidates + 1
+                ] = previewCandidate
+              elseif forcedChoice.hearthstone == false then
+                local done = markDone(node.done, index)
+                local availabilityDirty = stop.kind == "turnin"
+                  or actionCandidate.state.level ~= node.state.level
+                local key = childStateKey(done, stop, index,
+                  actionCandidate.state, actionCandidate.xpState, node.point,
+                  node.hearthstoneUsed, node.availability, availabilityDirty)
+                local child = {
+                  cost = node.cost,
+                  depth = node.depth + 1,
+                  key = key,
+                  state = actionCandidate.state,
+                  xpState = actionCandidate.xpState,
+                  point = node.point,
+                  done = done,
+                  lastIndex = index,
+                  path = {
+                    previous = node.path,
+                    stop = actionStop,
+                    hearthstone = false,
+                    travelSeconds = nil,
+                    taskSeconds = availableTaskSeconds,
+                    travelEstimateError = costError,
+                  },
+                  hearthstoneUsed = node.hearthstoneUsed,
+                  availability = node.availability,
+                  availabilityDirty = availabilityDirty,
+                  lastStop = stop,
+                }
+                explore(child)
+              end
+            end
+          else
+            local travelChoices = costEstimate.travelChoices
+            if candidatePreview and not captureCandidates then
+              for choiceIndex = #travelChoices, 1, -1 do
+                if travelChoices[choiceIndex].hearthstone
+                  ~= forcedChoice.hearthstone then
+                  table.remove(travelChoices, choiceIndex)
+                end
+              end
+            end
+            for _, travelChoice in ipairs(travelChoices) do
+              local cost = node.cost + travelChoice.seconds
+                + costEstimate.taskSeconds
+              if cost < bestCost then
+                generatedBranchCount = generatedBranchCount + 1
+                local done = markDone(node.done, index)
+                local hearthstoneUsed =
+                  node.hearthstoneUsed or travelChoice.hearthstone
+                local nextPoint = actionCandidate.noLocation
+                  and node.point or costEstimate.point
+                local availabilityDirty = stop.kind == "turnin"
+                  or actionCandidate.state.level ~= node.state.level
+                local key = childStateKey(done, stop, index,
+                  actionCandidate.state, actionCandidate.xpState, nextPoint,
+                  hearthstoneUsed, node.availability, availabilityDirty)
+                local child = {
+                  cost = cost,
+                  depth = node.depth + 1,
+                  key = key,
+                  state = actionCandidate.state,
+                  xpState = actionCandidate.xpState,
+                  point = nextPoint,
+                  done = done,
+                  lastIndex = index,
+                  path = {
+                    previous = node.path,
+                    stop = actionStop,
+                    hearthstone = travelChoice.hearthstone,
+                    travelSeconds = travelChoice.seconds,
+                    taskSeconds = costEstimate.taskSeconds,
+                  },
+                  hearthstoneUsed = hearthstoneUsed,
+                  availability = node.availability,
+                  availabilityDirty = availabilityDirty,
+                  lastStop = stop,
+                  parentSearchTreeID = treeNode and treeNode.id
+                    or node.searchTreeID,
+                }
+                if captureCandidates then
+                  candidatePreviewResult.candidates[
+                    #candidatePreviewResult.candidates + 1
+                  ] = {
+                    routeKey = stop.routeKey,
+                    stop = previewStop(actionStop),
+                    actions = actionCandidate.actions,
+                    state = actionCandidate.state,
+                    xpState = actionCandidate.xpState,
+                    point = child.point,
+                    hearthstone = travelChoice.hearthstone,
+                    estimatedTaskSeconds = costEstimate.taskSeconds,
+                    estimatedTravelSeconds = travelChoice.seconds,
+                  }
+                else
+                  explore(child)
+                end
+                if limitReached or searchFailure then break end
+              else
+                incumbentPruneCount = incumbentPruneCount + 1
+                if treeNode then
+                  recordSearchTreeNode({
+                    depth = node.depth + 1,
+                    cost = cost,
+                    path = {
+                      stop = actionStop,
+                      taskSeconds = costEstimate.taskSeconds,
+                      travelSeconds = travelChoice.seconds,
+                      hearthstone = travelChoice.hearthstone,
+                    },
+                    parentSearchTreeID = treeNode.id,
+                  }, "prunedByIncumbentBranch", cost)
+                end
+              end
+            end
+          end
+        end
+      end
+      if limitReached or searchFailure then break end
+      if node.depth == 0 then
+        if orderPosition == #nodeCandidateOrder and requireAllTasks
+          and getXPGrindAction and not hasActionCandidate and levelBlocked then
+          rootBranchCount = rootBranchCount + 1
+          rootXPGrindBranchPending = true
+        end
+        rootBranchesCompleted = rootBranchesCompleted + 1
+        if reportProgress then
+          reportProgress(expanded, searchMetrics(node, nodeEvaluation))
+        end
+      end
+      orderPosition = orderPosition + 1
+    end
+
+    local forcedXPGrind = requireAllTasks and candidatePreview
+      and not captureCandidates and forcedChoice
+      and type(forcedChoice.routeKey) == "string"
+      and forcedChoice.routeKey:match("^xp-grind:")
+    if requireAllTasks and getXPGrindAction and not hasActionCandidate
+      and (levelBlocked or forcedXPGrind) then
+      local grindOK, grindStop, grindError = pcall(getXPGrindAction,
+        node.state, node.xpState, node.point, plan)
+      if not grindOK then
+        grindError = "XP-grind action creation failed: " .. tostring(grindStop)
+        grindStop = nil
+      end
+      if type(grindStop) ~= "table" or grindStop.kind ~= "xpGrind" then
+        if not firstTransitionError then
+          firstTransitionError = tostring(grindError
+            or "The XP-grind action could not be created.")
+        end
+      elseif not forcedChoice or forcedXPGrind
+          and forcedChoice.routeKey == grindStop.routeKey then
+        local grindActions = captureCandidates and {} or nil
+        local actionState, actionXPState, _, transitionError =
+          GoalActionModel.ApplyStop(node.state, grindStop, node.xpState,
+            actionContext.catalog, true, xpProjectionCache, grindActions, {
+              copyOnWrite = true,
+              captureActions = captureCandidates,
+            })
+        if not actionState then
+          if not firstTransitionError then
+            firstTransitionError = transitionError
+              or "The XP-grind action could not be simulated."
+          end
+        elseif actionState.level <= node.state.level then
+          if not firstTransitionError then
+            firstTransitionError =
+              "The XP-grind action did not project a player level-up."
+          end
+        else
+          local costEstimate, costError, availableTaskSeconds, resolvedPoint =
+            GoalActionCost.Estimate(grindStop, node.point, travelTime, {
+              hearthstoneAvailable = hearthstoneAvailable,
+              hearthstoneDestination = hearthstoneDestination,
+              hearthstoneUsed = node.hearthstoneUsed,
+              closestStopPoint = closestStopPoint,
+              travelTimeForState = travelTimeForState,
+              closestStopPointForState = closestStopPointForState,
+              flightPathState = node.state,
+            })
+          local actionStop = stopWithPoint(grindStop,
+            costEstimate and costEstimate.point or resolvedPoint)
+          if not costEstimate then
+            unestimatedCandidateCount = unestimatedCandidateCount + 1
+            if not firstTransitionError then firstTransitionError = costError end
+            if captureCandidates then
+              candidatePreviewResult.candidates[
+                #candidatePreviewResult.candidates + 1
+              ] = {
+                routeKey = grindStop.routeKey,
+                stop = previewStop(actionStop),
+                actions = grindActions,
+                state = actionState,
+                xpState = actionXPState,
+                point = node.point,
+                hearthstone = false,
+                estimatedTaskSeconds = availableTaskSeconds,
+                travelEstimateError = costError,
+              }
+            elseif forcedXPGrind and forcedChoice.hearthstone == false then
+              local key = childStateKey(node.done, grindStop, nil, actionState,
+                actionXPState, node.point, node.hearthstoneUsed,
+                node.availability, true)
+              explore({
+                cost = node.cost,
+                depth = node.depth + 1,
+                key = key,
+                state = actionState,
+                xpState = actionXPState,
+                point = node.point,
+                done = node.done,
+                lastIndex = node.lastIndex,
+                path = {
+                  previous = node.path,
+                  stop = actionStop,
+                  hearthstone = false,
+                  travelSeconds = nil,
+                  taskSeconds = availableTaskSeconds,
+                  travelEstimateError = costError,
+                },
+                hearthstoneUsed = node.hearthstoneUsed,
+                availability = node.availability,
+                availabilityDirty = true,
+                lastStop = grindStop,
+              })
+            end
+          else
+            local travelChoices = costEstimate.travelChoices
+            if candidatePreview and not captureCandidates then
+              for choiceIndex = #travelChoices, 1, -1 do
+                if travelChoices[choiceIndex].hearthstone
+                  ~= forcedChoice.hearthstone then
+                  table.remove(travelChoices, choiceIndex)
+                end
+              end
+            end
+            for _, travelChoice in ipairs(travelChoices) do
+              local cost = node.cost + travelChoice.seconds
+                + costEstimate.taskSeconds
+              if cost < bestCost then
+                generatedBranchCount = generatedBranchCount + 1
+                local hearthstoneUsed =
+                  node.hearthstoneUsed or travelChoice.hearthstone
+                local nextPoint = costEstimate.point
+                local key = childStateKey(node.done, grindStop, nil, actionState,
+                  actionXPState, nextPoint, hearthstoneUsed, node.availability,
+                  true)
+                local child = {
+                  cost = cost,
+                  depth = node.depth + 1,
+                  key = key,
+                  state = actionState,
+                  xpState = actionXPState,
+                  point = nextPoint,
+                  done = node.done,
+                  lastIndex = node.lastIndex,
+                  path = {
+                    previous = node.path,
+                    stop = actionStop,
+                    hearthstone = travelChoice.hearthstone,
+                    travelSeconds = travelChoice.seconds,
+                    taskSeconds = costEstimate.taskSeconds,
+                  },
+                  hearthstoneUsed = hearthstoneUsed,
+                  availability = node.availability,
+                  availabilityDirty = true,
+                  lastStop = grindStop,
+                  parentSearchTreeID = treeNode and treeNode.id
+                    or node.searchTreeID,
+                }
+                if captureCandidates then
+                  candidatePreviewResult.candidates[
+                    #candidatePreviewResult.candidates + 1
+                  ] = {
+                    routeKey = grindStop.routeKey,
+                    stop = previewStop(actionStop),
+                    actions = grindActions,
+                    state = actionState,
+                    xpState = actionXPState,
+                    point = child.point,
+                    hearthstone = travelChoice.hearthstone,
+                    estimatedTaskSeconds = costEstimate.taskSeconds,
+                    estimatedTravelSeconds = travelChoice.seconds,
+                  }
+                else
+                  explore(child)
+                end
+                if limitReached or searchFailure then break end
+              else
+                incumbentPruneCount = incumbentPruneCount + 1
+                if treeNode then
+                  recordSearchTreeNode({
+                    depth = node.depth + 1,
+                    cost = cost,
+                    path = {
+                      stop = actionStop,
+                      taskSeconds = costEstimate.taskSeconds,
+                      travelSeconds = travelChoice.seconds,
+                      hearthstone = travelChoice.hearthstone,
+                    },
+                    parentSearchTreeID = treeNode.id,
+                  }, "prunedByIncumbentBranch", cost)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if rootXPGrindBranchPending and not limitReached and not searchFailure then
+      rootBranchesCompleted = rootBranchesCompleted + 1
+      if reportProgress then
+        reportProgress(expanded, searchMetrics(node, nodeEvaluation))
+      end
+    end
+
+    if treeNode then
+      treeNode.candidateCount = #nodeCandidateOrder
+      treeNode.applicableActionCount = applicableActionCount
+      treeNode.generatedBranchCount = generatedBranchCount
+      treeNode.incumbentPruneCount = incumbentPruneCount
+      treeNode.status = limitReached and "interrupted"
+        or searchFailure and "interrupted"
+        or generatedBranchCount == 0 and incumbentPruneCount > 0
+          and "prunedByIncumbent"
+        or generatedBranchCount == 0 and "deadEnd"
+        or "expanded"
+    end
+    activeStates = activeStates - 1
+  end
+
+  explore(startNode)
+  if candidatePreview then
+    local info = searchInfo(candidatePreviewResult
+      and "candidatePreview" or "candidatePreviewUnavailable", false)
+    info.candidatePreview = candidatePreviewResult
+    if candidatePreviewResult then return nil, info end
+    local step = #candidatePreviewPrefix + 1
+    return nil, info, "The selected task path is no longer available at step "
+      .. tostring(step) .. "."
+  end
+  local info
+  if shouldCancel and shouldCancel() then
+    info = searchInfo(bestRoute and "bestFound" or "cancelled", false)
+    info.bestEstimatedSeconds = bestCost < math.huge and bestCost or nil
+    info.hearthstoneUsed = bestHearthstoneUsed
+    info.cancelled = true
+    if bestRoute then
+      bestRoute.goalSearch = info
+      return bestRoute, info, "Goal search was cancelled for a fresh route build."
+    end
+    return nil, info, "Goal search was cancelled for a fresh route build."
+  end
+  if searchFailure then
+    info = searchInfo(searchFailure.status, false)
+    info.bestEstimatedSeconds = bestCost < math.huge and bestCost or nil
+    info.hearthstoneUsed = bestHearthstoneUsed
+    if bestRoute then return bestRoute, info, searchFailure.message end
+    return nil, info, searchFailure.message
+  end
+  if limitReached then
+    info = searchInfo(bestRoute and "bestFound" or "limit", false)
+    info.bestEstimatedSeconds = bestCost < math.huge and bestCost or nil
+    info.hearthstoneUsed = bestHearthstoneUsed
+    local message = limitError()
+    if bestRoute then
+      bestRoute.goalSearch = info
+      return bestRoute, info, message
+    end
+    return nil, info, message
+  end
+  if bestRoute then
+    local exact = unestimatedCandidateCount == 0
+    info = searchInfo(exact and "optimalWithinCandidates" or "bestFound", exact)
+    info.bestEstimatedSeconds = bestCost
+    info.estimatedSeconds = bestCost
+    info.hearthstoneUsed = bestHearthstoneUsed
+    bestRoute.goalSearch = info
+    return bestRoute, info
+  end
+
+  local message = "No feasible sequence of currently collected tasks reaches the selected goals."
+  if firstTransitionError then message = message .. " " .. tostring(firstTransitionError) end
+  return nil, searchInfo("unreachable", unestimatedCandidateCount == 0), message
+end
+
+function GoalPlanner.ReplayRoutePrefix(
+  route, state, initialXPState, completedSteps, collectStates)
+  if type(route) ~= "table" or type(state) ~= "table"
+    or not number(completedSteps) or completedSteps < 0
+    or completedSteps ~= math.floor(completedSteps)
+    or completedSteps > #route then
+    return nil, nil, nil,
+      "A valid route, state, and completed-step count are required."
+  end
+
+  local copied, currentState = pcall(ToDo.ActionState.Create, state)
+  if not copied then
+    return nil, nil, nil, "Could not initialize route replay: "
+      .. tostring(currentState)
+  end
+  local xpState
+  if initialXPState ~= nil then
+    local copyError
+    xpState, copyError = ToDo.QuestXPProjection.CopyState(initialXPState)
+    if not xpState then return nil, nil, nil, copyError end
+  end
+
+  local catalog = GoalActionProvider.CreateContext(route).catalog
+  local xpProjectionCache = {}
+  local point
+  local stateEntries
+  if collectStates == true then
+    stateEntries = { { state = currentState, xpState = xpState } }
+  end
+  for index = 1, completedSteps do
+    local stop = route[index]
+    if type(stop) ~= "table" then
+      return nil, nil, nil, "Route step " .. tostring(index) .. " is invalid."
+    end
+    local nextState, nextXPState, _, transitionError
+    if stop.kind == "dungeonEntry" then
+      local copiedStop, copiedState = pcall(ToDo.ActionState.Create, currentState)
+      if not copiedStop then
+        return nil, nil, nil, "Could not replay dungeon-entry step "
+          .. tostring(index) .. ": " .. tostring(copiedState)
+      end
+      nextState, nextXPState = copiedState, xpState
+    else
+      nextState, nextXPState, _, transitionError = GoalActionModel.ApplyStop(
+        currentState,
+        stop,
+        xpState,
+        catalog,
+        true,
+        xpProjectionCache
+      )
+    end
+    if not nextState then
+      return nil, nil, nil, "Could not replay route step " .. tostring(index)
+        .. ": " .. tostring(transitionError or "task simulation failed.")
+    end
+    currentState = nextState
+    if nextXPState ~= nil then xpState = nextXPState end
+    if type(stop.point) == "table" then point = stop.point end
+    if stateEntries then
+      stateEntries[index + 1] = {
+        state = currentState,
+        xpState = xpState,
+        point = point,
+      }
+    end
+  end
+  return currentState, xpState, point, nil, stateEntries
+end
+
+function GoalPlanner.TrimRoute(route, plan, state, initialXPState)
+  plan = ToDo.GoalModel.NormalizePlan(plan)
+  local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
+  if not evaluation.active then return route, evaluation end
+  if evaluation.complete then
+    local empty = copyRouteMetadata(route, 0)
+    updateRouteTotals(empty)
+    return empty, evaluation
+  end
+
+  if state and state.simulationRequested and not state.simulationReady then
+    return route, evaluation,
+      state.captureWarning or "The hydrated character state is unavailable."
+  end
+  local simulateTransitions = state and state.simulationRequested == true
+  local current = {
+    level = tonumber(state and state.level),
+    completedQuests = {},
+    booksHandedIn = tonumber(state and state.booksHandedIn),
+  }
+  for questID, complete in pairs(type(state) == "table"
+      and type(state.completedQuests) == "table" and state.completedQuests or {}) do
+    if complete == true then current.completedQuests[questID] = true end
+  end
+  local xpState
+  if hasLevelGoal(plan, evaluation) then
+    local selectedXPState = simulateTransitions and state.xpState or initialXPState
+    if type(selectedXPState) ~= "table" then
+      return route, evaluation, "Current XP is unavailable for the level goal."
+    end
+    local copied, copyError = ToDo.QuestXPProjection.CopyState(selectedXPState)
+    if not copied then return route, evaluation, copyError end
+    xpState = copied
+    current.level = xpState.level
+  end
+  local transitionState
+  local catalog
+  if simulateTransitions then
+    local ok, copiedState = pcall(ToDo.ActionState.Create, state)
+    if not ok then
+      return route, evaluation, "Could not initialize route simulation: "
+        .. tostring(copiedState)
+    end
+    transitionState = copiedState
+    catalog = GoalActionProvider.CreateContext(route).catalog
+  end
+  local handedIn = current.booksHandedIn
+  local seenBooks = {}
+
+  local retainedXPState
+  for index, stop in ipairs(route or {}) do
+    if simulateTransitions then
+      local nextState, nextXPState, _, simulationError =
+        GoalActionModel.ApplyStop(transitionState, stop, xpState, catalog)
+      if not nextState then
+        return route, evaluation, simulationError
+          or "A route action could not be simulated."
+      end
+      transitionState = nextState
+      if nextXPState then
+        xpState = nextXPState
+        retainedXPState = xpState
+      end
+      current = transitionState
+    elseif xpState then
+      local total, projected, _, projectionError =
+        GoalActionModel.ProjectRouteXP({ stop }, xpState)
+      if total == nil then return route, evaluation, projectionError end
+      xpState = projected
+      retainedXPState = xpState
+      current.level = xpState.level
+      stop.projectedXP = total
+    end
+    if not simulateTransitions and stop.kind == "turnin" and tonumber(stop.questID) then
+      current.completedQuests[tonumber(stop.questID)] = true
+    elseif not simulateTransitions and stop.kind == "bookTurnIn" and number(handedIn) then
+      local tasks = type(stop.bookTasks) == "table" and stop.bookTasks or {}
+      if #tasks == 0 then tasks = { { itemID = stop.bookItemID } } end
+      for _, task in ipairs(tasks) do
+        local itemID = tonumber(task.itemID or stop.bookItemID)
+        local key = itemID or task
+        if not seenBooks[key] then
+          seenBooks[key] = true
+          handedIn = handedIn + 1
+        end
+      end
+      current.booksHandedIn = handedIn
+    end
+    evaluation = ToDo.GoalModel.EvaluatePlan(plan,
+      simulateTransitions and transitionState or current)
+    if evaluation.complete then
+      local trimmed = copyRouteMetadata(route, index)
+      updateRouteTotals(trimmed, retainedXPState)
+      return trimmed, evaluation
+    end
+  end
+
+  return route, evaluation
+end
+
+function GoalPlanner.RecommendedRouteObjective(plan, currentObjective, state)
+  return ToDo.RouteObjective.TRAVEL_TIME
+end
+
+return GoalPlanner

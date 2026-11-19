@@ -1,7 +1,11 @@
 return function(Harness, fixtures, ToDo, loadAddonChunk)
   loadAddonChunk("BookSources.lua", ToDo)
   loadAddonChunk("QuestAvailability.lua", ToDo)
+  loadAddonChunk("TaskGoalCatalog.lua", ToDo)
+  loadAddonChunk("TaskGoalReconciler.lua", ToDo)
+  loadAddonChunk("TaskDiscovery.lua", ToDo)
   loadAddonChunk("TaskExplorer.lua", ToDo)
+  loadAddonChunk("TaskActionSimulator.lua", ToDo)
 
   Harness.test("Task Explorer combines active and future quests in one catalog", function()
     local entries = {
@@ -95,6 +99,115 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertNil(byID[503], "completed quests are excluded")
     Harness.assertNil(byID[504], "quests restricted to another class are excluded")
     Harness.assertStringContains(warning, "1 QuestieDB records are unavailable")
+  end)
+
+  Harness.test("Task Explorer filters quest goals before XP reconciliation", function()
+    local oldFromPorts = ToDo.QuestAvailability.FromPorts
+    local oldIdentityMasks = ToDo.GoalQuestDiscovery
+    local oldGoalFilters = ToDo.GoalFilters
+    local oldQuestXPReward = ToDo.QuestieSources.QuestXPReward
+    local oldWow, oldQuestie = ToDo.Ports.Get("wow"), ToDo.Ports.Get("questie")
+    local oldQuestieDB, oldMapwise =
+      ToDo.Ports.Get("questieDB"), ToDo.Ports.Get("mapwise")
+    local xpCalls = 0
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 551 } end,
+      GetQuest = function()
+        return { id = 551, name = "Filtered quest" }
+      end,
+    })
+    ToDo.QuestAvailability.FromPorts = function() return provider end
+    ToDo.GoalQuestDiscovery = {
+      IdentityMasks = function(state)
+        state.classMask, state.raceMask = 1, 1
+        return true
+      end,
+    }
+    ToDo.GoalFilters = {
+      GetExplorerOptions = function()
+        return {
+          { id = "quests" },
+          { id = "availableQuests" },
+          { id = "availableQuestNPC" },
+          { id = "availableQuestMobDrops" },
+          { id = "availableQuestOther" },
+          { id = "turnIns" },
+          { id = "pvpQuests" },
+          { id = "includeDungeons" },
+        }
+      end,
+      IsEnabled = function() return false end,
+    }
+    ToDo.QuestieSources.QuestXPReward = function()
+      xpCalls = xpCalls + 1
+      return 100, 1
+    end
+    ToDo.Ports.Reset()
+    ToDo.Ports.Set("wow", {
+      C_QuestLog = {
+        GetNumQuestLogEntries = function() return 0 end,
+        GetInfo = function() return nil end,
+        GetAllCompletedQuestIDs = function() return {} end,
+      },
+      UnitFactionGroup = function() return "Alliance" end,
+    })
+    ToDo.Ports.Set("questie", {
+      ImportModule = function(_, name)
+        if name == "AvailableQuests" then return { __availableQuests = {} } end
+      end,
+    })
+
+    local rows, warning = ToDo.TaskExplorer.GetSnapshot("quests")
+    Harness.assertTrue(type(rows) == "table", warning)
+    Harness.assertEqual(0, #rows)
+    Harness.assertEqual(0, xpCalls)
+
+    ToDo.QuestAvailability.FromPorts = oldFromPorts
+    ToDo.GoalQuestDiscovery = oldIdentityMasks
+    ToDo.GoalFilters = oldGoalFilters
+    ToDo.QuestieSources.QuestXPReward = oldQuestXPReward
+    ToDo.Ports.Reset()
+    ToDo.Ports.Set("wow", oldWow)
+    ToDo.Ports.Set("questie", oldQuestie)
+    ToDo.Ports.Set("questieDB", oldQuestieDB)
+    ToDo.Ports.Set("mapwise", oldMapwise)
+  end)
+
+  Harness.test("Task Explorer has no Books tab or book-catalog dependency", function()
+    local oldGoalFilters = ToDo.GoalFilters
+    local oldBookReader = ToDo.BookSources.GetBookStates
+    local oldSkillCatalog = ToDo.ClassSkillTaskCatalog
+    local bookReads, skillReads = 0, 0
+    ToDo.GoalFilters = {
+      GetExplorerOptions = function(tabID)
+        if tabID == "skills" then return { { id = "classSkills" } } end
+        return {}
+      end,
+      IsEnabled = function() return false end,
+    }
+    ToDo.BookSources.GetBookStates = function()
+      bookReads = bookReads + 1
+      error("book catalog should not be read")
+    end
+    ToDo.ClassSkillTaskCatalog = {
+      GetCurrentTasks = function()
+        skillReads = skillReads + 1
+        error("skill catalog should not be read")
+      end,
+    }
+
+    local books, bookWarning = ToDo.TaskExplorer.GetSnapshot("books")
+    local skills, skillWarning = ToDo.TaskExplorer.GetSnapshot("skills")
+    Harness.assertNil(books)
+    Harness.assertStringContains(bookWarning, "Unknown Task Explorer tab")
+    Harness.assertTrue(type(skills) == "table", skillWarning)
+    Harness.assertEqual(0, #skills)
+    Harness.assertEqual(0, bookReads)
+    Harness.assertEqual(0, skillReads)
+
+    ToDo.GoalFilters = oldGoalFilters
+    ToDo.BookSources.GetBookStates = oldBookReader
+    ToDo.ClassSkillTaskCatalog = oldSkillCatalog
   end)
 
   Harness.test("Task Explorer projects quest hand-in and mob-objective XP", function()
@@ -399,17 +512,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertStringContains(rows[4].mapReason, "no coordinates")
   end)
 
-  Harness.test("Task Explorer explains missing quest pickup, objective, and end locations", function()
+  Harness.test("Task Explorer omits the objective row when a quest has no objectives", function()
     local rows, warning = ToDo.TaskExplorer.BuildQuestBreakdown({})
 
     Harness.assertNil(warning)
-    Harness.assertEqual(3, #rows)
+    Harness.assertEqual(2, #rows)
     Harness.assertEqual("Pickup", rows[1].section)
     Harness.assertStringContains(rows[1].label, "No pickup")
-    Harness.assertEqual("Objective", rows[2].section)
-    Harness.assertStringContains(rows[2].label, "No objective")
-    Harness.assertEqual("End", rows[3].section)
-    Harness.assertStringContains(rows[3].label, "No end")
+    Harness.assertEqual("End", rows[2].section)
+    Harness.assertStringContains(rows[2].label, "No end")
   end)
 
   Harness.test("Task Explorer reads quest pickup locations from the shared catalog", function()
@@ -443,77 +554,32 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     ToDo.Ports.Reset()
   end)
 
-  Harness.test("Task Explorer reads book ownership using BookSources", function()
-    local bagCounts = { [601] = 1 }
-    local oneForAll = {
-      BOOKS = {
-        { itemId = 601, questId = 701, name = "Book in bags", status = "verified" },
-        { itemId = 602, questId = 702, name = "Missing book", status = "verified" },
-      },
-    }
-    function oneForAll:GetBookState(book)
-      if book.itemId == 601 then return "missing" end
-      return "missing"
-    end
-    local game = {
-      GetItemCount = function(itemID) return bagCounts[itemID] or 0 end,
-    }
-
-    ToDo.Ports.Reset()
-    ToDo.Ports.Set("wow", game)
-    ToDo.Ports.Set("oneForAll", oneForAll)
-    local rows, warning = ToDo.TaskExplorer.GetSnapshot("books")
-
-    Harness.assertEqual(2, #rows)
-    Harness.assertEqual("bag", rows[1].state)
-    Harness.assertEqual("missing", rows[2].state)
-    Harness.assertStringContains(rows[1].masterData, "Item 601")
-    Harness.assertStringContains(rows[1].characterState, "bag")
-    Harness.assertNil(warning)
-  end)
-
-  Harness.test("Task Explorer lists profession and non-header skill lines", function()
-    local previousSkillTaskCatalog = ToDo.SkillTaskCatalog
-    ToDo.SkillTaskCatalog = {
+  Harness.test("Task Explorer lists only class-skill tasks", function()
+    local previousClassSkillTaskCatalog = ToDo.ClassSkillTaskCatalog
+    ToDo.ClassSkillTaskCatalog = {
       GetCurrentTasks = function()
         return {
           {
-            questTitle = "Get Fishing to 225",
-            objectiveText = "Current skill: 150/225",
-            details = { "Future skill target" },
+            questTitle = "Learn Frostbolt (Rank 1)",
+            objectiveText = "Train at a class trainer",
+            details = { "Available at level 10." },
           },
         }
       end,
     }
     local game = {}
-    function game.GetProfessions() return 1, nil, nil, nil, 2 end
-    function game.GetProfessionInfo(index)
-      if index == 1 then return "Cooking", nil, 250, 300, nil, nil, 185 end
-      if index == 2 then return "Fishing", nil, 100, 150, nil, nil, 356 end
-    end
-    function game.GetNumSkillLines() return 3 end
-    function game.GetSkillLineInfo(index)
-      if index == 1 then return "Cooking", false, false, 240, 0, 0, 300 end
-      if index == 2 then return "Defense", false, false, 50, 0, 0, 100 end
-      if index == 3 then return "Weapon Skills", true, false, 0, 0, 0, 0 end
-    end
 
     ToDo.Ports.Reset()
     ToDo.Ports.Set("wow", game)
     local rows, warning = ToDo.TaskExplorer.GetSnapshot("skills")
-    ToDo.SkillTaskCatalog = previousSkillTaskCatalog
+    ToDo.ClassSkillTaskCatalog = previousClassSkillTaskCatalog
     local found = {}
     for _, row in ipairs(rows) do found[row.skill] = row end
 
-    Harness.assertEqual(4, #rows)
-    Harness.assertEqual(250, found.Cooking.rank)
-    Harness.assertEqual("Profession", found.Cooking.source)
-    Harness.assertStringContains(found.Cooking.masterData, "Cooking")
-    Harness.assertStringContains(found.Cooking.characterState, "250 / 300")
-    Harness.assertEqual(50, found.Defense.rank)
-    Harness.assertNil(found["Weapon Skills"])
-    Harness.assertEqual("available", found["Get Fishing to 225"].status)
-    Harness.assertStringContains(found["Get Fishing to 225"].masterData, "Future skill target")
+    Harness.assertEqual(1, #rows)
+    Harness.assertEqual("Class trainer", found["Learn Frostbolt (Rank 1)"].source)
+    Harness.assertStringContains(found["Learn Frostbolt (Rank 1)"].masterData,
+      "Available at level 10.")
     Harness.assertNil(warning)
   end)
 
@@ -893,10 +959,16 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("MapWise", fallbackLocation.source)
 
     local taskExplorerWindow
+    local createdFrames = {}
     local newFrame
     newFrame = function()
       local frame = { scripts = {}, width = 900, shown = false }
+      createdFrames[#createdFrames + 1] = frame
       function frame:SetScript(name, callback) self.scripts[name] = callback end
+      function frame:SetText(text) self.text = text end
+      function frame:GetText() return self.text end
+      function frame:SetChecked(checked) self.checked = checked end
+      function frame:GetChecked() return self.checked end
       function frame:SetSize(width) self.width = width end
       function frame:SetWidth(width) self.width = width end
       function frame:GetWidth() return self.width end
@@ -907,7 +979,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:CreateTexture() return newFrame() end
       function frame:GetFontString() return newFrame() end
       return setmetatable(frame, {
-        __index = function() return function() end end,
+        __index = function(_, key)
+          if key == "mapButton" or key == "detailLabel"
+            or key == "detailXP" or key == "questMapButton" then
+            return nil
+          end
+          return function() end
+        end,
       })
     end
     game.UIParent = newFrame()
@@ -916,17 +994,151 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       if name == "ToDoTrackerTaskExplorer" then taskExplorerWindow = frame end
       return frame
     end
+    local oldBuildPlannerInputSnapshot =
+      flightToDo.RouteAnalysis.BuildPlannerInputSnapshot
+    local oldGoalFilters = flightToDo.GoalFilters
+    local filterState = { quests = false }
+    local taskLoadCount = 0
+    flightToDo.GoalFilters = {
+      GetExplorerOptions = function(tabID)
+        return tabID == "quests" and {
+          { id = "quests", label = "Quest objectives" },
+        } or {}
+      end,
+      IsEnabled = function(id) return filterState[id] == true end,
+      SetEnabled = function(id, enabled)
+        filterState[id] = enabled
+        return true
+      end,
+    }
+    flightToDo.RouteAnalysis.BuildPlannerInputSnapshot = function()
+      taskLoadCount = taskLoadCount + 1
+      return {
+        tasks = {
+          {
+            routeKey = "quest-objective:9001:1",
+            kind = "objective",
+            questTitle = "Prepared quest",
+            objectiveText = "Defeat the target",
+            questID = 9001,
+            questLevel = 10,
+            objectiveCurrent = 2,
+            objectiveRequired = 5,
+            requiredStopKeys = { "dungeon-entry:9001" },
+            details = { "Quest objective location resolved" },
+            points = {
+              {
+                c = 0,
+                x = 100,
+                y = 200,
+                zone = "1434",
+                mx = 0.25,
+                my = 0.75,
+                n = "Raven Hill Graveyard",
+                locationEntityType = "enemy",
+              },
+            },
+          },
+          {
+            routeKey = "quest-objective:9002:1",
+            kind = "objective",
+            questTitle = "Unlocated quest",
+            objectiveText = "Find its location",
+            questID = 9002,
+            points = {},
+          },
+        },
+        warnings = {},
+      }
+    end
+    local staleReason = "Available quest #9001 was not in the planned route."
+    Harness.assertTrue(flightToDo.RouteStaleness.Mark(staleReason))
+    Harness.assertFalse(flightToDo.RouteStaleness.Mark("A later reason"))
+    flightToDo.TaskExplorer.SelectTab("quests")
     flightToDo.TaskExplorer.Open()
     Harness.assertTrue(taskExplorerWindow and taskExplorerWindow.shown,
       "Task Explorer opens before the map action")
+    Harness.assertEqual(0, taskLoadCount, "opening Task Explorer does not load planner tasks")
+    Harness.assertEqual("Load tasks", taskExplorerWindow.refreshButton.text)
+    taskExplorerWindow.refreshButton.scripts.OnClick()
+    Harness.assertEqual(1, taskLoadCount, "the Load tasks button builds one planner snapshot")
+    Harness.assertEqual("Reload tasks", taskExplorerWindow.refreshButton.text)
+    local preparedTaskWasRendered = false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "Prepared quest: Defeat the target" then
+        preparedTaskWasRendered = true
+        break
+      end
+    end
+    Harness.assertTrue(preparedTaskWasRendered, "planner-ready task is shown in Task Explorer")
+    local shownValues = {}
+    for _, created in ipairs(createdFrames) do
+      if type(created.text) == "string" then shownValues[created.text] = true end
+    end
+    for _, expected in ipairs({
+        "Location", "Progress", "Level", "Requires", "Notes",
+        "2/5", "Quest 10", "dungeon-entry:9001",
+        "Quest objective location resolved", "Enemy · Raven Hill Graveyard",
+      }) do
+      Harness.assertTrue(shownValues[expected], "Target Goals displays " .. expected)
+    end
+    local missingLocationIndex, locatedIndex
+    for index, created in ipairs(createdFrames) do
+      if created.text == "NO LOCATION" then missingLocationIndex = index end
+      if created.text == "Enemy · Raven Hill Graveyard" then locatedIndex = index end
+    end
+    Harness.assertTrue(missingLocationIndex and locatedIndex
+      and missingLocationIndex < locatedIndex,
+      "tasks without a planner location are listed first")
+    Harness.assertEqual("Enemy · Raven Hill Graveyard",
+      flightToDo.RouteAnalysis.DescribeTaskLocation({
+        kind = "objective",
+        point = {
+          c = 0,
+          x = 100,
+          y = 200,
+          zone = "1434",
+          mx = 0.25,
+          my = 0.75,
+          n = "Raven Hill Graveyard",
+          locationEntityType = "enemy",
+        },
+      }), "the route tracker can use the same typed location label")
+    local filterCheck
+    for _, created in ipairs(createdFrames) do
+      if created.filterID == "quests" then filterCheck = created; break end
+    end
+    Harness.assertTrue(filterCheck ~= nil, "quest source filter is available")
+    filterCheck:SetChecked(true)
+    filterCheck.scripts.OnClick(filterCheck)
+    Harness.assertEqual(2, taskLoadCount, "changing a source filter reloads planner tasks")
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
+    Harness.assertEqual(2, taskLoadCount, "tab changes reuse the loaded planner snapshot")
+    taskExplorerWindow.questSearch:SetText("prepared")
+    taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
+    Harness.assertEqual(2, taskLoadCount, "searching filters the rendered snapshot")
+    Harness.assertEqual("Rebuild", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
+    local routeBuildCount = 0
+    local originalBuildRoute = flightToDo.RouteAnalysis.BuildRoute
+    flightToDo.RouteAnalysis.BuildRoute = function() routeBuildCount = routeBuildCount + 1 end
+    taskExplorerWindow.buildRouteButton.scripts.OnClick()
+    Harness.assertEqual(1, routeBuildCount)
+    flightToDo.RouteAnalysis.BuildRoute = originalBuildRoute
+    Harness.assertTrue(flightToDo.RouteStaleness.Clear())
+    flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertFalse(taskExplorerWindow.status.text:find(staleReason, 1, true) ~= nil)
     local openedWithExplorer, explorerMapWarning =
       flightToDo.TaskExplorer.ShowPointOnMap(1414, 0.3, 0.7)
     Harness.assertTrue(openedWithExplorer, explorerMapWarning)
     Harness.assertTrue(taskExplorerWindow.shown,
       "placing a quest waypoint leaves Task Explorer open")
+    flightToDo.RouteAnalysis.BuildPlannerInputSnapshot = oldBuildPlannerInputSnapshot
+    flightToDo.GoalFilters = oldGoalFilters
   end)
 
-  Harness.test("FakeWoW export separates map and route-world positions", function()
+  Harness.test("FakeWoW character-state export separates positions and excludes planner settings", function()
     local captureToDo = {}
     for _, fileName in ipairs({
       "IntegrationPorts.lua",
@@ -970,43 +1182,177 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       },
     })
     captureToDo.Ports.Set("oneForAll", {})
-    loadAddonChunk("FlowUpPlanner.lua", captureToDo)
-    captureToDo.RouteAnalysis.InitializeSavedVariables({
-      goalPlan = {
-        mode = "all",
-        goals = { { id = 1, type = "completeQuest", target = 705 } },
-      },
-      sources = {
-        availableQuests = "optional",
-        availableQuestNPC = "off",
-        availableQuestMobDrops = "required",
-        availableQuestOther = false,
-      },
+    loadAddonChunk("WoW\\CharacterSnapshot.lua", captureToDo)
+    loadAddonChunk("FakeWoWState.lua", captureToDo)
+    local snapshot, captureError = captureToDo.CharacterSnapshot.Capture(player, {
+      worldPosition = captureToDo.WorldContext.Player,
+      questLog = captureToDo.RouteEventPolicy.ReadQuestLogSnapshot,
+      flightNodes = function()
+        return { [2] = { status = "discovered" }, [3] = { status = "notDiscovered" } }
+      end,
     })
-
-    local snapshot, captureError = captureToDo.FakeWoWState.Capture()
     Harness.assertTrue(type(snapshot) == "table", captureError)
     Harness.assertEqual(101, snapshot.mapPosition.mapID)
     Harness.assertEqual(0.25, snapshot.mapPosition.x)
     Harness.assertEqual(0, snapshot.worldPosition.c)
     Harness.assertEqual(-11526.8, snapshot.worldPosition.x)
-    Harness.assertEqual(705, snapshot.plannerSettings.goalPlan.goals[1].target)
-    Harness.assertTrue(snapshot.plannerSettings.taskFilters.availableQuests)
-    Harness.assertFalse(snapshot.plannerSettings.taskFilters.availableQuestNPC)
-    Harness.assertTrue(snapshot.plannerSettings.taskFilters.availableQuestMobDrops)
-    Harness.assertNil(snapshot.plannerSettings.sources)
+    Harness.assertNil(snapshot.plannerSettings)
+    Harness.assertTrue(snapshot.quests[7001].active)
+    Harness.assertTrue(snapshot.knownFlightPaths[2])
+    Harness.assertNil(snapshot.knownFlightPaths[3])
 
     local encoded, encodeError = captureToDo.FakeWoWState.Encode(snapshot)
     Harness.assertTrue(type(encoded) == "string", encodeError)
+    local decoded, decodeError = captureToDo.FakeWoWState.Decode(encoded)
+    Harness.assertTrue(type(decoded) == "table", decodeError)
+    Harness.assertNil(decoded.plannerSettings)
     local imported, importError = fixtures.FakeWoWClient.FromEncodedState(
       encoded, captureToDo.FakeWoWState)
     Harness.assertTrue(imported ~= nil, importError)
     captureToDo.Ports.Set("wow", imported)
-    local worldPosition, positionError = captureToDo.RouteGeometry.Player()
+    local worldPosition, positionError = captureToDo.WorldContext.Player()
     Harness.assertNil(positionError)
     Harness.assertEqual(0, worldPosition.c)
     Harness.assertEqual(-11526.8, worldPosition.x)
     Harness.assertEqual(101, imported.position.mapID)
     Harness.assertEqual(0.75, imported.position.y)
+  end)
+
+  Harness.test("task discovery reconciles only current filtered simulation quests", function()
+    local sources = {}
+    local captureCalls = 0
+    local reconcileCalls = 0
+    local provider = {}
+    local playerState = {
+      level = 1,
+      activeQuests = { [503] = true },
+      completedQuests = { [504] = true },
+      questObjectives = { [503] = { [1] = { current = 1, required = 2 } } },
+      questReadyToTurnIn = {},
+      bagItems = {},
+    }
+    sources.captureProjection = function()
+      captureCalls = captureCalls + 1
+      return provider, playerState, {
+        available = {
+          [501] = true, [502] = false, [504] = true, [505] = true,
+        },
+      }
+    end
+    sources.getQuestGoals = function(_, _, filters)
+      Harness.assertTrue(filters.availableQuests)
+      return {
+        { id = 501, questID = 501, title = "Available quest", active = false,
+          record = { requiredLevel = 1, questLevel = 2 } },
+        { id = 502, questID = 502, title = "Future quest", active = false,
+          record = {} },
+        { id = 503, questID = 503, title = "Active quest", active = true,
+          turnIn = false, record = { questLevel = 3 } },
+        { id = 504, questID = 504, title = "Completed quest", active = false,
+          record = {} },
+        { id = 505, questID = 505, title = "Report-only quest",
+          active = playerState.activeQuests[505] ~= nil,
+          turnIn = playerState.questReadyToTurnIn[505] == true,
+          record = { requiredLevel = 1, questLevel = 1 } },
+      }, {}
+    end
+    sources.reconcileQuestGoals = function(goals)
+      reconcileCalls = reconcileCalls + 1
+      local reconciled = {}
+      for _, goal in ipairs(goals) do
+        reconciled[#reconciled + 1] = {
+          questID = goal.questID,
+          title = goal.title,
+          selectable = true,
+          prerequisites = {},
+          locations = {
+            starts = {},
+            turnIns = goal.questID == 505 and {
+              { name = "Marshal McBride" },
+            } or {},
+          },
+          plan = {
+            goals = goal.questID == 505 and {} or {
+              { objectiveIndex = 1, count = 2, label = "Defeat two targets", kind = "npc" },
+            },
+          },
+        }
+      end
+      Harness.assertTrue(#goals == 1 or #goals == 3)
+      for _, goal in ipairs(goals) do
+        Harness.assertTrue(goal.questID == 501 or goal.questID == 503
+          or goal.questID == 505)
+      end
+      return reconciled
+    end
+
+    local filters = {
+      quests = true,
+      turnIns = true,
+      availableQuests = true,
+      availableQuestNPC = true,
+      availableQuestMobDrops = true,
+      availableQuestOther = true,
+      pvpQuests = true,
+      includeDungeons = true,
+      bookQuests = false,
+      classSkills = false,
+      flightPathsUndiscovered = false,
+    }
+    local goalSnapshot, goalError = ToDo.TaskDiscovery.GetAvailableGoals(sources, filters)
+    Harness.assertTrue(type(goalSnapshot) == "table", goalError)
+    Harness.assertEqual(0, reconcileCalls)
+    Harness.assertEqual(4, #goalSnapshot.goals)
+    local goalStatusByID = {}
+    for _, goal in ipairs(goalSnapshot.goals) do
+      goalStatusByID[goal.id] = goal.status
+    end
+    Harness.assertEqual("notCurrentlyAvailable", goalStatusByID["quest:502"])
+    local objectives, objectiveError =
+      ToDo.TaskDiscovery.GetAvailableObjectives(sources, { "quest:501" }, filters)
+    Harness.assertTrue(type(objectives) == "table", objectiveError)
+    Harness.assertEqual(1, reconcileCalls)
+    Harness.assertEqual(2, captureCalls)
+    Harness.assertEqual(1, #objectives.objectives)
+    Harness.assertEqual("quest:501", objectives.objectives[1].goalID)
+    Harness.assertEqual("quest:501", objectives.objectives[1].id)
+    Harness.assertEqual(501, objectives.objectives[1].details.questID)
+
+    local snapshot, snapshotError = ToDo.TaskDiscovery.GetAvailableTasks(sources, filters)
+
+    Harness.assertTrue(type(snapshot) == "table", snapshotError)
+    Harness.assertEqual(2, reconcileCalls)
+    local byID = {}
+    for _, task in ipairs(snapshot.tasks) do byID[task.id] = task end
+    Harness.assertTrue(byID["quest:501:accept"] ~= nil)
+    Harness.assertTrue(byID["quest:503:objective:1"] ~= nil)
+    Harness.assertEqual("quest:501", byID["quest:501:accept"].objectiveID)
+    Harness.assertEqual("quest:503", byID["quest:503:objective:1"].objectiveID)
+    Harness.assertNil(byID["quest:502:accept"])
+    Harness.assertEqual(2, snapshot.objectiveCatalog[501][1].required)
+    Harness.assertEqual(2, snapshot.objectiveCatalog[503][1].required)
+    Harness.assertNotNil(snapshot.objectiveCatalog[505],
+      "an empty known objective list must be represented in the acceptance catalog")
+
+    local acceptedState, _, acceptError = ToDo.TaskActionSimulator.Apply(
+      ToDo.ActionState.Create({ level = 1 }),
+      byID["quest:505:accept"].action,
+      snapshot.objectiveCatalog,
+      { strictAvailability = true })
+    Harness.assertNil(acceptError)
+    Harness.assertTrue(acceptedState.questReadyToTurnIn[505])
+
+    playerState.activeQuests = acceptedState.activeQuests
+    playerState.questReadyToTurnIn = acceptedState.questReadyToTurnIn
+    local readySnapshot, readyError = ToDo.TaskDiscovery.GetAvailableTasks(sources, filters)
+    Harness.assertTrue(type(readySnapshot) == "table", readyError)
+    local turnIn = {}
+    local readyTaskIDs = {}
+    for _, task in ipairs(readySnapshot.tasks) do
+      readyTaskIDs[#readyTaskIDs + 1] = task.id
+      if task.id == "quest:505:turnin" then turnIn = task; break end
+    end
+    Harness.assertEqual("turnin", turnIn.kind, table.concat(readyTaskIDs, ", "))
+    Harness.assertEqual("Marshal McBride", turnIn.details.turnIns[1].name)
   end)
 end

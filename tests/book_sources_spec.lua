@@ -106,11 +106,47 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       return self.MAP_IDS[zone]
     end
 
+    local npcRecords = options.npcs or {}
+    local npcIDs = {}
+    for npcID in pairs(npcRecords) do
+      npcIDs[#npcIDs + 1] = tonumber(npcID)
+    end
+    table.sort(npcIDs)
+    local questieDB = { Npc = {}, Item = {}, Support = {} }
+    function questieDB.Npc.GetAllIds()
+      if options.npcIDsThrow then error("simulated NPC enumeration failure") end
+      return npcIDs
+    end
+    function questieDB.Npc.GetAll(npcID, fields)
+      local npc = npcRecords[tonumber(npcID)]
+      if type(npc) ~= "table" then return end
+      if type(fields) == "table" and fields[1] == "minLevel" then
+        return { npc.minLevel, npc.maxLevel }
+      end
+      return {
+        npc.name,
+        npc.subName,
+        npc.friendlyToFaction,
+        npc.npcFlags or 0,
+        npc.spawns,
+      }
+    end
+    function questieDB.Support.Get(name)
+      if name == "ZoneDB" then
+        return {
+          private = {
+            areaIdToUiMapId = { [100] = 101 },
+            areaIdToUiMapIdOverride = {},
+          },
+        }
+      end
+    end
+
     local endpoints = {
       wow = player,
       events = player,
       questie = {},
-      questieDB = {},
+      questieDB = questieDB,
       mapwise = mapwise,
       oneForAll = oneForAll,
       timer = {},
@@ -127,6 +163,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       error("BookSources.lua did not expose ToDo.BookSources")
     end
 
+    loadAddonChunk("QuestieSources.lua", ToDo)
     return {
       api = { RoutePlanner = mapwise },
       bookSources = ToDo.BookSources,
@@ -134,6 +171,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       mapwise = mapwise,
       oneForAll = oneForAll,
       player = player,
+      questieDB = questieDB,
     }
   end
 
@@ -175,6 +213,102 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     Harness.assertEqual(2001, pickups[1].bookQuestID)
     Harness.assertEqual(0, #turnIns)
     Harness.assertEqual(1, stats.pickupCount)
+  end)
+
+  add("book pickups use the nearest hostile NPC maximum level", function()
+    local book = makeBook(1002, 2002, { x = 50, y = 50 })
+    local context = makeContext({
+      books = { book },
+      npcs = {
+        [301] = {
+          name = "Friendly guard",
+          friendlyToFaction = "A",
+          minLevel = 60,
+          maxLevel = 60,
+          spawns = { [100] = { { 50, 50 } } },
+        },
+        [302] = {
+          name = "Nearby hostile",
+          minLevel = 20,
+          maxLevel = 25,
+          spawns = { [100] = { { 51, 50 } } },
+        },
+        [303] = {
+          name = "Distant enemy",
+          friendlyToFaction = "H",
+          minLevel = 55,
+          maxLevel = 60,
+          spawns = { [100] = { { 60, 50 } } },
+        },
+      },
+    })
+
+    local pickups = context.bookSources.CollectStops(context.api, true, false)
+
+    Harness.assertEqual(1, #pickups)
+    Harness.assertEqual(25, pickups[1].taskLevel)
+    Harness.assertStringContains(
+      table.concat(pickups[1].details, " "), "Nearest hostile NPC level: 25")
+  end)
+
+  add("book pickup level falls back to the zone maximum and reports it", function()
+    local book = makeBook(1003, 2003, { x = 50, y = 50 })
+    local context = makeContext({
+      books = { book },
+      zoneLevels = { [101] = { 1, 55 } },
+      npcs = {
+        [304] = {
+          name = "Unlevelled enemy",
+          friendlyToFaction = "H",
+          spawns = { [100] = { { 51, 50 } } },
+        },
+      },
+    })
+
+    local pickups = context.bookSources.CollectStops(context.api, true, false)
+
+    Harness.assertEqual(1, #pickups)
+    Harness.assertEqual(55, pickups[1].taskLevel)
+    Harness.assertStringContains(
+      table.concat(pickups[1].details, " "), "using zone maximum level 55")
+  end)
+
+  add("book pickup is unmapped when its danger level cannot be determined", function()
+    local book = makeBook(1004, 2004, { x = 50, y = 50 })
+    local context = makeContext({
+      books = { book },
+      npcs = {
+        [305] = {
+          name = "Unlevelled enemy",
+          friendlyToFaction = "H",
+          spawns = { [100] = { { 51, 50 } } },
+        },
+      },
+    })
+
+    local pickups, _, stats, _, unmapped =
+      context.bookSources.CollectStops(context.api, true, false)
+
+    Harness.assertEqual(0, #pickups)
+    Harness.assertEqual(1, stats.pickupUnmapped)
+    Harness.assertEqual(1, #unmapped)
+    Harness.assertStringContains(unmapped[1].reason, "No nearby enemy NPC level")
+    Harness.assertNil(unmapped[1].task.taskLevel)
+  end)
+
+  add("book pickup reports nearby-NPC lookup errors", function()
+    local book = makeBook(1005, 2005, { x = 50, y = 50 })
+    local context = makeContext({
+      books = { book },
+      npcIDsThrow = true,
+    })
+
+    local _, _, _, _, unmapped =
+      context.bookSources.CollectStops(context.api, true, false)
+
+    Harness.assertEqual(1, #unmapped)
+    Harness.assertStringContains(unmapped[1].reason, "could not enumerate NPCs")
+    Harness.assertStringContains(unmapped[1].reason, "simulated NPC enumeration failure")
   end)
 
   add("BookSources collects tasks from the captured master catalog", function()

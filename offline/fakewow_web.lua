@@ -1,0 +1,258 @@
+local source = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("/", "\\")
+local offlineDir = source:match("^(.*)\\[^\\]+$") or "offline"
+local api = dofile(offlineDir .. "\\fakewow_web_api.lua")
+local socket = require("socket")
+local json = require("json")
+local jsonOutput = dofile(offlineDir .. "\\json_output.lua")
+
+local DEFAULT_PORT = 8765
+local MAX_HEADER_BYTES = 16 * 1024
+local MAX_HEADER_COUNT = 100
+local INDEX_PATH = offlineDir .. "\\fakewow_web.html"
+local RUNTIME = api.NewRuntime()
+
+local STATUS_TEXT = {
+  [200] = "OK",
+  [400] = "Bad Request",
+  [403] = "Forbidden",
+  [404] = "Not Found",
+  [409] = "Conflict",
+  [413] = "Payload Too Large",
+  [415] = "Unsupported Media Type",
+  [500] = "Internal Server Error",
+}
+
+local function trim(value)
+  return value:match("^%s*(.-)%s*$")
+end
+
+local function send(client, status, value, contentType)
+  local body
+  if type(value) == "string" then
+    body = value
+  else
+    body = jsonOutput.Encode(value)
+    contentType = contentType or "application/json; charset=utf-8"
+  end
+  local response = table.concat({
+    "HTTP/1.1 ", tostring(status), " ", STATUS_TEXT[status] or "Error", "\r\n",
+    "Content-Type: ", contentType or "application/octet-stream", "\r\n",
+    "Content-Length: ", tostring(#body), "\r\n",
+    "X-Content-Type-Options: nosniff\r\n",
+    "Connection: close\r\n",
+    "\r\n",
+    body,
+  })
+  client:send(response)
+end
+
+local function parseHost(value, port)
+  if type(value) ~= "string" then return false end
+  local hostname, portText = value:match("^([^:]+):(%d+)$")
+  if not hostname or tonumber(portText) ~= port then return false end
+  hostname = hostname:lower()
+  return hostname == "localhost" or hostname == "127.0.0.1"
+end
+
+local function localOrigin(headers, port)
+  if not parseHost(headers.host, port) then return false end
+  local origin = headers.origin
+  if not origin then return true end
+  local hostname, originPort = origin:match("^http://([^:/]+):(%d+)$")
+  if not hostname or tonumber(originPort) ~= port then return false end
+  hostname = hostname:lower()
+  return hostname == "localhost" or hostname == "127.0.0.1"
+end
+
+local function readLine(client, maxBytes)
+  local chunks, length = {}, 0
+  while length <= maxBytes do
+    local value, reason, partial = client:receive(1)
+    value = value or partial
+    if not value or #value == 0 then return nil, reason or "connection closed" end
+    if value == "\n" then return table.concat(chunks) end
+    if value ~= "\r" then
+      length = length + 1
+      chunks[length] = value
+    end
+  end
+  return nil, "HTTP line exceeds its size limit."
+end
+
+local function readRequest(client)
+  local requestLine, lineError = readLine(client, 8192)
+  if not requestLine then return nil, lineError end
+  local method, target = requestLine:match("^(%u+)%s+(%S+)%s+HTTP/1%.[01]$")
+  if not method then return nil, "Malformed HTTP request line." end
+
+  local headers, headerBytes, headerCount = {}, 0, 0
+  while true do
+    local line, readError = readLine(client, 8192)
+    if not line then return nil, readError end
+    headerBytes = headerBytes + #line + 2
+    headerCount = headerCount + 1
+    if headerBytes > MAX_HEADER_BYTES or headerCount > MAX_HEADER_COUNT then
+      return nil, "HTTP headers exceed their size limit."
+    end
+    if line == "" then break end
+    local name, value = line:match("^([^:]+):%s*(.-)%s*$")
+    if not name then return nil, "Malformed HTTP header." end
+    name = name:lower()
+    if headers[name] ~= nil then return nil, "Duplicate HTTP header: " .. name end
+    headers[name] = trim(value)
+  end
+
+  if headers["transfer-encoding"] then
+    return nil, "Transfer-Encoding is not supported."
+  end
+  local contentLength = 0
+  if headers["content-length"] then
+    if not headers["content-length"]:match("^%d+$") then
+      return nil, "Content-Length must be an integer."
+    end
+    contentLength = tonumber(headers["content-length"])
+  elseif method == "POST" then
+    return nil, "Content-Length is required."
+  end
+  if contentLength > api.MAX_REQUEST_BYTES then
+    return nil, "Request body exceeds the 4 MB size limit.", 413
+  end
+  local contentType = headers["content-type"]
+  if contentType then contentType = trim(contentType:match("^[^;]+") or ""):lower() end
+  if method == "POST" and contentType ~= "application/json" then
+    return nil, "Content-Type must be application/json.", 415
+  end
+  local body = ""
+  if contentLength > 0 then
+    local received, receiveError, partial = client:receive(contentLength)
+    body = received or partial or ""
+    if #body ~= contentLength then
+      return nil, "Request body ended before Content-Length bytes were read."
+    end
+  end
+  return {
+    method = method,
+    target = target,
+    headers = headers,
+    body = body,
+    contentType = contentType,
+  }
+end
+
+local function decodeJson(body)
+  local ok, value = pcall(json.decode, body)
+  if not ok then return nil, "Request body is not valid JSON: " .. tostring(value) end
+  return value
+end
+
+local function readIndex()
+  local file, openError = io.open(INDEX_PATH, "rb")
+  if not file then error("Could not read the web UI: " .. tostring(openError), 0) end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
+local function handle(client, port)
+  client:settimeout(20)
+  local request, requestError, requestStatus = readRequest(client)
+  if not request then
+    return send(client, requestStatus or 400, { error = requestError })
+  end
+  if not localOrigin(request.headers, port) then
+    return send(client, 403, { error = "Only localhost requests are allowed." })
+  end
+
+  local path = request.target:match("^([^?]*)") or request.target
+  if request.method == "GET" then
+    if path == "/" or path == "/index.html" then
+      local ok, body = pcall(readIndex)
+      if not ok then return send(client, 500, { error = tostring(body) }) end
+      return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/api/states" then
+      local ok, result = pcall(api.GetStates)
+      if not ok then return send(client, 500, { error = tostring(result) }) end
+      return send(client, 200, result)
+    elseif path == "/api/plan/job" then
+      local status, result = api.Handle(path, nil, RUNTIME)
+      return send(client, status, result)
+    end
+    return send(client, 404, { error = "Not found." })
+  elseif request.method ~= "POST" then
+    return send(client, 404, { error = "Not found." })
+  end
+
+  local payload, decodeError = decodeJson(request.body)
+  if decodeError then return send(client, 400, { error = decodeError }) end
+  local status, result = api.Handle(path, payload, RUNTIME)
+  return send(client, status, result)
+end
+
+local function parsePort(arguments)
+  local port = DEFAULT_PORT
+  local index = 1
+  while index <= #arguments do
+    local argument = arguments[index]
+    if argument == "--help" or argument == "-h" then
+      return nil, "help"
+    elseif argument == "--port" then
+      index = index + 1
+      port = tonumber(arguments[index])
+    elseif argument:match("^%-%-port=") then
+      port = tonumber(argument:match("^%-%-port=(.*)$"))
+    else
+      return nil, "Unknown option: " .. tostring(argument)
+    end
+    if not port then return nil, "Port must be an integer from 1 to 65535." end
+    index = index + 1
+  end
+  if port ~= math.floor(port) or port < 1 or port > 65535 then
+    return nil, "Port must be an integer from 1 to 65535."
+  end
+  return port
+end
+
+local port, argumentError = parsePort(arg or {})
+if argumentError == "help" then
+  io.write("Usage: lua offline\\fakewow_web.lua [--port PORT]\n")
+  os.exit(0)
+end
+if not port then
+  io.stderr:write(argumentError, "\n")
+  os.exit(2)
+end
+
+local listener, bindError = socket.bind("127.0.0.1", port)
+if not listener then
+  io.stderr:write("Could not start FakeWoW Web on port ", tostring(port),
+    ": ", tostring(bindError), "\n")
+  os.exit(1)
+end
+local _, actualPort = listener:getsockname()
+listener:settimeout(1)
+io.write("FakeWoW Manual Task Explorer: http://127.0.0.1:", actualPort, "\n")
+io.write("Press Ctrl+C to stop the local server.\n")
+io.flush()
+
+local running = true
+while running do
+  -- Poll quickly while a plan job is active so stepping stays responsive.
+  listener:settimeout(api.HasActiveJob() and 0.02 or 1)
+  local client, acceptError = listener:accept()
+  if client then
+    local ok, requestError = pcall(handle, client, actualPort)
+    if not ok then
+      io.stderr:write("FakeWoW Web request failed: ", tostring(requestError), "\n")
+      pcall(send, client, 500, { error = tostring(requestError) })
+    end
+    client:close()
+  elseif acceptError ~= "timeout" then
+    if acceptError ~= "closed" then
+      io.stderr:write("FakeWoW Web accept failed: ", tostring(acceptError), "\n")
+    end
+    running = false
+  end
+  if running then api.StepJob(0.2) end
+end
+
+listener:close()

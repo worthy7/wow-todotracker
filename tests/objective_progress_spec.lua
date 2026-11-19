@@ -27,6 +27,71 @@ return function(Harness, fixtures, loadAddonChunk)
   local objectiveAPI = ToDo.QuestObjectiveProgress
   Harness.assertNotNil(objectiveAPI, "QuestObjectiveProgress should be exposed")
 
+  Harness.test("shared quest collector links future objectives and hand-in without a client", function()
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local killPoint = { c = 0, x = 10, y = 20 }
+    local handInPoint = { c = 0, x = 40, y = 50 }
+    local snapshot = { title = "Original title", onQuest = false }
+    local stops, missing, reason = library.QuestStopCollector.Collect({}, {}, {
+      getQuestTaskData = function()
+        return {
+          goals = { { kind = "npc", id = 4, count = 2,
+            label = "Defeat two wolves", points = { killPoint } } },
+          turnIns = { { name = "Marshal", points = { handInPoint } } },
+        }
+      end,
+      getQuestSnapshot = function() return snapshot end,
+      displayTitle = function() return "The wolves" end,
+      candidatePoint = function(point) return point end,
+      getObjectiveData = function() return nil end,
+      questXPReward = function() return 100, 2 end,
+      questXPDetail = function() return "100 XP" end,
+    }, { futureQuestIDs = { 33 } })
+    Harness.assertNotNil(stops, reason)
+    Harness.assertEqual(0, missing)
+    Harness.assertEqual(2, #stops)
+    Harness.assertEqual("objective", stops[1].kind)
+    Harness.assertEqual(2, stops[1].objectiveRequired)
+    Harness.assertEqual(killPoint, stops[1].points[1])
+    Harness.assertEqual("quest-accept:33", stops[1].requiredStopKeys[1])
+    Harness.assertEqual("turnin", stops[2].kind)
+    Harness.assertEqual(handInPoint, stops[2].points[1])
+    Harness.assertEqual(stops[1].routeKey, stops[2].requiredStopKeys[1])
+    Harness.assertEqual("Original title", snapshot.title)
+    Harness.assertFalse(snapshot.onQuest)
+  end)
+
+  Harness.test("shared item progress uses only the supplied count and objective", function()
+    local isolated = {}
+    loadAddonChunk("QuestObjectiveRules.lua", isolated)
+    local goal = { kind = "item", id = 6010, count = 4 }
+    local objective = { current = 2, required = 3 }
+    local count, required, satisfied = isolated.QuestObjectiveRules.ItemProgress(
+      goal, objective, 1)
+    Harness.assertEqual(2, count)
+    Harness.assertEqual(3, required)
+    Harness.assertFalse(satisfied)
+    count, required, satisfied = isolated.QuestObjectiveRules.ItemProgress(goal, objective, 3)
+    Harness.assertEqual(3, count)
+    Harness.assertTrue(satisfied)
+  end)
+
+  Harness.test("task icons vary by quest objective kind", function()
+    local iconForStep = ToDo.QuestRoute.IconForStep
+    Harness.assertEqual("Interface\\Icons\\INV_Sword_04",
+      iconForStep({ kind = "objective", objectiveTaskType = "kill" }))
+    Harness.assertEqual("Interface\\Icons\\INV_Misc_Bag_08",
+      iconForStep({ kind = "objective", objectiveTaskType = "collect" }))
+    Harness.assertEqual("Interface\\Icons\\INV_Misc_Map_01",
+      iconForStep({ kind = "objective" }),
+      "unclassified objectives keep the generic objective icon")
+    Harness.assertEqual("Interface\\GossipFrame\\AvailableQuestIcon",
+      iconForStep({ kind = "availableQuest" }),
+      "non-objective task icons remain unchanged")
+  end)
+
   Harness.test("legacy quest logs provide titles, completion, and objective progress", function()
     local legacyClient = {
       GetNumQuestLogEntries = function() return 2 end,
@@ -714,29 +779,6 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(2, fetchCount)
     Harness.assertEqual("updated", updated.stops[1].objectiveText)
 
-    local originalAnchors = cache.AnchorSignature({
-      { questTitle = "Required quest", points = { { c = 0, x = 1, y = 2 } } },
-    })
-    local sameAnchors = cache.AnchorSignature({
-      {
-        questTitle = "Required quest",
-        progressText = "1/2",
-        points = { { c = 0, x = 1, y = 2 } },
-      },
-    })
-    Harness.assertEqual(originalAnchors, sameAnchors)
-    Harness.assertFalse(originalAnchors == cache.AnchorSignature({
-      { questTitle = "Required quest", points = { { c = 0, x = 2, y = 2 } } },
-    }))
-    cache.values.availableQuests = { anchorSignature = originalAnchors }
-    local bagRefresh = { questObjectives = true }
-    local unchangedAnchors = cache.IncludeAvailableQuestsForAnchorChanges(
-      bagRefresh, { { questTitle = "Required quest", points = { { c = 0, x = 1, y = 2 } } } })
-    Harness.assertNil(unchangedAnchors.availableQuests)
-    local changedAnchors = cache.IncludeAvailableQuestsForAnchorChanges(
-      bagRefresh, { { questTitle = "Required quest", points = { { c = 0, x = 2, y = 2 } } } })
-    Harness.assertTrue(changedAnchors.availableQuests)
-    Harness.assertNil(bagRefresh.availableQuests)
   end)
 
   Harness.test("route source refresh queue preserves coalesced and in-flight events", function()
@@ -748,12 +790,12 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(inFlight.questObjectives)
     Harness.assertTrue(inFlight.books)
 
-    cache.Queue({ skillUpgrades = true })
+    cache.Queue({ classSkills = true })
     cache.Finish(inFlight, false)
     local retried = cache.Take()
     Harness.assertTrue(retried.questObjectives)
     Harness.assertTrue(retried.books)
-    Harness.assertTrue(retried.skillUpgrades)
+    Harness.assertTrue(retried.classSkills)
 
     cache.Queue(nil)
     Harness.assertNil(cache.Take())

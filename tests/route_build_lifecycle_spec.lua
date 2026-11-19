@@ -6,7 +6,7 @@ return function(Harness, fixtures, loadAddonChunk)
   local coordinatorLoaded, coordinatorLoadError =
     pcall(loadAddonChunk, "RouteRefreshCoordinator.lua", ToDo)
   local stateLoaded, stateLoadError =
-    pcall(loadAddonChunk, "SimulationState.lua", ToDo)
+    pcall(loadAddonChunk, "ActionState.lua", ToDo)
   local availabilityLoaded, availabilityLoadError =
     pcall(loadAddonChunk, "QuestAvailability.lua", ToDo)
   local confirmationLoaded, confirmationLoadError =
@@ -150,7 +150,7 @@ return function(Harness, fixtures, loadAddonChunk)
       level = 50,
       quests = { [12] = { active = true } },
     })
-    local state = ToDo.SimulationState.Create({
+    local state = ToDo.ActionState.Create({
       level = 50,
       faction = "Alliance",
       activeQuests = { [12] = true },
@@ -186,7 +186,7 @@ return function(Harness, fixtures, loadAddonChunk)
       coordinator:Schedule(false, "QUEST_REMOVED")
     end)
     client:On("QUEST_TURNED_IN", function(_, questID)
-      state = ToDo.SimulationState.Reduce(state, {
+      state = ToDo.ActionState.Reduce(state, {
         type = "turnInQuest",
         questID = questID,
       })
@@ -367,7 +367,7 @@ return function(Harness, fixtures, loadAddonChunk)
         })[questID]
       end,
     })
-    local state = ToDo.SimulationState.Create({
+    local state = ToDo.ActionState.Create({
       level = 20,
       faction = "Alliance",
       activeQuests = { [801] = true },
@@ -404,7 +404,7 @@ return function(Harness, fixtures, loadAddonChunk)
     routes[1] = provider:Evaluate(state).questIDs
 
     client:On("QUEST_TURNED_IN", function(_, questID)
-      state = ToDo.SimulationState.Reduce(state, {
+      state = ToDo.ActionState.Reduce(state, {
         type = "turnInQuest",
         questID = questID,
       })
@@ -417,7 +417,7 @@ return function(Harness, fixtures, loadAddonChunk)
       })
     end)
     client:On("PLAYER_LEVEL_UP", function(_, level)
-      state = ToDo.SimulationState.Reduce(state, {
+      state = ToDo.ActionState.Reduce(state, {
         type = "levelUp",
         level = level,
       })

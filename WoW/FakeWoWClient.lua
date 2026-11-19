@@ -191,7 +191,23 @@ function FakeWoWClient.new(options)
     table.sort(ids)
     return ids
   end
+  local function completedQuestIDs()
+    local ids = {}
+    for questID, isComplete in pairs(client.completedQuests) do
+      local id = tonumber(questID)
+      if isComplete == true and id and id > 0 then ids[#ids + 1] = id end
+    end
+    table.sort(ids)
+    return ids
+  end
   client.C_QuestLog = {
+    GetAllCompletedQuestIDs = completedQuestIDs,
+    GetLogIndexForQuestID = function(questID)
+      questID = tonumber(questID)
+      for index, activeQuestID in ipairs(activeQuestIDs()) do
+        if activeQuestID == questID then return index end
+      end
+    end,
     GetNumQuestLogEntries = function()
       local count = #activeQuestIDs()
       return count, count
@@ -212,14 +228,18 @@ function FakeWoWClient.new(options)
       local ids = {}
       for objectiveID in pairs(objectives) do ids[#ids + 1] = objectiveID end
       table.sort(ids)
+      if #ids == 0 and type(client.questObjectiveProvider) == "function" then
+        local provided = client.questObjectiveProvider(tonumber(questID))
+        if type(provided) == "table" then return provided end
+      end
       local result = {}
       for index, objectiveID in ipairs(ids) do
         local objective = objectives[objectiveID]
         result[index] = {
           text = objective.text or ("Objective " .. tostring(objectiveID)),
-          numFulfilled = objective.current or 0,
-          numRequired = objective.required or 1,
-          finished = objective.complete == true,
+          numFulfilled = objective.numFulfilled or objective.current or 0,
+          numRequired = objective.numRequired or objective.required or 1,
+          finished = objective.finished == true or objective.complete == true,
         }
       end
       return result
@@ -553,6 +573,13 @@ function FakeWoWClient:SetPosition(mapID, x, y, zone)
     type = "move",
     position = { mapID = mapID, x = x, y = y, zone = zone },
   })
+end
+
+function FakeWoWClient:SetRouteWorldPosition(point)
+  if type(point) ~= "table" then
+    error("route-world position must be a coordinate table", 2)
+  end
+  self.worldPosition = copyMap(point)
 end
 
 function FakeWoWClient:SetCombat(inCombat)

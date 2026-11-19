@@ -1,0 +1,296 @@
+local _, ToDo = ...
+
+local type, tonumber, tostring = type, tonumber, tostring
+local pairs, ipairs = pairs, ipairs
+local math, string, table = math, string, table
+local Rules = {}
+ToDo.QuestObjectiveRules = Rules
+
+local function Number(value)
+  return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+function Rules.Details(objective, fallback)
+  local label
+  if type(objective) == "table" and type(objective.text) == "string" and objective.text ~= "" then
+    label = objective.text
+  elseif type(fallback) == "string" and fallback ~= "" then
+    label = fallback
+  else
+    label = "Quest objective"
+  end
+  local progressText
+  if type(objective) == "table" and Number(objective.current) and Number(objective.required)
+    and objective.required > 0 then
+    local updated, replacements = label:gsub("(%d+)(%s*/%s*)(%d+)", function(_, separator)
+      return tostring(objective.current) .. separator .. tostring(objective.required)
+    end, 1)
+    if replacements > 0 then
+      label = updated
+    else
+      progressText = string.format("%d/%d", objective.current, objective.required)
+    end
+  end
+  return label, progressText
+end
+
+function Rules.IsComplete(objective)
+  if type(objective) ~= "table" then return false end
+  if objective.finished == true then return true end
+  if Number(objective.current) and Number(objective.required)
+    and objective.required > 0 and objective.current >= objective.required then
+    return true
+  end
+  if type(objective.text) == "string" then
+    local current, required = objective.text:match("(%d+)%s*/%s*(%d+)")
+    current, required = tonumber(current), tonumber(required)
+    return Number(current) and Number(required) and required > 0 and current >= required
+  end
+  return false
+end
+
+function Rules.NormalizeLabel(value)
+  if type(value) ~= "string" then return "" end
+  value = value:lower():gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+  value = value:gsub("[%p]", " "):gsub("%s+", " ")
+  return value:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+function Rules.CandidatePoint(candidate, label)
+  if type(candidate) ~= "table" then return nil end
+  local continent, worldX, worldY = tonumber(candidate.c),
+    tonumber(candidate.x), tonumber(candidate.y)
+  if Number(continent) and Number(worldX) and Number(worldY) then
+    local point = {}
+    for key, value in pairs(candidate) do point[key] = value end
+    point.name = point.name or label
+    point.n = point.n or point.name
+    return point
+  end
+  return nil, "The candidate location has not been resolved to a world point."
+end
+
+function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
+  local selected, candidates, seen, detailsByCategory = {}, {}, {}, {}
+  for _, category in ipairs(categories or {}) do selected[category] = true end
+  local function addCandidates(category, points)
+    for _, candidate in ipairs(type(points) == "table" and points or {}) do
+      if type(candidate) == "table" and Number(candidate.c)
+        and Number(candidate.x) and Number(candidate.y) then
+        local key = category .. ":" .. candidate.c .. ":" .. candidate.x .. ":" .. candidate.y
+        if not seen[key] then
+          seen[key] = true
+          local point = {}
+          for field, value in pairs(candidate) do point[field] = value end
+          point.itemSourceCategory = category
+          candidates[#candidates + 1] = point
+        end
+      end
+    end
+  end
+  for _, category in ipairs({ "auctionHouse", "farming", "crafting" }) do
+    if selected[category] then
+      if category == "auctionHouse" then
+        addCandidates(category, itemSources and itemSources.auctionHousePoints)
+      elseif category == "farming" then
+        addCandidates(category, itemSources and itemSources.questieMobDropPoints)
+        addCandidates(category, itemSources and itemSources.questieObjectDropPoints)
+        addCandidates(category, itemSources and itemSources.farmingPoints)
+        addCandidates(category, extraFarmingPoints)
+      else
+        addCandidates(category, itemSources and itemSources.craftingPoints)
+      end
+      local details = {}
+      if category == "farming" and itemSources then
+        if #(itemSources.questieMobDropPoints or {}) > 0 then
+          details[#details + 1] = "Farm at a known QuestieDB mob-drop location."
+        end
+        if #(itemSources.questieObjectDropPoints or {}) > 0 then
+          details[#details + 1] = "Collect the item from a known QuestieDB object-drop location."
+        end
+      end
+      local fallbackDetails = itemSources and itemSources.fallbackDetails
+        and itemSources.fallbackDetails[category]
+      for _, detail in ipairs(type(fallbackDetails) == "table" and fallbackDetails or {}) do
+        details[#details + 1] = detail
+      end
+      detailsByCategory[category] = details
+    end
+  end
+  if not next(selected) then
+    addCandidates("questData", itemSources and itemSources.questieMobDropPoints)
+    addCandidates("questData", itemSources and itemSources.questieObjectDropPoints)
+    addCandidates("questData", extraFarmingPoints)
+  end
+  return candidates, detailsByCategory
+end
+
+function Rules.ItemProgress(goal, objective, count)
+  if type(goal) ~= "table" or goal.kind ~= "item" or not Number(goal.id) then
+    return nil, nil, false
+  end
+  local required = type(objective) == "table" and Number(objective.required)
+      and objective.required > 0 and objective.required
+    or Number(goal.count) and goal.count > 0 and goal.count or nil
+  if type(objective) == "table" and Number(objective.current) then
+    count = math.max(count or 0, objective.current)
+  end
+  if not count then return nil, required, false end
+  return count, required, required ~= nil and count >= required
+end
+
+Rules.MobTargetIDs = function(goal, objectiveData, itemSources)
+  local ids, seen = {}, {}
+  local function add(value)
+    local id = tonumber(value)
+    if Number(id) and id > 0 and id == math.floor(id) and not seen[id] then
+      seen[id] = true
+      ids[#ids + 1] = id
+    end
+  end
+  if type(goal) == "table" and goal.kind == "npc" then
+    add(goal.id)
+    add(type(objectiveData) == "table" and objectiveData.RootId)
+    for _, id in pairs(type(objectiveData) == "table"
+      and type(objectiveData.IdList) == "table" and objectiveData.IdList or {}) do
+      add(id)
+    end
+  elseif type(goal) == "table" and goal.kind == "item" then
+    local sourceIDs = itemSources and itemSources.questieMobDropKnown
+      and itemSources.questieMobDropIDs or itemSources and itemSources.farmingMobIDs
+    for _, id in pairs(type(sourceIDs) == "table" and sourceIDs or {}) do
+      add(id)
+    end
+  end
+  return ids
+end
+Rules.ApplyTaskMetadata = function(stop, goal, objectiveData,
+    objective, goals, matches, objectiveIndex, itemProgress)
+  if type(goal) ~= "table" and type(goals) == "table" and type(matches) == "table" then
+    for goalIndex, matchedIndex in pairs(matches) do
+      if matchedIndex == objectiveIndex then
+        goal = goals[goalIndex]
+        break
+      end
+    end
+  end
+  local goalKind = type(goal) == "table" and goal.kind or nil
+  local objectiveType = type(objectiveData) == "table"
+    and type(objectiveData.Type) == "string" and objectiveData.Type:lower() or ""
+  local objectiveKind = Rules.NormalizeLabel(objective and objective.kind)
+  local isItemObjective = goalKind == "item" or objectiveType == "item"
+    or objectiveKind == "item"
+  local isMobObjective = objectiveType == "monster" or objectiveType == "killcredit"
+    or objectiveKind == "monster" or objectiveKind == "kill"
+    or objectiveKind == "killcredit"
+  local activity = isItemObjective and "collect" or isMobObjective and "kill"
+  if not activity then return end
+
+  local current = type(objective) == "table" and tonumber(objective.numFulfilled) or nil
+  local required = type(objective) == "table" and tonumber(objective.numRequired) or nil
+  if not Number(required) or required <= 0 then required = nil end
+  if type(goal) == "table" then
+    local goalCount = tonumber(goal.count)
+    required = required or Number(goalCount) and goalCount > 0 and goalCount or nil
+    if goalKind == "item" then
+      local itemCount, itemRequired = itemProgress(goal, objective)
+      current = itemCount or current
+      required = itemRequired or required
+    end
+  end
+  stop.objectiveTaskType = activity
+  stop.objectiveCurrent = current or 0
+  stop.objectiveCurrentKnown = Number(current)
+  stop.objectiveRequired = required
+  if goalKind == "item" and Number(tonumber(goal.id)) then
+    stop.objectiveItemID = tonumber(goal.id)
+    stop.inventoryTracked = true
+  end
+end
+Rules.POINT_CLUSTER_RADIUS = 50
+Rules.MAX_POINT_CLUSTER_RADIUS = 1000
+Rules.NormalizeClusterRadius = function(value)
+  value = tonumber(value)
+  if not Number(value) then return Rules.POINT_CLUSTER_RADIUS end
+  return math.max(0, math.min(Rules.MAX_POINT_CLUSTER_RADIUS, math.floor(value)))
+end
+Rules.ClusterPoints = function(points, radius)
+  if type(points) ~= "table" or #points < 2 then return points end
+  radius = Rules.NormalizeClusterRadius(radius)
+  if radius <= 0 then return points end
+
+  local clusters, buckets = {}, {}
+  local radiusSquared = radius * radius
+  for _, point in ipairs(points) do
+    if type(point) == "table" and Number(point.c)
+      and Number(point.x) and Number(point.y) then
+      local cellX, cellY = math.floor(point.x / radius), math.floor(point.y / radius)
+      local continentBuckets = buckets[point.c]
+      if not continentBuckets then
+        continentBuckets = {}
+        buckets[point.c] = continentBuckets
+      end
+
+      local match
+      for offsetX = -1, 1 do
+        local column = continentBuckets[cellX + offsetX]
+        if column then
+          for offsetY = -1, 1 do
+            local cell = column[cellY + offsetY]
+            for _, cluster in ipairs(cell or {}) do
+              local dx, dy = point.x - cluster.anchor.x, point.y - cluster.anchor.y
+              if dx * dx + dy * dy <= radiusSquared then
+                match = cluster
+                break
+              end
+            end
+            if match then break end
+          end
+        end
+        if match then break end
+      end
+
+      if not match then
+        match = { anchor = point, points = {} }
+        clusters[#clusters + 1] = match
+        local column = continentBuckets[cellX]
+        if not column then
+          column = {}
+          continentBuckets[cellX] = column
+        end
+        local cell = column[cellY]
+        if not cell then
+          cell = {}
+          column[cellY] = cell
+        end
+        cell[#cell + 1] = match
+      end
+      match.points[#match.points + 1] = point
+    else
+      clusters[#clusters + 1] = { points = { point } }
+    end
+  end
+
+  local representatives = {}
+  for _, cluster in ipairs(clusters) do
+    local sumX, sumY = 0, 0
+    for _, point in ipairs(cluster.points) do
+      if type(point) == "table" and Number(point.x) and Number(point.y) then
+        sumX, sumY = sumX + point.x, sumY + point.y
+      end
+    end
+    local centerX, centerY = sumX / #cluster.points, sumY / #cluster.points
+    local bestPoint, bestDistanceSquared
+    for _, point in ipairs(cluster.points) do
+      if type(point) == "table" and Number(point.x) and Number(point.y) then
+        local dx, dy = point.x - centerX, point.y - centerY
+        local distanceSquared = dx * dx + dy * dy
+        if not bestDistanceSquared or distanceSquared < bestDistanceSquared then
+          bestPoint, bestDistanceSquared = point, distanceSquared
+        end
+      end
+    end
+    representatives[#representatives + 1] = bestPoint or cluster.points[1]
+  end
+  return representatives
+end

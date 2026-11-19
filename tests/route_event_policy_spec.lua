@@ -1,4 +1,4 @@
-return function(Harness, loadAddonChunk)
+return function(Harness, loadAddonChunk, fixtures)
   local ToDo = {}
   local loaded, loadError = pcall(loadAddonChunk, "RouteEventPolicy.lua", ToDo)
   if not loaded then
@@ -148,6 +148,313 @@ return function(Harness, loadAddonChunk)
     Harness.assertNil(tracker.snapshot[101])
     Harness.assertTrue(diff.removedQuestIDs[101])
     Harness.assertTrue(diff.changedQuestIDs[101])
+  end)
+
+  Harness.test("quest objective events update only that quest and coalesce the log update", function()
+    local client = fixtures.FakeWoWClient.new({
+      quests = {
+        [101] = { active = true },
+        [202] = { active = true },
+      },
+      questObjectives = {
+        [101] = {
+          [1] = {
+            text = "Defeat three guards",
+            current = 0,
+            required = 3,
+            complete = false,
+          },
+        },
+        [202] = {
+          [1] = {
+            text = "Collect two herbs",
+            current = 0,
+            required = 2,
+            complete = false,
+          },
+        },
+      },
+    })
+    local questLog = client.C_QuestLog
+    local reads = { entries = 0, info = 0, objectives = {} }
+    local getNumQuestLogEntries = questLog.GetNumQuestLogEntries
+    local getInfo = questLog.GetInfo
+    local getQuestObjectives = questLog.GetQuestObjectives
+    questLog.GetNumQuestLogEntries = function(...)
+      reads.entries = reads.entries + 1
+      return getNumQuestLogEntries(...)
+    end
+    questLog.GetInfo = function(...)
+      reads.info = reads.info + 1
+      return getInfo(...)
+    end
+    questLog.GetQuestObjectives = function(questID, ...)
+      reads.objectives[questID] = (reads.objectives[questID] or 0) + 1
+      return getQuestObjectives(questID, ...)
+    end
+
+    local tracker = policy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+    reads.entries, reads.info, reads.objectives = 0, 0, {}
+    local eventResults = {}
+    client:On("QUEST_WATCH_UPDATE", function(eventName, questID)
+      eventResults[#eventResults + 1] = {
+        eventName,
+        tracker:ObserveEvent(eventName, client, questID),
+      }
+    end)
+    client:On("QUEST_LOG_UPDATE", function(eventName, questID)
+      eventResults[#eventResults + 1] = {
+        eventName,
+        tracker:ObserveEvent(eventName, client, questID),
+      }
+    end)
+
+    client:CompleteQuestObjective(101, 1, 3, 1)
+
+    Harness.assertEqual(2, #eventResults)
+    Harness.assertEqual("QUEST_WATCH_UPDATE", eventResults[1][1])
+    Harness.assertTrue(eventResults[1][2])
+    Harness.assertEqual(1, #eventResults[1][3].objectives)
+    Harness.assertEqual(101, eventResults[1][3].objectives[1].questID)
+    Harness.assertEqual(1, eventResults[1][3].objectives[1].current.numFulfilled)
+    Harness.assertEqual("QUEST_LOG_UPDATE", eventResults[2][1])
+    Harness.assertFalse(eventResults[2][2])
+    Harness.assertEqual(0, #eventResults[2][3].objectives)
+    Harness.assertEqual(0, reads.entries,
+      "a targeted progress event must not rescan quest-log entries")
+    Harness.assertEqual(1, reads.info,
+      "the event reads one indexed quest record")
+    Harness.assertEqual(1, reads.objectives[101])
+    Harness.assertNil(reads.objectives[202],
+      "unrelated quest objectives are not re-read")
+  end)
+
+  Harness.test("simulated quest actions update planned tasks in place without rescanning", function()
+    local client = fixtures.FakeWoWClient.new({
+      quests = {
+        [202] = { active = true },
+      },
+      questObjectives = {
+        [202] = {
+          [1] = {
+            text = "Collect two herbs",
+            current = 0,
+            required = 2,
+            complete = false,
+          },
+        },
+      },
+    })
+    local questLog = client.C_QuestLog
+    local reads = { entries = 0, info = 0, objectives = {} }
+    local getNumQuestLogEntries = questLog.GetNumQuestLogEntries
+    local getInfo = questLog.GetInfo
+    local getQuestObjectives = questLog.GetQuestObjectives
+    questLog.GetNumQuestLogEntries = function(...)
+      reads.entries = reads.entries + 1
+      return getNumQuestLogEntries(...)
+    end
+    questLog.GetInfo = function(...)
+      reads.info = reads.info + 1
+      return getInfo(...)
+    end
+    questLog.GetQuestObjectives = function(questID, ...)
+      reads.objectives[questID] = (reads.objectives[questID] or 0) + 1
+      return getQuestObjectives(questID, ...)
+    end
+    local tracker = policy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+    reads.entries, reads.info, reads.objectives = 0, 0, {}
+
+    local objective = {
+      kind = "objective",
+      questID = 101,
+      questObjectiveIndex = 1,
+      objectiveCurrent = 0,
+      objectiveRequired = 2,
+      objectiveText = "Rescue two gryphons",
+      routeKey = "quest-objective:101:1",
+      futureQuestStage = true,
+      plannedForAvailableQuestID = 101,
+      futureUntilAccepted = true,
+    }
+    local turnIn = {
+      kind = "turnin",
+      questID = 101,
+      routeKey = "quest-turnin:101",
+      futureQuestStage = true,
+      plannedForAvailableQuestID = 101,
+      futureUntilAccepted = true,
+      futureTurnIn = true,
+      requiredStopKeys = { objective.routeKey },
+    }
+    local unrelated = { kind = "objective", questID = 202, questObjectiveIndex = 1 }
+    local route = {
+      { kind = "availableQuest", questID = 101, routeKey = "quest-accept:101" },
+      objective,
+      turnIn,
+      unrelated,
+    }
+    local rebuildCount = 0
+
+    local function onGameEvent(eventName, eventQuestID)
+      local changed, diff, reason =
+        tracker:ObserveEvent(eventName, client, eventQuestID)
+      Harness.assertNil(reason)
+      local decision = policy.Decide(eventName, {
+        questObjectives = true,
+        availableQuests = true,
+      }, changed, diff)
+      if decision.needsEvaluation then rebuildCount = rebuildCount + 1 end
+
+      if eventName == "QUEST_ACCEPTED" then
+        for index, step in ipairs(route) do
+          local result = confirmation.ObserveQuest(
+            step, eventName, eventQuestID, diff, tracker.snapshot)
+          if result and result.status == "confirmed" then
+            local futureStages = {}
+            for _, candidate in ipairs(route) do
+              if candidate.futureQuestStage == true
+                and tonumber(candidate.plannedForAvailableQuestID) == 101 then
+                futureStages[#futureStages + 1] = candidate
+              end
+            end
+            local updated, _, applied = confirmation.ApplyToRoute(
+              route, index, result, futureStages)
+            Harness.assertTrue(applied, "planned quest acceptance is reconciled")
+            route = updated
+            break
+          end
+        end
+      elseif eventName == "QUEST_WATCH_UPDATE" or eventName == "QUEST_LOG_UPDATE" then
+        local updated, _, progressApplied =
+          confirmation.ApplyPartialObjectiveProgress(route, diff)
+        if progressApplied then
+          route = updated
+        else
+          for index, step in ipairs(route) do
+            local result = confirmation.ObserveQuest(
+              step, eventName, eventQuestID, diff, tracker.snapshot)
+            if result and result.status == "confirmed"
+              and result.expected.type == "completeQuestObjective" then
+              if tracker.snapshot[101] and tracker.snapshot[101].complete then
+                result.actual.questComplete = true
+              end
+              local replacements = {}
+              for _, candidate in ipairs(route) do
+                if candidate.kind == "turnin" and candidate.questID == 101 then
+                  local activeTurnIn = {}
+                  for key, value in pairs(candidate) do activeTurnIn[key] = value end
+                  activeTurnIn.futureTurnIn = nil
+                  activeTurnIn.futureQuestStage = nil
+                  activeTurnIn.plannedForAvailableQuestID = nil
+                  activeTurnIn.futureUntilAccepted = nil
+                  activeTurnIn.requiredStopKeys = nil
+                  replacements[1] = activeTurnIn
+                  break
+                end
+              end
+              local nextRoute, _, applied = confirmation.ApplyToRoute(
+                route, index, result, replacements)
+              Harness.assertTrue(applied, "completed objective is reconciled")
+              route = nextRoute
+              break
+            end
+          end
+        end
+      elseif eventName == "QUEST_TURNED_IN" then
+        for index, step in ipairs(route) do
+          local result = confirmation.ObserveQuest(
+            step, eventName, eventQuestID, diff, tracker.snapshot)
+          if result and result.status == "confirmed"
+            and result.expected.type == "turnInQuest" then
+            local updated, _, applied =
+              confirmation.ApplyToRoute(route, index, result)
+            Harness.assertTrue(applied, "planned quest hand-in is reconciled")
+            route = updated
+            break
+          end
+        end
+      end
+    end
+
+    for _, eventName in ipairs({
+      "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN",
+      "QUEST_WATCH_UPDATE", "QUEST_LOG_UPDATE",
+    }) do
+      client:On(eventName, onGameEvent)
+    end
+
+    client:ApplyAction({
+      type = "acceptQuest",
+      questID = 101,
+      objectives = {
+        [1] = {
+          text = "Rescue two gryphons",
+          current = 0,
+          required = 2,
+          complete = false,
+        },
+      },
+    })
+    Harness.assertEqual(3, #route, "acceptance removes the pickup task only")
+    Harness.assertEqual("objective", route[1].kind)
+    Harness.assertNil(route[1].futureUntilAccepted)
+    Harness.assertTrue(route[2].futureTurnIn,
+      "the hand-in remains gated until objectives are complete")
+
+    client:CompleteQuestObjective(101, 1, 2, 1)
+    Harness.assertEqual(3, #route, "partial progress does not change route shape")
+    Harness.assertEqual(1, route[1].objectiveCurrent)
+    Harness.assertEqual("1/2", route[1].progressText)
+
+    client:CompleteQuestObjective(101, 1, 2, 2)
+    Harness.assertEqual(2, #route, "objective completion removes that task")
+    Harness.assertEqual("turnin", route[1].kind)
+    Harness.assertNil(route[1].futureTurnIn,
+      "objective completion activates the planned hand-in")
+
+    client:TurnInQuest(101)
+    Harness.assertEqual(1, #route, "turn-in removes only the quest's planned tasks")
+    Harness.assertEqual(202, route[1].questID,
+      "unrelated quest tasks remain in their original route")
+    Harness.assertEqual(0, rebuildCount,
+      "expected quest events update the route without evaluation or sorting")
+    Harness.assertEqual(0, reads.entries,
+      "the action sequence does not rescan the quest log")
+    Harness.assertNil(reads.objectives[202],
+      "unrelated quest data is not re-read during the action sequence")
+  end)
+
+  Harness.test("a simulated flight-path discovery completes only its planned task", function()
+    local client = fixtures.FakeWoWClient.new()
+    local flightTask = {
+      kind = "flightPath",
+      flightPathStatus = "undiscovered",
+      point = { nodeID = 909 },
+    }
+    local unrelated = { kind = "objective", questID = 202, questObjectiveIndex = 1 }
+    local route = { flightTask, unrelated }
+    local rebuildCount = 0
+
+    client:On("TAXI_NODE_STATUS_CHANGED", function(eventName, nodeID, status)
+      local result = confirmation.ObserveFlightPath(flightTask, eventName, status)
+      Harness.assertEqual("confirmed", result.status)
+      Harness.assertEqual(909, nodeID)
+      local updated, _, applied = confirmation.ApplyToRoute(route, 1, result)
+      Harness.assertTrue(applied)
+      route = updated
+      local decision = policy.Decide(eventName, { flightPaths = true }, true)
+      if decision.needsEvaluation then rebuildCount = rebuildCount + 1 end
+    end)
+
+    client:ApplyAction({ type = "learnFlightPath", flightPathID = 909 })
+
+    Harness.assertEqual(1, #route)
+    Harness.assertEqual(202, route[1].questID)
+    Harness.assertEqual(0, rebuildCount,
+      "learning the planned flight path is reconciled without route evaluation")
   end)
 
   Harness.test("quest log occupancy uses the quest count rather than headers", function()
@@ -365,29 +672,41 @@ return function(Harness, loadAddonChunk)
     Harness.assertFalse(should("PLAYER_REGEN_ENABLED", {
       questSources = true,
       availableQuests = true,
-      skills = true,
+      classSkills = true,
     }, true))
     local combatEnded = policy.SourcesToRefresh("PLAYER_REGEN_ENABLED", {
       questSources = true,
       availableQuests = true,
-      skills = true,
+      classSkills = true,
     }, nil, true)
     Harness.assertNil(combatEnded)
 
-    local recipeLearned = policy.SourcesToRefresh("NEW_RECIPE_LEARNED")
-    Harness.assertTrue(recipeLearned.skillUpgrades)
-    Harness.assertTrue(recipeLearned.availableQuests)
+    local spellsChanged = policy.SourcesToRefresh("SPELLS_CHANGED", {
+      classSkills = true,
+      availableQuests = true,
+    })
+    Harness.assertTrue(spellsChanged.classSkills)
+    Harness.assertTrue(spellsChanged.availableQuests)
+    Harness.assertFalse(should("SKILL_LINES_CHANGED", {
+      classSkills = true,
+      availableQuests = true,
+    }, true))
+    Harness.assertNil(policy.SourcesToRefresh("SKILL_LINES_CHANGED", {
+      classSkills = true,
+      availableQuests = true,
+    }))
 
     local bags = policy.SourcesToRefresh("BAG_UPDATE_DELAYED")
     Harness.assertFalse(bags.questObjectives == true)
     Harness.assertFalse(bags.pvpQuests == true)
-    Harness.assertFalse(bags.skillUpgrades == true)
+    Harness.assertFalse(bags.classSkills == true)
     Harness.assertFalse(bags.books == true)
     Harness.assertFalse(bags.availableQuests == true)
     Harness.assertFalse(bags.flightPaths == true)
 
     local bookPush = policy.SourcesToRefresh("ITEM_PUSH", {}, nil, true)
-    Harness.assertTrue(bookPush.books)
+    Harness.assertFalse(bookPush.books == true)
+    Harness.assertNil(next(bookPush))
     local irrelevantBookPush = policy.SourcesToRefresh("ITEM_PUSH", {}, nil, false)
     Harness.assertNil(next(irrelevantBookPush))
 
@@ -428,7 +747,7 @@ return function(Harness, loadAddonChunk)
     local questTurnIn = policy.SourcesToRefresh("QUEST_TURNED_IN", {},
       questDiff("QUEST_TURNED_IN"), true)
     Harness.assertTrue(questTurnIn.availableQuests)
-    Harness.assertTrue(questTurnIn.books)
+    Harness.assertFalse(questTurnIn.books == true)
     Harness.assertNil(next(policy.SourcesToRefresh("QUEST_TURNED_IN", {
       questObjectives = true,
       availableQuests = true,
@@ -481,13 +800,13 @@ return function(Harness, loadAddonChunk)
     local preciseBagChange = policy.SourcesToRefresh("BAG_UPDATE_DELAYED", {
       questObjectives = true,
       pvpQuests = false,
-      skills = true,
+      classSkills = true,
       bookPickups = false,
       bookTurnIns = false,
     }, nil, true)
     Harness.assertFalse(preciseBagChange.questObjectives == true)
     Harness.assertFalse(preciseBagChange.pvpQuests == true)
-    Harness.assertFalse(preciseBagChange.skillUpgrades == true)
+    Harness.assertFalse(preciseBagChange.classSkills == true)
     Harness.assertFalse(preciseBagChange.books == true)
 
     for _, eventName in ipairs({ "MAP_EXPLORATION_UPDATED", "QUEST_POI_UPDATE" }) do
@@ -498,21 +817,21 @@ return function(Harness, loadAddonChunk)
     local safeBookLevelUp = policy.SourcesToRefresh("PLAYER_LEVEL_UP", {
       safeBookZones = true,
     })
-    Harness.assertTrue(safeBookLevelUp.books)
+    Harness.assertFalse(safeBookLevelUp.books == true)
     local normalLevelUp = policy.SourcesToRefresh("PLAYER_LEVEL_UP", {
       safeBookZones = false,
     })
     Harness.assertFalse(normalLevelUp.books == true)
 
     local zoneChange = policy.SourcesToRefresh("ZONE_CHANGED_NEW_AREA")
-    Harness.assertTrue(zoneChange.skillUpgrades)
+    Harness.assertFalse(zoneChange.classSkills == true)
     Harness.assertTrue(zoneChange.availableQuests)
 
     local worldEntry = policy.SourcesToRefresh("PLAYER_ENTERING_WORLD", {
       questObjectives = true,
       pvpQuests = false,
       availableQuests = false,
-      skills = false,
+      classSkills = false,
       flightPaths = true,
       bookPickups = false,
       bookTurnIns = false,
@@ -520,7 +839,7 @@ return function(Harness, loadAddonChunk)
     Harness.assertTrue(worldEntry.questObjectives)
     Harness.assertFalse(worldEntry.pvpQuests == true)
     Harness.assertFalse(worldEntry.availableQuests == true)
-    Harness.assertFalse(worldEntry.skillUpgrades == true)
+    Harness.assertFalse(worldEntry.classSkills == true)
     Harness.assertTrue(worldEntry.flightPaths)
     Harness.assertFalse(worldEntry.books == true)
   end)
@@ -684,6 +1003,38 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual("confirmed", turnedIn.status)
   end)
 
+  Harness.test("turning in a quest removes all of its planned route stages", function()
+    local routeBefore = {
+      { kind = "availableQuest", questID = 401 },
+      {
+        kind = "objective",
+        questID = 401,
+        plannedForAvailableQuestID = 401,
+        futureQuestStage = true,
+      },
+      {
+        kind = "turnin",
+        questID = 401,
+        plannedForAvailableQuestID = 401,
+        futureTurnIn = true,
+      },
+      { kind = "objective", questID = 402 },
+    }
+    routeBefore.goalSearch = { complete = true }
+    local turnedIn = confirmation.ObserveQuest(
+      routeBefore[3], "QUEST_TURNED_IN", 401,
+      { removedQuestIDs = { [401] = true } }, {})
+    local routeAfter, _, applied = confirmation.ApplyToRoute(
+      routeBefore, 3, turnedIn)
+
+    Harness.assertTrue(applied)
+    Harness.assertEqual(1, #routeAfter)
+    Harness.assertEqual(402, routeAfter[1].questID)
+    Harness.assertEqual(true, routeAfter.goalSearch.complete)
+    Harness.assertEqual(4, #routeBefore,
+      "turn-in reconciliation must not mutate the previous route snapshot")
+  end)
+
   Harness.test("accepting a quest activates its planned route stages in place", function()
     local pickupKey = "quest-accept:401"
     local plannedObjective = {
@@ -774,42 +1125,30 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(402, route[2].questID)
   end)
 
-  Harness.test("skill and learned-recipe events complete only matching planned tasks", function()
+  Harness.test("spell changes complete only matching class-skill tasks", function()
     local route = {
-      {
-        kind = "skillTarget",
-        skillID = 185,
-        professionSkillLine = 185,
-        skillTarget = 225,
-        progressText = "200/225",
-      },
       {
         kind = "classSkill",
         spellID = 1234,
       },
       {
-        kind = "recipe",
-        teachesSpell = 5678,
+        kind = "objective",
+        spellID = 5678,
       },
       {
-        kind = "skillTarget",
-        skillID = 185,
-        professionSkillLine = 185,
-        skillTarget = 300,
+        kind = "classSkill",
+        spellID = 9999,
       },
     }
-    local updated, changed, completed = confirmation.ApplySkillProgress(route,
-      { { skillLine = 185, skill = 225, maxSkill = 300 } },
-      { [1234] = true, [5678] = true })
+    local updated, changed, completed = confirmation.ApplyClassSkillProgress(
+      route, { [1234] = true, [5678] = true, [9999] = false })
 
-    Harness.assertEqual(4, changed)
-    Harness.assertEqual(3, completed)
+    Harness.assertEqual(1, changed)
+    Harness.assertEqual(1, completed)
     Harness.assertTrue(updated[1].objectiveSatisfied)
-    Harness.assertEqual("225/225", updated[1].progressText)
-    Harness.assertTrue(updated[2].objectiveSatisfied)
-    Harness.assertTrue(updated[3].objectiveSatisfied)
-    Harness.assertNil(updated[4].objectiveSatisfied)
-    Harness.assertEqual("skillTarget", route[1].kind,
+    Harness.assertNil(updated[2].objectiveSatisfied)
+    Harness.assertNil(updated[3].objectiveSatisfied)
+    Harness.assertEqual("classSkill", route[1].kind,
       "reconciliation must not mutate the previously planned task")
   end)
 

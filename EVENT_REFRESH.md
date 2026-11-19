@@ -1,17 +1,39 @@
 # Concrete state changes and route work
 
-This is an action ledger: each entry describes one state change, how ToDoTracker
-detects it, which task-source state it can affect, and whether tasks need to be
-recollected or reordered. An event is only a signal to evaluate relevant state;
-it is never, by itself, proof that the route must be rebuilt.
+This is an action ledger for the state dependencies of route tasks: each entry
+describes how ToDoTracker detects a change, which task-source state it can
+affect, and what work would be needed to reflect it in a route. An event is
+only a signal to evaluate relevant state; it is never, by itself, proof that
+the route must be rebuilt.
+
+## Current runtime behavior
+
+The dependency ledger below is not a promise that every event currently starts
+source evaluation. `RouteEventPolicy.ShouldRefresh` currently returns false
+for every event, so the generic event path does not recollect sources or rerun
+the planner. `HandleAddonEvent` still reads event-relevant WoW APIs and
+reconciles supported, already-planned actions in place. If it finds an
+unexpected quest or task, it logs a warning, marks the plan stale with a
+reason, and exposes a rebuild action in Task Explorer. It preserves the
+current route until the user rebuilds; it does not insert the task or
+automatically replan. Route-input changes and contradicted planned actions can
+also mark the plan stale. A successful route evaluation clears the stale
+notice.
+
+There are separate build paths: a changed taxi capture can request a rebuild
+when automatic rebuilding is allowed, open-on-login can request the initial
+build, catalog initialization can request a build when no route exists, route
+input changes can request one according to the auto-rebuild setting, and the
+user can explicitly build a route. The action entries below describe which
+task sources or route inputs are relevant if such an evaluation occurs.
 
 ## What “recollect” and “reorder” mean
 
 - **Evaluate** means debounce event signals, rerun affected task sources, and
   compare their candidate stops and route-planning inputs with the current
-  route. This work does not imply a route rebuild. An event-triggered evaluation
-  requires Auto rebuild to be enabled; otherwise the next manual build reads
-  current state.
+  route. This work does not imply a route rebuild. The current generic event
+  policy does not request these evaluations; the runtime exceptions are listed
+  above.
 - **Recollect** means rerun an affected task source during that evaluation.
 - **Reorder** means run the route optimizer. A changed task count, task kind,
   selected route point, player origin, hearthstone destination, route objective,
@@ -31,20 +53,18 @@ it is never, by itself, proof that the route must be rebuilt.
 - `flightPaths`: captured flight paths confirmed undiscovered.
 - `books`: missing-book pickups and held-book turn-ins.
 
-For each event with a dependency map, the policy queues only enabled source
-caches that may depend on the detected change. Quest action events must agree
-with the quest-log snapshot before they can request recollection. Events without
-a relevant state change are ignored. `QUEST_POI_UPDATE` and
-`MAP_EXPLORATION_UPDATED` do not trigger route work; quest-log changes and
-confirmed taxi-node changes provide the relevant signals. Regular quest
-objectives and PvP quest objectives are tracked separately, so a change does not
-invalidate a disabled quest source. Entering the world checks enabled sources,
-then compares the resulting tasks and route inputs before ordering.
+`SourcesToRefresh` describes which enabled source caches could depend on a
+confirmed change. `Decide` only selects those caches when `ShouldRefresh`
+requests an evaluation; with the current policy, it does not do so for
+gameplay events. Quest-log snapshots and targeted API reads still support
+in-place reconciliation. `QUEST_POI_UPDATE` and `MAP_EXPLORATION_UPDATED` are
+not subscribed route-work signals. Regular quest objectives and PvP quest
+objectives remain separate sources.
 
-Event policy produces one decision containing both whether source evaluation is
-needed and which source caches to refresh. The coordinator debounces those
-decisions; a confirmed in-place route action can consume the event without
-scheduling source evaluation.
+The event policy decision contains whether source evaluation is needed and
+which caches to refresh. The coordinator only schedules a requested evaluation;
+a confirmed in-place route action can consume the event without scheduling
+source evaluation.
 
 ## Action ledger
 

@@ -1,2 +1,0 @@
-# Embedded Lua runtime for the pure-Lua test suite.
-lupa==2.8

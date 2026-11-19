@@ -1,8 +1,7 @@
 return function(Harness, fixtures, loadAddonChunk)
-  Harness.test("master catalog captures providers without scanning global taxi maps", function()
+  Harness.test("master catalog reconciles flight levels without scanning taxi maps", function()
     local ToDo = {}
     loadAddonChunk("IntegrationPorts.lua", ToDo)
-    loadAddonChunk("BookSources.lua", ToDo)
     loadAddonChunk("MasterDataCatalog.lua", ToDo)
 
     local game = fixtures.FakeWoWClient.new()
@@ -70,12 +69,13 @@ return function(Harness, fixtures, loadAddonChunk)
       end,
     }
 
+    local bookProviderReads = 0
     local books = {
-      BOOKS = {
-        { itemId = 601, questId = 701, name = "Catalog book", status = "verified" },
-      },
+      GetCatalog = function()
+        bookProviderReads = bookProviderReads + 1
+        error("master catalog must not read the legacy book provider")
+      end,
     }
-    function books:GetBookState() return "missing" end
     local mapwise = {
       RoutePlanner = {
         Data = function()
@@ -97,42 +97,32 @@ return function(Harness, fixtures, loadAddonChunk)
     ToDo.Ports.Set("wow", game)
     ToDo.Ports.Set("mapwise", mapwise)
     ToDo.Ports.Set("oneForAll", books)
+    local flightPathReconciliationCalls = 0
+    ToDo.FlightPathKnowledge = {
+      ReconcileTaskLevels = function()
+        flightPathReconciliationCalls = flightPathReconciliationCalls + 1
+        return {}, {}
+      end,
+    }
 
     Harness.assertTrue(ToDo.MasterDataCatalog.Initialize())
     local snapshot = ToDo.MasterDataCatalog.GetSnapshot()
     Harness.assertEqual("ready", snapshot.status)
+    Harness.assertEqual(1, flightPathReconciliationCalls)
     Harness.assertEqual(0, taxiCalls)
     Harness.assertEqual(0, game:PendingTimerCount(),
       "the provider catalogs initialize without a world-map scan")
     Harness.assertEqual(1, mapWiseCalls)
     Harness.assertNil(snapshot.sources.wowTaxi)
+    Harness.assertNil(snapshot.sources.books)
     Harness.assertNil(snapshot.taxiNodes)
     Harness.assertEqual("Catalog node", snapshot.mapWiseNodes["501"].name)
-    Harness.assertEqual("Catalog book", snapshot.bookDefinitions[1].name)
+    Harness.assertNil(snapshot.bookDefinitions)
+    Harness.assertEqual(0, bookProviderReads)
 
     ToDo.MasterDataCatalog.Initialize()
     Harness.assertEqual(0, taxiCalls, "global taxi nodes are never queried")
     Harness.assertEqual(1, mapWiseCalls, "MapWise's static catalog is captured once")
-  end)
-
-  Harness.test("book catalog definitions are isolated from live provider tables", function()
-    local ToDo = {}
-    loadAddonChunk("IntegrationPorts.lua", ToDo)
-    loadAddonChunk("BookSources.lua", ToDo)
-    local oneForAll = {
-      BOOKS = {
-        { itemId = 800, questId = 900, name = "Original definition" },
-      },
-    }
-    ToDo.Ports.Set("oneForAll", oneForAll)
-
-    local firstSnapshot = ToDo.BookSources.GetCatalog()
-    oneForAll.BOOKS[1].name = "Changed provider data"
-    local secondSnapshot = ToDo.BookSources.GetCatalog()
-
-    Harness.assertEqual("Original definition", firstSnapshot[1].name)
-    Harness.assertEqual("Original definition", secondSnapshot[1].name)
-    Harness.assertTrue(firstSnapshot[1] ~= secondSnapshot[1])
   end)
 
   Harness.test("quest availability shares one cached Questie catalog provider", function()
@@ -304,7 +294,6 @@ return function(Harness, fixtures, loadAddonChunk)
   Harness.test("master catalog does not depend on map or taxi APIs", function()
     local ToDo = {}
     loadAddonChunk("IntegrationPorts.lua", ToDo)
-    loadAddonChunk("BookSources.lua", ToDo)
     loadAddonChunk("MasterDataCatalog.lua", ToDo)
     local game = fixtures.FakeWoWClient.new()
     game.C_Map = nil
