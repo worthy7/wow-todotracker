@@ -13,6 +13,8 @@ API.MAX_ACTIONS = 500
 local service = dofile((debug.getinfo(1, "S").source:gsub("^@", ""):gsub("/", "\\")
   :match("^(.*)\\[^\\]+$") or "offline") .. "\\planner_service.lua")
 local json = require("json")
+local MAX_SEARCH_EVENTS = 20000
+local MAX_SEARCH_EVENT_BATCH = 1000
 
 local function badRequest(message)
   error({ status = 400, message = message }, 0)
@@ -95,6 +97,7 @@ local function validateSettings(value)
     end
     for _, setting in ipairs({
       { "questLevelGap", 0, 60, "Quest-level gap" },
+      { "eliteQuestLevelLead", 0, 60, "Elite quest level lead" },
       { "planningHorizonLevels", 1, 60, "Planning horizon" },
     }) do
       local entry = constraints[setting[1]]
@@ -144,7 +147,32 @@ local function jobStatus(record)
   }
   if record.status == "done" then status.planSnapshot = record.snapshot end
   if record.error then status.error = record.error end
+  status.latestEventSequence = record.nextEventSequence or 0
   return status
+end
+
+local function appendSearchEvent(record, event)
+  if type(event) ~= "table" then return end
+  local sequence = (record.nextEventSequence or 0) + 1
+  record.nextEventSequence = sequence
+  event = {
+    sequence = sequence,
+    type = event.type,
+    status = event.status,
+    error = event.error,
+    expandedStates = event.expandedStates,
+    path = event.path,
+    currentBranchDepth = event.currentBranchDepth,
+    currentBranchTaskCount = event.currentBranchTaskCount,
+    bestEstimatedSeconds = event.bestEstimatedSeconds,
+    memoizedStates = event.memoizedStates,
+    memoizedStatePrunes = event.memoizedStatePrunes,
+    lowerBoundPrunes = event.lowerBoundPrunes,
+    incumbentBranchPrunes = event.incumbentBranchPrunes,
+  }
+  local slot = (sequence - 1) % MAX_SEARCH_EVENTS + 1
+  record.searchEvents[slot] = event
+  record.droppedThroughSequence = math.max(0, sequence - MAX_SEARCH_EVENTS)
 end
 
 local function requireNoActiveJob()
@@ -162,6 +190,43 @@ local function execute(path, payload, runtime)
     return { formatVersion = 1, job = jobStatus(record) }
   end
 
+  if path == "/api/plan/events" then
+    local after = isObject(payload) and payload.after or 0
+    if type(after) ~= "number" or after < 0 or after ~= math.floor(after) then
+      badRequest("Search event cursor must be a non-negative integer.")
+    end
+    local record = job.active or job.latest
+    if not record then
+      return {
+        formatVersion = 1,
+        jobID = nil,
+        status = "idle",
+        events = {},
+        latestSequence = 0,
+        droppedThroughSequence = 0,
+      }
+    end
+    local events = {}
+    local first = math.max(after + 1, (record.droppedThroughSequence or 0) + 1)
+    local last = math.min(record.nextEventSequence or 0,
+      first + MAX_SEARCH_EVENT_BATCH - 1)
+    for sequence = first, last do
+      local slot = (sequence - 1) % MAX_SEARCH_EVENTS + 1
+      local event = record.searchEvents[slot]
+      if event and event.sequence == sequence then
+        events[#events + 1] = event
+      end
+    end
+    return {
+      formatVersion = 1,
+      jobID = record.id,
+      status = record.status,
+      events = events,
+      latestSequence = record.nextEventSequence or 0,
+      droppedThroughSequence = record.droppedThroughSequence or 0,
+    }
+  end
+
   if not isObject(payload) then badRequest("Request body must be a JSON object.") end
 
   if path == "/api/plan/cancel" then
@@ -171,6 +236,7 @@ local function execute(path, payload, runtime)
     job.active.stepper.Cancel()
     job.active.cancelRequested = true
     job.active.status = "running"
+    appendSearchEvent(job.active, { type = "cancelRequested" })
     return { formatVersion = 1, job = jobStatus(job.active) }
   end
   if path == "/api/plan/pause" then
@@ -186,6 +252,7 @@ local function execute(path, payload, runtime)
     job.active.status = "paused"
     job.active.pausedAt = os.clock()
     job.active.progress = "Plan build paused."
+    appendSearchEvent(job.active, { type = "paused" })
     return { formatVersion = 1, job = jobStatus(job.active) }
   end
   if path == "/api/plan/resume" then
@@ -203,6 +270,7 @@ local function execute(path, payload, runtime)
     job.active.pausedAt = nil
     job.active.status = "running"
     job.active.progress = "Resuming plan build..."
+    appendSearchEvent(job.active, { type = "resumed" })
     return { formatVersion = 1, job = jobStatus(job.active) }
   end
 
@@ -213,6 +281,10 @@ local function execute(path, payload, runtime)
     local settings = validateSettings(payload)
     local capture = payload.captureSearchTree or false
     if type(capture) ~= "boolean" then badRequest("Search-tree capture must be a boolean.") end
+    local captureEvents = payload.captureSearchEvents or false
+    if type(captureEvents) ~= "boolean" then
+      badRequest("Search-event capture must be a boolean.")
+    end
     local limit = payload.maxExpansions
     if limit ~= nil and (type(limit) ~= "number" or limit ~= math.floor(limit)
       or limit < 1 or limit > 1000000) then
@@ -225,6 +297,9 @@ local function execute(path, payload, runtime)
       settings = settings,
       captureSearchTree = capture,
       maxExpansions = limit,
+      onSearchEvent = captureEvents and function(event)
+        appendSearchEvent(job.active or job.latest, event)
+      end or nil,
     })
     local record = {
       id = job.nextID,
@@ -232,10 +307,14 @@ local function execute(path, payload, runtime)
       progress = "Starting the plan build...",
       startedAt = os.clock(),
       stepper = stepper,
+      searchEvents = {},
+      nextEventSequence = 0,
+      droppedThroughSequence = 0,
     }
     job.nextID = job.nextID + 1
     job.active = record
     job.latest = record
+    appendSearchEvent(record, { type = "started" })
     return { formatVersion = 1, job = jobStatus(record) }
   end
 
@@ -382,6 +461,7 @@ function API.StepJob(sliceSeconds)
       record.status = "failed"
       record.error = tostring(result)
       record.finishedAt = os.clock()
+      appendSearchEvent(record, { type = "finished", status = "failed" })
       job.active = nil
       return
     end
@@ -398,6 +478,11 @@ function API.StepJob(sliceSeconds)
         record.status = "failed"
         record.error = result.error or "The plan build failed."
       end
+      appendSearchEvent(record, {
+        type = "finished",
+        status = record.status,
+        error = record.error,
+      })
       job.active = nil
       return
     end

@@ -10,6 +10,29 @@ return function(Harness, loadAddonChunk, fixtures)
   end
 
   local policy = ToDo.RouteEventPolicy
+  Harness.test("planner event bindings do not subscribe to QUEST_REMOVED", function()
+    local registeredEvents
+    local wow = { SlashCmdList = {} }
+    local bindingNamespace = {
+      HandlePlannerCommand = function() end,
+      Ports = {
+        Get = function() return wow end,
+        RegisterEvents = function(events)
+          registeredEvents = events
+          return {}
+        end,
+      },
+    }
+
+    loadAddonChunk("PlannerBindings.lua", bindingNamespace)
+
+    local subscribed = false
+    for _, eventName in ipairs(registeredEvents or {}) do
+      if eventName == "QUEST_REMOVED" then subscribed = true end
+    end
+    Harness.assertFalse(subscribed)
+  end)
+
   local confirmationLoaded, confirmationError =
     pcall(loadAddonChunk, "RouteActionConfirmation.lua", ToDo)
   Harness.assertTrue(confirmationLoaded, confirmationError)
@@ -73,6 +96,8 @@ return function(Harness, loadAddonChunk, fixtures)
       questDiff("QUEST_ACCEPTED")))
     Harness.assertFalse(should("QUEST_ACCEPTED", quests, true,
       questDiff("QUEST_TURNED_IN")), "event and snapshot action mismatch")
+    Harness.assertFalse(should("TAXIMAP_OPENED", { flightPaths = true }, true))
+    Harness.assertFalse(should("TAXI_NODE_STATUS_CHANGED", { flightPaths = true }, true))
   end)
 
   Harness.test("quest log snapshots ignore UI changes and detect quest progress", function()
@@ -123,6 +148,36 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertTrue(diff.quests[101].current.complete)
   end)
 
+  Harness.test("an early quest-accepted event does not consume the confirming log update", function()
+    local entries = {}
+    local questLog = {
+      GetNumQuestLogEntries = function() return #entries end,
+      GetInfo = function(index) return entries[index] end,
+      GetLogIndexForQuestID = function(questID)
+        for index, entry in ipairs(entries) do
+          if entry.questID == questID then return index end
+        end
+        return 0
+      end,
+      GetQuestObjectives = function() return {} end,
+    }
+    local tracker = policy.NewQuestLogTracker()
+    local api = { C_QuestLog = questLog }
+    Harness.assertTrue(tracker:Prime(api))
+    tracker:ObserveEvent("QUEST_TURNED_IN", api, 999)
+    Harness.assertTrue(tracker.suppressNextQuestLogUpdate)
+
+    local changed, diff = tracker:ObserveEvent("QUEST_ACCEPTED", api, 101)
+    Harness.assertFalse(changed)
+    Harness.assertNil(diff.addedQuestIDs[101])
+    Harness.assertNil(tracker.suppressNextQuestLogUpdate)
+
+    entries[1] = { questID = 101, isComplete = false }
+    changed, diff = tracker:ObserveEvent("QUEST_LOG_UPDATE", api)
+    Harness.assertTrue(changed)
+    Harness.assertTrue(diff.addedQuestIDs[101])
+  end)
+
   Harness.test("quest turn-in events remove the supplied quest without a log scan", function()
     local readCount = 0
     local questLog = {
@@ -148,6 +203,25 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertNil(tracker.snapshot[101])
     Harness.assertTrue(diff.removedQuestIDs[101])
     Harness.assertTrue(diff.changedQuestIDs[101])
+  end)
+
+  Harness.test("a duplicate quest removal after turn-in is a no-op", function()
+    local entries = { { questID = 101, isComplete = true } }
+    local questLog = {
+      GetNumQuestLogEntries = function() return #entries end,
+      GetInfo = function(index) return entries[index] end,
+      GetQuestObjectives = function() return {} end,
+    }
+    local tracker = policy.NewQuestLogTracker()
+    local api = { C_QuestLog = questLog }
+    Harness.assertTrue(tracker:Prime(api))
+    tracker:ObserveEvent("QUEST_TURNED_IN", api, 101)
+
+    local changed, diff = tracker:ObserveEvent("QUEST_REMOVED", api, 101)
+
+    Harness.assertFalse(changed)
+    Harness.assertNil(diff.changedQuestIDs[101])
+    Harness.assertTrue(tracker.suppressNextQuestLogUpdate)
   end)
 
   Harness.test("quest objective events update only that quest and coalesce the log update", function()
@@ -1033,6 +1107,53 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertEqual(true, routeAfter.goalSearch.complete)
     Harness.assertEqual(4, #routeBefore,
       "turn-in reconciliation must not mutate the previous route snapshot")
+  end)
+
+  Harness.test("quest events update only matching Target Goals tasks", function()
+    local snapshot = {
+      tasks = {
+        { kind = "availableQuest", questID = 401, routeKey = "accept:401" },
+        {
+          kind = "objective", questID = 401, routeKey = "objective:401",
+          plannedForAvailableQuestID = 401, futureQuestStage = true,
+        },
+        { kind = "objective", questID = 402, routeKey = "objective:402" },
+      },
+      conditionalTasks = {
+        {
+          kind = "turnin", questID = 401, routeKey = "turnin:401",
+          plannedForAvailableQuestID = 401, futureTurnIn = true,
+        },
+        {
+          kind = "objective", questID = 403, routeKey = "objective:403",
+          conditionalAvailabilityQuestID = 401,
+        },
+      },
+      warnings = {},
+    }
+    local updated, changed = confirmation.ApplyQuestEventToPlannerInputs(
+      snapshot, "QUEST_ACCEPTED", 401, {
+        { kind = "objective", questID = 401, routeKey = "objective:401" },
+        { kind = "turnin", questID = 401, routeKey = "turnin:401" },
+      })
+
+    Harness.assertTrue(changed)
+    Harness.assertEqual(3, #updated.tasks)
+    Harness.assertEqual("objective:402", updated.tasks[1].routeKey)
+    Harness.assertEqual("objective:401", updated.tasks[2].routeKey)
+    Harness.assertEqual("turnin:401", updated.tasks[3].routeKey)
+    Harness.assertEqual(1, #updated.conditionalTasks)
+    Harness.assertEqual("objective:403", updated.conditionalTasks[1].routeKey)
+    Harness.assertEqual(3, #snapshot.tasks,
+      "event reconciliation must preserve the previous Target Goals snapshot")
+
+    local turnedIn, turnInChanged = confirmation.ApplyQuestEventToPlannerInputs(
+      updated, "QUEST_TURNED_IN", 401)
+    Harness.assertTrue(turnInChanged)
+    Harness.assertEqual(1, #turnedIn.tasks)
+    Harness.assertEqual("objective:402", turnedIn.tasks[1].routeKey)
+    Harness.assertEqual(1, #turnedIn.conditionalTasks)
+    Harness.assertEqual("objective:403", turnedIn.conditionalTasks[1].routeKey)
   end)
 
   Harness.test("accepting a quest activates its planned route stages in place", function()

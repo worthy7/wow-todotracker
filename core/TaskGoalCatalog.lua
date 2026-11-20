@@ -203,6 +203,10 @@ local function isPvPQuest(database, questID)
   return tagStatus(database, questID, "PVP", "IsPvPQuest")
 end
 
+function Catalog.IsEliteQuest(questID, database)
+  return tagStatus(database or questieDatabase(), questID, "ELITE", "IsGroupQuest")
+end
+
 local function isDungeonQuest(database, questID)
   local tagged = tagStatus(database, questID, "DUNGEON", "IsDungeonQuest")
   if tagged ~= nil then return tagged end
@@ -334,7 +338,14 @@ function Catalog.FilterQuestGoals(goals, filters, maximumQuestLevel)
   local database = questieDatabase()
   for _, goal in ipairs(goals) do
     if type(goal) == "table" then
+      local questID = tonumber(goal.questID or goal.id)
       local record = goal.record
+      if questID then
+        local eliteStatus = Catalog.IsEliteQuest(questID, database)
+        if type(eliteStatus) == "boolean" then
+          goal.isEliteQuest = eliteStatus
+        end
+      end
       local level = type(record) == "table" and (record.questLevel or record.level)
       if (not maximumQuestLevel
           or ToDo.RouteConstraints.WithinPlanningWindow(level, maximumQuestLevel) ~= false)

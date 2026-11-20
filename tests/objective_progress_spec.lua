@@ -27,6 +27,73 @@ return function(Harness, fixtures, loadAddonChunk)
   local objectiveAPI = ToDo.QuestObjectiveProgress
   Harness.assertNotNil(objectiveAPI, "QuestObjectiveProgress should be exposed")
 
+  Harness.test("bag snapshots read only requested item counts when supported", function()
+    local reads = {}
+    local counts, reason = ToDo.CharacterSnapshot.ReadBagItems({
+      GetItemCount = function(itemID, includeBank)
+        reads[#reads + 1] = { itemID = itemID, includeBank = includeBank }
+        return itemID == 6010 and 2 or 0
+      end,
+      GetBagItemCounts = function()
+        error("targeted reads must not enumerate bag slots")
+      end,
+    }, { 6010, 6010, 6011 })
+
+    Harness.assertNotNil(counts, reason)
+    Harness.assertEqual(2, counts[6010])
+    Harness.assertEqual(0, counts[6011])
+    Harness.assertEqual(2, #reads)
+    Harness.assertEqual(false, reads[1].includeBank)
+    Harness.assertEqual(false, reads[2].includeBank)
+  end)
+
+  Harness.test("bag tooltips identify items used by future quest objectives", function()
+    local route = {
+      {
+        kind = "objective",
+        objectiveItemID = 6010,
+        objectiveText = "Collect three wolf pelts",
+        questID = 33,
+        questTitle = "The wolf hunt",
+        questObjectiveIndex = 1,
+        futureQuestStage = true,
+        preQuestCollectible = true,
+      },
+      {
+        kind = "objective",
+        objectiveItemID = 6010,
+        questID = 34,
+        questTitle = "Another wolf hunt",
+        questObjectiveIndex = 1,
+        futureQuestStage = false,
+      },
+    }
+    local lines = {}
+    local tooltip = {
+      SetBagItem = function() end,
+      GetItem = function() return "Wolf Pelt", "|Hitem:6010:0|h[Wolf Pelt]|h" end,
+      AddLine = function(_, text) lines[#lines + 1] = text end,
+    }
+    local hookCallback
+    local initialized, reason = ToDo.FutureQuestItemTooltip.Initialize(
+      function() return route end,
+      tooltip,
+      function(target, method, callback)
+        Harness.assertEqual(tooltip, target)
+        Harness.assertEqual("SetBagItem", method)
+        hookCallback = callback
+      end)
+
+    Harness.assertTrue(initialized, reason)
+    Harness.assertNotNil(hookCallback)
+    hookCallback(tooltip, 0, 1)
+    Harness.assertEqual("Future quest objective", lines[1])
+    Harness.assertEqual("The wolf hunt", lines[2])
+    Harness.assertEqual("Objective: Collect three wolf pelts", lines[3])
+    Harness.assertEqual("Can be collected before accepting the quest.", lines[4])
+    Harness.assertEqual(4, #lines)
+  end)
+
   Harness.test("shared quest collector links future objectives and hand-in without a client", function()
     local library = {}
     loadAddonChunk("QuestObjectiveRules.lua", library)
@@ -34,6 +101,7 @@ return function(Harness, fixtures, loadAddonChunk)
     local killPoint = { c = 0, x = 10, y = 20 }
     local handInPoint = { c = 0, x = 40, y = 50 }
     local snapshot = { title = "Original title", onQuest = false }
+    local eliteTagReads = 0
     local stops, missing, reason = library.QuestStopCollector.Collect({}, {}, {
       getQuestTaskData = function()
         return {
@@ -48,15 +116,22 @@ return function(Harness, fixtures, loadAddonChunk)
       getObjectiveData = function() return nil end,
       questXPReward = function() return 100, 2 end,
       questXPDetail = function() return "100 XP" end,
+      isEliteQuest = function(questID)
+        eliteTagReads = eliteTagReads + 1
+        return questID == 33
+      end,
     }, { futureQuestIDs = { 33 } })
     Harness.assertNotNil(stops, reason)
     Harness.assertEqual(0, missing)
     Harness.assertEqual(2, #stops)
     Harness.assertEqual("objective", stops[1].kind)
+    Harness.assertTrue(stops[1].isEliteQuest)
     Harness.assertEqual(2, stops[1].objectiveRequired)
     Harness.assertEqual(killPoint, stops[1].points[1])
     Harness.assertEqual("quest-accept:33", stops[1].requiredStopKeys[1])
     Harness.assertEqual("turnin", stops[2].kind)
+    Harness.assertTrue(stops[2].isEliteQuest)
+    Harness.assertEqual(1, eliteTagReads)
     Harness.assertEqual(handInPoint, stops[2].points[1])
     Harness.assertEqual(stops[1].routeKey, stops[2].requiredStopKeys[1])
     Harness.assertEqual("Original title", snapshot.title)
@@ -735,6 +810,18 @@ return function(Harness, fixtures, loadAddonChunk)
       .. "/targetexact [noexists][dead] Worgen\n"
       .. "/cleartarget [dead]", macroText)
     Harness.assertEqual(3, #triedNames)
+  end)
+
+  Harness.test("target macro follows a provisional route during BnB search", function()
+    local step = { mobTargetNames = { "Venture Co. Agent" } }
+    local provisionalRoute = { step, routeBuildProvisional = true }
+    local names = ToDo.Targeting.NamesForRoute(provisionalRoute, 1, true)
+    Harness.assertEqual(1, #names)
+    Harness.assertEqual("Venture Co. Agent", names[1])
+
+    local unfinishedRoute = { step }
+    Harness.assertEqual(0, #ToDo.Targeting.NamesForRoute(unfinishedRoute, 1, true),
+      "do not target from an old route before a provisional route is available")
   end)
 
   Harness.test("target macro stays within the secure macro length limit", function()

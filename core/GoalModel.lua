@@ -30,8 +30,10 @@ function GoalModel.NormalizePlan(value)
   local constraints = type(value.constraints) == "table" and value.constraints or {}
   local rawPlanningHorizon = tonumber(value.planningHorizonLevels)
   local rawQuestLevelGap = tonumber(constraints.questLevelGap)
+  local rawEliteQuestLevelLead = tonumber(constraints.eliteQuestLevelLead)
   local normalizedConstraints = ToDo.RouteConstraints.Normalize({
     questLevelGap = rawQuestLevelGap,
+    eliteQuestLevelLead = rawEliteQuestLevelLead,
     planningHorizonLevels = rawPlanningHorizon,
   })
   local planningHorizonValid = integer(rawPlanningHorizon, 1, MAX_LEVEL)
@@ -39,7 +41,10 @@ function GoalModel.NormalizePlan(value)
     goals = {},
     nextID = 1,
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
-    constraints = { questLevelGap = normalizedConstraints.questLevelGap },
+    constraints = {
+      questLevelGap = normalizedConstraints.questLevelGap,
+      eliteQuestLevelLead = normalizedConstraints.eliteQuestLevelLead,
+    },
   }
   local seen, warnings, maximumID = {}, {}, 0
   if value.planningHorizonLevels ~= nil and not planningHorizonValid then
@@ -125,12 +130,22 @@ function GoalModel.SetQuestLevelGap(plan, value)
   return plan
 end
 
+function GoalModel.SetEliteQuestLevelLead(plan, value)
+  plan = GoalModel.NormalizePlan(plan)
+  local constraints, reason =
+    ToDo.RouteConstraints.SetEliteQuestLevelLead(plan.constraints, value)
+  if not constraints then return nil, reason end
+  plan.constraints = constraints
+  return plan
+end
+
 function GoalModel.SetPlanningHorizonLevels(plan, value)
   plan = GoalModel.NormalizePlan(plan)
   local constraints, reason =
     ToDo.RouteConstraints.SetPlanningHorizonLevels({
       planningHorizonLevels = plan.planningHorizonLevels,
       questLevelGap = plan.constraints.questLevelGap,
+      eliteQuestLevelLead = plan.constraints.eliteQuestLevelLead,
     }, value)
   if not constraints then return nil, reason end
   plan.planningHorizonLevels = constraints.planningHorizonLevels
@@ -147,6 +162,12 @@ end
 function GoalModel.AllowsQuestLevel(plan, state, questLevel)
   plan = GoalModel.NormalizePlan(plan)
   return ToDo.RouteConstraints.AllowsQuestLevel(
+    plan.constraints, state, questLevel)
+end
+
+function GoalModel.AllowsEliteQuest(plan, state, questLevel)
+  plan = GoalModel.NormalizePlan(plan)
+  return ToDo.RouteConstraints.AllowsEliteQuest(
     plan.constraints, state, questLevel)
 end
 

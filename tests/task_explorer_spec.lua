@@ -600,28 +600,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       loadAddonChunk(fileName, projectionToDo)
     end
     local game = fixtures.FakeWoWClient.new()
-    game.C_Map.GetBestMapForUnit = function(unit)
-      Harness.assertEqual("player", unit)
-      return 12
-    end
-    game.C_Map.GetPlayerMapPosition = function(mapID, unit)
-      Harness.assertEqual(12, mapID)
-      Harness.assertEqual("player", unit)
-      return { GetXY = function() return 0.4, 0.6 end }
-    end
-    game.GetRealZoneText = function() return "Test Zone" end
     game.SlashCmdList = {}
     projectionToDo.Ports.Reset()
     projectionToDo.Ports.Set("wow", game)
     loadAddonChunk("FlowUpPlanner.lua", projectionToDo)
-
-    local position, positionError =
-      projectionToDo.RouteActionIntegration.CurrentSimulationPosition()
-    Harness.assertTrue(type(position) == "table", positionError)
-    Harness.assertEqual(12, position.mapID)
-    Harness.assertEqual(0.4, position.x)
-    Harness.assertEqual(0.6, position.y)
-    Harness.assertEqual("Test Zone", position.zone)
 
     local projection = projectionToDo.AvailableQuest.projection
     projection.state = {
@@ -1003,6 +985,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local filterState = { quests = false }
     local questLevelGap = 2
     local questLevelGapApplyCount = 0
+    local eliteQuestLevelLead = 2
+    local eliteQuestLevelLeadApplyCount = 0
     local taskLoadCount = 0
     flightToDo.GoalFilters = {
       GetExplorerOptions = function(tabID)
@@ -1018,9 +1002,14 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     }
     flightToDo.PlanUI = {
       GetQuestLevelGap = function() return questLevelGap end,
+      GetEliteQuestLevelLead = function() return eliteQuestLevelLead end,
       ApplyQuestLevelGap = function(edit)
         questLevelGap = tonumber(edit:GetText())
         questLevelGapApplyCount = questLevelGapApplyCount + 1
+      end,
+      ApplyEliteQuestLevelLead = function(edit)
+        eliteQuestLevelLead = tonumber(edit:GetText())
+        eliteQuestLevelLeadApplyCount = eliteQuestLevelLeadApplyCount + 1
       end,
     }
     local loadedPlannerSnapshot
@@ -1060,6 +1049,42 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
             questID = 9002,
             points = {},
           },
+          {
+            routeKey = "book-pickup:444",
+            kind = "bookPickup",
+            bookQuestID = 8102,
+            bookName = "The Traveler's Handbook",
+            objectiveText = "Pick up this book",
+            points = {
+              {
+                c = 0,
+                x = 120,
+                y = 220,
+                zone = "1434",
+                mx = 0.3,
+                my = 0.7,
+                n = "Librarian",
+              },
+            },
+          },
+          {
+            routeKey = "book-turn-in:444",
+            kind = "bookTurnIn",
+            bookQuestID = 8102,
+            bookName = "The Traveler's Handbook",
+            objectiveText = "Turn in this book",
+            points = {
+              {
+                c = 0,
+                x = 120,
+                y = 220,
+                zone = "1434",
+                mx = 0.3,
+                my = 0.7,
+                n = "Librarian",
+              },
+            },
+          },
         },
         conditionalTasks = {
           {
@@ -1087,11 +1112,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "Exclude tasks at or above player level +",
       taskExplorerWindow.questLevelGapLabel.text)
     Harness.assertEqual("2", taskExplorerWindow.questLevelGapInput.text)
+    Harness.assertEqual("Require Elite quests at player level +",
+      taskExplorerWindow.eliteQuestLeadLabel.text)
+    Harness.assertEqual("2", taskExplorerWindow.eliteQuestLeadInput.text)
     taskExplorerWindow.questLevelGapInput:SetText("0")
     taskExplorerWindow.questLevelGapInput.scripts.OnEnterPressed(
       taskExplorerWindow.questLevelGapInput)
     Harness.assertEqual(0, questLevelGap)
     Harness.assertEqual(1, questLevelGapApplyCount)
+    taskExplorerWindow.eliteQuestLeadInput:SetText("3")
+    taskExplorerWindow.eliteQuestLeadInput.scripts.OnEnterPressed(
+      taskExplorerWindow.eliteQuestLeadInput)
+    Harness.assertEqual(3, eliteQuestLevelLead)
+    Harness.assertEqual(1, eliteQuestLevelLeadApplyCount)
     Harness.assertEqual(0, taskLoadCount, "opening Task Explorer does not load planner tasks")
     Harness.assertEqual("Load tasks", taskExplorerWindow.refreshButton.text)
     taskExplorerWindow.refreshButton.scripts.OnClick()
@@ -1139,6 +1172,21 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
           locationEntityType = "enemy",
         },
       }), "the route tracker can use the same typed location label")
+    Harness.assertEqual("Enemy · Raven Hill Graveyard [OneForAll]",
+      flightToDo.RouteAnalysis.DescribeTaskLocation({
+        kind = "objective",
+        point = {
+          c = 0,
+          x = 100,
+          y = 200,
+          zone = "1434",
+          mx = 0.25,
+          my = 0.75,
+          n = "Raven Hill Graveyard",
+          locationEntityType = "enemy",
+          locationSource = "OneForAll",
+        },
+      }), "the location label shows its provenance in brackets")
     local filterCheck
     for _, created in ipairs(createdFrames) do
       if created.filterID == "quests" then filterCheck = created; break end
@@ -1156,6 +1204,18 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     taskExplorerWindow.questSearch:SetText("prepared")
     taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
     Harness.assertEqual(2, taskLoadCount, "searching filters the rendered snapshot")
+    taskExplorerWindow.questSearch:SetText("8102")
+    taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
+    local bookPickupWasRendered, bookTurnInWasRendered = false, false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "Pick up: The Traveler's Handbook" then
+        bookPickupWasRendered = true
+      elseif created.text == "Turn in: The Traveler's Handbook" then
+        bookTurnInWasRendered = true
+      end
+    end
+    Harness.assertTrue(bookPickupWasRendered and bookTurnInWasRendered,
+      "book quest IDs search pickup and turn-in tasks by OneForAll quest ID")
     Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
     Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
     local routeBuildCount = 0

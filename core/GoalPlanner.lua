@@ -294,6 +294,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   plan = ToDo.GoalModel.NormalizePlan(plan)
   options = type(options) == "table" and options or {}
   local requireAllTasks = options.requireAllTasks == true
+  local nearestActionFirst = requireAllTasks and options.searchOrder ~= "input"
+  local searchTimingClock = type(options.searchTimingClock) == "function"
+    and options.searchTimingClock or nil
+  local searchTimingActive = false
+  local candidateOrderingSeconds, candidateSortSeconds = 0, 0
+  local searchElapsedSeconds
   local getXPGrindAction = type(options.getXPGrindAction) == "function"
     and options.getXPGrindAction or nil
   if type(GoalActionModel) ~= "table"
@@ -443,11 +449,56 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     return fastestTravelSeconds + estimate.taskSeconds
   end
-  local function orderCandidates()
+  local function orderCandidates(node)
     if requireAllTasks then
-      local indices = {}
+      if not nearestActionFirst or not node then
+        local indices = {}
+        for index = 1, #route do
+          indices[index] = index
+        end
+        return indices
+      end
+      local orderStartedAt = searchTimingActive and searchTimingClock
+        and searchTimingClock()
+      local ranked = {}
       for index = 1, #route do
-        indices[index] = index
+        local stop = route[index]
+        local estimate = GoalActionCost.Estimate(stop, node.point,
+          travelTime, {
+            hearthstoneAvailable = hearthstoneAvailable,
+            hearthstoneDestination = hearthstoneDestination,
+            hearthstoneUsed = node.hearthstoneUsed,
+            closestStopPoint = closestStopPoint,
+            travelTimeForState = travelTimeForState,
+            closestStopPointForState = closestStopPointForState,
+            flightPathState = node.state,
+          })
+        local seconds = math.huge
+        if estimate then
+          for _, choice in ipairs(estimate.travelChoices or {}) do
+            if number(choice.seconds) and choice.seconds >= 0 then
+              seconds = math.min(seconds, choice.seconds + estimate.taskSeconds)
+            end
+          end
+        end
+        ranked[index] = { index = index, seconds = seconds }
+      end
+      local sortStartedAt = orderStartedAt and searchTimingClock()
+      table.sort(ranked, function(left, right)
+        if left.seconds == right.seconds then return left.index < right.index end
+        return left.seconds < right.seconds
+      end)
+      if sortStartedAt then
+        candidateSortSeconds = candidateSortSeconds
+          + searchTimingClock() - sortStartedAt
+      end
+      local indices = {}
+      for position, candidate in ipairs(ranked) do
+        indices[position] = candidate.index
+      end
+      if orderStartedAt then
+        candidateOrderingSeconds = candidateOrderingSeconds
+          + searchTimingClock() - orderStartedAt
       end
       return indices
     end
@@ -674,6 +725,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       hearthstoneUsed, routeVersion)
   end
   local orderedCandidateIndices = orderCandidates()
+  local function getNodeCandidateOrder(node)
+    if nearestActionFirst then
+      return orderCandidates(node)
+    end
+    return orderedCandidateIndices
+  end
   local xpProjectionCache = {}
   local searchTree = captureSearchTree and {} or nil
   local searchTreeOmittedNodes = 0
@@ -747,6 +804,32 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     lowerBoundPrunes = 0,
     incumbentBranchPrunes = 0,
   }
+  local originalProgress = type(options.onProgress) == "function"
+    and options.onProgress or nil
+  local searchEventCallback = type(options.onSearchEvent) == "function"
+    and options.onSearchEvent or nil
+  local reportProgress
+  if originalProgress or searchEventCallback then
+    reportProgress = function(expandedStates, metrics)
+      if originalProgress and not metrics.searchEventType then
+        originalProgress(expandedStates, metrics)
+      end
+      if searchEventCallback then
+        searchEventCallback({
+          type = metrics.searchEventType or "progress",
+          expandedStates = expandedStates,
+          path = metrics.path or metrics.currentPath,
+          currentBranchDepth = metrics.currentBranchDepth,
+          currentBranchTaskCount = metrics.currentBranchTaskCount,
+          bestEstimatedSeconds = metrics.bestEstimatedSeconds,
+          memoizedStates = metrics.memoizedStates,
+          memoizedStatePrunes = metrics.memoizedStatePrunes,
+          lowerBoundPrunes = metrics.lowerBoundPrunes,
+          incumbentBranchPrunes = metrics.incumbentBranchPrunes,
+        })
+      end
+    end
+  end
   local limitReached, searchFailure
   local function interruptedBranchSnapshot(node)
     if type(node) ~= "table" then return nil end
@@ -826,6 +909,16 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       metrics.goalCount = #plan.goals
       metrics.lowerBoundSeconds, metrics.remainingTaskLowerBoundSeconds,
         metrics.remainingTravelLowerBoundSeconds = lowerBoundSeconds(node)
+      if searchEventCallback then
+        metrics.currentPath = {}
+        for _, step in ipairs(previewPath(node)) do
+          metrics.currentPath[#metrics.currentPath + 1] = {
+            routeKey = step.routeKey,
+            task = step.stop.questTitle or step.stop.objectiveText
+              or step.stop.name or step.routeKey,
+          }
+        end
+      end
     end
     return metrics
   end
@@ -872,6 +965,29 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       metrics.searchTreeLimit = searchTreeLimit
       metrics.searchTreeOmittedNodes = searchTreeOmittedNodes
     end
+    if searchElapsedSeconds then
+      local orderingSeconds = candidateOrderingSeconds
+      local sortSeconds = candidateSortSeconds
+      local rankingSeconds = math.max(0, orderingSeconds - sortSeconds)
+      local navigationSeconds = math.max(0,
+        searchElapsedSeconds - orderingSeconds)
+      local elapsedSeconds = searchElapsedSeconds
+      metrics.searchTiming = {
+        elapsedSeconds = elapsedSeconds,
+        candidateOrderingSeconds = orderingSeconds,
+        candidateSortSeconds = sortSeconds,
+        candidateRankingSeconds = rankingSeconds,
+        searchNavigationSeconds = navigationSeconds,
+        candidateOrderingRatio = elapsedSeconds > 0
+          and orderingSeconds / elapsedSeconds or 0,
+        candidateSortRatio = elapsedSeconds > 0
+          and sortSeconds / elapsedSeconds or 0,
+        candidateRankingRatio = elapsedSeconds > 0
+          and rankingSeconds / elapsedSeconds or 0,
+        searchNavigationRatio = elapsedSeconds > 0
+          and navigationSeconds / elapsedSeconds or 0,
+      }
+    end
     return metrics
   end
   local function limitError()
@@ -879,8 +995,6 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       "Goal search reached its %d-expansion diagnostic limit.", maxExpansions)
       or nil
   end
-  local reportProgress = type(options.onProgress) == "function"
-    and options.onProgress or nil
   local function appendDiscoveredStops(stops)
     local appended, appendError, newQuestIDs =
       GoalActionProvider.AppendDiscoveredStops(route, actionContext, stops)
@@ -1098,6 +1212,22 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
             node.cost, result, info, node.hearthstoneUsed
           if treeNode then treeNode.status = "incumbent" end
           if reportSolution then reportSolution(result, info) end
+          if reportProgress then
+            local actions = {}
+            for _, step in ipairs(previewPath(node)) do
+              actions[#actions + 1] = {
+                routeKey = step.routeKey,
+                task = step.stop.questTitle or step.stop.objectiveText
+                  or step.stop.name or step.routeKey,
+              }
+            end
+            reportProgress(expanded, {
+              searchEventType = "incumbent",
+              expandedStates = expanded,
+              bestEstimatedSeconds = bestCost,
+              path = actions,
+            })
+          end
         end
       end
       if treeNode and treeNode.status == "exploring" then
@@ -1181,7 +1311,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     local forcedChoice = candidatePreview
       and candidatePreviewPrefix[node.depth + 1] or nil
-    local nodeCandidateOrder = orderedCandidateIndices
+    local nodeCandidateOrder = getNodeCandidateOrder(node)
     if node.depth == 0 then
       rootBranchCount = #nodeCandidateOrder
       if reportProgress then
@@ -1638,7 +1768,13 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     activeStates = activeStates - 1
   end
 
+  local searchStartedAt = searchTimingClock and searchTimingClock()
+  searchTimingActive = searchStartedAt ~= nil
   explore(startNode)
+  searchTimingActive = false
+  if searchStartedAt then
+    searchElapsedSeconds = math.max(0, searchTimingClock() - searchStartedAt)
+  end
   if candidatePreview then
     local info = searchInfo(candidatePreviewResult
       and "candidatePreview" or "candidatePreviewUnavailable", false)

@@ -411,6 +411,17 @@ function Projection.EstimateTaskSeconds(stops, annotate)
   local function addDetail(stop, detail)
     if not annotate then return end
     if type(stop.details) ~= "table" then stop.details = {} end
+    local replacePrefix = detail:match("^(Estimated activity time:)")
+      or detail:match("^(Estimated dungeon time:)")
+    if replacePrefix then
+      for index = #stop.details, 1, -1 do
+        local existing = stop.details[index]
+        if type(existing) == "string"
+          and existing:sub(1, #replacePrefix) == replacePrefix then
+          table.remove(stop.details, index)
+        end
+      end
+    end
     stop.details[#stop.details + 1] = detail
   end
   for _, stop in ipairs(stops or {}) do

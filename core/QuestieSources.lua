@@ -1722,6 +1722,7 @@ local function itemDropSources(lib, itemID, areaMap)
           end
           for _, point in ipairs(mobPoints) do
             point.locationEntityType = "enemy"
+            point.locationSource = "QuestieDB"
             addUniquePoint(result.questieMobDropPoints, questieDropSeen, point)
           end
         end
@@ -1755,6 +1756,7 @@ local function itemDropSources(lib, itemID, areaMap)
         result.questieObjectDropUsesDungeonEntrance = usedDungeonEntrance == true
         local objectPointSeen = {}
         for _, point in ipairs(objectPoints or {}) do
+          point.locationSource = "QuestieDB"
           addUniquePoint(result.questieObjectDropPoints, objectPointSeen, point)
         end
         for _, name in ipairs(objectNames or {}) do
@@ -1764,21 +1766,9 @@ local function itemDropSources(lib, itemID, areaMap)
         end
         table.sort(result.questieObjectDropNames)
       end
-      if result.questieObjectDropKnown then
-        addDetail("farming", #result.questieObjectDropPoints > 0
-          and "QuestieDB object-drop locations are included as item-source options."
-          or "QuestieDB lists object drops, but no routable object coordinates are available.")
-      end
   end
   table.sort(result.questieMobDropNames)
   table.sort(result.questieMobDropIDs)
-  if #result.questieMobDropPoints > 0 then
-    result.details[1] = result.questieMobDropUsesDungeonEntrance
-      and "QuestieDB mob drops include known dungeon entrances."
-      or "QuestieDB mob-drop locations are included as one item-source option."
-  elseif result.questieMobDropKnown then
-    result.details[1] = "QuestieDB lists mob drops, but no Questie mob coordinates are available."
-  end
   if lib and areaMap and type(world) == "function" and complete
     and definitionFailures == failuresBefore then
     itemDropCache[itemID] = copyDefinition(result)
@@ -1818,34 +1808,26 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
   end
   if selectedCategories.auctionHouse then
     local auctionable, auctionabilityConfirmed = itemAuctionable(lib, itemID)
-    if not auctionable then
-      addDetail("auctionHouse", auctionabilityConfirmed
-        and "QuestieDB or WoW client metadata marks this item as non-auctionable."
-        or "Auction eligibility could not be confirmed; the Auction House alternative is omitted.")
-    elseif strictAuctionEligibility and not auctionabilityConfirmed then
+    if not auctionable and auctionabilityConfirmed then
       addDetail("auctionHouse",
-        "Auction eligibility could not be confirmed; the Auction House alternative is omitted for this PvP objective.")
-    elseif lib and areaMap then
-      local points = collectAuctioneerPoints(api, lib, areaMap, progress)
-      for _, point in ipairs(points) do addPoint("auctionHouse", point) end
-      if #points > 0 then
-        addDetail("auctionHouse",
-          "Auction House: buy the finished item or missing materials if listed."
-        )
-        if not auctionabilityConfirmed then
+        "QuestieDB or WoW client metadata marks this item as non-auctionable.")
+    elseif auctionable and (auctionabilityConfirmed or not strictAuctionEligibility) then
+      if lib and areaMap then
+        local points = collectAuctioneerPoints(api, lib, areaMap, progress)
+        for _, point in ipairs(points) do addPoint("auctionHouse", point) end
+        if #points > 0 then
           addDetail("auctionHouse",
-            "Auction eligibility is assumed because binding data is unavailable."
+            "Auction House: buy the finished item or missing materials if listed."
           )
+        else
+          addDetail("auctionHouse",
+            "This item is auctionable, but QuestieDB has no friendly Auction House coordinates.")
         end
       else
         addDetail("auctionHouse",
-          "This item is auctionable, but QuestieDB has no friendly Auction House coordinates."
+          "This item is auctionable, but QuestieDB location data is unavailable for routing to an Auction House."
         )
       end
-    else
-      addDetail("auctionHouse",
-        "This item is auctionable, but QuestieDB location data is unavailable for routing to an Auction House."
-      )
     end
   end
 
@@ -1859,7 +1841,6 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
     local reagent = type(reagentSources) == "table" and reagentSources[itemID]
     local dropIDs = type(reagent) == "table" and reagent.d
     if type(dropIDs) == "table" and #dropIDs > 0 then
-      local dropCount = 0
       if type(ToDo.WorldContext) == "table"
         and type(ToDo.WorldContext.World) == "function" then
         for index, npcID in ipairs(dropIDs) do
@@ -1882,16 +1863,16 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
           if point then
             point.recordID = numericNPCID
             point.locationEntityType = "enemy"
+            point.locationSource = "OneForAll"
             if type(mob[1]) == "string" then point.targetName = mob[1] end
             addPoint("farming", point)
-            dropCount = dropCount + 1
           elseif lib and areaMap then
             local info = npcInfo(lib, npcID)
             for _, fallbackPoint in ipairs(npcPoints(lib, areaMap, info, true)) do
               fallbackPoint.recordID = numericNPCID
               fallbackPoint.locationEntityType = "enemy"
+              fallbackPoint.locationSource = "OneForAll + QuestieDB"
               addPoint("farming", fallbackPoint)
-              dropCount = dropCount + 1
             end
           end
           if progress and index % 20 == 0 then
@@ -1899,16 +1880,6 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
           end
         end
       end
-      if dropCount > 0 then
-        addDetail("farming", "Known mob drops from OneForAll are included as route alternatives.")
-      else
-        addDetail("farming",
-          "OneForAll lists mob drops for this item, but no usable route coordinates were available.")
-      end
-    elseif type(reagentSources) == "table" then
-      addDetail("farming", "OneForAll has no known mob-drop locations for this item.")
-    else
-      addDetail("farming", "OneForAll mob-drop data is unavailable.")
     end
   end
 

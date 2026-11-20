@@ -106,6 +106,7 @@ local function loadAddonChunk(fileName, ToDo)
   if fileName == "FlowUpPlanner.lua" then
     loadAddonChunk("RouteSettings.lua", ToDo)
     loadAddonChunk("PlannerWindows.lua", ToDo)
+    loadAddonChunk("FutureQuestItemTooltip.lua", ToDo)
   end
   local path = resolveAddonPath(fileName)
   local chunk, loadError = loadfile(path)
@@ -730,6 +731,48 @@ Harness.test("world context resolves locations through WoW map APIs", function()
   Harness.assertEqual(102.25, player.x)
   Harness.assertEqual(7.5, player.y)
   Harness.assertEqual(2, #worldCalls)
+  ToDo.Ports.Reset()
+end)
+
+Harness.test("world context uses a marked dungeon entrance when player map position is unavailable", function()
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", {
+    IsInInstance = function() return true end,
+    GetInstanceInfo = function()
+      return "The Drowned City", "party", 2, 5, false, false, false, 2970
+    end,
+    CreateVector2D = function(x, y) return { x = x, y = y } end,
+    C_Map = {
+      GetWorldPosFromMapPos = function(mapID, point)
+        Harness.assertEqual(1434, mapID)
+        Harness.assertTrue(math.abs(point.x - 0.214) < 0.000001)
+        Harness.assertTrue(math.abs(point.y - 0.279) < 0.000001)
+        return 2, { x = 214, y = 279 }
+      end,
+    },
+  })
+  ToDo.Ports.Set("oneForAll", {
+    MAP_IDS = { ["Stranglethorn Vale"] = 1434 },
+    DUNGEONS = {
+      {
+        key = "drowned",
+        name = "The Drowned City",
+        mapZone = "Stranglethorn Vale",
+        mapX = 21.4,
+        mapY = 27.9,
+        coordsUnverified = true,
+      },
+    },
+  })
+
+  local origin, reason = ToDo.WorldContext.RouteOrigin()
+
+  Harness.assertNotNil(origin, reason)
+  Harness.assertEqual(214, origin.x)
+  Harness.assertEqual(279, origin.y)
+  Harness.assertEqual("drowned", origin.dungeonKey)
+  Harness.assertTrue(origin.approximate)
+  Harness.assertTrue(origin.entranceCoordinatesUnverified)
   ToDo.Ports.Reset()
 end)
 

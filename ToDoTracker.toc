@@ -52,6 +52,7 @@ core\TravelTimeModel.lua
 core\RouteOptimizer.lua
 core\RouteSettings.lua
 game\PlannerWindows.lua
+game\FutureQuestItemTooltip.lua
 game\FlowUpPlanner.lua
 game\PlannerBindings.lua
 game\TaskExplorer.lua

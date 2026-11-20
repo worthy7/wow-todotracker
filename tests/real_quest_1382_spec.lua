@@ -1,6 +1,29 @@
 return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
   return {
     {
+      name = "Quest 95326 item objective supplies the Questie target macro",
+      callback = function()
+        local plan, planError = ToDo.QuestieSources.QuestTaskPlan(95326)
+        Harness.assertNotNil(plan, planError)
+        Harness.assertEqual("The Big Payback", plan.title)
+        Harness.assertEqual(1, #plan.goals)
+        local goal = plan.goals[1]
+        Harness.assertEqual("item", goal.kind)
+        Harness.assertEqual(268810, goal.id)
+        Harness.assertEqual(260429, goal.itemSources.questieMobDropIDs[1])
+        Harness.assertEqual("Venture Co. Agent",
+          goal.itemSources.questieMobDropNames[1])
+        Harness.assertTrue(#goal.itemSources.questieMobDropPoints > 0)
+
+        local names = ToDo.Targeting.NamesForStep({
+          point = goal.points[1],
+          mobTargetNames = goal.itemSources.questieMobDropNames,
+        })
+        local macro = ToDo.Targeting.MacroText(names)
+        Harness.assertStringContains(macro, "/targetexact Venture Co. Agent")
+      end,
+    },
+    {
       name = "QuestieDB distinguishes the 12 to 13 to 14 chain from standalone quest 95534",
       callback = function()
         Harness.assertEqual(13, questieDB.Quest.Get(12, "nextQuestInChain"))
@@ -543,6 +566,7 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertTrue(type(objectiveStop) == "table")
         Harness.assertTrue(type(handInStop) == "table")
         Harness.assertEqual("dungeonEntry", entryStop.kind)
+        Harness.assertEqual("drowned", entryStop.dungeonKey)
         Harness.assertEqual("Enter The Drowned City", entryStop.objectiveText)
         Harness.assertEqual(1, #entryStop.routeCandidates)
         Harness.assertEqual("1434", entryStop.routeCandidates[1].zone)
@@ -568,6 +592,29 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         for index, stop in ipairs(route) do routeIndexes[stop] = index end
         Harness.assertTrue(routeIndexes[entryStop] < routeIndexes[objectiveStop])
         Harness.assertTrue(routeIndexes[objectiveStop] < routeIndexes[handInStop])
+
+        local enteredStops = ToDo.RouteInputs.RemoveEnteredDungeonStops(stops, "drowned")
+        local enteredObjective, enteredHandIn
+        for _, stop in ipairs(enteredStops) do
+          Harness.assertFalse(stop.kind == "dungeonEntry",
+            "the route must not send an already-inside player back to the entrance")
+          if stop.kind == "objective" then enteredObjective = stop
+          elseif stop.kind == "turnin" then enteredHandIn = stop end
+        end
+        Harness.assertTrue(type(enteredObjective) == "table")
+        Harness.assertTrue(type(enteredHandIn) == "table")
+        Harness.assertNil(enteredObjective.requiredStopKeys,
+          "the location-free dungeon objective is usable without its entry stop")
+        local enteredRoute, _, _, enteredOrderingError = ToDo.RouteOrdering.OrderStops(
+          enteredStops, { c = 2, x = 214, y = 279 }, mapwise.RoutePlanner,
+          function() return 1 end, nil, true, true)
+        Harness.assertNotNil(enteredRoute, enteredOrderingError)
+        local enteredRouteIndexes = {}
+        for index, stop in ipairs(enteredRoute) do enteredRouteIndexes[stop] = index end
+        Harness.assertNotNil(enteredRouteIndexes[enteredObjective])
+        Harness.assertNotNil(enteredRouteIndexes[enteredHandIn])
+        Harness.assertTrue(enteredRouteIndexes[enteredObjective]
+          < enteredRouteIndexes[enteredHandIn])
       end,
     },
     {

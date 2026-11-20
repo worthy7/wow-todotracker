@@ -323,20 +323,53 @@ return function(Harness, ToDo)
       constraints = { questLevelGap = 2 },
     })
     local context = ToDo.GoalActionProvider.CreateContext({ stop })
-    local function applicableAt(level)
+    local function applicableAt(level, actionContext)
       return ToDo.GoalActionProvider.GetApplicableAction(stop, 1, {
         state = ToDo.ActionState.Create({
           level = level,
           faction = "Alliance",
           simulationReady = true,
         }),
-      }, plan, context, {
+      }, plan, actionContext or context, {
         isDone = function() return false end,
       })
     end
 
     Harness.assertNil(applicableAt(58))
     Harness.assertNotNil(applicableAt(59))
+  end)
+
+  Harness.test("Elite quest actions require the configured simulated level lead", function()
+    local stop = {
+      kind = "availableQuest",
+      routeKey = "quest:206:accept",
+      questID = 206,
+      questTitle = "Mai'Zoth",
+      questLevel = 46,
+      isEliteQuest = true,
+      noLocation = true,
+    }
+    local plan = ToDo.GoalModel.NormalizePlan({
+      constraints = { questLevelGap = 0, eliteQuestLevelLead = 2 },
+    })
+    local context = ToDo.GoalActionProvider.CreateContext({ stop })
+    local function applicableAt(level, actionContext)
+      return ToDo.GoalActionProvider.GetApplicableAction(stop, 1, {
+        state = ToDo.ActionState.Create({
+          level = level,
+          faction = "Alliance",
+          simulationReady = true,
+        }),
+      }, plan, actionContext or context, {
+        isDone = function() return false end,
+      })
+    end
+
+    Harness.assertNil(applicableAt(47))
+    Harness.assertNotNil(applicableAt(48))
+    stop.isEliteQuest = false
+    Harness.assertNotNil(applicableAt(
+      1, ToDo.GoalActionProvider.CreateContext({ stop })))
   end)
 
   Harness.test("goal action cost keeps task and travel estimates separate", function()

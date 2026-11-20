@@ -113,6 +113,87 @@ function Context.Player()
   return nil, reason
 end
 
+local function dungeonEntranceAnchor(game)
+  if type(game) ~= "table" or type(game.IsInInstance) ~= "function"
+    or type(game.GetInstanceInfo) ~= "function" then
+    return nil, "The client instance APIs are unavailable."
+  end
+
+  local inInstanceOK, inInstance = pcall(game.IsInInstance)
+  if not inInstanceOK or inInstance ~= true then
+    return nil, "The player is not in a detected instance."
+  end
+  local info = { pcall(game.GetInstanceInfo) }
+  if not info[1] then
+    return nil, "Could not read the current instance: " .. tostring(info[2])
+  end
+
+  local instanceName = type(info[2]) == "string" and info[2] or nil
+  local instanceID = tonumber(info[9])
+  local ports = ToDo.Ports
+  local oneForAll = type(ports) == "table" and type(ports.Get) == "function"
+    and ports.Get("oneForAll")
+  local dungeons = type(oneForAll) == "table" and oneForAll.DUNGEONS
+  if type(dungeons) ~= "table" then
+    return nil, "OneForAll dungeon entrance data is unavailable."
+  end
+
+  local function normalizedName(value)
+    return type(value) == "string" and value:lower():gsub("^%s+", ""):gsub("%s+$", "")
+  end
+  local exactMatch, idMatch
+  for _, dungeon in ipairs(dungeons) do
+    if type(dungeon) == "table" then
+      if instanceName and normalizedName(dungeon.name) == normalizedName(instanceName) then
+        exactMatch = dungeon
+        break
+      end
+      if instanceID and tonumber(dungeon.instanceID) == instanceID then
+        if idMatch then
+          idMatch = false
+        else
+          idMatch = dungeon
+        end
+      end
+    end
+  end
+  local dungeon = exactMatch or (idMatch ~= false and idMatch)
+  if type(dungeon) ~= "table" then
+    return nil, "No known dungeon entrance matches " .. tostring(instanceName or instanceID) .. "."
+  end
+
+  local mapZone = dungeon.mapZone
+  local mapIDs = oneForAll.MAP_IDS
+  local mapID = type(mapIDs) == "table" and tonumber(mapIDs[mapZone])
+  if (not number(mapID) or mapID <= 0)
+    and type(oneForAll.FindMapID) == "function" then
+    local mapOK, found = pcall(oneForAll.FindMapID, oneForAll, mapZone)
+    mapID = mapOK and tonumber(found) or nil
+  end
+  local x, y = tonumber(dungeon.mapX), tonumber(dungeon.mapY)
+  if not number(mapID) or mapID <= 0 or not number(x) or not number(y) then
+    return nil, "The matched dungeon has no usable recorded entrance coordinates."
+  end
+
+  local point, reason = Context.World(mapID, x / 100, y / 100,
+    tostring(dungeon.name or instanceName) .. " entrance (approximate)")
+  if not point then return nil, reason end
+  point.approximate = true
+  point.dungeonName = dungeon.name or instanceName
+  point.dungeonKey = type(dungeon.key) == "string" and dungeon.key or nil
+  point.positionSource = "OneForAll recorded dungeon entrance"
+  point.entranceCoordinatesUnverified = dungeon.coordsUnverified == true
+  return point
+end
+
+function Context.RouteOrigin()
+  local point, playerError = Context.Player()
+  if point then return point end
+  local anchor, anchorError = dungeonEntranceAnchor(worldAPI())
+  if anchor then return anchor end
+  return nil, anchorError or playerError
+end
+
 local function spellKnown(game, spellID)
   for _, name in ipairs({ "IsPlayerSpell", "IsSpellKnown" }) do
     local query = game[name]

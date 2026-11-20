@@ -9,12 +9,14 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     target = PlanTarget.SetLevel(target, 42)
     local runtimePlan = PlanTarget.BuildRuntimeGoalPlan(target, {
       questLevelGap = 3,
+      eliteQuestLevelLead = 1,
       planningHorizonLevels = 2,
     })
     Harness.assertEqual(1, #runtimePlan.goals)
     Harness.assertEqual(ToDo.GoalModel.TYPE_LEVEL, runtimePlan.goals[1].type)
     Harness.assertEqual(42, runtimePlan.goals[1].target)
     Harness.assertEqual(3, runtimePlan.constraints.questLevelGap)
+    Harness.assertEqual(1, runtimePlan.constraints.eliteQuestLevelLead)
     Harness.assertEqual(2, runtimePlan.planningHorizonLevels)
 
     local allTaskPlan = PlanTarget.BuildRuntimeGoalPlan(defaultTarget, {})
@@ -23,6 +25,20 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
       { questLevelGap = 2 }, { level = 10 }, 11))
     Harness.assertFalse(Constraints.AllowsQuestLevel(
       { questLevelGap = 2 }, { level = 10 }, 12))
+    Harness.assertEqual(2, Constraints.Normalize({}).eliteQuestLevelLead)
+    Harness.assertTrue(Constraints.AllowsEliteQuest(
+      { eliteQuestLevelLead = 2 }, { level = 12 }, 10))
+    Harness.assertFalse(Constraints.AllowsEliteQuest(
+      { eliteQuestLevelLead = 2 }, { level = 11 }, 10))
+    Harness.assertFalse(Constraints.AllowsEliteQuest(
+      { eliteQuestLevelLead = 2 }, { level = 12 }, nil))
+    Harness.assertTrue(Constraints.AllowsEliteQuest(
+      { eliteQuestLevelLead = 0 }, { level = 1 }, nil))
+    local updated = ToDo.GoalModel.SetEliteQuestLevelLead({}, 3)
+    Harness.assertEqual(3, updated.constraints.eliteQuestLevelLead)
+    local invalid, invalidError = ToDo.GoalModel.SetEliteQuestLevelLead({}, 61)
+    Harness.assertNil(invalid)
+    Harness.assertStringContains(invalidError, "whole number from 0 to 60")
   end)
 
   loadAddonChunk("QuestXPProjection.lua", ToDo)
@@ -1525,6 +1541,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
       Goals.NormalizePlan(), state, { c = 0, x = 0, y = 0 },
       function() return 0 end, {
         requireAllTasks = true,
+        searchOrder = "input",
         onSolution = function(candidate)
           if not firstSolution then firstSolution = candidate end
         end,
@@ -1793,6 +1810,198 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual(710, info.estimatedSeconds)
     Harness.assertTrue(info.hearthstoneUsed)
     Harness.assertTrue(info.exact)
+  end)
+
+  Harness.test("all-task nearest-action ordering improves the early incumbent", function()
+    local state = PlayerState.FromSnapshot({
+      level = 10,
+      faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = { [101] = { active = true } },
+      completedQuests = { [101] = false, [102] = false },
+      questObjectives = {
+        [101] = { [1] = { current = 0, required = 1, complete = false } },
+      },
+      questReadyToTurnIn = { [101] = false },
+      bags = {},
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+    }, { level = 10, completedQuests = { [101] = false, [102] = false } })
+    local route = {
+      {
+        kind = "objective",
+        questID = 101,
+        questLevel = 10,
+        questObjectiveIndex = 1,
+        objectiveCurrent = 0,
+        objectiveRequired = 1,
+        routeKey = "quest-objective:101:1",
+        point = { c = 0, x = 10, y = 0 },
+      },
+      {
+        kind = "availableQuest",
+        questID = 102,
+        questLevel = 10,
+        routeKey = "quest-accept:102",
+        point = { c = 0, x = 1, y = 0 },
+      },
+      {
+        kind = "objective",
+        questID = 102,
+        questLevel = 10,
+        questObjectiveIndex = 1,
+        objectiveCurrent = 0,
+        objectiveRequired = 1,
+        routeKey = "quest-objective:102:1",
+        requiredStopKeys = { "quest-accept:102" },
+        point = { c = 0, x = 11, y = 0 },
+      },
+      {
+        kind = "turnin",
+        questID = 101,
+        questLevel = 10,
+        routeKey = "quest-turnin:101",
+        requiredStopKeys = { "quest-objective:101:1" },
+        point = { c = 0, x = 100, y = 0 },
+      },
+      {
+        kind = "turnin",
+        questID = 102,
+        questLevel = 10,
+        routeKey = "quest-turnin:102",
+        requiredStopKeys = { "quest-objective:102:1" },
+        point = { c = 0, x = 12, y = 0 },
+      },
+    }
+    local socket = require("socket")
+    local function run(order, expansionLimit, captureTiming)
+      local solutions = {}
+      local options = {
+        requireAllTasks = true,
+        maxExpansions = expansionLimit,
+        searchOrder = order,
+      }
+      if expansionLimit then
+        options.onSolution = function(candidate, candidateInfo)
+          solutions[#solutions + 1] = {
+            expanded = candidateInfo.expandedStates,
+            seconds = candidateInfo.bestEstimatedSeconds,
+            hops = #candidate,
+          }
+        end
+      end
+      if captureTiming then options.searchTimingClock = socket.gettime end
+      local result, info = Planner.SearchRoute(route, Goals.NormalizePlan(),
+        state, { c = 0, x = 0, y = 0 },
+        function(from, to) return math.abs(to.x - from.x) end, options)
+      return result, info, solutions
+    end
+    local cutoffs = { 6, 10, 20, 40 }
+    local report = {}
+    local firstInput, firstInputInfo, firstInputSolutions =
+      run("input", cutoffs[1])
+    local firstNearest, firstNearestInfo, firstNearestSolutions =
+      run(nil, cutoffs[1])
+    Harness.assertNotNil(firstInput)
+    Harness.assertNotNil(firstNearest)
+    Harness.assertEqual(5, #firstInput)
+    Harness.assertEqual(5, #firstNearest)
+    Harness.assertEqual(206, firstInputInfo.bestEstimatedSeconds)
+    Harness.assertEqual(100, firstNearestInfo.bestEstimatedSeconds)
+    Harness.assertEqual(6, firstInputSolutions[1].expanded)
+    Harness.assertEqual(6, firstNearestSolutions[1].expanded)
+    report[#report + 1] = string.format(
+      "X=6 input=%.0fs/%dhops first@%d nearest=%.0fs/%dhops first@%d",
+      firstInputInfo.bestEstimatedSeconds, #firstInput,
+      firstInputSolutions[1].expanded,
+      firstNearestInfo.bestEstimatedSeconds, #firstNearest,
+      firstNearestSolutions[1].expanded)
+
+    for _, cutoff in ipairs({ 10, 20, 40 }) do
+      local inputRoute, inputInfo, inputSolutions = run("input", cutoff)
+      local nearestRoute, nearestInfo, nearestSolutions =
+        run(nil, cutoff)
+      local inputFirst = inputSolutions[1]
+      local nearestFirst = nearestSolutions[1]
+      report[#report + 1] = string.format(
+        "X=%d input=%s first@%s nearest=%s first@%s",
+        cutoff,
+        inputRoute and string.format("%.0fs/%dhops",
+          inputInfo.bestEstimatedSeconds, #inputRoute) or "none",
+        inputFirst and string.format("%d/%dhops",
+          inputFirst.expanded, inputFirst.hops) or "none",
+        nearestRoute and string.format("%.0fs/%dhops",
+          nearestInfo.bestEstimatedSeconds, #nearestRoute) or "none",
+        nearestFirst and string.format("%d/%dhops",
+          nearestFirst.expanded, nearestFirst.hops) or "none")
+    end
+
+    local inputRoute, inputInfo = run("input")
+    local nearestRoute, nearestInfo = run(nil)
+    Harness.assertNotNil(inputRoute)
+    Harness.assertNotNil(nearestRoute)
+    Harness.assertTrue(inputInfo.exact)
+    Harness.assertTrue(nearestInfo.exact)
+    Harness.assertEqual(inputInfo.estimatedSeconds, nearestInfo.estimatedSeconds)
+    io.write("Search-order comparison: ", table.concat(report, " | "),
+      string.format(
+        " | exact=%.0fs/%.0fs expanded=%d/%d lowerBoundPrunes=%d/%d"
+          .. " memoizedPrunes=%d/%d incumbentPrunes=%d/%d\n",
+        inputInfo.estimatedSeconds, nearestInfo.estimatedSeconds,
+        inputInfo.expandedStates, nearestInfo.expandedStates,
+        inputInfo.lowerBoundPrunes, nearestInfo.lowerBoundPrunes,
+        inputInfo.memoizedStatePrunes, nearestInfo.memoizedStatePrunes,
+        inputInfo.incumbentBranchPrunes, nearestInfo.incumbentBranchPrunes))
+
+    local trials = 100
+    local timings = {
+      input = { elapsed = 0, sort = 0, ranking = 0, navigation = 0 },
+      nearest = { elapsed = 0, sort = 0, ranking = 0, navigation = 0 },
+    }
+    for _ = 1, 5 do
+      run("input", nil, true)
+      run(nil, nil, true)
+    end
+    local function addTiming(total, info)
+      local timing = info.searchTiming
+      Harness.assertNotNil(timing, "search timing was not reported")
+      total.elapsed = total.elapsed + timing.elapsedSeconds
+      total.sort = total.sort + timing.candidateSortSeconds
+      total.ranking = total.ranking + timing.candidateRankingSeconds
+      total.navigation = total.navigation + timing.searchNavigationSeconds
+    end
+    for trial = 1, trials do
+      local _, inputMeasured
+      local _, nearestMeasured
+      if trial % 2 == 0 then
+        _, nearestMeasured = run(nil, nil, true)
+        _, inputMeasured = run("input", nil, true)
+      else
+        _, inputMeasured = run("input", nil, true)
+        _, nearestMeasured = run(nil, nil, true)
+      end
+      addTiming(timings.input, inputMeasured)
+      addTiming(timings.nearest, nearestMeasured)
+    end
+    local inputAverage = timings.input.elapsed * 1000 / trials
+    local nearestAverage = timings.nearest.elapsed * 1000 / trials
+    local function percent(value, total)
+      return total > 0 and value * 100 / total or 0
+    end
+    io.write(string.format(
+      "Wall-clock (%d warm trials): input=%.3fms (navigate=%.1f%%); "
+        .. "nearest=%.3fms (sort=%.1f%%, rank=%.1f%%, navigate=%.1f%%); "
+        .. "nearest/input=%.2fx\n",
+      trials,
+      inputAverage,
+      percent(timings.input.navigation, timings.input.elapsed),
+      nearestAverage,
+      percent(timings.nearest.sort, timings.nearest.elapsed),
+      percent(timings.nearest.ranking, timings.nearest.elapsed),
+      percent(timings.nearest.navigation, timings.nearest.elapsed),
+      inputAverage > 0 and nearestAverage / inputAverage or 0))
   end)
 
   Harness.test("all-task BnB inserts an XP grind when remaining tasks are level-gated", function()

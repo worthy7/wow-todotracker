@@ -205,6 +205,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertEqual(304, sources.questieMobDropIDs[2])
       Harness.assertEqual("enemy",
         sources.questieMobDropPoints[1].locationEntityType)
+      Harness.assertEqual("QuestieDB",
+        sources.questieMobDropPoints[1].locationSource)
     end,
   }
 
@@ -534,6 +536,21 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertEqual(303, sources.farmingPoints[1].recordID)
       Harness.assertEqual("enemy",
         sources.farmingPoints[1].locationEntityType)
+      Harness.assertEqual("OneForAll", sources.farmingPoints[1].locationSource)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "missing OneForAll farming data adds no status detail",
+    callback = function()
+      local context = makeContext()
+      context.ToDo.Ports.Set("oneForAll", {
+        REAGENT_SOURCES = {},
+        REAGENT_MOBS = {},
+      })
+      local sources = context.sources.ItemObjectiveSources(
+        context.api, 6012, function() end, { "farming" })
+      Harness.assertEqual(0, #sources.fallbackDetails.farming)
     end,
   }
 
@@ -590,17 +607,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         context.api, 6011, function() end)
       Harness.assertTrue(#withoutProfession.auctionHousePoints > 0,
         "non-PvP quest items preserve the existing unknown-binding fallback")
-      Harness.assertStringContains(
-        table.concat(withoutProfession.fallbackDetails.auctionHouse, " "),
-        "assumed")
+      Harness.assertFalse(table.concat(
+        withoutProfession.fallbackDetails.auctionHouse, " "):find("binding data", 1, true) ~= nil)
 
       local unknownPvPItem = context.sources.ItemObjectiveSources(
         context.api, 6011, function() end, nil, true)
       Harness.assertEqual(0, #unknownPvPItem.auctionHousePoints,
         "unknown binding data must not be assumed auctionable for PvP quest items")
-      Harness.assertStringContains(
-        table.concat(unknownPvPItem.fallbackDetails.auctionHouse, " "),
-        "could not be confirmed")
+      Harness.assertFalse(table.concat(
+        unknownPvPItem.fallbackDetails.auctionHouse, " "):find("binding data", 1, true) ~= nil)
       Harness.assertTrue(#withoutProfession.farmingPoints > 0)
       Harness.assertEqual(0, #withoutProfession.craftingPoints)
 

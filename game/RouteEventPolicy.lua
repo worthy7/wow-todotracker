@@ -330,6 +330,9 @@ function QuestLogTracker:ApplyRemoval(questID, eventName)
 
   local snapshot = type(self.snapshot) == "table" and self.snapshot or {}
   local previous = snapshot[questID]
+  if eventName == "QUEST_REMOVED" and not previous then
+    return false, emptyQuestDiff()
+  end
   snapshot[questID] = nil
   self.snapshot = snapshot
   self.signatures = type(self.signatures) == "table" and self.signatures or {}
@@ -349,13 +352,17 @@ function QuestLogTracker:ApplyTurnIn(questID)
   return self:ApplyRemoval(questID, "QUEST_TURNED_IN")
 end
 
-function QuestLogTracker:ObserveQuest(api, questID)
+function QuestLogTracker:ObserveQuest(api, questID, requirePresent)
   questID = tonumber(questID)
   if not questID or questID <= 0 or questID ~= math.floor(questID) then
     return nil, nil, "Quest update did not provide a valid quest ID."
   end
   local record, recordSignature, reason = captureQuestLogQuest(api, questID)
   if reason then return nil, nil, reason end
+  if requirePresent == true and not record then
+    self.suppressNextQuestLogUpdate = nil
+    return false, emptyQuestDiff()
+  end
 
   local previous = self.snapshot and self.snapshot[questID]
   local before = previous and { [questID] = previous } or {}
@@ -388,7 +395,7 @@ function QuestLogTracker:ObserveEvent(eventName, api, eventQuestID)
   end
   if eventName == "QUEST_ACCEPTED" or eventName == "QUEST_WATCH_UPDATE"
     or (eventName == "QUEST_LOG_UPDATE" and tonumber(eventQuestID)) then
-    return self:ObserveQuest(api, eventQuestID)
+    return self:ObserveQuest(api, eventQuestID, eventName == "QUEST_ACCEPTED")
   end
   return self:Observe(api)
 end

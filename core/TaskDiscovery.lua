@@ -212,6 +212,7 @@ local function buildGoalSnapshot(sources, filters, snapshot)
         details = {
           questID = questID,
           questLevel = tonumber(record.level or record.questLevel),
+          isEliteQuest = goal.isEliteQuest,
           requiredPlayerLevel = tonumber(record.requiredLevel),
           sourceCategories = goal.sourceCategories,
         },
@@ -263,6 +264,8 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
 
   for _, quest in ipairs(reconciled) do
     local questID = quest.questID
+    local goal = currentGoalByID[questID]
+    local isEliteQuest = type(goal) == "table" and goal.isEliteQuest == true
     local record = type(quest.plan) == "table" and quest.plan or {}
     local questObjectives, seenObjectives, questActions = {}, {}, {}
     for _, objective in ipairs(type(record.goals) == "table" and record.goals or {}) do
@@ -290,6 +293,7 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
             objectiveText = objective.label or ("Objective " .. tostring(objectiveID)),
             objectiveItemID = itemID,
             inventoryTracked = itemID ~= nil,
+            isEliteQuest = isEliteQuest,
           }
           objectiveTasks[#objectiveTasks + 1] = task
           questActions[#questActions + 1] = task
@@ -303,7 +307,6 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
       end
     end
 
-    local goal = currentGoalByID[questID]
     local blacklisted = quest.selectable == false
     local questLevel = tonumber(type(goal) == "table" and goal.record
       and (goal.record.level or goal.record.questLevel))
@@ -313,6 +316,7 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
     local details = {
       questID = questID,
       questLevel = questLevel,
+      isEliteQuest = isEliteQuest,
       requiredPlayerLevel = requiredLevel,
       objectives = questObjectives,
       starts = locationSummaries(locations.starts),
@@ -331,7 +335,12 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
           status = blacklisted and "blacklisted" or "available",
           selectable = not blacklisted,
           details = details,
-          action = { kind = "turnin", questID = questID, questTitle = quest.title },
+          action = {
+            kind = "turnin",
+            questID = questID,
+            questTitle = quest.title,
+            isEliteQuest = isEliteQuest,
+          },
         }
       else
         for _, task in ipairs(questActions) do
@@ -373,6 +382,7 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
           questTitle = quest.title,
           requiredPlayerLevel = requiredLevel,
           quest = { title = quest.title },
+          isEliteQuest = isEliteQuest,
         },
       }
     end

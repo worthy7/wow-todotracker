@@ -110,6 +110,7 @@ function Settings.NormalizeInPlace(db)
   db.constraints = ToDo.RouteConstraints.Normalize({
     questLevelGap = hadQuestLevelConstraint
         and savedConstraints.questLevelGap or legacyQuestLevelGap,
+    eliteQuestLevelLead = savedConstraints.eliteQuestLevelLead,
     planningHorizonLevels = savedConstraints.planningHorizonLevels
       or legacyGoalPlan.planningHorizonLevels,
   })

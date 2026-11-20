@@ -101,14 +101,6 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
         addCandidates(category, itemSources and itemSources.craftingPoints)
       end
       local details = {}
-      if category == "farming" and itemSources then
-        if #(itemSources.questieMobDropPoints or {}) > 0 then
-          details[#details + 1] = "Farm at a known QuestieDB mob-drop location."
-        end
-        if #(itemSources.questieObjectDropPoints or {}) > 0 then
-          details[#details + 1] = "Collect the item from a known QuestieDB object-drop location."
-        end
-      end
       local fallbackDetails = itemSources and itemSources.fallbackDetails
         and itemSources.fallbackDetails[category]
       for _, detail in ipairs(type(fallbackDetails) == "table" and fallbackDetails or {}) do

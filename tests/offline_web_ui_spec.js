@@ -30,6 +30,7 @@ class Element {
     this.listeners.set(name, callback);
   }
   setAttribute(name, value) { this[name] = value; }
+  click() { this.clicked = true; }
   querySelector(selector) {
     this.queries ||= new Map();
     if (!this.queries.has(selector)) this.queries.set(selector, new Element());
@@ -44,16 +45,51 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 function openPage(storage = new Map(), scenarioFetch) {
   const elements = new Map();
+  const createdElements = [];
+  const objectURLs = new Map();
+  const revokedURLs = [];
+  const scheduledTimeouts = [];
+  const openedWindows = [];
   const document = {
-    createElement: () => new Element(),
+    createElement(tag) {
+      const element = new Element();
+      element.tagName = tag;
+      createdElements.push(element);
+      return element;
+    },
     querySelectorAll: () => [],
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
     },
   };
+  let nextObjectURL = 1;
   const context = vm.createContext({
     document,
+    window: {
+      open: (...args) => {
+        openedWindows.push(args);
+        return null;
+      },
+    },
+    Blob: class {
+      constructor(parts, options) {
+        this.parts = parts;
+        this.type = options.type;
+      }
+    },
+    URL: {
+      createObjectURL(blob) {
+        const url = `blob:test/${nextObjectURL++}`;
+        objectURLs.set(url, blob);
+        return url;
+      },
+      revokeObjectURL(url) { revokedURLs.push(url); },
+    },
+    setTimeout(callback, delay) {
+      scheduledTimeouts.push({ callback, delay });
+      return scheduledTimeouts.length;
+    },
     sessionStorage: {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, String(value)),
@@ -65,10 +101,17 @@ function openPage(storage = new Map(), scenarioFetch) {
       : scenarioFetch(endpoint, options),
   });
   vm.runInContext(script, context);
-  return { elements, context, run: (source) => vm.runInContext(source, context) };
+  return {
+    elements, context, createdElements, objectURLs, revokedURLs,
+    scheduledTimeouts, openedWindows,
+    run: (source) => vm.runInContext(source, context)
+  };
 }
 
-const { elements, context, run } = openPage();
+const {
+  elements, context, run, createdElements, objectURLs, scheduledTimeouts,
+  openedWindows
+} = openPage();
 
 const savedStates = JSON.parse(fs.readFileSync(
   path.join(__dirname, "..", "offline", "states.json"), "utf8"
@@ -365,6 +408,17 @@ assert.match(elements.get("search-tree-summary").textContent, /10000 states expa
 assert.match(elements.get("search-tree-summary").textContent, /Pruned: memoized 12, lower bound 34, incumbent 56/);
 assert.match(elements.get("search-tree-summary").textContent, /next state: Wolves Across the Border/);
 assert.match(elements.get("search-tree-summary").textContent, /1 candidate\(s\) and 1 travel choice\(s\)/);
+elements.get("open-search-tree").listeners.get("click")();
+const openedTreeTab = createdElements.find((element) =>
+  element.tagName === "a" && element.clicked);
+assert.ok(openedTreeTab, "captured JSON opens through a new-tab link");
+assert.equal(openedTreeTab.target, "_blank");
+assert.equal(openedTreeTab.rel, "noopener");
+assert.equal(openedTreeTab.download, undefined);
+assert.equal(JSON.parse(objectURLs.get(openedTreeTab.href).parts[0]).run.expandedStates, 10000);
+assert.equal(scheduledTimeouts[0].delay, 60000,
+  "the object URL stays valid long enough for the new tab to load");
+console.log("PASS captured search tree opens as JSON in a new tab");
 
 run(`renderCandidates({ candidates: [], unmapped: [{ title: "Available quests", items: [{
   title: "Missing starter", reason: "No usable starter coordinates were found.",
@@ -457,7 +511,10 @@ async function sourceFilterRegression() {
   assert.match(elements.get("task-options").textContent, /Wolves Across the Border/);
   assert.doesNotMatch(elements.get("task-options").textContent, /Nibbled-On Book/);
   await run("getGoals()");
+  elements.get("capture-search-events").checked = true;
   await run("buildPlan()");
+  const planRequest = requests.find(({ endpoint }) => endpoint === "/api/plan");
+  assert.equal(planRequest.body.captureSearchEvents, true);
   await run("applyCandidate(sourceNPC)");
   for (const endpoint of ["/api/candidates", "/api/goals", "/api/plan", "/api/candidate/apply"]) {
     const request = requests.find((entry) => entry.endpoint === endpoint);
@@ -472,6 +529,14 @@ async function sourceFilterRegression() {
   assert.equal(run("currentFilters.availableQuestMobDrops"), false,
     "discovery, optimization and actions must preserve the checkbox selection");
   console.log("PASS shared source filters control discovery, actions, and optimization");
+}
+
+function openVisualizerRegression() {
+  elements.get("open-optimizer-visualizer").listeners.get("click")();
+  assert.deepEqual(openedWindows[0], [
+    "/optimizer_visualizer.html", "_blank", "noopener"
+  ]);
+  console.log("PASS live optimizer visualizer opens in a separate tab");
 }
 
 async function inputReloadRegression() {
@@ -578,7 +643,7 @@ assert.ok(html.indexOf('id="quest-level-gap"') < html.indexOf('id="get-goals"'))
 assert.ok(html.indexOf('id="get-goals"') < html.indexOf('id="goal-data-section"'));
 assert.ok(html.indexOf('id="goal-data-section"') < html.indexOf('id="build-plan"'));
 Promise.resolve().then(sourceFilterRegression).then(inputReloadRegression)
-  .then(planPauseRegression).catch((error) => {
+  .then(planPauseRegression).then(openVisualizerRegression).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

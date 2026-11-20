@@ -379,7 +379,12 @@
       <h2>Build route</h2>
       <div class="controls">
         <button id="build-plan" type="button" disabled>Build route</button>
+        <button id="open-optimizer-visualizer" type="button">Open optimizer visualizer</button>
       </div>
+      <label class="search-tree-toggle muted">
+        <input id="capture-search-events" type="checkbox" checked>
+        Capture lightweight playback events (one update per 10 explored states)
+      </label>
       <div id="plan-status" class="status" role="status">Load target tasks before building a route.</div>
     </section>
 
@@ -409,7 +414,7 @@
           <summary>Explored search tree</summary>
           <p class="muted">A diagnostic run stopped at its expansion limit is incomplete and does not prove an optimal route. Uncheck tree capture for an unlimited optimization run.</p>
           <p id="search-tree-summary" class="muted"></p>
-          <button id="download-search-tree" type="button">Download captured tree JSON</button>
+          <button id="open-search-tree" type="button">Open captured tree JSON in new tab</button>
           <div id="search-tree"></div>
         </details>
       </section>
@@ -840,7 +845,7 @@
         if (activeScenarioRequests === 0) {
           const controls = [
             ...document.querySelectorAll(
-              "#simulator button, #simulator input, #load-state, #state-export-input, .template-button"
+              "#simulator button:not(#open-optimizer-visualizer), #simulator input, #load-state, #state-export-input, .template-button"
             )
           ];
           savedScenarioControlStates = new Map(
@@ -1813,17 +1818,18 @@
       });
     }
 
-    function downloadSearchTree() {
+    function openSearchTree() {
       if (!activeSearchTree) return;
       const blob = new Blob([JSON.stringify(activeSearchTree, null, 2)], {
         type: "application/json"
       });
       const url = URL.createObjectURL(blob);
-      const link = makeElement("a");
+      const link = document.createElement("a");
       link.href = url;
-      link.download = "todotracker-search-tree.json";
+      link.target = "_blank";
+      link.rel = "noopener";
       link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
     }
 
     function renderPlan(snapshot) {
@@ -2321,6 +2327,10 @@
       return result.job;
     }
 
+    function openOptimizerVisualizer() {
+      window.open("/optimizer_visualizer.html", "_blank", "noopener");
+    }
+
     async function togglePlanPause() {
       if (activePlanJobStatus !== "running" && activePlanJobStatus !== "paused") return;
       const path = activePlanJobStatus === "paused"
@@ -2379,7 +2389,10 @@
       activeSearchTree = null;
       try {
         const captureSearchTree = $("capture-search-tree").checked;
-        const planRequest = scenarioRequest({ captureSearchTree });
+        const planRequest = scenarioRequest({
+          captureSearchTree,
+          captureSearchEvents: $("capture-search-events").checked
+        });
         if (captureSearchTree) {
           planRequest.maxExpansions = Number($("search-expansion-limit").value);
         }
@@ -2435,16 +2448,19 @@
 
     $("undo").addEventListener("click", undoTask);
     $("restart").addEventListener("click", restartState);
-    $("download-search-tree").addEventListener("click", downloadSearchTree);
+    $("open-search-tree").addEventListener("click", openSearchTree);
     $("load-state").addEventListener("click", loadPastedState);
     rememberInput("state-export-input");
     rememberInput("quest-level-gap", updatePathConstraintStatus);
     rememberInput("planning-horizon-levels", updatePathConstraintStatus);
     rememberInput("capture-search-tree", null, true);
+    rememberInput("capture-search-events", null, true);
     rememberInput("search-expansion-limit");
     $("get-goals").addEventListener("click", getGoals);
     $("get-tasks").addEventListener("click", getTasks);
     $("build-plan").addEventListener("click", buildPlan);
+    $("open-optimizer-visualizer")
+      .addEventListener("click", openOptimizerVisualizer);
     $("unmapped-open").addEventListener("click", () => {
       if (unmappedTasks.length) $("unmapped-dialog").showModal();
     });

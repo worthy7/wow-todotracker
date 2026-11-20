@@ -1654,11 +1654,13 @@ local function updateGoalFilters()
   end
 
   local planUI = ToDo.PlanUI
-  local showQuestLevelGap = activeTab == "quests"
+  local showQuestConstraints = activeTab == "quests"
     and type(planUI) == "table"
     and type(planUI.GetQuestLevelGap) == "function"
     and type(planUI.ApplyQuestLevelGap) == "function"
-  if showQuestLevelGap then
+    and type(planUI.GetEliteQuestLevelLead) == "function"
+    and type(planUI.ApplyEliteQuestLevelLead) == "function"
+  if showQuestConstraints then
     window.questLevelGapLabel:ClearAllPoints()
     window.questLevelGapLabel:SetPoint("TOPLEFT", window.filterPanel, "TOPLEFT",
       0, -(rowCount * 24 + 2))
@@ -1669,11 +1671,23 @@ local function updateGoalFilters()
       window.questLevelGapInput:SetText(tostring(planUI.GetQuestLevelGap()))
     end
     window.questLevelGapInput:Show()
+    window.eliteQuestLeadLabel:ClearAllPoints()
+    window.eliteQuestLeadLabel:SetPoint("TOPLEFT", window.filterPanel, "TOPLEFT",
+      0, -(rowCount * 24 + 30))
+    window.eliteQuestLeadLabel:SetWidth(280)
+    window.eliteQuestLeadLabel:SetText("Require Elite quests at player level +")
+    window.eliteQuestLeadLabel:Show()
+    if not window.eliteQuestLeadInput:HasFocus() then
+      window.eliteQuestLeadInput:SetText(tostring(planUI.GetEliteQuestLevelLead()))
+    end
+    window.eliteQuestLeadInput:Show()
   else
     window.questLevelGapLabel:Hide()
     window.questLevelGapInput:Hide()
+    window.eliteQuestLeadLabel:Hide()
+    window.eliteQuestLeadInput:Hide()
   end
-  local filterHeight = rowCount * 24 + (showQuestLevelGap and 28 or 0)
+  local filterHeight = rowCount * 24 + (showQuestConstraints and 56 or 0)
   window.filterPanel:SetHeight(filterHeight)
   window.refreshButton:ClearAllPoints()
   window.refreshButton:SetPoint("TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -6)
@@ -1775,6 +1789,10 @@ local function updatePlanStatus()
   if window.questLevelGapInput then
     if buildState.active then window.questLevelGapInput:Disable()
     else window.questLevelGapInput:Enable() end
+  end
+  if window.eliteQuestLeadInput then
+    if buildState.active then window.eliteQuestLeadInput:Disable()
+    else window.eliteQuestLeadInput:Enable() end
   end
   if window.refreshButton then
     window.refreshButton:SetText(plannerRows and "Reload tasks" or "Load tasks")
@@ -1889,6 +1907,10 @@ local function plannerRowsByTab(snapshot)
           or task.dungeonName or task.location or "Planner task"
         if task.kind == "objective" and task.questTitle and task.objectiveText then
           title = task.questTitle .. ": " .. task.objectiveText
+        elseif task.kind == "bookPickup" then
+          title = "Pick up: " .. tostring(task.bookName or task.questTitle or "Library book")
+        elseif task.kind == "bookTurnIn" then
+          title = "Turn in: " .. tostring(task.bookName or task.questTitle or "Library book")
         elseif task.kind == "turnin" then
           title = "Turn in: " .. tostring(task.questTitle or task.name or title)
         elseif task.kind == "availableQuest" then
@@ -1913,7 +1935,7 @@ local function plannerRowsByTab(snapshot)
         rows[tabID][#rows[tabID] + 1] = {
           id = task.flightPathID,
           taskID = taskID,
-          questID = task.questID,
+          questID = task.questID or task.bookQuestID,
           quest = title,
           taskKind = task.kind,
           statusText = statusText,
@@ -2301,6 +2323,53 @@ local function createWindow()
   window.questLevelGapInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.questLevelGapLabel:Hide()
   window.questLevelGapInput:Hide()
+  window.eliteQuestLeadLabel = window.filterPanel:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  colorText(window.eliteQuestLeadLabel, { 0.82, 0.85, 0.88 })
+  window.eliteQuestLeadInput = CreateFrame(
+    "EditBox", nil, window.filterPanel, "InputBoxTemplate")
+  window.eliteQuestLeadInput:SetAutoFocus(false)
+  window.eliteQuestLeadInput:SetNumeric(true)
+  window.eliteQuestLeadInput:SetMaxLetters(2)
+  window.eliteQuestLeadInput:SetSize(38, 22)
+  window.eliteQuestLeadInput:SetPoint(
+    "LEFT", window.eliteQuestLeadLabel, "RIGHT", 4, 0)
+  window.eliteQuestLeadInput:SetScript("OnEnterPressed", function(edit)
+    local planUI = ToDo.PlanUI
+    if type(planUI) == "table"
+      and type(planUI.ApplyEliteQuestLevelLead) == "function" then
+      planUI.ApplyEliteQuestLevelLead(edit, window.status)
+    end
+  end)
+  window.eliteQuestLeadInput:SetScript("OnEditFocusLost", function(edit)
+    local planUI = ToDo.PlanUI
+    if type(planUI) ~= "table"
+      or type(planUI.ApplyEliteQuestLevelLead) ~= "function"
+      or type(planUI.GetEliteQuestLevelLead) ~= "function"
+      or tonumber(edit:GetText()) == planUI.GetEliteQuestLevelLead() then
+      return
+    end
+    planUI.ApplyEliteQuestLevelLead(edit, window.status)
+  end)
+  window.eliteQuestLeadInput:SetScript("OnEscapePressed", function(edit)
+    local planUI = ToDo.PlanUI
+    if type(planUI) == "table"
+      and type(planUI.GetEliteQuestLevelLead) == "function" then
+      edit:SetText(tostring(planUI.GetEliteQuestLevelLead()))
+    end
+    edit:ClearFocus()
+  end)
+  window.eliteQuestLeadInput:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Elite quest level lead", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Elite-tagged quests become available to the search only when the simulated player is at least this many levels above the quest level. Set to 0 to disable.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.eliteQuestLeadInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.eliteQuestLeadLabel:Hide()
+  window.eliteQuestLeadInput:Hide()
   window.filterChecks = {}
   window.refreshButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.refreshButton:SetSize(92, 24)

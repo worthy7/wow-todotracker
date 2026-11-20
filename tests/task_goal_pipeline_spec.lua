@@ -79,6 +79,31 @@ return function(Harness, ToDo, loadAddonChunk)
     Harness.assertEqual(702, selected[1].questID)
   end)
 
+  Harness.test("Elite quest classification uses Questie tag metadata", function()
+    local oldQuestieDB = ToDo.Ports.Get("questieDB")
+    local oldQuestie = ToDo.Ports.Get("questie")
+    local database = {
+      questTagIds = { ELITE = 1 },
+      GetQuestTagInfo = function(questID)
+        if questID == 206 then return 1, "Elite" end
+        if questID == 207 then return 81, "Dungeon" end
+        return nil, nil
+      end,
+    }
+    ToDo.Ports.Set("questie", {})
+    ToDo.Ports.Set("questieDB", database)
+
+    Harness.assertTrue(ToDo.TaskGoalCatalog.IsEliteQuest(206, database))
+    Harness.assertFalse(ToDo.TaskGoalCatalog.IsEliteQuest(207, database))
+    Harness.assertNil(ToDo.TaskGoalCatalog.IsEliteQuest(208, database))
+    local selected = ToDo.TaskGoalCatalog.FilterQuestGoals({
+      { questID = 206, record = { questLevel = 46 } },
+    }, {}, 60)
+    Harness.assertTrue(selected[1].isEliteQuest)
+    ToDo.Ports.Set("questie", oldQuestie)
+    ToDo.Ports.Set("questieDB", oldQuestieDB)
+  end)
+
   Harness.test("book quest category filters only the two librarian NPCs", function()
     local provider = ToDo.QuestAvailability.New({
       GetQuestIDs = function() return { 78124, 78127, 802 } end,

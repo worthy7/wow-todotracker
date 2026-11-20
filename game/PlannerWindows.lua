@@ -46,6 +46,16 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     region:SetTextColor(color[1], color[2], color[3])
   end
 
+  local function AppendVisibleTaskDetails(lines, details)
+    for _, detail in ipairs(details or {}) do
+      local text = tostring(detail)
+      if not text:match("^Estimated activity time:")
+        and not text:match("^Estimated dungeon time:") then
+        lines[#lines + 1] = "   - " .. text
+      end
+    end
+  end
+
   local function SaveWindowPosition()
     local db = read.Settings()
     if not (windows.frame and db) then return end
@@ -240,7 +250,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.blacklistButton:SetText("Ignore")
     row.blacklistButton:SetScript("OnClick", function(self)
       local db = read.Settings()
-      if windows.frame.buildingRoute or not db then return end
+      if not db then return end
       local step = self:GetParent().step
       if type(step) ~= "table" then
         SetStatus("This task cannot be ignored.")
@@ -269,7 +279,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         or (source .. " #" .. tostring(itemID))
       db[blacklist] = type(db[blacklist]) == "table" and db[blacklist] or {}
       db[blacklist][itemID] = title
-      InvalidateSourceTaskCounts()
       BuildRoute(false, nil, source .. " ignored")
     end)
     row.blacklistButton:SetScript("OnEnter", function(self)
@@ -755,7 +764,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
               or step.kind == "classSkill" and tonumber(step.spellID)
             local blacklistButtonVisible = Number(blacklistItemID)
               and blacklistItemID > 0 and blacklistItemID == math.floor(blacklistItemID)
-            row.blacklistButton:SetEnabled(not windows.frame.buildingRoute)
+            row.blacklistButton:SetEnabled(true)
             if blacklistButtonVisible then
               row.blacklistButton:ClearAllPoints()
               row.blacklistButton:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -6, 4)
@@ -815,9 +824,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             if type(step.progressText) == "string" and step.progressText ~= "" then
               detailLines[#detailLines + 1] = "Progress: " .. step.progressText
             end
-            for _, detail in ipairs(step.details or {}) do
-              detailLines[#detailLines + 1] = "   - " .. tostring(detail)
-            end
+            AppendVisibleTaskDetails(detailLines, step.details)
             detailLines[#detailLines + 1] = "Why: " .. tostring(item.reason)
             row.detail:SetHeight(#detailLines * 14)
             row.detail:SetText(table.concat(detailLines, "\n"))
@@ -962,7 +969,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       else
         row.questButton:Hide()
       end
-      row.navButton:SetEnabled(not step.futureUntilAccepted and not step.futureTurnIn)
+      row.navButton:SetEnabled(true)
       local actionButtonTextOffset = questButtonVisible and -104 or -52
       row:ClearAllPoints()
       row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
@@ -987,6 +994,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       row.title:SetHeight(28)
       row.title:SetText(tostring(step.questTitle))
       SetColor(row.title, active and ACCENT or TEXT)
+      local titleHeight = math.max(18, Number(row.title:GetStringHeight())
+        and row.title:GetStringHeight() or 0)
+      row.title:SetHeight(titleHeight)
       row.detail:ClearAllPoints()
       row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
       row.detail:SetPoint("RIGHT", row, "RIGHT", -8, 0)
@@ -997,25 +1007,26 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         or tostring(step.objectiveText)
       if step.progressText then objective = objective .. " (" .. step.progressText .. ")" end
       local detailLines = { string.format("%02d. %s", index, objective) }
-      for _, detail in ipairs(step.details or {}) do
-        detailLines[#detailLines + 1] = "   - " .. tostring(detail)
-      end
+      AppendVisibleTaskDetails(detailLines, step.details)
       detailLines[#detailLines + 1] =
         ToDo.RouteOrdering.TaskEstimateDescription(step)
       detailLines[#detailLines + 1] = "Location: "
         .. (ToDo.RouteAnalysis.DescribeTaskLocation(step, step.point)
           or StepLocation(step))
-      row.detail:SetHeight(math.max(40, #detailLines * 14))
+      row.detail:SetHeight(math.max(14, #detailLines * 14))
       row.detail:SetText(table.concat(detailLines, "\n"))
+      local detailHeight = math.max(14, Number(row.detail:GetStringHeight())
+        and row.detail:GetStringHeight() or 0)
+      row.detail:SetHeight(detailHeight)
       SetColor(row.detail, MUTED)
-      local rowHeight = math.max(94, 54 + row.detail:GetHeight())
+      local rowHeight = math.max(76, 31 + titleHeight + detailHeight)
       local blacklistItemID = step.kind == "availableQuest" and tonumber(step.questID)
         or step.kind == "classSkill" and tonumber(step.spellID)
       local blacklistButtonVisible = Number(blacklistItemID)
         and blacklistItemID > 0 and blacklistItemID == math.floor(blacklistItemID)
       if blacklistButtonVisible then rowHeight = rowHeight + 24 end
       row:SetSize(width, rowHeight)
-      row.blacklistButton:SetEnabled(not windows.frame.buildingRoute)
+      row.blacklistButton:SetEnabled(true)
       if blacklistButtonVisible then
         row.blacklistButton:ClearAllPoints()
         row.blacklistButton:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -6, 4)
@@ -1152,6 +1163,32 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.content:SetWidth(width)
     windows.frame.content:SetHeight(math.max(y, windows.frame.scroll:GetHeight()))
     if windows.frame.scroll.UpdateScrollChildRect then windows.frame.scroll:UpdateScrollChildRect() end
+  end
+
+  local function UpdateItemProgress(routeSteps)
+    if not windows.frame or not windows.frame:IsShown() then return 0 end
+    local updated = 0
+    for index, step in ipairs(routeSteps or {}) do
+      local row = rows[index]
+      if row and row:IsShown() and type(step) == "table"
+        and step.inventoryTracked == true then
+        row.step = step
+        local objective = tostring(step.objectiveText)
+        if step.progressText then
+          objective = objective .. " (" .. step.progressText .. ")"
+        end
+        local detailLines = { string.format("%02d. %s", index, objective) }
+        AppendVisibleTaskDetails(detailLines, step.details)
+        detailLines[#detailLines + 1] =
+          ToDo.RouteOrdering.TaskEstimateDescription(step)
+        detailLines[#detailLines + 1] = "Location: "
+          .. (ToDo.RouteAnalysis.DescribeTaskLocation(step, step.point)
+            or StepLocation(step))
+        row.detail:SetText(table.concat(detailLines, "\n"))
+        updated = updated + 1
+      end
+    end
+    return updated
   end
 
   local function CreateWindow()
@@ -1300,31 +1337,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.goalSearchLabel:SetJustifyH("LEFT")
     SetColor(windows.frame.goalSearchLabel, MUTED)
     windows.frame.goalSearchLabel:Hide()
-    windows.frame.searchSpaceProgress = CreateFrame("Frame", nil, windows.frame)
-    windows.frame.searchSpaceProgress:SetPoint("TOPLEFT", windows.frame.goalSearchLabel, "BOTTOMLEFT", 0, -2)
-    windows.frame.searchSpaceProgress:SetPoint("RIGHT", windows.frame.goalSearchLabel, "RIGHT", 0, 0)
-    windows.frame.searchSpaceProgress:SetHeight(4)
-    windows.frame.searchSpaceProgress.bg = windows.frame.searchSpaceProgress:CreateTexture(nil, "BACKGROUND")
-    windows.frame.searchSpaceProgress.bg:SetAllPoints()
-    windows.frame.searchSpaceProgress.bg:SetColorTexture(0.07, 0.09, 0.12, 0.9)
-    windows.frame.searchSpaceProgress.indicator =
-      windows.frame.searchSpaceProgress:CreateTexture(nil, "ARTWORK")
-    windows.frame.searchSpaceProgress.indicator:SetSize(42, 4)
-    windows.frame.searchSpaceProgress.indicator:SetColorTexture(
-      ACCENT[1], ACCENT[2], ACCENT[3], 0.9)
-    windows.frame.searchSpaceProgress:SetScript("OnUpdate", function(self, elapsed)
-      self.progressTime = (self.progressTime or 0) + elapsed * 0.8
-      local phase = self.progressTime % 2
-      local fraction = phase <= 1 and phase or 2 - phase
-      local indicatorWidth = math.min(42, self:GetWidth())
-      local travelWidth = math.max(0, self:GetWidth() - indicatorWidth)
-      self.indicator:SetWidth(indicatorWidth)
-      self.indicator:ClearAllPoints()
-      self.indicator:SetPoint("LEFT", self, "LEFT",
-        travelWidth * fraction, 0)
-    end)
-    windows.frame.searchSpaceProgress:Hide()
-
     windows.frame.routeHeading = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     windows.frame.routeHeading:SetText("ROUTE TASKS")
     SetColor(windows.frame.routeHeading, ACCENT)
@@ -1385,6 +1397,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       Render()
     end)
     windows.frame.Render = Render
+    windows.frame.UpdateItemProgress = UpdateItemProgress
     windows.frame:SetScript("OnSizeChanged", Render)
     windows.frame:SetScript("OnUpdate", function(self, elapsed)
       local routeSteps = read.Route()
@@ -1961,6 +1974,50 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
   end
 
+  function ToDo.PlanUI.GetEliteQuestLevelLead()
+    local db = read.Settings()
+    return ToDo.RouteConstraints.Normalize(db.constraints).eliteQuestLevelLead
+  end
+
+  function ToDo.PlanUI.ApplyEliteQuestLevelLead(edit, feedback)
+    local db = read.Settings()
+    local current = ToDo.RouteConstraints.Normalize(db.constraints).eliteQuestLevelLead
+    if windows.frame and windows.frame.buildingRoute then
+      edit:SetText(tostring(current))
+      return
+    end
+    local updated, reason = ToDo.RouteConstraints.SetEliteQuestLevelLead(
+      db.constraints, tonumber(edit:GetText()))
+    if not updated then
+      edit:SetText(tostring(current))
+      local feedbackFrame = feedback or ToDo.PlanUI.feedback
+      if feedbackFrame then
+        feedbackFrame:SetText(tostring(reason))
+        SetColor(feedbackFrame, { 1, 0.3, 0.3 })
+      end
+      edit:ClearFocus()
+      return
+    end
+    local changed = updated.eliteQuestLevelLead ~= current
+    db.constraints = updated
+    edit:SetText(tostring(updated.eliteQuestLevelLead))
+    edit:ClearFocus()
+    local feedbackFrame = feedback or ToDo.PlanUI.feedback
+    if feedbackFrame then feedbackFrame:SetText("") end
+    if ToDo.PlanUI.Render then ToDo.PlanUI.Render() end
+    if changed then
+      local reason = "Search constraint changed. Reload Target Goals before building."
+      local explorer = ToDo.TaskExplorer
+      if type(explorer) == "table"
+        and type(explorer.MarkPlannerInputsDirty) == "function" then
+        explorer.MarkPlannerInputsDirty(reason)
+      else
+        ToDo.RouteStaleness.Mark(reason)
+        ToDo.RouteStaleness.UpdateTaskExplorer()
+      end
+    end
+  end
+
   local function NewPlanRadio(parent, label, width, onClick)
     local radio = CreateFrame("CheckButton", nil, parent, "SettingsCheckboxTemplate")
     radio:SetSize(width, 20)
@@ -2120,9 +2177,47 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     planFrame.questGapInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
+    planFrame.eliteQuestLeadLabel = planFrame:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    planFrame.eliteQuestLeadLabel:SetPoint("TOPLEFT", planFrame, "TOPLEFT", 14, -230)
+    planFrame.eliteQuestLeadLabel:SetWidth(280)
+    planFrame.eliteQuestLeadLabel:SetJustifyH("LEFT")
+    planFrame.eliteQuestLeadLabel:SetText("Require Elite quests at player level +")
+    SetColor(planFrame.eliteQuestLeadLabel, TEXT)
+    planFrame.eliteQuestLeadInput = CreateFrame("EditBox", nil, planFrame, "InputBoxTemplate")
+    planFrame.eliteQuestLeadInput:SetAutoFocus(false)
+    planFrame.eliteQuestLeadInput:SetNumeric(true)
+    planFrame.eliteQuestLeadInput:SetMaxLetters(2)
+    planFrame.eliteQuestLeadInput:SetSize(38, 22)
+    planFrame.eliteQuestLeadInput:SetPoint(
+      "LEFT", planFrame.eliteQuestLeadLabel, "RIGHT", 4, 0)
+    planFrame.eliteQuestLeadInput:SetScript("OnEnterPressed", function(edit)
+      ToDo.PlanUI.ApplyEliteQuestLevelLead(edit, planFrame.feedback)
+    end)
+    planFrame.eliteQuestLeadInput:SetScript("OnEditFocusLost", function(edit)
+      local db = read.Settings()
+      if tonumber(edit:GetText()) == db.constraints.eliteQuestLevelLead then return end
+      local apply = edit:GetScript("OnEnterPressed")
+      if type(apply) == "function" then apply(edit) end
+    end)
+    planFrame.eliteQuestLeadInput:SetScript("OnEscapePressed", function(edit)
+      local db = read.Settings()
+      edit:SetText(tostring(db.constraints.eliteQuestLevelLead))
+      edit:ClearFocus()
+    end)
+    planFrame.eliteQuestLeadInput:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Elite quest level lead", 1, 1, 1)
+      GameTooltip:AddLine(
+        "Elite-tagged quests become available to the search only when the simulated player is at least this many levels above the quest level. Set to 0 to disable.",
+        0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    planFrame.eliteQuestLeadInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
     planFrame.horizonLabel = planFrame:CreateFontString(
       nil, "OVERLAY", "GameFontHighlightSmall")
-    planFrame.horizonLabel:SetPoint("TOPLEFT", planFrame, "TOPLEFT", 14, -230)
+    planFrame.horizonLabel:SetPoint("TOPLEFT", planFrame, "TOPLEFT", 14, -258)
     planFrame.horizonLabel:SetWidth(280)
     planFrame.horizonLabel:SetJustifyH("LEFT")
     planFrame.horizonLabel:SetText("Include quest data through player level +")
@@ -2176,7 +2271,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     planFrame.feedback = planFrame:CreateFontString(
       nil, "OVERLAY", "GameFontHighlightSmall")
     ToDo.PlanUI.feedback = planFrame.feedback
-    planFrame.feedback:SetPoint("TOPLEFT", planFrame, "TOPLEFT", 12, -268)
+    planFrame.feedback:SetPoint("TOPLEFT", planFrame, "TOPLEFT", 12, -296)
     planFrame.feedback:SetPoint("RIGHT", planFrame, "RIGHT", -12, 0)
     planFrame.feedback:SetHeight(30)
     planFrame.feedback:SetJustifyH("LEFT")
@@ -2206,6 +2301,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if not planFrame.questGapInput:HasFocus() then
       planFrame.questGapInput:SetText(tostring(db.constraints.questLevelGap))
     end
+    if not planFrame.eliteQuestLeadInput:HasFocus() then
+      planFrame.eliteQuestLeadInput:SetText(tostring(db.constraints.eliteQuestLevelLead))
+    end
     if not planFrame.horizonInput:HasFocus() then
       planFrame.horizonInput:SetText(tostring(db.constraints.planningHorizonLevels))
     end
@@ -2215,6 +2313,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       planFrame.reachLevelRadio:Disable()
       planFrame.levelInput:Disable()
       planFrame.questGapInput:Disable()
+      planFrame.eliteQuestLeadInput:Disable()
       planFrame.horizonInput:Disable()
     else
       planFrame.allTasksRadio:Enable()
@@ -2222,6 +2321,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       if levelMode and canEditPlan then planFrame.levelInput:Enable()
       else planFrame.levelInput:Disable() end
       planFrame.questGapInput:Enable()
+      planFrame.eliteQuestLeadInput:Enable()
       planFrame.horizonInput:Enable()
     end
     if levelMode then

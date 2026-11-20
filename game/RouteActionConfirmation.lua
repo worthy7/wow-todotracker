@@ -42,6 +42,102 @@ function Confirmation.ExpectedAction(step)
   end
 end
 
+local function copyFields(value)
+  local copy = {}
+  for key, item in pairs(type(value) == "table" and value or {}) do
+    copy[key] = item
+  end
+  return copy
+end
+
+function Confirmation.ApplyQuestEventToPlannerInputs(snapshot, eventName,
+    questID, eventTasks)
+  questID = tonumber(questID)
+  if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table"
+    or not questID or questID <= 0 or questID ~= math.floor(questID)
+    or (eventName ~= "QUEST_ACCEPTED" and eventName ~= "QUEST_TURNED_IN") then
+    return snapshot, false
+  end
+
+  local updated = copyFields(snapshot)
+  local changed = false
+  local hasEventTasks = eventName == "QUEST_ACCEPTED"
+    and type(eventTasks) == "table"
+  local function matches(task)
+    if type(task) ~= "table" then return false end
+    local taskQuestID = tonumber(task.questID or task.bookQuestID)
+    return taskQuestID == questID
+      or tonumber(task.plannedForAvailableQuestID) == questID
+  end
+  local function taskList(items, conditional)
+    local kept, activated = {}, {}
+    for _, task in ipairs(type(items) == "table" and items or {}) do
+      local plannedForQuest = type(task) == "table"
+        and tonumber(task.plannedForAvailableQuestID) == questID
+      local acceptedPickup = type(task) == "table"
+        and task.kind == "availableQuest" and tonumber(task.questID) == questID
+      local replaceAcceptedTask = hasEventTasks
+        and type(task) == "table" and tonumber(task.questID) == questID
+      local remove = eventName == "QUEST_TURNED_IN" and matches(task)
+        or eventName == "QUEST_ACCEPTED"
+          and (plannedForQuest or acceptedPickup or replaceAcceptedTask)
+      if remove then
+        changed = true
+        if eventName == "QUEST_ACCEPTED" and plannedForQuest and not hasEventTasks then
+          local active = copyFields(task)
+          active.futureUntilAccepted = nil
+          active.futureQuestStage = nil
+          active.futureTurnIn = nil
+          active.plannedForAvailableQuestID = nil
+          activated[#activated + 1] = active
+        end
+      else
+        kept[#kept + 1] = task
+      end
+    end
+    return kept, activated
+  end
+
+  local taskListResult, fallbackTasks = taskList(snapshot.tasks, false)
+  local conditionalResult, fallbackConditional =
+    taskList(snapshot.conditionalTasks, true)
+  updated.tasks = taskListResult
+  updated.conditionalTasks = conditionalResult
+  for _, task in ipairs(fallbackConditional) do
+    taskListResult[#taskListResult + 1] = task
+  end
+  for _, task in ipairs(fallbackTasks) do
+    taskListResult[#taskListResult + 1] = task
+  end
+
+  if hasEventTasks then
+    local seen = {}
+    for _, task in ipairs(taskListResult) do
+      if type(task) == "table" and type(task.routeKey) == "string" then
+        seen[task.routeKey] = true
+      end
+    end
+    for _, task in ipairs(eventTasks) do
+      if type(task) == "table" and task.kind ~= "availableQuest"
+        and matches(task) then
+        local routeKey = task.routeKey
+        if type(routeKey) ~= "string" or not seen[routeKey] then
+          local active = copyFields(task)
+          active.futureUntilAccepted = nil
+          active.futureQuestStage = nil
+          active.futureTurnIn = nil
+          active.plannedForAvailableQuestID = nil
+          taskListResult[#taskListResult + 1] = active
+          if type(routeKey) == "string" then seen[routeKey] = true end
+          changed = true
+        end
+      end
+    end
+  end
+
+  return updated, changed
+end
+
 function Confirmation.FindUnexpectedAvailableQuestIDs(previousAvailability,
     currentAvailability, steps)
   local previous = type(previousAvailability) == "table"

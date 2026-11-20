@@ -427,6 +427,9 @@ function Runtime:begin_plan(stateExport, options)
       environment.ROUTE_CAPTURE_SEARCH_TREE = nil
       environment.ROUTE_SEARCH_MAX_EXPANSIONS = nil
     end
+    if self._runtime and type(self._runtime.SetSearchEventCallback) == "function" then
+      self._runtime.SetSearchEventCallback(nil)
+    end
   end
   function job.Cancel()
     if finished then return end
@@ -446,6 +449,11 @@ function Runtime:begin_plan(stateExport, options)
         environment = self._environment
         environment.ROUTE_CAPTURE_SEARCH_TREE = captureTree
         environment.ROUTE_SEARCH_MAX_EXPANSIONS = maxExpansions
+        local callbackSet, callbackError =
+          self._runtime.SetSearchEventCallback(options.onSearchEvent)
+        if not callbackSet then
+          error(callbackError or "Could not configure search event capture.", 0)
+        end
         return self._runtime.BeginBuild()
       end)
       if not ok then

@@ -21,6 +21,8 @@ Core ideas:
   runs at a time; state operations during a job return 409. A job can be
   paused and resumed with `POST /api/plan/pause` and
   `POST /api/plan/resume`; cancellation remains available to API clients.
+  Optional lightweight search events can be read from `/api/plan/events` using
+  a sequence cursor; the server retains a bounded 20,000-event ring per job.
   Submission queues the job without loading the character. The first run may
   briefly block on cold master-data initialization; subsequent planning work
   yields cooperatively.
@@ -39,12 +41,15 @@ Core ideas:
 | `/api/candidate/apply` | POST | Apply one planner candidate; returns the new state |
 | `/api/plan` | POST | Start the async full-plan build job |
 | `/api/plan/job` | GET | Poll job status, progress, and the finished plan |
+| `/api/plan/events?after=N` | GET | Read bounded optimizer playback events after sequence N |
 | `/api/plan/pause` | POST | Pause the active plan job without discarding its search |
 | `/api/plan/resume` | POST | Resume the paused plan job |
 | `/api/plan/cancel` | POST | Cancel the running job |
 
-Every POST body includes `state` (the TTFW export) and may include `settings`
-(planner settings override, including `constraints`). The finished plan
+Plan submissions may set `captureSearchEvents` to include lightweight progress
+and incumbent-route events. Every POST body includes `state` (the TTFW export)
+and may include `settings` (planner settings override, including
+`constraints`). The finished plan
 snapshot includes a state export for every route step, so inspecting the
 state at a plan step is just another request with that export.
 
@@ -201,14 +206,28 @@ and search, and the same control resumes that job. Selecting a planned step
 switches to that step's captured state export and refreshes the candidates.
 Build route can also capture a bounded search tree (up to 1,000 trace entries).
 Expand its branches to inspect costs, lower bounds, duplicate state prunes,
-incumbent improvements, and branches cut by the current best, or download the
-captured trace as JSON. The export includes the run's stop reason, expansion
-counts, active branch and remaining candidate/travel choices at the cutoff,
+incumbent improvements, and branches cut by the current best, or open the
+captured trace as JSON in a new tab. The export includes the run's stop reason,
+expansion counts, active branch and remaining candidate/travel choices at the cutoff,
 run-wide counts for memoized-state, lower-bound, and incumbent-branch prunes,
 and the best route found, even when the tree itself is truncated. Tree capture
 is diagnostic and can be disabled when timing the planner. Capturing a tree
 also applies the configured expansion limit; if reached, any returned route
 is explicitly marked as unproven. Uncheck capture to run an unlimited search.
+
+The separate **Open optimizer visualizer** tab polls the running job's
+lightweight event stream. Open it before or during a build; playback follows
+the explored branch and brightly highlights the complete latest best route.
+Pause, step, scrub,
+zoom, or pan the visualization without pausing the optimizer. **Fit graph**
+zooms out to show all currently explored branches; the mouse wheel can zoom out
+further when needed. **Save trace**
+exports the events as JSON; the visualizer can replay that file later with
+**Replay trace**. Event capture is enabled by default and emits progress
+snapshots every ten expanded states plus incumbent and lifecycle events. The
+server keeps only the newest 20,000 events per job; a viewer that falls behind
+is told when its live trace has a gap. This event capture does not calculate
+additional planner bounds.
 
 ## Service API for tests and scripts
 

@@ -11,7 +11,48 @@ local function HasWorldPoint(point)
   return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
 end
 
-function Snapshot.ReadBagItems(game)
+function Snapshot.ReadBagItems(game, itemIDs)
+  if type(game) ~= "table" then
+    return nil, "The WoW client does not expose a bag inventory snapshot."
+  end
+  if type(itemIDs) == "table" then
+    local requested, seen = {}, {}
+    for _, rawItemID in ipairs(itemIDs) do
+      local itemID = tonumber(rawItemID)
+      if Number(itemID) and itemID > 0 and itemID == math.floor(itemID)
+        and not seen[itemID] then
+        requested[#requested + 1] = itemID
+        seen[itemID] = true
+      end
+    end
+    if #requested == 0 then return {} end
+
+    local getItemCount = game.GetItemCount
+    if type(getItemCount) ~= "function" then
+      local itemAPI = game.C_Item
+      getItemCount = type(itemAPI) == "table" and itemAPI.GetItemCount
+    end
+    if type(getItemCount) == "function" then
+      local counts = {}
+      for _, itemID in ipairs(requested) do
+        local ok, count = pcall(getItemCount, itemID, false)
+        if not ok or not Number(count) or count < 0 then
+          return nil, "Could not read bag count for item #" .. tostring(itemID)
+            .. ": " .. tostring(count)
+        end
+        counts[itemID] = count
+      end
+      return counts
+    end
+
+    local allCounts, reason = Snapshot.ReadBagItems(game)
+    if type(allCounts) ~= "table" then return nil, reason end
+    local counts = {}
+    for _, itemID in ipairs(requested) do
+      counts[itemID] = tonumber(allCounts[itemID] or allCounts[tostring(itemID)]) or 0
+    end
+    return counts
+  end
   if type(game) ~= "table" or type(game.GetBagItemCounts) ~= "function" then
     return nil, "The WoW client does not expose a bag inventory snapshot."
   end

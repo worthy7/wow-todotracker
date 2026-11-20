@@ -9,6 +9,7 @@ local DEFAULT_PORT = 8765
 local MAX_HEADER_BYTES = 16 * 1024
 local MAX_HEADER_COUNT = 100
 local INDEX_PATH = offlineDir .. "\\fakewow_web.html"
+local VISUALIZER_PATH = offlineDir .. "\\optimizer_visualizer.html"
 local RUNTIME = api.NewRuntime()
 
 local STATUS_TEXT = {
@@ -153,6 +154,15 @@ local function readIndex()
   return body
 end
 
+local function readVisualizer()
+  local file, openError = io.open(VISUALIZER_PATH, "rb")
+  if not file then error("Could not read the optimizer visualizer: "
+    .. tostring(openError), 0) end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
 local function handle(client, port)
   client:settimeout(20)
   local request, requestError, requestStatus = readRequest(client)
@@ -169,12 +179,20 @@ local function handle(client, port)
       local ok, body = pcall(readIndex)
       if not ok then return send(client, 500, { error = tostring(body) }) end
       return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/optimizer_visualizer.html" then
+      local ok, body = pcall(readVisualizer)
+      if not ok then return send(client, 500, { error = tostring(body) }) end
+      return send(client, 200, body, "text/html; charset=utf-8")
     elseif path == "/api/states" then
       local ok, result = pcall(api.GetStates)
       if not ok then return send(client, 500, { error = tostring(result) }) end
       return send(client, 200, result)
     elseif path == "/api/plan/job" then
       local status, result = api.Handle(path, nil, RUNTIME)
+      return send(client, status, result)
+    elseif path == "/api/plan/events" then
+      local after = tonumber(request.target:match("[?&]after=(%d+)")) or 0
+      local status, result = api.Handle(path, { after = after }, RUNTIME)
       return send(client, status, result)
     end
     return send(client, 404, { error = "Not found." })

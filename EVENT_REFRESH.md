@@ -12,20 +12,23 @@ The dependency ledger below is not a promise that every event currently starts
 source evaluation. `RouteEventPolicy.ShouldRefresh` currently returns false
 for every event, so the generic event path does not recollect sources or rerun
 the planner. `HandleAddonEvent` still reads event-relevant WoW APIs and
-reconciles supported, already-planned actions in place. If it finds an
-unexpected quest or task, it logs a warning, marks the plan stale with a
-reason, and exposes a rebuild action in Task Explorer. It preserves the
-current route until the user rebuilds; it does not insert the task or
-automatically replan. Route-input changes and contradicted planned actions can
-also mark the plan stale. A successful route evaluation clears the stale
-notice.
+reconciles supported, already-planned actions in place. Confirmed quest
+acceptance and turn-in events also update matching Target Goals tasks from the
+event and targeted quest data; they do not recollect unrelated sources or
+re-optimize the route. The tracker keeps the current route and marks it stale
+until tasks are explicitly reloaded and the route is rebuilt. Unexpected
+quests or tasks are surfaced with a warning and stale-plan reason. Route-input
+changes and contradicted planned actions can also mark the plan stale.
+Confirmed quest-state changes cancel an active route optimization before
+reconciliation. Turn-in handling advances the local projected state but does
+not scan all quests for newly available follow-ups; those appear after an
+explicit task reload.
 
-There are separate build paths: a changed taxi capture can request a rebuild
-when automatic rebuilding is allowed, open-on-login can request the initial
-build, catalog initialization can request a build when no route exists, route
-input changes can request one according to the auto-rebuild setting, and the
-user can explicitly build a route. The action entries below describe which
-task sources or route inputs are relevant if such an evaluation occurs.
+Route builds can be requested by startup/readiness paths, changed route inputs,
+or the user. A taxi capture no longer requests source refresh or route
+optimization: changed flight-master data is saved and reported as requiring an
+explicit task reload. The action entries below describe which task sources or
+route inputs are relevant if an evaluation occurs.
 
 ## What “recollect” and “reorder” mean
 
@@ -41,8 +44,8 @@ task sources or route inputs are relevant if such an evaluation occurs.
   progress-only change does not. Matching task and planning-state snapshots
   keep the current order.
 - A confirmed in-place route action can update the active route without a
-  source recollection. Manual builds and confirmed taxi-capture changes may
-  explicitly force ordering; ordinary events do not.
+  source recollection. Confirmed quest events update Target Goals, but do not
+  re-optimize the installed route. Ordinary events do not force ordering.
 
 ## Task-source types
 
@@ -91,19 +94,24 @@ source evaluation.
   tasks by stable route keys and activated in their existing positions. The
   optimizer is skipped when the projected and live task sets reconcile
   exactly; a mismatch falls back to the conservative route reorder.
-- **Recollect:** Yes, unless the active route action is confirmed and reconciled
-  incrementally.
-- **Reorder:** Yes if route stops are added, removed, or changed; otherwise no.
+- **Recollect:** No broad source recollection. The event updates quest tasks
+  from projected stages or a targeted collection of this quest only.
+- **Reorder:** No. Matching Target Goals tasks and the tracker are updated
+  immediately, then the route is marked stale until the user reloads tasks and
+  rebuilds it.
 
 ### A quest is abandoned or removed
 
-- **Detect:** `QUEST_REMOVED` plus a removed quest ID in the quest-log snapshot.
-  A mismatched event is ignored.
+- **Detect:** a removed quest ID in the `QUEST_LOG_UPDATE` snapshot.
+  `QUEST_REMOVED` is not subscribed by the planner because the client can also
+  emit it during a turn-in; `/todotracker events` does not record it either.
 - **Source state:** `questObjectives`, `pvpQuests`, `availableQuests`, `books`.
 - **Tasks that may differ:** stops belonging to the removed quest, quests whose
   prerequisites changed, and book tasks.
-- **Recollect:** Yes, unless reconciled as a confirmed active-route action.
-- **Reorder:** Yes if the resulting route stops differ; otherwise no.
+- **Recollect:** No automatic source scan. The snapshot reports the removal;
+  reload tasks to refresh dependent quest and book tasks.
+- **Reorder:** No automatic ordering. The route remains stale until tasks are
+  reloaded and the user rebuilds it.
 
 ### A quest is turned in
 
@@ -113,10 +121,11 @@ source evaluation.
 - **Source state:** `questObjectives`, `pvpQuests`, `availableQuests`, `books`.
 - **Tasks that may differ:** the completed quest's turn-in, newly unlocked
   quests, PvP tasks, and book pickup/turn-in tasks.
-- **Recollect:** Only when the turn-in cannot be reconciled against the active
-  route; newly unlocked available quests are checked for a confirmed active turn-in.
-- **Reorder:** Only when task membership or route inputs change. Removing a
-  confirmed task is applied to the current route without rebuilding it.
+- **Recollect:** No broad source recollection. The completed quest's tasks are
+  removed from Target Goals and the tracker from the confirmed event. The
+  projected action state advances without reevaluating global availability.
+- **Reorder:** No. The current route is not re-optimized; it is marked stale
+  until the user reloads tasks and rebuilds it.
 
 ### A quest objective's progress changes
 
@@ -150,9 +159,14 @@ source evaluation.
 
 ### Bag contents change
 
-- **Detect:** `BAG_UPDATE_DELAYED` does not trigger a route refresh. Quest
-  progress is handled through `QUEST_LOG_UPDATE`; possible library books are
-  checked through `ITEM_PUSH`.
+- **Detect:** `BAG_UPDATE_DELAYED` does not trigger a route refresh. Bag-backed
+  progress reconciliation is coalesced into one deferred check per 150 ms
+  burst, querying only route-referenced item counts when the client exposes
+  that API and falling back to a bag snapshot only when needed. Intermediate
+  count changes update visible item rows in place; a full render occurs only
+  when an objective becomes satisfied or unsatisfied. No-op bag events skip
+  route hashing and UI work. Quest progress is handled through
+  `QUEST_LOG_UPDATE`; possible library books are checked through `ITEM_PUSH`.
 - **Recollect:** No. Bag updates alone do not change tracked route sources.
 
 ### A library book is added
@@ -169,16 +183,20 @@ source evaluation.
 
 ## Route event trace
 
-`/todotracker log` records one compact summary for each handled event. It
+`/todotracker log` records compact summaries for route-relevant events. It
 reports the event, inferred action, sources selected for evaluation, whether the
 ordered route changed, and millisecond timings for event handling, debounce
 wait, per-source refresh/cache lookup, route comparison, ordering, other
 evaluation work, and end-to-end duration. When several events coalesce into
 one evaluation, each event gets a summary sharing its timings and route result.
-Only after the source and route-input comparison detects a difference does the
-logger report that route ordering started. Events with no relevant state delta
-report zero route-ordering work. `/todotracker events` remains the separate raw
-payload logger.
+Bag events are coalesced separately and logged only when tracked item progress
+crosses an objective threshold; intermediate count updates do not rebuild the
+route UI or produce traces. No-op bag events skip route work and do not produce
+traces. Only after
+the source and route-input comparison detects a difference does the logger
+report that route ordering started. Events with no relevant state delta report
+zero route-ordering work. `/todotracker events` remains the separate raw payload
+logger.
 
 Automatic evaluations use a 3-second trailing debounce with no maximum window.
 Each later event resets the timer, so evaluation starts after 3 seconds without
@@ -226,15 +244,18 @@ signals this client emits.
 ### A taxi-map capture finds changed node data
 
 - **Detect:** `TAXIMAP_OPENED` or `TAXI_NODE_STATUS_CHANGED` schedules a delayed
-  taxi-dialog capture. The capture compares saved node data; an unchanged
-  capture is ignored.
+  taxi-dialog capture. The event handler does not query taxi nodes itself.
+  One deferred capture reads and saves the open master's `GetAllTaxiNodes`
+  snapshot; a second attempt is scheduled only if the first finds no current
+  master snapshot.
 - **Source state:** `flightPaths`; `availableQuests` is also refreshed during
-  the route evaluation.
+  a later explicit task reload.
 - **Tasks that may differ:** flight-path tasks and available-quest anchors.
-- **Recollect:** Yes when captured data changed. A confirmed active flight
-  action may instead be reconciled incrementally.
-- **Reorder:** Yes for a changed capture unless the active action is
-  incrementally reconciled.
+- **Recollect:** No. Changed flight-path state is saved and the user is told
+  to reload tasks; opening the flight master does not recollect any task source.
+  Unchanged snapshots do not refresh Task Explorer or the route UI.
+- **Reorder:** No. The current route is marked stale when captured data or a
+  confirmed flight-path action changes its relevance.
 
 ### The player enters the world
 
@@ -249,13 +270,12 @@ signals this client emits.
 
 ### The player changes zones
 
-- **Detect:** `ZONE_CHANGED_NEW_AREA`; the new zone/origin is compared as a
-  route-planning input.
-- **Source state:** `skillUpgrades`, `availableQuests`.
-- **Tasks that may differ:** zone-sensitive skill tasks and available-quest
-  candidates.
-- **Evaluate:** Yes for those sources.
-- **Reorder:** Only when task state or the route origin changed.
+- **Detect:** `ZONE_CHANGED_NEW_AREA`; invalidate an active goal search because
+  its starting position may have changed, then return without route hashing.
+- **Source state:** None. Quest availability depends on quest/player state, not
+  the current zone; the new origin is read when a route is next built.
+- **Evaluate / recollect / reorder:** No. A zone transition alone does not
+  change task data or rebuild the installed route.
 
 ### The hearthstone bind location changes
 

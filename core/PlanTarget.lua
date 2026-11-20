@@ -71,6 +71,7 @@ function PlanTarget.BuildRuntimeGoalPlan(value, constraints)
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
     constraints = {
       questLevelGap = normalizedConstraints.questLevelGap,
+      eliteQuestLevelLead = normalizedConstraints.eliteQuestLevelLead,
     },
   })
 end

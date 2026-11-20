@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ToDoTracker Optimizer Visualizer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 14px/1.45 system-ui, sans-serif;
+      background: #10151c;
+      color: #e6edf5;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+    header {
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding: 12px 16px; background: #19212c; border-bottom: 1px solid #303b49;
+    }
+    h1 { margin: 0; font-size: 18px; }
+    button, select, input { font: inherit; }
+    button, select, .file-button {
+      color: #e6edf5; background: #283647; border: 1px solid #45566b;
+      border-radius: 5px; padding: 6px 10px;
+    }
+    button { cursor: pointer; }
+    button:hover, .file-button:hover { background: #34475d; }
+    button:disabled { opacity: .5; cursor: default; }
+    .file-button { display: inline-block; cursor: pointer; }
+    #trace-file { display: none; }
+    #status { color: #a9bacd; flex: 1 1 280px; min-width: 180px; }
+    main { flex: 1; min-height: 340px; position: relative; }
+    canvas { display: block; width: 100%; height: 100%; min-height: 340px; }
+    footer {
+      display: grid; grid-template-columns: minmax(200px, 1fr) auto;
+      gap: 10px 18px; align-items: center; padding: 10px 16px;
+      background: #19212c; border-top: 1px solid #303b49;
+    }
+    #timeline { width: 100%; }
+    #metrics { color: #a9bacd; text-align: right; white-space: nowrap; }
+    #selection { grid-column: 1 / -1; color: #a9bacd; min-height: 1.5em; }
+    .legend { display: flex; gap: 12px; flex-wrap: wrap; color: #a9bacd; }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+    @media (max-width: 650px) {
+      footer { grid-template-columns: 1fr; }
+      #metrics { text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Optimizer search</h1>
+    <button id="play" type="button">Pause playback</button>
+    <button id="step" type="button">Step</button>
+    <label>Speed
+      <select id="speed">
+        <option value="4">4×</option>
+        <option value="12" selected>12×</option>
+        <option value="30">30×</option>
+        <option value="80">80×</option>
+      </select>
+    </label>
+    <button id="follow" type="button">Follow search</button>
+    <button id="fit" type="button">Fit graph</button>
+    <button id="export" type="button">Save trace</button>
+    <label class="file-button" for="trace-file">Replay trace…</label>
+    <input id="trace-file" type="file" accept=".json,application/json">
+    <div id="status" role="status">Waiting for an optimizer job. Start a build in the other tab.</div>
+    <div class="legend">
+      <span><i class="dot" style="background:#63d8ff"></i>Active</span>
+      <span><i class="dot" style="background:#45ff96"></i>Best route</span>
+      <span><i class="dot" style="background:#f0b45a"></i>Pruned</span>
+      <span><i class="dot" style="background:#8391a3"></i>Explored</span>
+    </div>
+  </header>
+  <main><canvas id="graph" aria-label="Animated optimizer search graph"></canvas></main>
+  <footer>
+    <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Trace playback position">
+    <div id="metrics">No search events yet</div>
+    <div id="selection">Open this page before or during a build to watch the search. Playback controls affect only the visualization.</div>
+  </footer>
+  <script>
+    (() => {
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const canvas = $("graph");
+      const context = canvas.getContext("2d");
+      const nodes = new Map();
+      const children = new Map();
+      const events = [];
+      const root = {
+        key: "root", parentKey: null, depth: 0, task: "Start",
+        status: "explored", children: [], traversals: 0, incumbent: false
+      };
+      nodes.set(root.key, root);
+      let eventCursor = 0;
+      let playbackIndex = -1;
+      let playing = true;
+      let live = true;
+      let jobID = null;
+      let searchStatus = "idle";
+      let activeNode = root;
+      let selectedNode = null;
+      let latestProgress = null;
+      let lastFrame = 0;
+      let lastDraw = 0;
+      let accumulator = 0;
+      let zoom = 1;
+      const MIN_ZOOM = 0.05;
+      const MAX_ZOOM = 3;
+      let manualPan = false;
+      let panX = 0;
+      let panY = 0;
+      let dragging = null;
+      let graphBounds = { width: 1, height: 1 };
+      let captureGap = false;
+      let eventCatchup = false;
+      let pollTimer = null;
+
+      function routeKey(step, index) {
+        return String(step.routeKey || step.task || `step-${index + 1}`);
+      }
+
+      function getOrCreatePath(path, visitNode) {
+        let parent = root;
+        const keys = [];
+        path.forEach((step, index) => {
+          const part = routeKey(step, index);
+          keys.push(part);
+          const key = JSON.stringify(keys);
+          let node = nodes.get(key);
+          if (!node) {
+            node = {
+              key, parentKey: parent.key, depth: parent.depth + 1,
+              task: step.task || step.stop?.questTitle || step.stop?.objectiveText
+                || part,
+              routeKey: step.routeKey || null,
+              status: "explored", children: [], traversals: 0, incumbent: false
+            };
+            nodes.set(key, node);
+            parent.children.push(node);
+          }
+          node.traversals += 1;
+          if (visitNode) visitNode(node);
+          parent = node;
+        });
+        return parent;
+      }
+
+      function resetGraph() {
+        nodes.clear();
+        children.clear();
+        root.children = [];
+        root.traversals = 0;
+        root.status = "explored";
+        root.incumbent = false;
+        nodes.set(root.key, root);
+        activeNode = root;
+        latestProgress = null;
+        selectedNode = null;
+      }
+
+      function applyEvent(event) {
+        if (event.type === "progress") {
+          if (activeNode && activeNode.status === "active") activeNode.status = "explored";
+          const pathNode = getOrCreatePath(Array.isArray(event.path) ? event.path : []);
+          pathNode.status = "active";
+          activeNode = pathNode;
+          latestProgress = event;
+          searchStatus = "running";
+          if (!manualPan) panTo(pathNode);
+        } else if (event.type === "incumbent") {
+          for (const node of nodes.values()) node.incumbent = false;
+          const pathNode = getOrCreatePath(
+            Array.isArray(event.path) ? event.path : [],
+            (node) => { node.incumbent = true; });
+          activeNode = pathNode;
+          if (!manualPan) panTo(pathNode);
+          latestProgress = {
+            ...latestProgress,
+            expandedStates: event.expandedStates,
+            bestEstimatedSeconds: event.bestEstimatedSeconds
+          };
+        } else if (event.type === "finished") {
+          searchStatus = event.status || "done";
+          live = false;
+        } else if (event.type === "paused" || event.type === "resumed") {
+          searchStatus = event.type;
+        } else if (event.type === "started") {
+          searchStatus = "running";
+        }
+      }
+
+      function rebuildTo(index) {
+        resetGraph();
+        const end = Math.min(index, events.length - 1);
+        for (let position = 0; position <= end; position += 1) {
+          applyEvent(events[position]);
+        }
+        playbackIndex = end;
+        updateControls();
+        draw();
+      }
+
+      function loadEventTrace(trace) {
+        const records = Array.isArray(trace) ? trace
+          : Array.isArray(trace?.events) ? trace.events : null;
+        if (!records) throw new Error("Trace JSON must contain an events array.");
+        events.splice(0, events.length, ...records.filter((item) =>
+          item && typeof item.type === "string"));
+        eventCursor = events.reduce((max, event) =>
+          Math.max(max, Number(event.sequence) || 0), 0);
+        resetGraph();
+        playbackIndex = -1;
+        live = false;
+        playing = false;
+        searchStatus = "replay";
+        $("status").textContent = `Loaded ${events.length} trace event(s) from file.`;
+        updateControls();
+        draw();
+      }
+
+      function updateControls() {
+        $("timeline").max = String(Math.max(0, events.length - 1));
+        $("timeline").value = String(Math.max(0, playbackIndex));
+        $("play").textContent = playing ? "Pause playback" : "Play";
+        $("metrics").textContent = latestProgress
+          ? `Expanded ${latestProgress.expandedStates || 0} · depth ${latestProgress.currentBranchDepth || 0}`
+            + ` · memoized ${latestProgress.memoizedStates || 0}`
+            + ` · best ${Number.isFinite(latestProgress.bestEstimatedSeconds)
+              ? `${latestProgress.bestEstimatedSeconds.toFixed(1)}s` : "not found"}`
+          : `${events.length} event(s)`;
+        if (selectedNode) {
+          $("selection").textContent = `${selectedNode.task} · depth ${selectedNode.depth}`
+            + ` · visited ${selectedNode.traversals || 0} time(s)`
+            + (selectedNode.incumbent ? " · on an incumbent route" : "");
+        } else if (captureGap) {
+          $("selection").textContent =
+            "The live event buffer rolled over before this viewer caught up; the displayed trace has a gap.";
+        } else {
+          $("selection").textContent = live
+            ? "Live search events arrive every 10 expanded states. Playback controls affect only this view."
+            : `${events.length} event(s) · ${searchStatus}. Select a node to inspect its branch.`;
+        }
+      }
+
+      function layout() {
+        let leaf = 0;
+        function visit(node) {
+          if (!node.children.length) {
+            node.y = leaf++ * 30;
+          } else {
+            node.y = node.children.reduce((sum, child) =>
+              sum + visit(child), 0) / node.children.length;
+          }
+          node.x = node.depth * 210;
+          return node.y;
+        }
+        visit(root);
+        graphBounds = {
+          width: Math.max(1, (root.depth + 1) * 210),
+          height: Math.max(1, leaf * 30)
+        };
+      }
+
+      function panTo(node) {
+        layout();
+        panX = node.x;
+        panY = node.y;
+      }
+
+      function fitGraph() {
+        layout();
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const node of nodes.values()) {
+          minX = Math.min(minX, node.x);
+          minY = Math.min(minY, node.y);
+          maxX = Math.max(maxX, node.x);
+          maxY = Math.max(maxY, node.y);
+        }
+        const width = Math.max(1, canvas.clientWidth);
+        const height = Math.max(1, canvas.clientHeight);
+        const graphWidth = Math.max(1, maxX - minX + 200);
+        const graphHeight = Math.max(1, maxY - minY + 40);
+        zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM,
+          (width - 64) / graphWidth, (height - 64) / graphHeight));
+        panX = (minX + maxX) / 2;
+        panY = (minY + maxY) / 2;
+        manualPan = true;
+        draw();
+      }
+
+      function nodeColor(node) {
+        if (node.status === "pruned" || node.status?.startsWith("pruned")) return "#f0b45a";
+        if (node.incumbent) return "#45ff96";
+        if (node.status === "active") return "#63d8ff";
+        return "#8391a3";
+      }
+
+      function draw() {
+        const ratio = window.devicePixelRatio || 1;
+        const width = Math.max(1, canvas.clientWidth);
+        const height = Math.max(1, canvas.clientHeight);
+        if (canvas.width !== Math.round(width * ratio)
+          || canvas.height !== Math.round(height * ratio)) {
+          canvas.width = Math.round(width * ratio);
+          canvas.height = Math.round(height * ratio);
+        }
+        context.setTransform(ratio, 0, 0, ratio, 0, 0);
+        context.clearRect(0, 0, width, height);
+        layout();
+        context.save();
+        context.translate(width / 2 + (panX ? -panX * zoom : 0),
+          height / 2 + (panY ? -panY * zoom : 0));
+        context.scale(zoom, zoom);
+        context.lineWidth = 1 / zoom;
+        for (const node of nodes.values()) {
+          for (const child of node.children) {
+            context.beginPath();
+            context.moveTo(node.x, node.y);
+            context.lineTo(child.x, child.y);
+            context.strokeStyle = child.incumbent ? "#45ff96" : "#33404e";
+            context.lineWidth = (child.incumbent ? 3 : 1) / zoom;
+            context.stroke();
+          }
+        }
+        const pulse = 5 + Math.sin(performance.now() / 180) * 1.5;
+        for (const node of nodes.values()) {
+          context.beginPath();
+          context.arc(node.x, node.y, node === activeNode ? pulse : 4, 0, Math.PI * 2);
+          context.fillStyle = nodeColor(node);
+          context.fill();
+          if (node === selectedNode) {
+            context.beginPath();
+            context.arc(node.x, node.y, 9, 0, Math.PI * 2);
+            context.strokeStyle = "#ffffff";
+            context.lineWidth = 1.5;
+            context.stroke();
+          }
+          if (zoom >= 0.72) {
+            context.font = "12px system-ui";
+            context.fillStyle = "#c5d0dc";
+            context.fillText(node.task, node.x + 10, node.y + 4);
+          }
+        }
+        context.restore();
+      }
+
+      function animate(now) {
+        const elapsed = Math.min(.25, (now - lastFrame) / 1000 || 0);
+        lastFrame = now;
+        if (playing && playbackIndex < events.length - 1) {
+          accumulator += elapsed * Number($("speed").value);
+          const advance = Math.floor(accumulator);
+          if (advance > 0) {
+            accumulator -= advance;
+            const target = Math.min(events.length - 1, playbackIndex + advance);
+            for (let index = playbackIndex + 1; index <= target; index += 1) {
+              applyEvent(events[index]);
+            }
+            playbackIndex = target;
+            updateControls();
+          }
+        } else if (playing && !live && playbackIndex >= events.length - 1) {
+          playing = false;
+          updateControls();
+        }
+        if (now - lastDraw >= 50) {
+          lastDraw = now;
+          draw();
+        }
+        requestAnimationFrame(animate);
+      }
+
+      async function pollEvents() {
+        if (!live && searchStatus === "replay") return;
+        try {
+          const response = await fetch(`/api/plan/events?after=${eventCursor}`);
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || `Event poll failed (${response.status}).`);
+          if (jobID !== result.jobID && result.jobID !== null) {
+            jobID = result.jobID;
+            eventCursor = 0;
+            events.length = 0;
+            resetGraph();
+            playbackIndex = -1;
+            playing = true;
+            live = true;
+            captureGap = false;
+          }
+          if (result.droppedThroughSequence > eventCursor) captureGap = true;
+          if (Array.isArray(result.events) && result.events.length) {
+            events.push(...result.events);
+            eventCursor = result.events[result.events.length - 1].sequence;
+            if (playbackIndex < 0 && playing) playbackIndex = -1;
+          }
+          eventCatchup = eventCursor < (result.latestSequence || 0);
+          searchStatus = result.status || "idle";
+          if (["done", "failed", "cancelled"].includes(searchStatus)) live = false;
+          const hasPlaybackEvents = events.some((event) =>
+            event.type === "progress" || event.type === "incumbent");
+          if (!hasPlaybackEvents && ["running", "paused", "done"].includes(searchStatus)) {
+            $("status").textContent =
+              "Job is active or complete, but playback capture was disabled.";
+          } else if (searchStatus === "idle") {
+            $("status").textContent = "Waiting for an optimizer job. Start a build in the other tab.";
+          } else {
+            $("status").textContent = `Job ${jobID}: ${searchStatus}`
+              + (live ? " · following live search" : " · trace retained for replay");
+          }
+          updateControls();
+        } catch (error) {
+          $("status").textContent = `Could not read optimizer events: ${error.message}`;
+        }
+        if (live || eventCatchup || searchStatus === "idle"
+          || searchStatus === "paused" || searchStatus === "running") {
+          pollTimer = setTimeout(pollEvents, 300);
+        }
+      }
+
+      $("play").addEventListener("click", () => {
+        playing = !playing;
+        if (playing && !live && playbackIndex >= events.length - 1) rebuildTo(-1);
+        updateControls();
+      });
+      $("step").addEventListener("click", () => {
+        playing = false;
+        const next = Math.min(events.length - 1, playbackIndex + 1);
+        if (next >= 0) {
+          for (let index = playbackIndex + 1; index <= next; index += 1) {
+            applyEvent(events[index]);
+          }
+          playbackIndex = next;
+        }
+        updateControls();
+      });
+      $("follow").addEventListener("click", () => {
+        manualPan = false;
+        panTo(activeNode);
+        draw();
+      });
+      $("fit").addEventListener("click", fitGraph);
+      $("timeline").addEventListener("change", (event) => {
+        playing = false;
+        manualPan = true;
+        rebuildTo(Number(event.target.value));
+      });
+      $("trace-file").addEventListener("change", async (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        try {
+          loadEventTrace(JSON.parse(await file.text()));
+          $("status").textContent = `Replaying ${events.length} event(s) from ${file.name}.`;
+          searchStatus = "replay";
+        } catch (error) {
+          $("status").textContent = `Could not load trace: ${error.message}`;
+        }
+      });
+      $("export").addEventListener("click", () => {
+        const blob = new Blob([JSON.stringify({
+          formatVersion: 1,
+          jobID,
+          status: searchStatus,
+          events
+        }, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "todotracker-optimizer-trace.json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      });
+      canvas.addEventListener("wheel", (event) => {
+        event.preventDefault();
+        manualPan = true;
+        zoom = Math.max(MIN_ZOOM,
+          Math.min(MAX_ZOOM, zoom * (event.deltaY < 0 ? 1.12 : .89)));
+        draw();
+      }, { passive: false });
+      canvas.addEventListener("pointerdown", (event) => {
+        dragging = { x: event.clientX, y: event.clientY, panX, panY };
+        canvas.setPointerCapture(event.pointerId);
+      });
+      canvas.addEventListener("pointermove", (event) => {
+        if (!dragging) return;
+        manualPan = true;
+        panX = dragging.panX - (event.clientX - dragging.x) / zoom;
+        panY = dragging.panY - (event.clientY - dragging.y) / zoom;
+        draw();
+      });
+      canvas.addEventListener("pointerup", (event) => {
+        if (!dragging) return;
+        const moved = Math.abs(event.clientX - dragging.x)
+          + Math.abs(event.clientY - dragging.y) > 5;
+        dragging = null;
+        if (moved) return;
+        const pointX = (event.offsetX - canvas.clientWidth / 2) / zoom + panX;
+        const pointY = (event.offsetY - canvas.clientHeight / 2) / zoom + panY;
+        let closest = null;
+        let distance = 14 / zoom;
+        for (const node of nodes.values()) {
+          const current = Math.hypot(node.x - pointX, node.y - pointY);
+          if (current < distance) { closest = node; distance = current; }
+        }
+        selectedNode = closest;
+        updateControls();
+        draw();
+      });
+
+      pollEvents();
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>

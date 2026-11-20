@@ -20,11 +20,13 @@ return function(Harness)
   Harness.test("Lua web API validates state exports and path constraints", function()
     local states = service.LoadNamedStates()
     local payload = json.decode('{"state":"  TTFW2:encoded-state  ","actions":[],'
-      .. '"settings":{"constraints":{"questLevelGap":0,"planningHorizonLevels":60}}}')
+      .. '"settings":{"constraints":{"questLevelGap":0,'
+      .. '"eliteQuestLevelLead":3,"planningHorizonLevels":60}}}')
     local state, actions, settings = api.ValidateRequest(payload)
     Harness.assertEqual("TTFW2:encoded-state", state)
     Harness.assertEqual(0, #actions)
     Harness.assertEqual(60, settings.constraints.planningHorizonLevels)
+    Harness.assertEqual(3, settings.constraints.eliteQuestLevelLead)
 
     local invalid = json.decode('{"state":"TTFW2:encoded-state",'
       .. '"settings":{"constraints":{"questLevelGap":61}}}')
@@ -32,6 +34,12 @@ return function(Harness)
     Harness.assertFalse(ok)
     Harness.assertEqual(400, err.status)
     Harness.assertStringContains(err.message, "Quest-level gap")
+    invalid = json.decode('{"state":"TTFW2:encoded-state",'
+      .. '"settings":{"constraints":{"eliteQuestLevelLead":61}}}')
+    ok, err = pcall(api.ValidateRequest, invalid)
+    Harness.assertFalse(ok)
+    Harness.assertEqual(400, err.status)
+    Harness.assertStringContains(err.message, "Elite quest level lead")
     local tooManyActions = json.util.InitArray({})
     for index = 1, 501 do tooManyActions[index] = { type = "setCombat" } end
     ok, err = pcall(api.ValidateRequest, {
@@ -44,10 +52,11 @@ return function(Harness)
     Harness.assertTrue(type(states.lvl1human) == "string")
   end)
 
-  Harness.test("offline JSON output keeps empty search cursor lists as arrays", function()
+  Harness.test("offline JSON output keeps empty search paths and event lists as arrays", function()
     local encode = dofile(ADDON_DIR .. "\\offline\\json_output.lua").Encode
     local decoded = json.decode(encode({
       run = {
+        events = {},
         activeBranch = {
           actions = {},
           choiceCursor = {
@@ -55,12 +64,15 @@ return function(Harness)
             remainingTravelChoices = {},
           },
         },
+        currentEvent = { path = {} },
       },
     }))
     local cursor = decoded.run.activeBranch.choiceCursor
+    Harness.assertTrue(json.util.IsArray(decoded.run.events))
     Harness.assertTrue(json.util.IsArray(decoded.run.activeBranch.actions))
     Harness.assertTrue(json.util.IsArray(cursor.remainingCandidates))
     Harness.assertTrue(json.util.IsArray(cursor.remainingTravelChoices))
+    Harness.assertTrue(json.util.IsArray(decoded.run.currentEvent.path))
   end)
 
   Harness.test("Lua QuestieDB bridge decodes base64 and CBOR values", function()
@@ -517,6 +529,7 @@ return function(Harness)
       local status, response = api.Handle("/api/plan", {
         state = state,
         settings = settings,
+        captureSearchEvents = true,
       }, runtime)
       Harness.assertEqual(200, status)
       Harness.assertEqual("running", response.job.status)
@@ -566,6 +579,40 @@ return function(Harness)
       Harness.assertNil(plan.message:lower():find("character position is unavailable", 1, true))
       Harness.assertTrue(#plan.route > 0)
       Harness.assertEqual(#plan.route + 1, #plan.stateSnapshots)
+      status, response = api.Handle("/api/plan/events", { after = 0 }, runtime)
+      Harness.assertEqual(200, status)
+      Harness.assertEqual(jobID, response.jobID)
+      Harness.assertTrue(#response.events >= 3,
+        "the live event log includes start, progress, and finish events")
+      Harness.assertEqual(1, response.events[1].sequence)
+      Harness.assertEqual("started", response.events[1].type)
+      Harness.assertEqual("finished",
+        response.events[#response.events].type)
+      local sawProgress, sawIncumbent = false, false
+      for _, event in ipairs(response.events) do
+        if event.type == "progress" then
+          sawProgress = true
+          Harness.assertTrue(type(event.path) == "table")
+        elseif event.type == "incumbent" then
+          sawIncumbent = true
+          Harness.assertTrue(type(event.path) == "table")
+        end
+      end
+      local eventTypes = {}
+      for _, event in ipairs(response.events) do
+        eventTypes[#eventTypes + 1] = tostring(event.type)
+      end
+      Harness.assertTrue(sawProgress,
+        "search progress is streamed: " .. table.concat(eventTypes, ","))
+      Harness.assertTrue(sawIncumbent, "new best routes are streamed")
+      status, response = api.Handle("/api/plan/events", {
+        after = response.events[1].sequence,
+      }, runtime)
+      Harness.assertEqual(200, status)
+      Harness.assertTrue(response.events[1].sequence > 1,
+        "event cursors return only newer events")
+      status, response = api.Handle("/api/plan/events", { after = -1 }, runtime)
+      Harness.assertEqual(400, status)
       Harness.assertEqual(2, plan.stateSnapshots[#plan.stateSnapshots].state.level)
       local finalStep = plan.route[#plan.route]
       Harness.assertEqual("turnin", finalStep.kind)

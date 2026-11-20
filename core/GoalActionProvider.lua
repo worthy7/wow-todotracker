@@ -49,6 +49,7 @@ local function actionDefinition(stop, index)
     requiredPlayerLevel = tonumber(stop.requiredPlayerLevel),
     availabilityQuestID = tonumber(stop.goalAvailabilityQuestID),
     isQuestTask = isQuestTask,
+    isEliteQuest = stop.isEliteQuest == true,
     taskLevel = tonumber(stop.taskLevel or stop.questLevel),
     hasTaskLevel = stop.taskLevel ~= nil or stop.questLevel ~= nil,
     requiredStopKeys = stop.requiredStopKeys or {},
@@ -181,6 +182,18 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, plan, context
       return nil, string.format(
         "The task-level constraint cannot evaluate %s because its level is unavailable.",
         tostring(stop.questTitle or stop.questID or "a task"))
+    end
+    return nil, nil, "levelBlocked"
+  end
+
+  local eliteQuestLevelLead = plan.constraints.eliteQuestLevelLead
+  if action.isEliteQuest and eliteQuestLevelLead > 0
+    and not ToDo.RouteConstraints.AllowsEliteQuestAtLevelLead(
+      eliteQuestLevelLead, node.state, action.taskLevel) then
+    if not number(action.taskLevel) then
+      return nil, string.format(
+        "The Elite quest constraint cannot evaluate %s because its level is unavailable.",
+        tostring(stop.questTitle or stop.questID or "a quest"))
     end
     return nil, nil, "levelBlocked"
   end

@@ -52,6 +52,7 @@ return function(Harness, fixtures, loadAddonChunk)
     local window = ui.PlanUI.frame
     Harness.assertEqual("Complete all selected tasks", window.allTasksRadio.label.text)
     Harness.assertEqual("Reach level", window.reachLevelRadio.label.text)
+    Harness.assertNotNil(window.eliteQuestLeadInput)
     local modes = {}
     ui.PlanUI.ApplyTargetMode = function(mode) modes[#modes + 1] = mode end
     window.allTasksRadio.OnClick()
@@ -106,6 +107,77 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("Trainer lookup unavailable", result.unmapped[2].reason)
     Harness.assertEqual("Book-giver status was unavailable One chain starter was unmapped",
       result.warnings.availableQuests)
+  end)
+
+  Harness.test("entered dungeon entries are removed and their prerequisite links cleared", function()
+    local library = {}
+    loadAddonChunk("RouteInputs.lua", library)
+    local entry = {
+      kind = "dungeonEntry",
+      routeKey = "dungeon-entry:drowned",
+      dungeonKey = "drowned",
+    }
+    local objective = {
+      kind = "objective",
+      routeKey = "quest-objective:1382",
+      requiredStopKeys = { "dungeon-entry:drowned", "quest-accept:1382" },
+    }
+    local otherEntry = {
+      kind = "dungeonEntry",
+      routeKey = "dungeon-entry:other",
+      dungeonKey = "other",
+    }
+
+    local stops, removedKeys = library.RouteInputs.RemoveEnteredDungeonStops(
+      { entry, objective, otherEntry }, "drowned")
+
+    Harness.assertEqual(2, #stops)
+    Harness.assertFalse(stops[1] == objective,
+      "the task with changed prerequisites is copied")
+    Harness.assertEqual(otherEntry, stops[2])
+    Harness.assertTrue(removedKeys["dungeon-entry:drowned"])
+    Harness.assertEqual(2, #objective.requiredStopKeys,
+      "filtering does not mutate the source task")
+    Harness.assertEqual(1, #stops[1].requiredStopKeys)
+    Harness.assertEqual("quest-accept:1382", stops[1].requiredStopKeys[1])
+  end)
+
+  Harness.test("source filters exclude cached tasks and matching unmapped tasks", function()
+    local library = {}
+    for _, file in ipairs({ "QuestObjectiveRules.lua", "QuestStopCollector.lua", "RouteInputs.lua" }) do
+      loadAddonChunk(file, library)
+    end
+    local ignored = { kind = "availableQuest", questID = 33 }
+    local retained = { kind = "availableQuest", questID = 44 }
+    local stage = { kind = "objective", questID = 44, futureQuestStage = true }
+    local unmapped = library.RouteInputs.UnmappedQuestStarters({
+      { questID = 33, status = "NO_USABLE_COORDINATES" },
+      { questID = 44, status = "NO_USABLE_COORDINATES" },
+    })
+    local result, reason = library.RouteInputs.Collect({
+      {
+        id = "availableQuests",
+        enabled = true,
+        filterUnmapped = true,
+        collect = function() return { ignored, retained }, 0, nil, unmapped end,
+        filter = function(task)
+          if task.questID == 33 then return nil end
+          return "availableQuests"
+        end,
+      },
+    }, function(_, _, collect) return collect() end, function() return true end,
+    function(pickups)
+      Harness.assertEqual(1, #pickups)
+      Harness.assertEqual(retained, pickups[1])
+      return { stage }
+    end)
+
+    Harness.assertNotNil(result, reason)
+    Harness.assertEqual(2, #result.stops)
+    Harness.assertEqual(retained, result.stops[1])
+    Harness.assertEqual(stage, result.stops[2])
+    Harness.assertEqual(1, #result.unmapped)
+    Harness.assertEqual(44, result.unmapped[1].task.questID)
   end)
 
   Harness.test("shared route inputs filter future stages by their task source", function()
@@ -322,7 +394,11 @@ return function(Harness, fixtures, loadAddonChunk)
     local settings = library.RouteSettings.NormalizeInPlace({
       goalPlan = {
         goals = { { id = 1, type = "reachLevel", target = 42 } },
-        constraints = { questLevelGap = 5, planningHorizonLevels = 3 },
+        constraints = {
+          questLevelGap = 5,
+          eliteQuestLevelLead = 4,
+          planningHorizonLevels = 3,
+        },
       },
       taskFilters = {
         availableQuests = true,
@@ -332,6 +408,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("reachLevel", settings.planTarget.mode)
     Harness.assertEqual(42, settings.planTarget.level)
     Harness.assertEqual(5, settings.constraints.questLevelGap)
+    Harness.assertEqual(4, settings.constraints.eliteQuestLevelLead)
     Harness.assertEqual(3, settings.constraints.planningHorizonLevels)
     Harness.assertTrue(settings.goalFilters.availableQuests)
     Harness.assertFalse(settings.goalFilters.availableQuestNPC)
@@ -339,6 +416,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(settings.taskFilters)
     local blank = library.RouteSettings.NormalizeInPlace({})
     Harness.assertTrue(blank.goalFilters.availableQuestNPC)
+    Harness.assertEqual(2, blank.constraints.eliteQuestLevelLead)
     Harness.assertFalse(settings.goalFilters.availableQuestNPC)
   end)
 
@@ -1049,6 +1127,14 @@ return function(Harness, fixtures, loadAddonChunk)
       return ToDo.FlightPathKnowledge.CaptureForProfile(
         profile, "TAXIMAP_OPENED", { uiMapSystem = 1 })
     end)
+    local repeatedOK, repeatedChanged, repeatedRefreshCount
+    if ok then
+      repeatedOK, repeatedChanged = pcall(function()
+        return ToDo.FlightPathKnowledge.CaptureForProfile(
+          profile, "TAXIMAP_OPENED", { uiMapSystem = 1 })
+      end)
+      repeatedRefreshCount = refreshCount
+    end
     local taxiQueriesAfterCapture = taxiNodeMapQueries + taxiSnapshotQueries
     local stops, missing, _, unmapped
     if ok then
@@ -1068,6 +1154,11 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(changed, "opening the taxi map should update the saved status")
     Harness.assertEqual(1, refreshCount,
       "Task Explorer refreshes after taxi-map state is captured")
+    Harness.assertTrue(repeatedOK, tostring(repeatedChanged))
+    Harness.assertFalse(repeatedChanged,
+      "an unchanged taxi snapshot must not be reported as a state change")
+    Harness.assertEqual(1, repeatedRefreshCount,
+      "an unchanged taxi snapshot must not refresh Task Explorer")
     Harness.assertEqual("discovered", profile.nodes["19"].status)
     Harness.assertEqual("19", currentNodeIDs[1],
       "the current taxi node ID is derived from C_TaxiMap, not the event payload")
@@ -1307,9 +1398,11 @@ return function(Harness, fixtures, loadAddonChunk)
     game.GetTaxiMapID = function() return 1434 end
     game.NumTaxiNodes = function() return 0 end
     game.TaxiNodeGetType = function() return "REACHABLE" end
+    local taxiAPICalls, taxiAPICallsWhenScheduled = 0, nil
     game.Enum = { FlightPathState = { Current = 0 } }
     game.C_TaxiMap = {
       GetAllTaxiNodes = function(mapID)
+        taxiAPICalls = taxiAPICalls + 1
         if mapID == 1434 then
           return {
             { nodeID = 19, name = "Booty Bay, Stranglethorn", state = 0 },
@@ -1331,6 +1424,7 @@ return function(Harness, fixtures, loadAddonChunk)
     _G.print = function(message) debugPrints[#debugPrints + 1] = message end
     ToDo.ScheduleTaxiDialogCapture = function(trigger, _, eventInfo)
       capturedTrigger, capturedInfo = trigger, eventInfo
+      taxiAPICallsWhenScheduled = taxiAPICalls
     end
     local ok, failure = pcall(game.Emit, game, "TAXIMAP_OPENED", 1)
     ToDo.ScheduleTaxiDialogCapture = originalCapture
@@ -1345,26 +1439,223 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(ok, tostring(failure))
     Harness.assertEqual("TAXIMAP_OPENED", capturedTrigger)
     Harness.assertEqual(1, capturedInfo.uiMapSystem)
+    Harness.assertEqual(0, taxiAPICallsWhenScheduled,
+      "the event handler must defer taxi API reads to the scheduled snapshot capture")
+    Harness.assertEqual(0, taxiAPICalls,
+      "opening the taxi map must not perform a redundant diagnostic scan")
     local log = table.concat(diagnostics, "\n")
     Harness.assertStringContains(log, "TODOTRACKER_TAXIMAP_OPENED")
     Harness.assertStringContains(log, "uiMapSystem=1")
-    Harness.assertStringContains(log, "TODOTRACKER_TAXI_CURRENT_NODE_QUERY")
-    Harness.assertStringContains(log, "nodeID=19")
-    Harness.assertStringContains(log, "mapID=1434")
-    Harness.assertStringContains(log, "api=C_TaxiMap.GetAllTaxiNodes")
-    Harness.assertStringContains(log, "resultIDs=19,21,22")
-    Harness.assertNil(log:find("api=C_TaxiMap.GetTaxiNodesForMap", 1, true),
-      "capture diagnostics no longer query global taxi-map rows")
-    Harness.assertStringContains(log, "TODOTRACKER_TAXI_DESTINATION")
-    Harness.assertStringContains(log, "destinationID=21")
-    Harness.assertStringContains(log, "Grom'gol, Stranglethorn")
-    Harness.assertStringContains(log, "destinationID=22")
-    Harness.assertStringContains(log, "Rebel Camp, Stranglethorn")
+    Harness.assertNil(log:find("TODOTRACKER_TAXI_CURRENT_NODE_QUERY", 1, true))
+    Harness.assertNil(log:find("TODOTRACKER_TAXI_DESTINATION", 1, true))
     local visibleDebug = table.concat(debugPrints, "\n")
     Harness.assertStringContains(visibleDebug, "TODOTRACKER_TAXIMAP_OPENED")
     Harness.assertStringContains(visibleDebug, "uiMapSystem=1")
-    Harness.assertStringContains(visibleDebug, "TODOTRACKER_TAXI_CURRENT_NODE_QUERY")
-    Harness.assertStringContains(visibleDebug, "nodeID=19")
+    Harness.assertNil(visibleDebug:find("TODOTRACKER_TAXI_CURRENT_NODE_QUERY", 1, true))
+  end)
+
+  Harness.test("unrelated spell events skip route work", function()
+    local game = ToDo.Ports.Get("wow")
+    local traceState = ToDo.RouteEventTraceState
+    local originalSignature = traceState.RouteSignature
+    local signatureReads = 0
+    traceState.RouteSignature = function(...)
+      signatureReads = signatureReads + 1
+      return originalSignature(...)
+    end
+    local ok, failure = pcall(game.Emit, game,
+      "UNIT_SPELLCAST_SUCCEEDED", "target", "cast-guid", 12345)
+    traceState.RouteSignature = originalSignature
+
+    Harness.assertTrue(ok, tostring(failure))
+    Harness.assertEqual(0, signatureReads,
+      "unrelated casts must not hash the route or update route UI")
+  end)
+
+  Harness.test("zone changes skip route hashing and quest availability scans", function()
+    local projection = ToDo.AvailableQuest.projection
+    local traceState = ToDo.RouteEventTraceState
+    local originalSignature = traceState.RouteSignature
+    local signatureReads, availabilityReads = 0, 0
+    ToDo.AvailableQuest.projection = {
+      provider = {
+        Evaluate = function()
+          availabilityReads = availabilityReads + 1
+          return { questIDs = {} }
+        end,
+      },
+      state = {},
+      availability = {},
+    }
+    traceState.RouteSignature = function(...)
+      signatureReads = signatureReads + 1
+      return originalSignature(...)
+    end
+
+    local ok, failure = pcall(ToDo.HandleAddonEvent, "ZONE_CHANGED_NEW_AREA")
+
+    traceState.RouteSignature = originalSignature
+    ToDo.AvailableQuest.projection = projection
+    Harness.assertTrue(ok, tostring(failure))
+    Harness.assertEqual(0, availabilityReads,
+      "moving between zones must not reevaluate all available quests")
+    Harness.assertEqual(0, signatureReads,
+      "zone changes must not hash the route when no task state changed")
+  end)
+
+  Harness.test("bag updates coalesce before route work", function()
+    local previousWow = ToDo.Ports.Get("wow")
+    local traceState = ToDo.RouteEventTraceState
+    local originalSignature = traceState.RouteSignature
+    local originalReconcile = ToDo.RouteActionIntegration.ReconcileBagItemObjectives
+    local signatureReads, reconcileCalls = 0, 0
+    local game = fixtures.FakeWoWClient.new()
+    ToDo.Ports.Set("wow", game)
+    traceState.RouteSignature = function(...)
+      signatureReads = signatureReads + 1
+      return originalSignature(...)
+    end
+    ToDo.RouteActionIntegration.ReconcileBagItemObjectives = function()
+      reconcileCalls = reconcileCalls + 1
+      return false
+    end
+
+    local ok, failure = pcall(function()
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      Harness.assertEqual(1, game:PendingTimerCount(),
+        "a burst should schedule only one bag reconciliation")
+      Harness.assertEqual(0, reconcileCalls,
+        "inventory reconciliation should be deferred out of the loot event")
+      Harness.assertTrue(game:RunNextTimer())
+      Harness.assertEqual(1, reconcileCalls)
+      Harness.assertEqual(0, signatureReads,
+        "bag progress does not need whole-route signature comparisons")
+    end)
+
+    while game:PendingTimerCount() > 0 do game:RunNextTimer() end
+    ToDo.Ports.Set("wow", previousWow)
+    traceState.RouteSignature = originalSignature
+    ToDo.RouteActionIntegration.ReconcileBagItemObjectives = originalReconcile
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("taxi capture skips the fallback scan after a current-master snapshot", function()
+    local previousSettings = ToDo.RouteAnalysis.InitializeSavedVariables()
+    ToDo.RouteAnalysis.InitializeSavedVariables({})
+    local previousWow = ToDo.Ports.Get("wow")
+    local previousExplorer = ToDo.TaskExplorer
+    local previousDiagnostic = ToDo.LogDiagnostic
+    local previousPrint = _G.print
+    local previousReconcileFlight = ToDo.RouteActionIntegration.ReconcileFlight
+    local previousConfirmation = ToDo.RouteActionConfirmation
+    local game = fixtures.FakeWoWClient.new()
+    local taxiAPICalls = 0
+    game.UnitGUID = function() return "taxi-capture-single-pass-test" end
+    game.GetTaxiMapID = function() return 1415 end
+    game.C_Map = { GetBestMapForUnit = function() return 1415 end }
+    game.C_TaxiMap = {
+      GetAllTaxiNodes = function()
+        taxiAPICalls = taxiAPICalls + 1
+        return {
+          {
+            nodeID = 990001,
+            name = "Current master",
+            state = 0,
+            slotIndex = 1,
+            position = { x = 0.4, y = 0.6 },
+          },
+        }
+      end,
+    }
+    game.Enum = { FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 } }
+    ToDo.Ports.Set("wow", game)
+    local profile = ToDo.FlightPathKnowledge.GetProfile()
+    profile.nodes["990001"] = { status = "discovered", source = "taxiMap" }
+    ToDo.TaskExplorer = { Refresh = function() end }
+    ToDo.RouteActionIntegration.ReconcileFlight = function() return false end
+    ToDo.RouteActionConfirmation = { ExpectedAction = function() return nil end }
+    ToDo.LogDiagnostic = function() return true end
+    _G.print = function() end
+
+    local ok, failure = pcall(function()
+      ToDo.ScheduleTaxiDialogCapture("TAXIMAP_OPENED", nil, { uiMapSystem = 1 })
+      Harness.assertEqual(2, game:PendingTimerCount())
+      Harness.assertTrue(game:RunNextTimer())
+      Harness.assertEqual(2, taxiAPICalls,
+        "the first successful capture scans each supported map once")
+      Harness.assertTrue(game:RunNextTimer())
+    end)
+
+    ToDo.Ports.Set("wow", previousWow)
+    ToDo.RouteAnalysis.InitializeSavedVariables(previousSettings)
+    ToDo.TaskExplorer = previousExplorer
+    ToDo.RouteActionIntegration.ReconcileFlight = previousReconcileFlight
+    ToDo.RouteActionConfirmation = previousConfirmation
+    ToDo.LogDiagnostic = previousDiagnostic
+    _G.print = previousPrint
+    Harness.assertTrue(ok, tostring(failure))
+    Harness.assertEqual(2, taxiAPICalls,
+      "a successful first snapshot must suppress the redundant fallback scan")
+  end)
+
+  Harness.test("taxi capture retries when the first read has no current master", function()
+    local previousSettings = ToDo.RouteAnalysis.InitializeSavedVariables()
+    ToDo.RouteAnalysis.InitializeSavedVariables({})
+    local previousWow = ToDo.Ports.Get("wow")
+    local previousExplorer = ToDo.TaskExplorer
+    local previousDiagnostic = ToDo.LogDiagnostic
+    local previousPrint = _G.print
+    local previousReconcileFlight = ToDo.RouteActionIntegration.ReconcileFlight
+    local previousConfirmation = ToDo.RouteActionConfirmation
+    local game = fixtures.FakeWoWClient.new()
+    local taxiAPICalls = 0
+    game.UnitGUID = function() return "taxi-capture-retry-test" end
+    game.GetTaxiMapID = function() return 1415 end
+    game.C_Map = { GetBestMapForUnit = function() return 1415 end }
+    game.C_TaxiMap = {
+      GetAllTaxiNodes = function()
+        taxiAPICalls = taxiAPICalls + 1
+        if taxiAPICalls <= 2 then return {} end
+        return {
+          {
+            nodeID = 990002,
+            name = "Current master",
+            state = 0,
+            slotIndex = 1,
+            position = { x = 0.4, y = 0.6 },
+          },
+        }
+      end,
+    }
+    game.Enum = { FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 } }
+    ToDo.Ports.Set("wow", game)
+    local profile = ToDo.FlightPathKnowledge.GetProfile()
+    profile.nodes["990002"] = { status = "discovered", source = "taxiMap" }
+    ToDo.TaskExplorer = { Refresh = function() end }
+    ToDo.RouteActionIntegration.ReconcileFlight = function() return false end
+    ToDo.RouteActionConfirmation = { ExpectedAction = function() return nil end }
+    ToDo.LogDiagnostic = function() return true end
+    _G.print = function() end
+
+    local ok, failure = pcall(function()
+      ToDo.ScheduleTaxiDialogCapture("TAXIMAP_OPENED", nil, { uiMapSystem = 1 })
+      Harness.assertTrue(game:RunNextTimer())
+      Harness.assertEqual(2, taxiAPICalls,
+        "the first attempt should stop after its supported map reads")
+      Harness.assertTrue(game:RunNextTimer())
+    end)
+
+    ToDo.Ports.Set("wow", previousWow)
+    ToDo.RouteAnalysis.InitializeSavedVariables(previousSettings)
+    ToDo.TaskExplorer = previousExplorer
+    ToDo.RouteActionIntegration.ReconcileFlight = previousReconcileFlight
+    ToDo.RouteActionConfirmation = previousConfirmation
+    ToDo.LogDiagnostic = previousDiagnostic
+    _G.print = previousPrint
+    Harness.assertTrue(ok, tostring(failure))
+    Harness.assertEqual(4, taxiAPICalls,
+      "the fallback capture should run once after an empty initial read")
   end)
 
   Harness.test("taxi vector dependency logs SharedXML load status", function()
@@ -1508,8 +1799,6 @@ return function(Harness, fixtures, loadAddonChunk)
     })
     local previousWow = ToDo.Ports.Get("wow")
     ToDo.Ports.Set("wow", game)
-    local currentNodes, queryError, destinations =
-      ToDo.FlightPathKnowledge.ReadCurrentTaxiNodes()
     local profile = {
       nodes = { ["19"] = { status = "discovered", source = "taxiMap" } },
       continents = {
@@ -1528,16 +1817,15 @@ return function(Harness, fixtures, loadAddonChunk)
         },
       },
     }
+    local _, mapScans, snapshots, _, currentNodeIDs =
+      ToDo.FlightPathKnowledge.CaptureTaxiMapSnapshot(profile)
     local location, locationError =
       ToDo.FlightPathKnowledge.FindMapLocation(19, profile)
     ToDo.Ports.Set("wow", previousWow)
 
-    Harness.assertNil(queryError)
-    Harness.assertEqual(1, #currentNodes)
-    Harness.assertEqual(19, currentNodes[1].nodeID)
-    Harness.assertEqual(1463, currentNodes[1].mapID)
-    Harness.assertEqual(10, currentNodes[1].slotIndex)
-    Harness.assertEqual(68, #destinations)
+    Harness.assertEqual(4, mapScans)
+    Harness.assertEqual(1, snapshots)
+    Harness.assertEqual("19", currentNodeIDs[1])
     Harness.assertNil(locationError)
     Harness.assertEqual(1463, location.mapID)
     Harness.assertEqual(0.55, location.x)
@@ -2579,6 +2867,28 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(9 * 60, activitySeconds,
       "activity time uses remaining kill and item counts")
     Harness.assertEqual(0, approximateActivityCount)
+
+    local annotatedStop = {
+      kind = "objective",
+      objectiveTaskType = "collect",
+      objectiveCurrent = 0,
+      objectiveCurrentKnown = true,
+      objectiveRequired = 2,
+      details = { "Keep this source detail." },
+    }
+    projection.EstimateTaskSeconds({ annotatedStop }, true)
+    annotatedStop.objectiveCurrent = 1
+    projection.EstimateTaskSeconds({ annotatedStop }, true)
+    local activityDetails = 0
+    for _, detail in ipairs(annotatedStop.details) do
+      if detail:match("^Estimated activity time:") then
+        activityDetails = activityDetails + 1
+        Harness.assertStringContains(detail, "1 minute for 1 remaining item")
+      end
+    end
+    Harness.assertEqual(1, activityDetails,
+      "re-estimating an incumbent replaces its old activity detail")
+    Harness.assertEqual("Keep this source detail.", annotatedStop.details[1])
 
     local dungeonSeconds = projection.EstimateTaskSeconds({
       { kind = "dungeonEntry", routeKey = "dungeon-entry:test" },

@@ -406,9 +406,26 @@ local function initializeMasterData()
   })
   local questieDir = ADDON_DIR .. "\\..\\Questie"
   loadChunk(questieDir .. "\\Modules\\Expansions.lua", "Questie", {}, questiePolicyEnvironment)
+  local questieDBPolicy = { private = {} }
+  questiePolicyModules.QuestieDB = questieDBPolicy
+  questiePolicyModules.l10n = function(text) return text end
+  questiePolicyModules.TitanReforgedQuestTags = {}
+  loadChunk(questieDir .. "\\Database\\Corrections\\questTagInfoCorrections.lua",
+    "Questie", {}, questiePolicyEnvironment)
+  questieDBPolicy.private.InitializeQuestTagInfoCorrections()
+  local questTagCorrections = questieDBPolicy.private.questTagCorrections
   loadChunk(questieDir .. "\\Database\\Corrections\\QuestieQuestBlacklist.lua",
     "Questie", {}, questiePolicyEnvironment)
   local hiddenQuests = questiePolicyModules.QuestieQuestBlacklist:Load()
+  questieDBModule.questTagIds = { ELITE = 1, PVP = 41, DUNGEON = 81 }
+  function questieDBModule.GetQuestTagInfo(id)
+    local correction = questTagCorrections[tonumber(id)]
+    if correction then return correction[1], correction[2] end
+  end
+  function questieDBModule.IsGroupQuest(id)
+    local tagID = questieDBModule.GetQuestTagInfo(id)
+    return tagID == questieDBModule.questTagIds.ELITE
+  end
   function questieDBModule.GetQuest(id)
     local quest = getEntity(libQuestieDB.Quest, id, {
       "name", "startedBy", "requiredLevel", "questLevel", "objectivesText",
@@ -1481,6 +1498,15 @@ function runtime.BeginBuild()
     }
   end
   return stepper
+end
+
+function runtime.SetSearchEventCallback(callback)
+  local setter = ToDo.RouteAnalysis
+    and ToDo.RouteAnalysis.SetSearchEventCallback
+  if type(setter) ~= "function" then
+    return false, "Route search event callback support is unavailable."
+  end
+  return setter(callback)
 end
 
 ROUTE_RUNTIME = runtime

@@ -28,7 +28,18 @@ lua tests\run_lua.lua "shared quest collector links future objectives and hand-i
 lua tests\run_lua.lua "projected quest discovery keeps a fixed planning window and fresh build state"
 lua tests\run_lua.lua "world geometry and candidate points need no client context"
 lua tests\run_lua.lua "travel models isolate explicit character snapshots without client globals"
+lua tests\run_lua.lua "all-task nearest-action ordering improves the early incumbent"
 ```
+
+The search-order comparison runs the same quest pickup/objective scenario with
+the current input order and the default nearest-action-first order. It
+reports the best route and action-hop count at capped expansion checkpoints,
+then verifies both orders reach the same exact final cost. The previous
+input-order strategy remains available for comparisons through
+`searchOrder = "input"`. It also runs 100 warm wall-clock trials with
+`socket.gettime()` and reports candidate-ranking, pure-sort, and search
+navigation time shares. Timing collection is opt-in through
+`searchTimingClock`; normal planner runs do not invoke the clock.
 
 The geometry boundary test loads a separate namespace without client ports or
 map APIs. XP-grind action tests likewise provide resolved enemy points without
@@ -39,6 +50,8 @@ characters with different factions or discovered flights cannot contaminate
 each other through a shared cache. Adapter tests check that capture reads the
 cached transport catalog rather than rescanning MapWise and respects an
 explicit projected flight profile. Cross-continent transport coverage remains.
+World-context tests also cover a clearly marked approximate dungeon-entrance
+route origin when the client cannot provide an in-instance player position.
 
 The default Lua run includes the unit, FakeQuestie, real QuestieDB, and offline
 service integration tests. Use `--unit-only` to skip tests that load the
@@ -52,6 +65,7 @@ For the browser's coordinate presentation checks, use Node.js (no npm packages):
 
 ```powershell
 node tests\offline_web_ui_spec.js
+node tests\optimizer_visualizer_spec.js
 ```
 
 This executes the actual page script with a small DOM fake and checks state
@@ -62,6 +76,8 @@ initialization, clearing stale actions, and the actual discovery, candidate,
 action-application, and optimization request paths. Source choices must reach
 planner settings, including the addon's top-level dungeon flag. It does not
 start a server or replace live-browser validation.
+The optimizer visualizer test exercises live event playback, branch rendering,
+and trace export without starting a server.
 Manual candidate stepping replays the original search state plus its selected
 route-key/travel prefix, preserving the optimizer's branch order. A real-data
 regression walks the first all-task branch to completion without backtracking.
@@ -228,11 +244,13 @@ The browser, Lua runtime, and usage instructions live in
 - Compact `/todotracker log` event traces with inferred quest/inventory actions,
   refresh sources, actual route-change results, per-source timings, and
   end-to-end build timings. Failed route-build entries include the final
-  tracker status and detailed goal-search error; bag updates compare item-count snapshots before
-  scheduling source refreshes.
+  tracker status and detailed goal-search error; bag events coalesce before
+  checking item-count snapshots, and no-op updates skip route hashing and UI
+  refresh.
 - Taxi-map interaction diagnostics go to the ToDoTracker Log (not the raw
-  Events tab): the `TAXIMAP_OPENED` system argument, capture scheduling/result,
-  current taxi-master ID, and each destination ID/name/state read from WoW.
+  Events tab): the `TAXIMAP_OPENED` system argument and deferred capture
+  scheduling/result. The event handler does not perform a separate node scan;
+  the capture retries only when its first read finds no current master.
   When taxi map APIs need the shared vector mixin, diagnostics also record the
   `Blizzard_SharedXML` load outcome and whether `Vector2DMixin` is installed
   directly in the API caller's environment.

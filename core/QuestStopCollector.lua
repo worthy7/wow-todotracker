@@ -560,6 +560,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               kind = "dungeonEntry",
               sourceKind = "dungeonEntry",
               routeKey = dungeonEntry.routeKey,
+              dungeonKey = dungeonEntry.key,
               prerequisiteOnly = true,
               questID = questID,
               questTitle = questTitle,
@@ -1316,6 +1317,24 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         questLevelByID[questID] = Number(questLevel) and questLevel or false
       end
       if questLevel ~= false then stop.questLevel = questLevel end
+    end
+  end
+  if type(sources.isEliteQuest) == "function" then
+    local eliteStatusByQuestID = {}
+    for _, stop in ipairs(stops) do
+      local questID = tonumber(stop.questID)
+      if questID and stop.isEliteQuest == nil then
+        local isEliteQuest = eliteStatusByQuestID[questID]
+        if isEliteQuest == nil then
+          isEliteQuest = sources.isEliteQuest(questID)
+          if type(isEliteQuest) == "boolean" then
+            eliteStatusByQuestID[questID] = isEliteQuest
+          end
+        end
+        if type(isEliteQuest) == "boolean" then
+          stop.isEliteQuest = isEliteQuest
+        end
+      end
     end
   end
   return stops, missing, nil, unmapped
