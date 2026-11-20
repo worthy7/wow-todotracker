@@ -124,23 +124,64 @@ assert.match(run("actionTooltip(candidatePresentation(candidate))"),
   /World \(continent 0\): -8900\.125, -150\.250/);
 
 run(`
+  currentCandidatePreview = { candidates: [
+    { routeKey: "far", stop: { kind: "objective", questTitle: "Far task" },
+      estimatedTravelSeconds: 100 },
+    { routeKey: "near", stop: { kind: "objective", questTitle: "Near task" },
+      estimatedTravelSeconds: 0 }
+  ] };
+  renderCandidateList();
+`);
+const candidateOrder = elements.get("task-options").textContent;
+assert.ok(candidateOrder.indexOf("Far task") < candidateOrder.indexOf("Near task"),
+  "manual candidates should preserve optimizer-provided branch order");
+
+run(`
+  routeStates = [
+    { stateExport: "TTFW2:root" },
+    { stateExport: "TTFW2:after-first" }
+  ];
+  routeSteps = [{
+    source: "optimized",
+    task: { routeKey: "quest-accept:33", hearthstoneBefore: true }
+  }];
+  candidateTraversalRootIndex = 0;
+  selectedRouteStateIndex = 1;
+`);
+const traversalRequest = JSON.parse(
+  run("JSON.stringify(candidateTraversalRequest())")
+);
+assert.equal(traversalRequest.state, "TTFW2:root");
+assert.deepEqual(traversalRequest.prefix, [
+  { routeKey: "quest-accept:33", hearthstone: true }
+]);
+run(`
+  routeStates = [];
+  routeSteps = [];
+  selectedRouteStateIndex = 0;
+  candidateTraversalRootIndex = 0;
+`);
+
+run(`
   routeStates = [
     { state: { level: 1, worldPosition: { c: 0, x: -8903.125, y: -154.25 } } },
     { state: { level: 1, worldPosition: candidate.point } }
   ];
   routeSteps = [{ source: "manual", task: candidatePresentation(candidate) }];
+  Object.assign(routeSteps[0].task, { requiredPlayerLevel: 1, questLevel: 2 });
   renderRoute();
 `);
 assert.match(elements.get("route-nodes").textContent,
   /Destination: Eagan Peltskin.*UI map #1429: 48\.00, 42\.00/);
 assert.match(elements.get("route-nodes").textContent, /travel ~10s \| 5 yd straight-line/);
+assert.match(elements.get("route-nodes").textContent, /Quest pickup \| Required level: 1 \| Quest level: 2/);
 const transitionIcon = () => elements.get("route-nodes").children[1].children[0].children[0];
 assert.equal(transitionIcon().textContent, "!");
 assert.equal(transitionIcon()["aria-hidden"], "true");
 run(`
   routeSteps = [{ source: "optimized", task: {
     questTitle: "Wolves Across the Border", kind: "turnin",
-    point: candidate.point, estimatedTravelSeconds: 0
+    point: candidate.point, estimatedTravelSeconds: 0, requiredPlayerLevel: 1, questLevel: 2
   } }];
   routeStates[1].state.worldPosition = routeStates[0].state.worldPosition;
   renderRoute();
@@ -148,7 +189,8 @@ run(`
 assert.match(elements.get("route-nodes").textContent,
   /World \(continent 0\): -8900\.125, -150\.250/);
 assert.equal(transitionIcon().textContent, "?");
-assert.match(elements.get("route-nodes").textContent, /Optimized action \| Quest turn-in/);
+assert.match(elements.get("route-nodes").textContent,
+  /Optimized action \| Quest turn-in \| Required level: 1 \| Quest level: 2/);
 assert.match(elements.get("route-nodes").textContent, /travel ~0s \| 0 yd straight-line/);
 run(`
   routeSteps[0].task.estimatedTravelSeconds = 120;
@@ -158,6 +200,9 @@ run(`
 `);
 assert.match(elements.get("route-nodes").textContent,
   /travel ~120s \| straight-line distance unavailable \| via Hearthstone/);
+run(`routeSteps[0].task.kind = "objective"; renderRoute();`);
+assert.match(elements.get("route-nodes").textContent,
+  /Quest progress task \| Required level: 1 \| Quest level: 2/);
 run(`
   routeSteps = [{ source: "manual", task: candidatePresentation({
     stop: { kind: "objective", objectiveTaskType: "collect" }
@@ -184,11 +229,13 @@ console.log("PASS state, candidate, tooltip, and route location coordinates");
 
 run(`renderState({ state: {}, questLog: { capacity: 40, entries: [{
   questID: 33, title: "Wolves Across the Border", readyToTurnIn: false,
+  requiredPlayerLevel: 1, questLevel: 2,
   objectives: [{ id: 1, text: "Tough Wolf Meat: 0/8", current: 3, required: 8 },
                { id: 2, text: "Speak to the scout", complete: true }]
 }] } })`);
 assert.equal(elements.get("quest-log-section").querySelector("summary").textContent, "Quest log (1/40)");
 assert.match(elements.get("quest-log").textContent, /Wolves Across the Border \(#33\)/);
+assert.match(elements.get("quest-log").textContent, /Required level: 1 \| Quest level: 2/);
 assert.match(elements.get("quest-log").textContent, /Tough Wolf Meat: 3\/8/);
 assert.match(elements.get("quest-log").textContent, /Speak to the scout — Complete/);
 assert.doesNotMatch(elements.get("quest-log").textContent, /0\/8|Ready to turn in/);
@@ -201,6 +248,27 @@ run("renderState({ state: {}, questLog: { capacity: 40, entries: [] } })");
 assert.match(elements.get("quest-log").textContent, /No active quests/);
 assert.doesNotMatch(elements.get("quest-log").textContent, /Quest #33/);
 console.log("PASS quest log names, objective counts, status, and state changes");
+
+run(`renderState({ state: {}, questLog: { capacity: 40, entries: [], completedEntries: [
+  { questID: 33, title: "Wolves Across the Border", requiredPlayerLevel: 1, questLevel: 2 },
+  { questID: 9999999 }
+] } })`);
+const completedQuests = elements.get("completed-quests");
+const completedSection = elements.get("completed-quests-section");
+assert.equal(completedSection.querySelector("summary").textContent, "Completed quests (2)");
+assert.deepEqual(completedQuests.children.map((row) => row.textContent), [
+  "Wolves Across the Border (#33)\nRequired level: 1 | Quest level: 2",
+  "Quest #9999999\nRequired level: unknown | Quest level: unknown"
+]);
+assert.equal(elements.get("quest-log-section").querySelector("summary").textContent, "Quest log (0/40)");
+completedSection.open = true;
+run("renderState({ state: {}, questLog: { entries: [], completedEntries: [] } })");
+assert.equal(completedSection.open, true);
+assert.equal(completedSection.querySelector("summary").textContent, "Completed quests (0)");
+assert.equal(completedQuests.textContent, "None");
+run("renderState({ state: { completedQuests: { 33: true, 179: false } } })");
+assert.match(completedQuests.textContent, /^Quest #33\b/);
+console.log("PASS completed quests track selected states separately from the active quest log");
 
 run(`renderState({
   state: { bags: { 750: 8, 159: 2, 9999999: 1 }, bank: { 6948: 1 } },
@@ -245,6 +313,58 @@ assert.doesNotMatch(planStatus.text, /quest IDs/);
 assert.equal(planStatus.children.length, 1);
 assert.ok(!planStatus.children[0].open);
 assert.match(planStatus.children[0].textContent, /quest IDs: 12, 14/);
+
+run(`renderSearchTree({
+  status: "bestFound",
+  terminationReason: "maxExpansions",
+  terminationMessage: "Goal search reached its 10000-expansion diagnostic limit.",
+  expandedStates: 10000,
+  memoizedStatePrunes: 12,
+  lowerBoundPrunes: 34,
+  incumbentBranchPrunes: 56,
+  maxExpansions: 10000,
+  exact: false,
+  bestEstimatedSeconds: 123,
+  activeBranch: {
+    depth: 1,
+    phase: "beforeExpansion",
+    costSeconds: 20,
+    actions: [{
+      routeKey: "quest-accept:33",
+      stop: { kind: "availableQuest", questTitle: "Wolves Across the Border" }
+    }],
+    choiceCursor: {
+      remainingCandidates: [{ routeKey: "quest-accept:34" }],
+      remainingTravelChoices: [{ hearthstone: false }]
+    }
+  },
+  searchTree: [{
+    id: 1, depth: 0, status: "interrupted",
+    interruptionReason: "maxExpansions", task: "Start", costSeconds: 0
+  }],
+  searchTreeLimit: 1000,
+  searchTreeOmittedNodes: 9582
+}, {
+  route: [{
+    routeKey: "quest-accept:33", kind: "availableQuest",
+    questTitle: "Wolves Across the Border",
+    estimatedTravelSeconds: 3, estimatedTaskSeconds: 4
+  }],
+  summary: { estimatedTotalSeconds: 123 }
+})`);
+const searchTreeExport = JSON.parse(run("JSON.stringify(activeSearchTree)"));
+assert.equal(searchTreeExport.run.terminationReason, "maxExpansions");
+assert.equal(searchTreeExport.run.expandedStates, 10000);
+assert.equal(searchTreeExport.run.memoizedStatePrunes, 12);
+assert.equal(searchTreeExport.run.lowerBoundPrunes, 34);
+assert.equal(searchTreeExport.run.incumbentBranchPrunes, 56);
+assert.equal(searchTreeExport.run.activeBranch.actions[0].routeKey, "quest-accept:33");
+assert.equal(searchTreeExport.run.activeBranch.choiceCursor.remainingCandidates.length, 1);
+assert.equal(searchTreeExport.bestRoute.actions[0].task, "Wolves Across the Border");
+assert.match(elements.get("search-tree-summary").textContent, /10000 states expanded/);
+assert.match(elements.get("search-tree-summary").textContent, /Pruned: memoized 12, lower bound 34, incumbent 56/);
+assert.match(elements.get("search-tree-summary").textContent, /next state: Wolves Across the Border/);
+assert.match(elements.get("search-tree-summary").textContent, /1 candidate\(s\) and 1 travel choice\(s\)/);
 
 run(`renderCandidates({ candidates: [], unmapped: [{ title: "Available quests", items: [{
   title: "Missing starter", reason: "No usable starter coordinates were found.",
@@ -403,17 +523,62 @@ async function inputReloadRegression() {
   })) assert.equal(reloaded.elements.get(id).value, value, id);
   assert.equal(reloaded.run("currentFilters.availableQuestMobDrops"), false);
   assert.deepEqual(requests.map(({ endpoint }) => endpoint), ["/api/state"]);
-  assert.equal(reloaded.elements.get("apply-path-constraints").disabled, false);
+  assert.equal(reloaded.elements.get("build-plan").disabled, true,
+    "a route cannot be built before target tasks are loaded");
+  assert.equal(reloaded.elements.get("get-goals").disabled, false);
   assert.equal(reloaded.elements.get("get-tasks").disabled, true);
-  await reloaded.run("applyPathConstraints()");
-  const settings = requests.find(({ endpoint }) => endpoint === "/api/candidates").body.settings;
+  await reloaded.run("getGoals()");
+  const settings = requests.find(({ endpoint, body }) =>
+    endpoint === "/api/state" && body.settings).body.settings;
   assert.equal(settings.constraints.questLevelGap, 0);
   assert.equal(settings.constraints.planningHorizonLevels, 6);
-  assert.equal(settings.goalFilters.availableQuestMobDrops, false);
+  assert.equal(requests.some(({ endpoint }) => endpoint === "/api/goals"), true);
+  assert.equal(reloaded.elements.get("build-plan").disabled, false,
+    "loading tasks for the current state and options enables route building");
+  assert.match(reloaded.elements.get("goal-filter-status").textContent, /Target tasks are loaded/);
+  reloaded.run(`{
+    const mobDrops = $("goal-filters").children[
+      FILTER_OPTIONS.findIndex(({ id }) => id === "availableQuestMobDrops")
+    ].children[0];
+    mobDrops.checked = true;
+    mobDrops.listeners.get("change")();
+  }`);
+  assert.equal(reloaded.elements.get("build-plan").disabled, true,
+    "changing a loaded option requires loading target tasks again");
   console.log("PASS same-tab reload restores inputs without replaying route history");
 }
 
-Promise.resolve().then(sourceFilterRegression).then(inputReloadRegression).catch((error) => {
+async function planPauseRegression() {
+  const requests = [];
+  const page = openPage(new Map(), async (endpoint) => {
+    requests.push(endpoint);
+    return {
+      ok: true,
+      json: async () => ({ job: { status: endpoint.endsWith("/pause") ? "paused" : "running" } })
+    };
+  });
+  page.run(`routeSteps = [{ source: "existing route" }];
+    activePlanJobStatus = "running";
+    updatePathConstraintStatus();`);
+  assert.equal(page.elements.get("build-plan").textContent, "Pause");
+  await page.run("togglePlanPause()");
+  assert.deepEqual(requests, ["/api/plan/pause"]);
+  assert.equal(page.elements.get("build-plan").textContent, "Resume");
+  assert.equal(page.run("routeSteps[0].source"), "existing route",
+    "pausing preserves the current route");
+  await page.run("togglePlanPause()");
+  assert.deepEqual(requests, ["/api/plan/pause", "/api/plan/resume"]);
+  assert.equal(page.elements.get("build-plan").textContent, "Pause");
+  assert.equal(page.run("routeSteps[0].source"), "existing route",
+    "resuming continues without clearing the current route");
+  console.log("PASS plan pause and resume preserve the route");
+}
+
+assert.ok(html.indexOf('id="quest-level-gap"') < html.indexOf('id="get-goals"'));
+assert.ok(html.indexOf('id="get-goals"') < html.indexOf('id="goal-data-section"'));
+assert.ok(html.indexOf('id="goal-data-section"') < html.indexOf('id="build-plan"'));
+Promise.resolve().then(sourceFilterRegression).then(inputReloadRegression)
+  .then(planPauseRegression).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

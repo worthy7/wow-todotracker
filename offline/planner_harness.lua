@@ -123,21 +123,42 @@ end
 local questLogDefinitions = {}
 local itemNameCache = {}
 
-local function buildQuestLog(state, lib)
+local function questDefinition(questID, lib)
+  local definition = questLogDefinitions[questID]
   local getQuest = type(lib) == "table" and type(lib.Quest) == "table"
     and lib.Quest.GetAll
+  if definition == nil and type(getQuest) == "function" then
+    definition = getQuest(questID, { "name", "objectivesText", "questLevel", "requiredLevel" })
+    questLogDefinitions[questID] = type(definition) == "table" and definition or false
+  end
+  return type(definition) == "table" and definition or nil
+end
+
+local function addQuestLevels(row, definition)
+  if definition then
+    row.questLevel = tonumber(definition[3]) or row.questLevel
+    row.requiredPlayerLevel = tonumber(definition[4]) or row.requiredPlayerLevel
+  end
+  return row
+end
+
+local function addRouteQuestLevels(stop, lib)
+  if stop and stop.questID and (stop.kind == "availableQuest"
+    or stop.kind == "objective" or stop.kind == "turnin") then
+    addQuestLevels(stop, questDefinition(stop.questID, lib))
+  end
+end
+
+local function buildQuestLog(state, lib)
+  local function byQuestID(a, b) return a.questID < b.questID end
   local entries = {}
   for questID, quest in pairs(state.quests) do
     if type(questID) == "number" and quest then
-      local definition = questLogDefinitions[questID]
-      if not definition and type(getQuest) == "function" then
-        definition = getQuest(questID, { "name", "objectivesText" })
-        if type(definition) == "table" then questLogDefinitions[questID] = definition end
-      end
+      local definition = questDefinition(questID, lib)
       local record = type(quest) == "table" and quest or {}
       local captured = state.questObjectives[questID]
       captured = type(captured) == "table" and captured or {}
-      local texts = type(definition) == "table" and definition[2] or {}
+      local texts = definition and definition[2] or {}
       local objectiveIDs = {}
       for id in pairs(type(texts) == "table" and texts or {}) do
         if type(id) == "number" then objectiveIDs[id] = true end
@@ -163,16 +184,31 @@ local function buildQuestLog(state, lib)
       table.sort(objectives, function(a, b) return a.id < b.id end)
       local ready = state.questReadyToTurnIn[questID]
       if ready == nil then ready = record.complete end
-      entries[#entries + 1] = {
+      entries[#entries + 1] = addQuestLevels({
         questID = questID,
-        title = record.title or record.name or (type(definition) == "table" and definition[1]) or nil,
+        title = record.title or record.name or (definition and definition[1]),
         readyToTurnIn = ready == true,
         objectives = objectives,
-      }
+      }, definition)
     end
   end
-  table.sort(entries, function(a, b) return a.questID < b.questID end)
-  return { entries = entries, capacity = ToDo.ActionState.MAX_QUEST_LOG_SIZE }
+  local completedEntries = {}
+  for questID, completed in pairs(state.completedQuests) do
+    if type(questID) == "number" and completed == true then
+      local definition = questDefinition(questID, lib)
+      completedEntries[#completedEntries + 1] = addQuestLevels({
+        questID = questID,
+        title = definition and definition[1],
+      }, definition)
+    end
+  end
+  table.sort(entries, byQuestID)
+  table.sort(completedEntries, byQuestID)
+  return {
+    entries = entries,
+    completedEntries = completedEntries,
+    capacity = ToDo.ActionState.MAX_QUEST_LOG_SIZE,
+  }
 end
 
 local function buildItemNames(state, lib)
@@ -1211,6 +1247,10 @@ local function buildSnapshot(candidatePreview, onProgress)
         .. tostring(captureError), 0)
     end
     snapshot.stateSnapshots = stateSnapshots
+    local lib = ToDo.Ports.Get("questieDB")
+    for _, stop in ipairs(snapshot.route or {}) do
+      addRouteQuestLevels(stop, lib)
+    end
   end
   return snapshot
 end
@@ -1281,20 +1321,26 @@ function runtime.GetCandidatePreview(prefix)
   preview.state = nil
   preview.xpState = nil
   preview.point = nil
+  local lib = ToDo.Ports.Get("questieDB")
   for _, candidate in ipairs(preview.candidates or {}) do
     candidate.state = nil
     candidate.xpState = nil
+    addRouteQuestLevels(candidate.stop, lib)
   end
   return preview
 end
 
-function runtime.ApplyCandidate(routeKey, hearthstone)
+function runtime.ApplyCandidate(routeKey, hearthstone, prefix)
   requireSeeded()
   if type(routeKey) ~= "string" or routeKey == ""
     or type(hearthstone) ~= "boolean" then
     error("A candidate route key and travel choice are required.", 0)
   end
-  local preview = candidatePreviewSnapshot({})
+  prefix = type(prefix) == "table" and prefix or {}
+  local preview = candidatePreviewSnapshot(prefix)
+  if #prefix > 0 and type(preview.state) ~= "table" then
+    error("Could not restore the candidate-prefix state.", 0)
+  end
   local selected
   for _, candidate in ipairs(preview.candidates or {}) do
     if candidate.routeKey == routeKey
@@ -1314,11 +1360,23 @@ function runtime.ApplyCandidate(routeKey, hearthstone)
   local previousWorldPosition = copyWorldPosition(wow.worldPosition)
   local previousXPState = copyXPState(capturedXPState) or capturedXPState
   local applied, applyFailure = pcall(function()
+    local positionBeforeCandidate = previousWorldPosition
+    if #prefix > 0 then
+      positionBeforeCandidate = copyWorldPosition(preview.point)
+        or previousWorldPosition
+      restoreState(
+        preview.state,
+        previousMapPosition,
+        previousActionCount,
+        positionBeforeCandidate,
+        preview.xpState or previousXPState
+      )
+    end
     local destination = copyWorldPosition(selected.point)
-    if destination and (not previousWorldPosition
-      or destination.c ~= previousWorldPosition.c
-      or destination.x ~= previousWorldPosition.x
-      or destination.y ~= previousWorldPosition.y) then
+    if destination and (not positionBeforeCandidate
+      or destination.c ~= positionBeforeCandidate.c
+      or destination.x ~= positionBeforeCandidate.x
+      or destination.y ~= positionBeforeCandidate.y) then
       wow.worldPosition = destination
       local index = #routeActionTrace + 1
       routeActionTrace[index] = {
@@ -1334,7 +1392,7 @@ function runtime.ApplyCandidate(routeKey, hearthstone)
           actionType = "travel",
           fields = {
             worldPosition = {
-              previous = previousWorldPosition,
+              previous = positionBeforeCandidate,
               current = destination,
             },
           },
@@ -1349,7 +1407,7 @@ function runtime.ApplyCandidate(routeKey, hearthstone)
       selected.state,
       previousMapPosition,
       #routeActionTrace,
-      destination or previousWorldPosition,
+      destination or positionBeforeCandidate,
       selected.xpState or capturedXPState
     )
     if #routeActionTrace > previousActionCount then

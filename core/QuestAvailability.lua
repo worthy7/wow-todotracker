@@ -140,6 +140,7 @@ local function eligible(provider, state, quest)
   if repeatable(provider, quest) then return false, "repeatable" end
   if quest.hidden == true or quest.isHidden == true then return false, "hidden" end
   if completed(state, questID) or active(state, questID) then return false, "already_active_or_complete" end
+  if quest.incompletePickup then return false, "incomplete_pickup" end
 
   local identityOK, identityReason = identityAllowed(provider, state, quest, false)
   if not identityOK then return false, identityReason end
@@ -320,6 +321,15 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
         quest[name] = packed[fieldIndex[name]]
       end
       quest.level = quest.questLevel
+      -- Some placeholder records have a starter but explicitly empty quest data.
+      if tonumber(quest.questLevel) == 0 and tonumber(quest.requiredLevel) == 0 then
+        local stages = libQuestieDB.Quest.GetAll(id, { "finishedBy", "objectives" })
+        if type(stages) == "table" then
+          local finishers, objectives = stages[1], stages[2]
+          quest.incompletePickup = type(finishers) == "table" and next(finishers) == nil
+            and type(objectives) == "table" and next(objectives) == nil or nil
+        end
+      end
       if type(questieDB) == "table" and type(questieDB.GetQuest) == "function" then
         local ok, enriched = pcall(questieDB.GetQuest, id)
         if ok and type(enriched) == "table" then
@@ -480,6 +490,8 @@ function QuestAvailability:EvaluatePotential(state)
       allowed = true
     elseif quest.hidden == true or quest.isHidden == true then
       reason = "hidden"
+    elseif quest.incompletePickup then
+      reason = "incomplete_pickup"
     else
       allowed, reason = identityAllowed(self, state, quest, true)
     end

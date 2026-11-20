@@ -75,16 +75,20 @@ function Constraints.WithinPlanningWindow(questLevel, maximumQuestLevel)
   end
 end
 
-function Constraints.AllowsQuestLevel(value, state, questLevel)
-  local normalized = Constraints.Normalize(value)
+function Constraints.AllowsQuestLevelAtGap(questLevelGap, state, questLevel)
+  if questLevelGap == 0 then return true end
   questLevel = tonumber(questLevel)
   local playerLevel = type(state) == "table" and tonumber(state.level)
-  if normalized.questLevelGap == 0 then return true end
   if not integer(playerLevel, 1, MAX_LEVEL)
     or not integer(questLevel, 0, MAX_LEVEL) then
     return false
   end
-  return questLevel - playerLevel < normalized.questLevelGap
+  return questLevel - playerLevel < questLevelGap
+end
+
+function Constraints.AllowsQuestLevel(value, state, questLevel)
+  return Constraints.AllowsQuestLevelAtGap(
+    Constraints.Normalize(value).questLevelGap, state, questLevel)
 end
 
 return Constraints

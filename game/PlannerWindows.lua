@@ -395,11 +395,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if not windows.settingsFrame then return end
     if windows.settingsFrame.routeButton then
       windows.settingsFrame.routeButton:SetText(windows.frame.buildingRoute
-        and (windows.frame.routeBuildCancelRequested and "Stopping..."
-          or windows.frame.goalSearchHasIncumbent and "Keep best & stop" or "Stop scan")
+        and (windows.frame.routeBuildPauseRequested and "Pausing..."
+          or windows.frame.routeBuildPaused and "Resume" or "Pause")
         or type(routeSteps) == "table" and routeSteps.goalSearch
           and "Rebuild route" or "Build route")
-      windows.settingsFrame.routeButton:Enable()
+      if windows.frame.buildingRoute and windows.frame.routeBuildPauseRequested then
+        windows.settingsFrame.routeButton:Disable()
+      else
+        windows.settingsFrame.routeButton:Enable()
+      end
     end
     for id, toggle in pairs(windows.settingsFrame.routeDisplayToggles or {}) do
       toggle:SetChecked(db and db.routeDisplays and db.routeDisplays[id] == true)
@@ -587,24 +591,24 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       targeting.UpdateSavedMacro()
     end
     if not windows.frame then return end
-    if windows.frame.stopBuildButton then
+    if windows.frame.pauseBuildButton then
       windows.frame.progress:ClearAllPoints()
       windows.frame.progress:SetPoint("TOPLEFT", windows.frame.header, "BOTTOMLEFT", 10, -6)
       if windows.frame.buildingRoute then
-        windows.frame.stopBuildButton:ClearAllPoints()
-        windows.frame.stopBuildButton:SetPoint(
+        windows.frame.pauseBuildButton:ClearAllPoints()
+        windows.frame.pauseBuildButton:SetPoint(
           "TOPRIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -4)
-        windows.frame.stopBuildButton:SetText(windows.frame.routeBuildCancelRequested
-          and "Stopping" or windows.frame.goalSearchHasIncumbent and "Keep best" or "Stop")
-        if windows.frame.routeBuildCancelRequested then
-          windows.frame.stopBuildButton:Disable()
+        windows.frame.pauseBuildButton:SetText(windows.frame.routeBuildPauseRequested
+          and "Pausing..." or windows.frame.routeBuildPaused and "Resume" or "Pause")
+        if windows.frame.routeBuildPauseRequested then
+          windows.frame.pauseBuildButton:Disable()
         else
-          windows.frame.stopBuildButton:Enable()
+          windows.frame.pauseBuildButton:Enable()
         end
-        windows.frame.stopBuildButton:Show()
-        windows.frame.progress:SetPoint("RIGHT", windows.frame.stopBuildButton, "LEFT", -8, -6)
+        windows.frame.pauseBuildButton:Show()
+        windows.frame.progress:SetPoint("RIGHT", windows.frame.pauseBuildButton, "LEFT", -8, -6)
       else
-        windows.frame.stopBuildButton:Hide()
+        windows.frame.pauseBuildButton:Hide()
         windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
       end
     end
@@ -1239,29 +1243,34 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       GameTooltip:Show()
     end)
     windows.frame.explorerButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.frame.stopBuildButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
-    windows.frame.stopBuildButton:SetSize(72, 22)
-    windows.frame.stopBuildButton:SetText("Stop")
-    windows.frame.stopBuildButton:SetScript("OnClick", function(self)
+    windows.frame.pauseBuildButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
+    windows.frame.pauseBuildButton:SetSize(72, 22)
+    windows.frame.pauseBuildButton:SetText("Pause")
+    windows.frame.pauseBuildButton:SetScript("OnClick", function(self)
       if not windows.frame.buildingRoute then return end
-      windows.frame.routeBuildCancelRequested = true
-      windows.frame.goalSearchCancelRequested = true
-      windows.frame.goalSearchUserCancelled = true
-      windows.frame.goalSearchRestartTrigger = nil
-      self:Disable()
-      self:SetText("Stopping")
-      SetStatus("Stopping route scan...")
+      local routeAnalysis = ToDo.RouteAnalysis
+      local buildState = type(routeAnalysis) == "table"
+        and type(routeAnalysis.GetBuildState) == "function"
+        and routeAnalysis.GetBuildState() or {}
+      local action = type(routeAnalysis) == "table"
+        and (buildState.paused and routeAnalysis.ResumeBuild or routeAnalysis.PauseBuild)
+      if type(action) == "function" then
+        local changed, changeError = action()
+        if changed == false then
+          SetStatus(tostring(changeError or "Could not change route build state."))
+        end
+      end
     end)
-    windows.frame.stopBuildButton:SetScript("OnEnter", function(self)
+    windows.frame.pauseBuildButton:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-      GameTooltip:AddLine("Stop route scan", 1, 1, 1)
+      GameTooltip:AddLine("Pause route build", 1, 1, 1)
       GameTooltip:AddLine(
-        "Stops the current scan/search and keeps the last usable route.",
+        "Suspends the current search. Resume to continue from the same search state.",
         0.75, 0.8, 0.82, true)
       GameTooltip:Show()
     end)
-    windows.frame.stopBuildButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.frame.stopBuildButton:Hide()
+    windows.frame.pauseBuildButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    windows.frame.pauseBuildButton:Hide()
     windows.frame.progress = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.progress:SetPoint("TOPLEFT", windows.frame.header, "BOTTOMLEFT", 10, -6)
     windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
@@ -1782,13 +1791,18 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.routeButton:SetText("Build route")
     windows.settingsFrame.routeButton:SetScript("OnClick", function(self)
       if windows.frame.buildingRoute then
-        windows.frame.routeBuildCancelRequested = true
-        windows.frame.goalSearchCancelRequested = true
-        windows.frame.goalSearchUserCancelled = true
-        windows.frame.goalSearchRestartTrigger = nil
-        self:Disable()
-        self:SetText("Stopping...")
-        SetStatus("Stopping route scan...")
+        local routeAnalysis = ToDo.RouteAnalysis
+        local buildState = type(routeAnalysis) == "table"
+          and type(routeAnalysis.GetBuildState) == "function"
+          and routeAnalysis.GetBuildState() or {}
+        local action = type(routeAnalysis) == "table"
+          and (buildState.paused and routeAnalysis.ResumeBuild or routeAnalysis.PauseBuild)
+        if type(action) == "function" then
+          local changed, changeError = action()
+          if changed == false then
+            SetStatus(tostring(changeError or "Could not change route build state."))
+          end
+        end
         return
       end
       windows.frame:Show()
@@ -1901,6 +1915,50 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if ToDo.PlanUI.feedback then ToDo.PlanUI.feedback:SetText("") end
     if ToDo.PlanUI.Render then ToDo.PlanUI.Render() end
     if changed then BuildRoute(false, nil, "Level target changed") end
+  end
+
+  function ToDo.PlanUI.GetQuestLevelGap()
+    local db = read.Settings()
+    return ToDo.RouteConstraints.Normalize(db.constraints).questLevelGap
+  end
+
+  function ToDo.PlanUI.ApplyQuestLevelGap(edit, feedback)
+    local db = read.Settings()
+    if windows.frame and windows.frame.buildingRoute then
+      edit:SetText(tostring(ToDo.RouteConstraints.Normalize(db.constraints).questLevelGap))
+      return
+    end
+    local current = ToDo.RouteConstraints.Normalize(db.constraints).questLevelGap
+    local updated, reason = ToDo.RouteConstraints.SetQuestLevelGap(
+      db.constraints, tonumber(edit:GetText()))
+    if not updated then
+      edit:SetText(tostring(current))
+      local feedbackFrame = feedback or ToDo.PlanUI.feedback
+      if feedbackFrame then
+        feedbackFrame:SetText(tostring(reason))
+        SetColor(feedbackFrame, { 1, 0.3, 0.3 })
+      end
+      edit:ClearFocus()
+      return
+    end
+    local changed = updated.questLevelGap ~= current
+    db.constraints = updated
+    edit:SetText(tostring(updated.questLevelGap))
+    edit:ClearFocus()
+    local feedbackFrame = feedback or ToDo.PlanUI.feedback
+    if feedbackFrame then feedbackFrame:SetText("") end
+    if ToDo.PlanUI.Render then ToDo.PlanUI.Render() end
+    if changed then
+      local reason = "Task level constraint changed. Reload Target Goals before building."
+      local explorer = ToDo.TaskExplorer
+      if type(explorer) == "table"
+        and type(explorer.MarkPlannerInputsDirty) == "function" then
+        explorer.MarkPlannerInputsDirty(reason)
+      else
+        ToDo.RouteStaleness.Mark(reason)
+        ToDo.RouteStaleness.UpdateTaskExplorer()
+      end
+    end
   end
 
   local function NewPlanRadio(parent, label, width, onClick)
@@ -2039,24 +2097,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     planFrame.questGapInput:SetSize(38, 22)
     planFrame.questGapInput:SetPoint("LEFT", planFrame.questGapLabel, "RIGHT", 4, 0)
     planFrame.questGapInput:SetScript("OnEnterPressed", function(edit)
-      local db = read.Settings()
-      if windows.frame and windows.frame.buildingRoute and not windows.frame.goalSearchActive then return end
-      local current = db.constraints.questLevelGap
-      local updated, reason = ToDo.RouteConstraints.SetQuestLevelGap(
-        db.constraints, tonumber(edit:GetText()))
-      if not updated then
-        edit:SetText(tostring(current))
-        planFrame.feedback:SetText(tostring(reason))
-        SetColor(planFrame.feedback, { 1, 0.3, 0.3 })
-        edit:ClearFocus()
-        return
-      end
-      db.constraints = updated
-      edit:SetText(tostring(updated.questLevelGap))
-      edit:ClearFocus()
-      planFrame.feedback:SetText("")
-      ToDo.PlanUI.Render()
-      BuildRoute(false, nil, "Task level constraint changed")
+      ToDo.PlanUI.ApplyQuestLevelGap(edit, planFrame.feedback)
     end)
     planFrame.questGapInput:SetScript("OnEditFocusLost", function(edit)
       local db = read.Settings()

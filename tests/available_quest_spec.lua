@@ -1185,5 +1185,38 @@ return function(Harness, fixtures, loadAddonChunk)
     end,
   }
 
+  specs[#specs + 1] = {
+    name = "incomplete zero-level quest records do not become pickups",
+    callback = function()
+      local ToDo = {}
+      loadAddonChunk("QuestAvailability.lua", ToDo)
+      local quests = {
+        [100] = { requiredLevel = 0, questLevel = 0, finishedBy = {}, objectives = {} },
+        [101] = { requiredLevel = 0, questLevel = 0, finishedBy = { { 1 } }, objectives = {} },
+        [102] = { requiredLevel = 0, questLevel = 0, finishedBy = {}, objectives = { [3] = { 2 } } },
+        [103] = { requiredLevel = 1, questLevel = 2, finishedBy = {}, objectives = {} },
+      }
+      local provider = ToDo.QuestAvailability.FromQuestie({}, { Quest = {
+        GetAllIds = function() return { 100, 101, 102, 103 } end,
+        GetAll = function(id, fields)
+          local values = {}
+          for index, name in ipairs(fields) do values[index] = quests[id][name] end
+          return values
+        end,
+      } })
+      local state = { level = 2, activeQuests = {} }
+      local available, potential = provider:Evaluate(state), provider:EvaluatePotential(state)
+      Harness.assertEqual("incomplete_pickup", available.excluded[100])
+      Harness.assertEqual("incomplete_pickup", potential.excluded[100])
+      for _, id in ipairs({ 101, 102, 103 }) do
+        Harness.assertTrue(available.available[id])
+        Harness.assertTrue(potential.potential[id])
+      end
+      state.activeQuests[100] = true
+      Harness.assertTrue(provider:EvaluatePotential(state).potential[100],
+        "Do not hide a quest already in the character's log.")
+    end,
+  }
+
   return specs
 end

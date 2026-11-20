@@ -169,10 +169,13 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, plan, context
     return nil, nil, "levelBlocked"
   end
 
+  -- The action provider receives the planner's already normalized plan.
+  local questLevelGap = plan.constraints.questLevelGap
   local checkTaskLevel = action.hasTaskLevel
-    or action.isQuestTask and plan.constraints.questLevelGap > 0
+    or action.isQuestTask and questLevelGap > 0
   local withinTaskLevelConstraint = not checkTaskLevel
-    or ToDo.GoalModel.AllowsQuestLevel(plan, node.state, action.taskLevel)
+    or ToDo.RouteConstraints.AllowsQuestLevelAtGap(
+      questLevelGap, node.state, action.taskLevel)
   if checkTaskLevel and not withinTaskLevelConstraint then
     if not number(action.taskLevel) then
       return nil, string.format(

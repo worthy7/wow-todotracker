@@ -242,7 +242,6 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     return ids
   end
 
-  local availabilityCache = {}
   local function availabilityStateKey(state)
     local function ids(values)
       local result = {}
@@ -285,42 +284,65 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
       table.concat(skillStates, ","),
     }, "|")
   end
-  availabilityCache[availabilityStateKey(goalState)] = initialSnapshot
 
-  local function discoverStops(state)
-    local key = availabilityStateKey(state)
-    local availability = availabilityCache[key]
-    if not availability then
-      local evaluateIDs = provider.EvaluateQuestIDs
-      local ok, evaluated
-      if type(evaluateIDs) == "function" then
-        ok, evaluated = pcall(evaluateIDs, provider, state, discoveryIDsAtLevel(state.level))
-      else
-        ok, evaluated = pcall(provider.Evaluate, provider, state)
-      end
-      if not ok or type(evaluated) ~= "table" then
-        return nil, nil, "Could not evaluate projected Questie availability: "
-          .. tostring(evaluated)
-      end
-      availability = compactAvailability(evaluated)
-      availabilityCache[key] = availability
+  local conditionalStops = {}
+  for questID, stops in pairs(preparedStops) do
+    for _, stop in ipairs(stops) do
+      local conditional = {}
+      for key, value in pairs(stop) do conditional[key] = value end
+      conditional.conditional = true
+      conditional.conditionalAvailabilityQuestID = questID
+      conditionalStops[#conditionalStops + 1] = conditional
     end
-    local stops = {}
-    for _, questID in ipairs(availability.questIDs or {}) do
-      local prepared = preparedStops[questID]
-      if prepared then
-        for _, stop in ipairs(prepared) do stops[#stops + 1] = stop end
-        -- SearchRoute registers these once and gates them on each branch's availability.
-        preparedStops[questID] = nil
-      end
+  end
+  table.sort(conditionalStops, function(first, second)
+    return tostring(first.routeKey or "") < tostring(second.routeKey or "")
+  end)
+
+  local function createDiscoverStops()
+    local remainingStops = {}
+    for questID, stops in pairs(preparedStops) do
+      remainingStops[questID] = stops
     end
-    return stops, availability
+    local availabilityCache = {
+      [availabilityStateKey(goalState)] = initialSnapshot,
+    }
+    return function(state)
+      local key = availabilityStateKey(state)
+      local availability = availabilityCache[key]
+      if not availability then
+        local evaluateIDs = provider.EvaluateQuestIDs
+        local ok, evaluated
+        if type(evaluateIDs) == "function" then
+          ok, evaluated = pcall(evaluateIDs, provider, state, discoveryIDsAtLevel(state.level))
+        else
+          ok, evaluated = pcall(provider.Evaluate, provider, state)
+        end
+        if not ok or type(evaluated) ~= "table" then
+          return nil, nil, "Could not evaluate projected Questie availability: "
+            .. tostring(evaluated)
+        end
+        availability = compactAvailability(evaluated)
+        availabilityCache[key] = availability
+      end
+      local stops = {}
+      for _, questID in ipairs(availability.questIDs or {}) do
+        local prepared = remainingStops[questID]
+        if prepared then
+          for _, stop in ipairs(prepared) do stops[#stops + 1] = stop end
+          remainingStops[questID] = nil
+        end
+      end
+      return stops, availability
+    end
   end
 
   return {
     initialAvailability = initialSnapshot,
     initialWarning = warning,
-    discoverStops = discoverStops,
+    createDiscoverStops = createDiscoverStops,
+    discoverStops = createDiscoverStops(),
+    conditionalStops = conditionalStops,
     relevantQuestIDs = relevantQuestIDs,
     includeAllNewQuests = includeAllNewQuests,
   }

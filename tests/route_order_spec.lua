@@ -108,6 +108,58 @@ return function(Harness, fixtures, loadAddonChunk)
       result.warnings.availableQuests)
   end)
 
+  Harness.test("shared route inputs filter future stages by their task source", function()
+    local library = {}
+    for _, file in ipairs({ "QuestObjectiveRules.lua", "QuestStopCollector.lua", "RouteInputs.lua" }) do
+      loadAddonChunk(file, library)
+    end
+    local pickup = { kind = "availableQuest", questID = 33 }
+    local futureObjective = {
+      kind = "objective", questID = 33, futureQuestStage = true,
+    }
+    local futureTurnIn = {
+      kind = "turnin", questID = 33, futureQuestStage = true, futureTurnIn = true,
+    }
+    local chainPickup = {
+      kind = "availableQuest", questID = 34, futureQuestStage = true,
+    }
+    local enabled = {
+      availableQuests = true,
+      quests = false,
+      turnIns = true,
+    }
+    local result, reason = library.RouteInputs.Collect({
+      {
+        id = "availableQuests", enabled = true,
+        collect = function() return { pickup }, 0 end,
+      },
+    }, function(_, _, collect) return collect() end,
+    function(id) return enabled[id] == true end,
+    function()
+      return { futureObjective, futureTurnIn, chainPickup }, 0
+    end)
+
+    Harness.assertNotNil(result, reason)
+    Harness.assertEqual(2, #result.stops)
+    Harness.assertEqual(pickup, result.stops[1])
+    Harness.assertEqual(chainPickup, result.stops[2])
+
+    enabled.quests = false
+    enabled.availableQuests = false
+    local filteredPickups, filteredReason = library.RouteInputs.Collect({
+      {
+        id = "availableQuests", enabled = true,
+        collect = function() return { pickup }, 0 end,
+      },
+    }, function(_, _, collect) return collect() end,
+    function(id) return enabled[id] == true end,
+    function()
+      return { futureObjective, futureTurnIn, chainPickup }, 0
+    end)
+    Harness.assertNotNil(filteredPickups, filteredReason)
+    Harness.assertEqual(0, #filteredPickups.stops)
+  end)
+
   Harness.test("shared route optimizer orders quest prerequisites without a client", function()
     local library = {}
     loadAddonChunk("ActionState.lua", library)
@@ -498,6 +550,15 @@ return function(Harness, fixtures, loadAddonChunk)
     stops = discover({ level = 3, completedQuests = completed }, unlocked)
     Harness.assertEqual(1, #stops)
     Harness.assertEqual(12, stops[1].questID)
+
+    for attempt = 1, 2 do
+      local freshDiscover = build.createDiscoverStops()
+      local freshStops, _, freshError = freshDiscover(
+        { level = 1, completedQuests = completed }, build.initialAvailability)
+      Harness.assertNotNil(freshStops, freshError)
+      Harness.assertEqual(1, #freshStops, "each route build gets a fresh discovery session")
+      Harness.assertEqual(11, freshStops[1].questID)
+    end
     Harness.assertEqual(3, #evaluatedIDs[4])
   end)
 
@@ -523,6 +584,7 @@ return function(Harness, fixtures, loadAddonChunk)
     local previousSnapshot = service.current
     local previousRevision = service.revision
     local previousReason = service.reason
+    local previousStaleReason = service.staleReason
     local snapshot, snapshotError = ToDo.RouteAnalysis.BuildPlannerInputSnapshot({
       goalFilters = noQuestGoalFilters(),
       availableQuestBlacklist = {},
@@ -533,10 +595,15 @@ return function(Harness, fixtures, loadAddonChunk)
     local taskCount = type(snapshot) == "table"
       and type(snapshot.tasks) == "table" and #snapshot.tasks or nil
     local warnings = type(snapshot) == "table" and snapshot.warnings
+    Harness.assertTrue(service.MarkStale("Quest state changed"))
+    Harness.assertEqual("Quest state changed", service.staleReason)
+    service.Set(snapshot, false)
+    Harness.assertNil(service.staleReason, "loading a new snapshot clears its stale marker")
 
     service.current = previousSnapshot
     service.revision = previousRevision
     service.reason = previousReason
+    service.staleReason = previousStaleReason
 
     Harness.assertTrue(type(snapshot) == "table", tostring(snapshotError))
     Harness.assertEqual(0, taskCount)

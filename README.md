@@ -69,6 +69,16 @@ from the nearby-enemy source lookup, and does not read the client or convert
 coordinates. The existing game build coordinator still orchestrates these
 adapters for both clients; this is not yet a fully stateless coordinator.
 
+The in-game Target Goals view renders a prepared planner-input snapshot,
+including conditional future tasks. Building from that view passes the same
+snapshot into route search rather than collecting task sources again. Relevant
+input, setting, or player-position changes invalidate the snapshot and require
+Target Goals to be reloaded before it can be used.
+The view follows an options → Load tasks → inspect tasks → Build route flow.
+During a build, the control pauses and resumes the same search; pausing keeps
+the current best route visible. Changing Target Goals options marks the loaded
+snapshot dirty and requires another load before a new build.
+
 ### System boundaries
 
 ```mermaid

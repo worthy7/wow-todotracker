@@ -7,6 +7,15 @@ local function stopCount(data)
   return string.format("%d stops", #data.stops)
 end
 
+local function futureStageSource(stop)
+  if stop.kind == "availableQuest" then return "availableQuests" end
+  if stop.kind == "objective" or stop.kind == "dungeonEntry"
+    or stop.futureTurnIn == true then
+    return "quests"
+  end
+  if stop.kind == "turnin" then return "turnIns" end
+end
+
 function Inputs.UnmappedQuestStarters(diagnostics)
   local rows = {}
   local messages = {
@@ -65,7 +74,10 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
   local stages, _, warning, stageUnmapped = attachFutureStages(pickups, stops)
   if type(stages) == "table" then
     for _, stop in ipairs(stages) do
-      if stop.futureQuestStage then stops[#stops + 1] = stop end
+      if stop.futureQuestStage then
+        local filter = futureStageSource(stop)
+        if not filter or isEnabled(filter) then stops[#stops + 1] = stop end
+      end
     end
     for _, row in ipairs(stageUnmapped or {}) do unmapped[#unmapped + 1] = row end
   end

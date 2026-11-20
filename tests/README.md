@@ -62,6 +62,27 @@ initialization, clearing stale actions, and the actual discovery, candidate,
 action-application, and optimization request paths. Source choices must reach
 planner settings, including the addon's top-level dungeon flag. It does not
 start a server or replace live-browser validation.
+Manual candidate stepping replays the original search state plus its selected
+route-key/travel prefix, preserving the optimizer's branch order. A real-data
+regression walks the first all-task branch to completion without backtracking.
+
+For a repeatable planner benchmark with installed QuestieDB and MapWise:
+
+```powershell
+lua tests\benchmark_goal_search.lua 10000 3
+lua tests\run_lua.lua "all-task search proves a route without repeatedly spending the hearthstone"
+```
+
+The benchmark runs the `lvl1human` level-two and all-selected-tasks targets
+with a one-level planning window. Its arguments are the expansion cap and
+the number of warm-runtime trials. Compare search time, expansion count,
+best route cost, and status together: a capped `bestFound` run is not an
+optimality proof. The focused Lua test checks exact solutions when
+Hearthstone helps and when it does not.
+
+For a single reach-level goal, the search reuses goal evaluations at the
+same projected level. XP and quest state still drive simulation, and the
+evaluation cache does not change how search states are memoized.
 
 To run one test by its exact registered name, pass the name directly or use
 `--lua-test`:
@@ -215,12 +236,15 @@ The browser, Lua runtime, and usage instructions live in
   When taxi map APIs need the shared vector mixin, diagnostics also record the
   `Blizzard_SharedXML` load outcome and whether `Vector2DMixin` is installed
   directly in the API caller's environment.
-- The Target Goals view loads location-resolved route-planner input steps only
-  when requested. Changing a source filter reloads that snapshot; changing
-  tabs or searching only filters the loaded rows. The live route build publishes
-  the same prepared task list it passes to planning, while catalog and
-  character-state diagnostics remain separate from this view. Location,
-  progress, level, requirements, and notes have separate columns. The Location
+- The Target Goals view loads one location-resolved planner-input snapshot only
+  when requested. It shows both immediately available tasks and conditional
+  future tasks, with the unlocking quest identified. Changing a source filter
+  reloads the snapshot; changing tabs or searching only filters its rendered
+  rows. Build route consumes that same snapshot instead of recollecting task
+  sources. A changed route input, player position, or planner setting makes the
+  snapshot stale; reload Target Goals before building from it. Status,
+  location, progress, level, requirements, and notes have separate columns.
+  The Quests tab also exposes the shared task-level gap constraint. The Location
   column uses planner-usable route points, and tasks without one appear first
   so missing locations are immediately visible.
 - The master catalog snapshots route-transport data without traversing the

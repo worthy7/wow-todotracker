@@ -19,9 +19,11 @@ Core ideas:
   immediately; the server advances the build coroutine between requests, so
   `GET /api/plan/job` polls stay responsive and report live progress. One job
   runs at a time; state operations during a job return 409. A job can be
-  cancelled with `POST /api/plan/cancel`. Submission queues the job without
-  loading the character. The first run may briefly block on cold master-data
-  initialization; subsequent planning work yields cooperatively.
+  paused and resumed with `POST /api/plan/pause` and
+  `POST /api/plan/resume`; cancellation remains available to API clients.
+  Submission queues the job without loading the character. The first run may
+  briefly block on cold master-data initialization; subsequent planning work
+  yields cooperatively.
 
 ## Web API
 
@@ -37,6 +39,8 @@ Core ideas:
 | `/api/candidate/apply` | POST | Apply one planner candidate; returns the new state |
 | `/api/plan` | POST | Start the async full-plan build job |
 | `/api/plan/job` | GET | Poll job status, progress, and the finished plan |
+| `/api/plan/pause` | POST | Pause the active plan job without discarding its search |
+| `/api/plan/resume` | POST | Resume the paused plan job |
 | `/api/plan/cancel` | POST | Cancel the running job |
 
 Every POST body includes `state` (the TTFW export) and may include `settings`
@@ -86,10 +90,15 @@ discovery identifies possible targets; the manual candidate view then uses
 `GoalActionProvider` to show actions applicable at the current simulated
 state. The preview uses `TravelTimeModel` to resolve a stop among its
 candidate points from the current simulated position, then `GoalActionCost`
-to show task and transport-time estimates separately. The browser sorts the
-available actions by estimated travel time from the current position, with
-unknown estimates last. This presentation order does not change the
-optimizer's search order or recommend a globally optimal next action.
+to show task and transport-time estimates separately. Manual candidate
+traversal sends its original search state and the selected route-key/travel
+prefix back to the planner, so each preview follows the same branch and action
+order as optimizer search. The displayed branch order is not a recommendation
+of a globally optimal next action.
+For an incomplete reach-level goal, the web planner also offers a `Get XP`
+grind action when no other action is currently applicable; optimization uses
+the same fallback. The live game planner is not changed by this web-first
+behavior.
 Non-blocking warnings for available actions, goal discovery, and goal
 breakdowns are under **Diagnostics** beside each result. Errors stay visible.
 **Unmapped planner items** lists actual mapping failures. For quest starters,
@@ -99,7 +108,9 @@ as mapping failures. Questie's automatic blacklist also excludes new pickups
 independently of the PvP filter. Quests already in the log can still contribute
 their objectives and turn-ins when those can be planned.
 Before optimization, the planner prepares quest locations and stages for
-potential unlocks within the planning horizon. Search still checks eligibility
+potential unlocks within the planning horizon. Records with both level fields
+set to zero and explicitly empty finisher and objective lists are skipped as
+new pickups, without hiding quests already in the log. Search still checks eligibility
 against each simulated state. Unknown quest levels are excluded and reported
 once with their quest IDs under **Diagnostics**.
 
@@ -135,6 +146,11 @@ progress counts come from the simulated character, not the catalog. Display
 data is returned alongside the state export and does not change it.
 The quest log opens by default and shows quest IDs alongside titles. Switching
 route states updates the entries without changing whether the log is expanded.
+Expand **Completed quests** below the quest log to see the selected state's
+completed quest history, with titles when available and quest IDs.
+Both lists and quest pickup, objective, and hand-in route rows show the minimum
+required player level and the quest's own level from QuestieDB. Missing levels
+are shown as unknown.
 Inventory and Bank show item names from the local QuestieDB catalog alongside
 item IDs and the selected step's stack counts. Unknown items still show their IDs.
 State summaries and action destinations (including route history and tooltips)
@@ -177,16 +193,22 @@ During route search, projected quest discovery reuses a shortlist per player
 level. Quests whose minimum acceptance level is above the player's level are
 not rechecked until the player reaches that level. Same-level prerequisite
 changes still trigger eligibility checks for the shortlist.
-**Optimize route** starts the plan job and shows its live progress; it can be
-cancelled while running. Selecting a planned step switches to that step's
-captured state export and refreshes the candidates. The Optimize route
-control can also capture a bounded search tree (up to 1,000 trace entries).
+The Target Goals flow puts path options before **Load tasks**, shows the loaded
+goals and task requirements, and enables **Build route** only while that loaded
+snapshot still matches the selected state and options. While a plan job is
+running, **Build route** becomes **Pause**; pausing preserves the current route
+and search, and the same control resumes that job. Selecting a planned step
+switches to that step's captured state export and refreshes the candidates.
+Build route can also capture a bounded search tree (up to 1,000 trace entries).
 Expand its branches to inspect costs, lower bounds, duplicate state prunes,
 incumbent improvements, and branches cut by the current best, or download the
-captured trace as JSON. Tree capture is diagnostic and can be disabled when
-timing the planner. Capturing a tree also applies the configured expansion
-limit; if reached, the browser returns a partial tree and any route is
-explicitly marked as unproven. Uncheck capture to run an unlimited search.
+captured trace as JSON. The export includes the run's stop reason, expansion
+counts, active branch and remaining candidate/travel choices at the cutoff,
+run-wide counts for memoized-state, lower-bound, and incumbent-branch prunes,
+and the best route found, even when the tree itself is truncated. Tree capture
+is diagnostic and can be disabled when timing the planner. Capturing a tree
+also applies the configured expansion limit; if reached, any returned route
+is explicitly marked as unproven. Uncheck capture to run an unlimited search.
 
 ## Service API for tests and scripts
 

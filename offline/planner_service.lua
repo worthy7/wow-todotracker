@@ -350,6 +350,7 @@ end
 
 function Runtime:apply_candidate(stateExport, routeKey, hearthstone, options)
   options = options or {}
+  local prefix = validateCandidatePrefix(options.prefix)
   if type(routeKey) ~= "string" or routeKey:match("^%s*$") then
     fail("A candidate route key is required.")
   end
@@ -358,7 +359,7 @@ function Runtime:apply_candidate(stateExport, routeKey, hearthstone, options)
   end
   self:_seed(stateExport, options.settings)
   self._seededExport = nil
-  local result = self._runtime.ApplyCandidate(routeKey, hearthstone)
+  local result = self._runtime.ApplyCandidate(routeKey, hearthstone, prefix)
   stateSnapshot(result)
   return result
 end

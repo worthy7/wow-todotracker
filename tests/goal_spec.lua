@@ -1069,6 +1069,80 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual("book-turn-in:98", searched[2].routeKey)
   end)
 
+  Harness.test("goal search reports branches rejected by the incumbent", function()
+    local state = PlayerState.FromSnapshot({
+      level = 10,
+      faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = {},
+      completedQuests = {},
+      questObjectives = {},
+      questReadyToTurnIn = {},
+      bags = { [20] = 1, [21] = 1, [22] = 1 },
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+    }, { level = 10, completedQuests = {}, booksHandedIn = 0 })
+    local route = {}
+    for index = 1, 3 do
+      local itemID = 19 + index
+      route[index] = {
+        kind = "bookTurnIn",
+        routeKey = "book-turn-in:" .. itemID,
+        bookItemID = itemID,
+        bookTasks = { { itemID = itemID } },
+        point = { c = 0, x = index, y = 0 },
+      }
+    end
+    local searched, info, searchError = Planner.SearchRoute(route, {
+      goals = { { id = 1, type = Goals.TYPE_BOOKS, target = 1 } },
+    }, state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end)
+
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertTrue(info.exact)
+    Harness.assertTrue(info.incumbentBranchPrunes > 0)
+  end)
+
+  Harness.test("all-task search reports equivalent-state memoization prunes", function()
+    local state = PlayerState.FromSnapshot({
+      level = 10,
+      faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = {},
+      completedQuests = {},
+      questObjectives = {},
+      questReadyToTurnIn = {},
+      bags = { [20] = 1, [21] = 1, [22] = 1, [23] = 1 },
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+    }, { level = 10, completedQuests = {}, booksHandedIn = 0 })
+    local positions = { 1, 10, 0, 100 }
+    local route = {}
+    for index, x in ipairs(positions) do
+      local itemID = 19 + index
+      route[index] = {
+        kind = "bookTurnIn",
+        routeKey = "book-turn-in:" .. itemID,
+        bookItemID = itemID,
+        bookTasks = { { itemID = itemID } },
+        point = { c = 0, x = x, y = 0 },
+        estimatedTaskSeconds = index,
+      }
+    end
+    local searched, info, searchError = Planner.SearchRoute(route,
+      Goals.NormalizePlan(), state, { c = 0, x = 0, y = 0 },
+      function(from, to) return 10 * math.abs(to.x - from.x) end,
+      { requireAllTasks = true, distanceSpeedCeiling = 1000 })
+
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertTrue(info.exact)
+    Harness.assertTrue(info.memoizedStatePrunes > 0)
+  end)
+
   Harness.test("goal search returns a verified incumbent when its diagnostic limit is reached", function()
     local state = PlayerState.FromSnapshot({
       level = 10,
@@ -1104,11 +1178,17 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     local travelTime = function(from, to) return math.abs(to.x - from.x) end
     local searched, info, searchError =
       Planner.SearchRoute(route, plan, state, { c = 0, x = 0, y = 0 },
-        travelTime, { maxExpansions = 1 })
+        travelTime, { maxExpansions = 1, captureSearchTree = true })
 
     Harness.assertNil(searched)
     Harness.assertEqual("limit", info.status)
     Harness.assertEqual(1, info.expandedStates)
+    Harness.assertEqual("maxExpansions", info.terminationReason)
+    Harness.assertEqual(1, info.activeBranch.depth)
+    Harness.assertEqual(1, #info.activeBranch.actions)
+    Harness.assertEqual(20, info.activeBranch.actions[1].stop.bookItemID)
+    Harness.assertTrue(#info.activeBranch.choiceCursor.remainingCandidates > 0)
+    Harness.assertEqual("maxExpansions", info.searchTree[1].interruptionReason)
     Harness.assertFalse(info.exact)
     Harness.assertEqual(0, info.activeStates)
     Harness.assertStringContains(searchError, "diagnostic limit")
@@ -1167,9 +1247,12 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
       Planner.SearchRoute(incumbentRoute, incumbentPlan, state,
         { c = 0, x = 0, y = 0 }, travelTime, {
           shouldCancel = function() return true end,
+          captureSearchTree = true,
         })
     Harness.assertNil(stoppedBeforeSolution, stoppedError)
     Harness.assertEqual("cancelled", stoppedInfo.status)
+    Harness.assertEqual("cancelled", stoppedInfo.terminationReason)
+    Harness.assertEqual(0, stoppedInfo.activeBranch.depth)
     Harness.assertTrue(stoppedInfo.cancelled)
     Harness.assertEqual(0, stoppedInfo.expandedStates)
 
@@ -1645,6 +1728,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
       transitInfo.estimatedSeconds)
     Harness.assertTrue(withInfo.expandedStates < withoutInfo.expandedStates,
       "the travel lower bound should prune branches that cannot beat the incumbent")
+    Harness.assertTrue(withInfo.lowerBoundPrunes > 0)
     local withoutBoundRoot = withoutInfo.searchTree[1]
     local withBoundRoot = withInfo.searchTree[1]
     local hearthstoneRoot = hearthstoneInfo.searchTree[1]
@@ -1655,8 +1739,8 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual(60, withBoundRoot.remainingTaskSeconds)
     Harness.assertEqual(1000, withBoundRoot.remainingTravelSeconds)
     Harness.assertEqual(1060, withBoundRoot.lowerBoundSeconds)
-    Harness.assertEqual(30, hearthstoneRoot.remainingTravelSeconds)
-    Harness.assertEqual(90, hearthstoneRoot.lowerBoundSeconds)
+    Harness.assertEqual(1000, hearthstoneRoot.remainingTravelSeconds)
+    Harness.assertEqual(1060, hearthstoneRoot.lowerBoundSeconds)
     Harness.assertEqual(440, transitRoot.remainingTravelSeconds)
     Harness.assertEqual(500, transitRoot.lowerBoundSeconds)
     for _, info in ipairs({ withoutInfo, withInfo, hearthstoneInfo, transitInfo }) do
@@ -1669,6 +1753,46 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
         end
       end
     end
+  end)
+
+  Harness.test("all-task search proves a route without repeatedly spending the hearthstone", function()
+    local origin = { c = 0, x = 0, y = 0 }
+    local state = ToDo.ActionState.Create({ level = 20, faction = "Alliance" })
+    state.simulationReady = true
+    local tasks = {}
+    for index = 1, 8 do
+      tasks[index] = {
+        kind = "bookPickup",
+        routeKey = "book:" .. index,
+        bookItemID = 500 + index,
+        point = { c = 0, x = index * 100, y = 0 },
+      }
+    end
+    local function search(homeX, maxExpansions)
+      return Planner.SearchRoute(tasks, Goals.NormalizePlan(), state, origin,
+        function(from, to) return math.abs(from.x - to.x) end, {
+          requireAllTasks = true,
+          distanceSpeedCeiling = 1,
+          hearthstoneAvailable = true,
+          hearthstoneDestination = { c = 0, x = homeX, y = 0 },
+          maxExpansions = maxExpansions,
+        })
+    end
+
+    -- If home is behind every stop, no teleport can beat the direct path.
+    local route, info, searchError = search(-100, 25)
+    Harness.assertNotNil(route, searchError)
+    Harness.assertEqual(800, info.estimatedSeconds)
+    Harness.assertTrue(info.exact, "proof did not finish in " .. info.expandedStates .. " states")
+    Harness.assertFalse(info.hearthstoneUsed)
+
+    -- When home is at the far end, the useful route walks partway, then
+    -- teleports and visits the other stops in reverse.
+    route, info, searchError = search(800)
+    Harness.assertNotNil(route, searchError)
+    Harness.assertEqual(710, info.estimatedSeconds)
+    Harness.assertTrue(info.hearthstoneUsed)
+    Harness.assertTrue(info.exact)
   end)
 
   Harness.test("all-task BnB inserts an XP grind when remaining tasks are level-gated", function()
@@ -1738,6 +1862,61 @@ return function(Harness, ToDo, loadAddonChunk, testStates)
     Harness.assertEqual(2, finalState.level)
     Harness.assertEqual(1, state.level,
       "planning must not mutate the character's starting state")
+  end)
+
+  Harness.test("level-goal candidates and search offer XP grind when no actions remain", function()
+    local state = ToDo.ActionState.Create({
+      level = 1,
+      faction = "Alliance",
+      simulationReady = true,
+    })
+    local xpState = ToDo.QuestXPProjection.CreateState(1, 350, 400, 60)
+    local plan = Goals.NormalizePlan({
+      goals = { { id = 1, type = Goals.TYPE_LEVEL, target = 2 } },
+    })
+    local origin = { c = 0, x = 0, y = 0 }
+    local function getXPGrindAction(_, currentXPState)
+      Harness.assertEqual(1, currentXPState.level)
+      return {
+        kind = "xpGrind",
+        routeKey = "xp-grind:2:1",
+        name = "Get XP",
+        questTitle = "Get XP",
+        xpGrindTargetLevel = 2,
+        mobXPRequireTargetID = true,
+        mobXPTargets = { { npcID = 1, minLevel = 1, maxLevel = 1 } },
+        point = { c = 0, x = 0, y = 0, recordID = 1 },
+        estimatedKills = 1,
+        estimatedTaskSeconds = 60,
+      }
+    end
+    local function travelTime()
+      return 0
+    end
+
+    local _, previewInfo, previewError = Planner.SearchRoute({}, plan, state,
+      origin, travelTime, {
+        candidatePreview = true,
+        candidatePreviewPrefix = {},
+        initialXPState = xpState,
+        getXPGrindAction = getXPGrindAction,
+      })
+    Harness.assertNil(previewError)
+    Harness.assertEqual("candidatePreview", previewInfo.status)
+    Harness.assertEqual(1, #previewInfo.candidatePreview.candidates)
+    Harness.assertEqual("xpGrind",
+      previewInfo.candidatePreview.candidates[1].stop.kind)
+
+    local route, searchInfo, searchError = Planner.SearchRoute({}, plan, state,
+      origin, travelTime, {
+        initialXPState = xpState,
+        getXPGrindAction = getXPGrindAction,
+      })
+    Harness.assertNotNil(route, searchError)
+    Harness.assertEqual("optimalWithinCandidates", searchInfo.status)
+    Harness.assertEqual(1, #route)
+    Harness.assertEqual("xpGrind", route[1].kind)
+    Harness.assertEqual(2, route[1].xpGrindTargetLevel)
   end)
 
   Harness.test("all-task search does not level-grind for a task with unmet prerequisites", function()

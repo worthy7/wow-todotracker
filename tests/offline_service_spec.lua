@@ -44,6 +44,25 @@ return function(Harness)
     Harness.assertTrue(type(states.lvl1human) == "string")
   end)
 
+  Harness.test("offline JSON output keeps empty search cursor lists as arrays", function()
+    local encode = dofile(ADDON_DIR .. "\\offline\\json_output.lua").Encode
+    local decoded = json.decode(encode({
+      run = {
+        activeBranch = {
+          actions = {},
+          choiceCursor = {
+            remainingCandidates = {},
+            remainingTravelChoices = {},
+          },
+        },
+      },
+    }))
+    local cursor = decoded.run.activeBranch.choiceCursor
+    Harness.assertTrue(json.util.IsArray(decoded.run.activeBranch.actions))
+    Harness.assertTrue(json.util.IsArray(cursor.remainingCandidates))
+    Harness.assertTrue(json.util.IsArray(cursor.remainingTravelChoices))
+  end)
+
   Harness.test("Lua QuestieDB bridge decodes base64 and CBOR values", function()
     local function fromHex(value)
       return (value:gsub("..", function(byte)
@@ -99,6 +118,39 @@ return function(Harness)
       Harness.assertTrue(distant.estimatedTravelSeconds > willem.estimatedTravelSeconds)
       Harness.assertEqual(-8940.701171875, preview.stateSnapshot.state.worldPosition.x)
       Harness.assertEqual(-129.85125732421875, preview.stateSnapshot.state.worldPosition.y)
+    end)
+
+    Harness.test("replaying the first all-task candidate branch reaches completion", function()
+      local state = service.LoadNamedStates().lvl1human
+      local firstBranchRuntime = service.NewRuntime()
+      local settings = {
+        planTarget = { mode = "allTasks" },
+        constraints = { questLevelGap = 3, planningHorizonLevels = 2 },
+      }
+      local prefix = {}
+      local choices = 0
+      local preview
+      repeat
+        preview = firstBranchRuntime:get_candidates(state, {
+          settings = settings,
+          prefix = prefix,
+        })
+        if preview.complete then break end
+        local candidate = preview.candidates and preview.candidates[1]
+        Harness.assertNotNil(candidate,
+          "the first optimizer branch stopped before reaching its goal")
+        prefix[#prefix + 1] = {
+          routeKey = candidate.routeKey,
+          hearthstone = candidate.hearthstone == true,
+        }
+        choices = choices + 1
+        Harness.assertTrue(choices <= 100,
+          "the first optimizer branch exceeded the fixture's action bound")
+      until false
+
+      Harness.assertTrue(preview.complete,
+        "the first action at each node should complete this all-task fixture")
+      Harness.assertTrue(choices > 0)
     end)
 
     Harness.test("Lua source filters exclude mob-drop starters from planner candidates", function()
@@ -173,6 +225,8 @@ return function(Harness)
       for _, goal in ipairs(discovered.goals) do
         Harness.assertTrue(goal.questID ~= 7790 and goal.questID ~= 8565,
           "Questie's blacklist applies even with PvP enabled")
+        Harness.assertTrue(goal.questID ~= 98898,
+          "The incomplete variant should not appear as a potential quest either")
       end
       local accepted = runtime:get_state(state, {
         actions = { { type = "acceptQuest", questID = 5805, objectives = {} } },
@@ -209,12 +263,28 @@ return function(Harness)
       Harness.assertEqual(200, status, response.error)
       local applied = response.stateSnapshot
       Harness.assertNotNil(applied.state.quests[33])
+      local prefix = { { routeKey = selected.routeKey, hearthstone = false } }
+      local prefixPreview = runtime:get_candidates(state, { prefix = prefix })
+      Harness.assertTrue(prefixPreview.stateSnapshot.state.quests[33],
+        "candidate-prefix replay must reproduce the selected manual step")
+      local prefixObjectiveFound = false
+      for _, candidate in ipairs(prefixPreview.candidates) do
+        if candidate.routeKey == "quest-objective:33:goal:1:1" then
+          prefixObjectiveFound = true
+        end
+      end
+      Harness.assertTrue(prefixObjectiveFound,
+        "candidate-prefix replay must expose the same next action")
       local encode = dofile(ADDON_DIR .. "\\offline\\json_output.lua").Encode
       local entries = json.decode(encode(response)).stateSnapshot.questLog.entries
       Harness.assertTrue(json.util.IsArray(entries))
       local quest = entries[1]
       Harness.assertEqual(33, quest.questID)
       Harness.assertEqual("Wolves Across the Border", quest.title)
+      Harness.assertEqual(1, quest.requiredPlayerLevel)
+      Harness.assertEqual(2, quest.questLevel)
+      Harness.assertEqual(quest.requiredPlayerLevel, selected.stop.requiredPlayerLevel)
+      Harness.assertEqual(quest.questLevel, selected.stop.questLevel)
       Harness.assertFalse(quest.readyToTurnIn)
       Harness.assertEqual(1, #quest.objectives)
       Harness.assertStringContains(quest.objectives[1].text, "Tough Wolf Meat")
@@ -226,7 +296,11 @@ return function(Harness)
       local objectiveFound = false
       for _, candidate in ipairs(nextPreview.candidates) do
         Harness.assertTrue(candidate.routeKey ~= "quest-accept:33")
-        if candidate.routeKey == "quest-objective:33:goal:1:1" then objectiveFound = true end
+        if candidate.routeKey == "quest-objective:33:goal:1:1" then
+          objectiveFound = true
+          Harness.assertEqual(quest.requiredPlayerLevel, candidate.stop.requiredPlayerLevel)
+          Harness.assertEqual(quest.questLevel, candidate.stop.questLevel)
+        end
       end
       Harness.assertTrue(objectiveFound, "Accepting quest 33 must preserve its next mapped objective.")
       local undone = runtime:get_candidates(state)
@@ -236,6 +310,28 @@ return function(Harness)
       Harness.assertEqual(applied.stateExport, reapplied.stateExport)
       local completed = runtime:apply_candidate(
         reapplied.stateExport, "quest-objective:33:goal:1:1", false)
+      local prefixCompleted = runtime:apply_candidate(
+        state,
+        "quest-objective:33:goal:1:1",
+        false,
+        { prefix = prefix }
+      )
+      Harness.assertEqual(completed.state.completedQuests[33],
+        prefixCompleted.state.completedQuests[33])
+      Harness.assertEqual(completed.state.bags[750],
+        prefixCompleted.state.bags[750])
+      local apiPrefix = json.util.InitArray(prefix)
+      local prefixStatus, prefixResponse = api.Handle("/api/candidate/apply", {
+        state = state,
+        routeKey = "quest-objective:33:goal:1:1",
+        hearthstone = false,
+        prefix = apiPrefix,
+      }, runtime)
+      Harness.assertEqual(200, prefixStatus, prefixResponse.error)
+      Harness.assertEqual(completed.state.completedQuests[33],
+        prefixResponse.stateSnapshot.state.completedQuests[33])
+      Harness.assertEqual(completed.state.bags[750],
+        prefixResponse.stateSnapshot.state.bags[750])
       local completedQuest = completed.questLog.entries[1]
       Harness.assertTrue(completedQuest.readyToTurnIn)
       Harness.assertTrue(completedQuest.objectives[1].complete)
@@ -251,7 +347,11 @@ return function(Harness)
       local turnInFound = false
       for _, candidate in ipairs(completedPreview.candidates) do
         Harness.assertTrue(candidate.routeKey ~= "quest-objective:33:goal:1:1")
-        if candidate.routeKey == "quest-turnin:33" then turnInFound = true end
+        if candidate.routeKey == "quest-turnin:33" then
+          turnInFound = true
+          Harness.assertEqual(quest.requiredPlayerLevel, candidate.stop.requiredPlayerLevel)
+          Harness.assertEqual(quest.questLevel, candidate.stop.questLevel)
+        end
       end
       Harness.assertTrue(turnInFound, "Completing the objective must expose its hand-in.")
       local handedIn = runtime:apply_candidate(
@@ -259,6 +359,16 @@ return function(Harness)
       Harness.assertNil(handedIn.state.quests[33])
       Harness.assertTrue(handedIn.state.completedQuests[33])
       Harness.assertEqual(0, #handedIn.questLog.entries)
+      local handedInLog = json.decode(encode(service.StateSnapshot(handedIn))).questLog
+      Harness.assertEqual(1, #handedInLog.completedEntries)
+      Harness.assertEqual(33, handedInLog.completedEntries[1].questID)
+      Harness.assertEqual("Wolves Across the Border", handedInLog.completedEntries[1].title)
+      Harness.assertEqual(quest.requiredPlayerLevel, handedInLog.completedEntries[1].requiredPlayerLevel)
+      Harness.assertEqual(quest.questLevel, handedInLog.completedEntries[1].questLevel)
+      local earlierLog = json.decode(encode(service.StateSnapshot(completed))).questLog
+      Harness.assertTrue(json.util.IsArray(earlierLog.completedEntries))
+      Harness.assertEqual(0, #earlierLog.completedEntries,
+        "Ready-to-turn-in quests are not yet completed.")
       local handedInPreview = runtime:get_candidates(handedIn.stateExport)
       for _, candidate in ipairs(handedInPreview.candidates) do
         Harness.assertTrue(candidate.routeKey ~= "quest-accept:33"
@@ -417,6 +527,24 @@ return function(Harness)
         { state = states.lvl1human }, runtime)
       Harness.assertEqual(409, status)
 
+      status, response = api.Handle("/api/plan/pause", {}, runtime)
+      Harness.assertEqual(200, status)
+      Harness.assertEqual(jobID, response.job.id)
+      Harness.assertEqual("paused", response.job.status)
+      local pausedProgress = response.job.progress
+      api.StepJob(0.5)
+      status, response = api.Handle("/api/plan/job", nil, runtime)
+      Harness.assertEqual("paused", response.job.status)
+      Harness.assertEqual(pausedProgress, response.job.progress,
+        "a paused job must not advance when the server steps jobs")
+      status, response = api.Handle("/api/tasks",
+        { state = states.lvl1human }, runtime)
+      Harness.assertEqual(409, status)
+      status, response = api.Handle("/api/plan/resume", {}, runtime)
+      Harness.assertEqual(200, status)
+      Harness.assertEqual(jobID, response.job.id)
+      Harness.assertEqual("running", response.job.status)
+
       local sawProgress = false
       for _ = 1, 10000 do
         api.StepJob(0.5)
@@ -439,6 +567,18 @@ return function(Harness)
       Harness.assertTrue(#plan.route > 0)
       Harness.assertEqual(#plan.route + 1, #plan.stateSnapshots)
       Harness.assertEqual(2, plan.stateSnapshots[#plan.stateSnapshots].state.level)
+      local finalStep = plan.route[#plan.route]
+      Harness.assertEqual("turnin", finalStep.kind)
+      local completedLog = plan.stateSnapshots[#plan.stateSnapshots].questLog.completedEntries
+      local turnedIn
+      for _, entry in ipairs(completedLog) do
+        if entry.questID == finalStep.questID then turnedIn = entry end
+      end
+      Harness.assertNotNil(turnedIn)
+      Harness.assertNotNil(finalStep.requiredPlayerLevel)
+      Harness.assertNotNil(finalStep.questLevel)
+      Harness.assertEqual(turnedIn.requiredPlayerLevel, finalStep.requiredPlayerLevel)
+      Harness.assertEqual(turnedIn.questLevel, finalStep.questLevel)
       for _, snapshot in ipairs(plan.stateSnapshots) do
         local active = 0
         for _ in pairs(snapshot.state.quests) do active = active + 1 end

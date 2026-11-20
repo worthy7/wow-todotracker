@@ -332,7 +332,7 @@
 
     <section class="goal-controls">
       <h2>Quest and task filters</h2>
-      <p class="muted">After changing a source checkbox, refresh candidates or optimize again.</p>
+      <p class="muted">Load tasks after changing options to refresh the target list before building.</p>
       <div id="goal-filters" class="filter-options"></div>
       <div class="constraint-grid">
         <label for="planning-horizon-levels">
@@ -343,11 +343,44 @@
         </label>
       </div>
       <div class="controls">
-        <button id="apply-path-constraints" type="button" disabled>Apply horizon and level gap</button>
+        <label class="search-tree-toggle muted">
+          <input id="capture-search-tree" type="checkbox" checked>
+          Capture up to 1,000 trace entries
+        </label>
+        <label class="search-tree-toggle muted" for="search-expansion-limit">
+          Stop diagnostic run after
+          <input id="search-expansion-limit" class="constraint-input"
+            type="number" min="1" max="1000000" step="1000" value="10000">
+          states
+        </label>
       </div>
       <div id="constraint-status" class="status" role="status">Load a starting state to edit the horizon and level gap.</div>
-      <button id="get-goals" type="button">Find goal candidates</button>
+      <button id="get-goals" type="button">Load tasks</button>
       <div id="goal-filter-status" class="status" role="status">Choose task sources for discovery, actions, and optimization.</div>
+    </section>
+
+    <details id="goal-data-section" class="collapsible-section">
+      <summary>Loaded target tasks</summary>
+      <details id="goal-results-section">
+        <summary>Goal candidates at this state</summary>
+        <label for="goal-search" class="muted">Search by goal, quest, or ID</label>
+        <input id="goal-search" class="task-search" type="search" autocomplete="off">
+        <div id="goal-status" class="status" role="status">Load tasks to see matching goals.</div>
+        <ul id="goal-options" class="task-list"></ul>
+      </details>
+      <h3>Tasks by goal</h3>
+      <label for="objective-search" class="muted">Search by goal, quest, requirement, or ID</label>
+      <input id="objective-search" class="task-search" type="search" autocomplete="off">
+      <div id="objective-status" class="status" role="status">Load tasks to inspect their requirements.</div>
+      <ul id="objective-options" class="task-list"></ul>
+    </details>
+
+    <section class="goal-controls">
+      <h2>Build route</h2>
+      <div class="controls">
+        <button id="build-plan" type="button" disabled>Build route</button>
+      </div>
+      <div id="plan-status" class="status" role="status">Load target tasks before building a route.</div>
     </section>
 
     <div class="explorer-layout">
@@ -355,49 +388,18 @@
         <div class="column-heading">
           <h2>Route</h2>
           <div class="controls">
-            <button id="build-plan" type="button" disabled>Optimize route</button>
-            <button id="cancel-plan" type="button" hidden>Cancel optimization</button>
-            <label class="search-tree-toggle muted">
-              <input id="capture-search-tree" type="checkbox" checked>
-              Capture up to 1,000 trace entries
-            </label>
-            <label class="search-tree-toggle muted" for="search-expansion-limit">
-              Stop diagnostic run after
-              <input id="search-expansion-limit" class="constraint-input"
-                type="number" min="1" max="1000000" step="1000" value="10000">
-              states
-            </label>
-            <button id="get-tasks" type="button" disabled>Refresh candidates</button>
+            <button id="get-tasks" type="button" disabled>Refresh actions</button>
             <button id="unmapped-open" type="button" disabled>Unmapped planner items</button>
           </div>
         </div>
-        <div id="plan-status" class="status" role="status">Choose a starting state to build a route.</div>
         <ol id="route-nodes" class="route-list"></ol>
 
         <h3>Available actions at selected state</h3>
-        <p class="muted">These are the optimizer's available actions, not its recommended route or the full task catalog. Actions are shown nearest first by estimated travel time, with unknown estimates last. Task duration is shown separately. Applying an action simulates travel to its destination and completion.</p>
+        <p class="muted">These are the optimizer's available actions, not its recommended route or the full task catalog. Actions appear in the optimizer's branch order. Applying an action advances the same search path, including its state and travel choice.</p>
         <label for="task-search" class="muted">Search candidate actions</label>
         <input id="task-search" class="task-search" type="search" autocomplete="off">
         <div id="task-status" class="status" role="status">Choose a starting state to inspect optimizer candidates.</div>
         <ul id="task-options" class="action-choice-list"></ul>
-
-        <details id="goal-data-section" class="collapsible-section">
-          <summary>Goal candidates and breakdowns</summary>
-          <details id="goal-results-section">
-            <summary>Goal candidates at this state</summary>
-            <label for="goal-search" class="muted">Search by goal, quest, or ID</label>
-            <input id="goal-search" class="task-search" type="search" autocomplete="off">
-            <div id="goal-status" class="status" role="status">Find goal candidates to see matching goals.</div>
-            <ul id="goal-options" class="task-list"></ul>
-          </details>
-          <p class="muted">Build breakdowns to inspect quest requirements and prerequisites for the discovered goals.</p>
-          <button id="convert-goals" type="button" disabled>Build goal breakdowns</button>
-          <h3>Goal breakdowns</h3>
-          <label for="objective-search" class="muted">Search by goal, quest, requirement, or ID</label>
-          <input id="objective-search" class="task-search" type="search" autocomplete="off">
-          <div id="objective-status" class="status" role="status">Build goal breakdowns to inspect quest requirements and prerequisites.</div>
-          <ul id="objective-options" class="task-list"></ul>
-        </details>
 
         <details id="plan-summary-details" hidden>
           <summary>Plan metadata</summary>
@@ -424,6 +426,10 @@
         <details id="quest-log-section" open>
           <summary>Quest log</summary>
           <ul id="quest-log" class="state-list"></ul>
+        </details>
+        <details id="completed-quests-section">
+          <summary>Completed quests</summary>
+          <ul id="completed-quests" class="state-list"></ul>
         </details>
         <details id="inventory-section">
           <summary>Inventory</summary>
@@ -463,13 +469,19 @@
     let rootStateExport = "";
     let activePlannerSettings = null;
     let constraintsDirty = false;
+    let loadedTargetGoalsKey = null;
+    let activePlanJobStatus = null;
+    let planPauseRequestPending = false;
+    let targetLoadActive = false;
     let currentStateSnapshot = null;
     let currentCandidatePreview = null;
     let routeStates = [];
     let routeSteps = [];
     let selectedRouteStateIndex = 0;
+    let candidateTraversalRootIndex = 0;
     let activeSearchTree = null;
     let currentFilters = null;
+    let goalFilterInputs = [];
     let currentGoalIDs = [];
     let availableGoals = [];
     let availableObjectives = [];
@@ -665,21 +677,40 @@
         || values.questLevelGap !== originalGap
         || values.planningHorizonLevels !== originalHorizon;
       const needsApply = Boolean(values.error) || constraintsDirty;
-      $("apply-path-constraints").disabled =
-        !currentStateSnapshot || Boolean(values.error) || !constraintsDirty;
-      $("get-goals").disabled = needsApply || !currentStateSnapshot;
-      $("convert-goals").disabled = needsApply || currentGoalIDs.length === 0;
-      $("get-tasks").disabled = needsApply || !currentStateSnapshot;
-      $("build-plan").disabled = needsApply || !currentStateSnapshot;
+      const targetGoalsLoaded = loadedTargetGoalsKey !== null
+        && loadedTargetGoalsKey === targetGoalsInputKey();
+      const planActive = activePlanJobStatus === "running"
+        || activePlanJobStatus === "paused";
+      const requestBusy = activeScenarioRequests > 0 || targetLoadActive;
+      $("get-goals").disabled = Boolean(values.error) || !currentStateSnapshot
+        || planActive || requestBusy;
+      $("get-tasks").disabled = needsApply || !currentStateSnapshot
+        || planActive || requestBusy;
+      $("build-plan").textContent = activePlanJobStatus === "running" ? "Pause"
+        : activePlanJobStatus === "paused" ? "Resume" : "Build route";
+      $("build-plan").disabled = planActive
+        ? planPauseRequestPending
+        : needsApply || !targetGoalsLoaded || !currentStateSnapshot
+          || requestBusy;
       if (values.error) {
         $("constraint-status").textContent = values.error;
         $("constraint-status").className = "status error";
       } else {
         $("constraint-status").textContent = constraintsDirty
-          ? "Path constraints changed; apply them before exploring or optimizing."
-          : "Path constraints are applied to the selected state.";
+          ? "Path options changed; Load tasks to apply them and refresh the task list."
+          : targetGoalsLoaded
+          ? "Loaded tasks match the selected state and options."
+          : "Set the options, then Load tasks before building a route.";
         $("constraint-status").className = "status";
       }
+    }
+
+    function targetGoalsInputKey() {
+      return JSON.stringify({
+        state: currentStateSnapshot?.stateExport || null,
+        constraints: pathConstraintValues(),
+        filters: currentFilters || {}
+      });
     }
 
     function encodeStateExport(state) {
@@ -759,12 +790,37 @@
 
     // Every scenario request carries the state export it operates on; the
     // server keeps no session. The browser owns history and undo.
-    function scenarioRequest(body = {}) {
+    function scenarioRequest(body = {}, stateExport) {
       const request = { ...body };
-      request.state = currentStateSnapshot?.stateExport || rootStateExport;
+      request.state = stateExport
+        || currentStateSnapshot?.stateExport || rootStateExport;
       request.settings = settingsWithSourceFilters(request.settings
         || activePlannerSettings || currentStateSnapshot?.state?.plannerSettings || {});
       return request;
+    }
+
+    function candidateTraversalRequest(body = {}) {
+      const rootSnapshot = routeStates[candidateTraversalRootIndex];
+      if (!rootSnapshot?.stateExport) {
+        throw new Error("The optimizer traversal root is unavailable.");
+      }
+      const prefix = routeSteps
+        .slice(candidateTraversalRootIndex, selectedRouteStateIndex)
+        .map((entry, index) => {
+          const task = entry.task || {};
+          const routeKey = task.routeKey || task.id;
+          if (typeof routeKey !== "string" || routeKey.trim() === "") {
+            throw new Error(
+              `Optimizer traversal step ${candidateTraversalRootIndex + index + 1} has no route key.`
+            );
+          }
+          return {
+            routeKey,
+            hearthstone: task.hearthstone === true
+              || task.hearthstoneBefore === true
+          };
+        });
+      return scenarioRequest({ ...body, prefix }, rootSnapshot.stateExport);
     }
 
     function displayTemplateName(name) {
@@ -797,11 +853,18 @@
         }
 
       activeScenarioRequests = Math.max(0, activeScenarioRequests - 1);
-      if (activeScenarioRequests !== 0 || !savedScenarioControlStates) return;
-      savedScenarioControlStates.forEach((disabled, control) => {
-        if (control.isConnected) control.disabled = disabled;
+      if (activeScenarioRequests !== 0) return;
+      if (savedScenarioControlStates) {
+        savedScenarioControlStates.forEach((disabled, control) => {
+          if (control.isConnected) control.disabled = disabled;
+        });
+        savedScenarioControlStates = null;
+      }
+      const planActive = activePlanJobStatus === "running"
+        || activePlanJobStatus === "paused";
+      goalFilterInputs.forEach((input) => {
+        input.disabled = targetLoadActive || planActive;
       });
-      savedScenarioControlStates = null;
     }
 
     async function postJSON(path, body) {
@@ -827,10 +890,14 @@
       rootStateExport = state;
       activePlannerSettings = null;
       constraintsDirty = false;
+      loadedTargetGoalsKey = null;
+      activePlanJobStatus = null;
+      planPauseRequestPending = false;
       currentCandidatePreview = null;
       routeStates = [];
       routeSteps = [];
       selectedRouteStateIndex = 0;
+      candidateTraversalRootIndex = 0;
       currentStateSnapshot = null;
       currentFilters = { ...DEFAULT_GOAL_FILTERS };
       currentGoalIDs = [];
@@ -857,7 +924,6 @@
       $("task-status").textContent = "";
       $("goal-data-section").open = false;
       $("goal-results-section").open = false;
-      $("convert-goals").disabled = true;
       $("get-tasks").disabled = true;
       $("unmapped-open").disabled = true;
       $("build-plan").disabled = true;
@@ -873,17 +939,18 @@
           throw new Error("The API returned an invalid state snapshot.");
         }
         routeStates = [stateSnapshot];
+        candidateTraversalRootIndex = 0;
         currentStateSnapshot = stateSnapshot;
         renderState(stateSnapshot);
         syncPathConstraints(stateSnapshot);
-        $("goal-status").textContent = "Choose source filters, then find goal candidates.";
+        $("goal-status").textContent = "Load tasks to see matching goals.";
         $("objective-status").textContent =
-          "Build goal breakdowns to inspect quest requirements and prerequisites.";
+          "Load tasks to inspect their requirements.";
         $("task-status").textContent = constraintsDirty
-          ? "Apply your path constraints to load available actions."
+          ? "Load tasks to apply your path options before exploring."
           : "Loading the optimizer's candidates...";
         $("plan-status").textContent =
-          "State initialized. Manually traverse optimizer candidates or optimize a route.";
+          "Load target tasks before building a route.";
         $("plan-status").className = "status";
         $("restart").disabled = false;
         renderRoute();
@@ -1010,6 +1077,16 @@
       });
     }
 
+    function questLabel(questID, title) {
+      return title ? `${title} (#${questID})` : `Quest #${questID}`;
+    }
+
+    function questLevelLabels(quest) {
+      const label = (value) => Number.isFinite(value) && value >= 0 ? value : "unknown";
+      return [`Required level: ${label(quest.requiredPlayerLevel)}`,
+        `Quest level: ${label(quest.questLevel)}`];
+    }
+
     function renderQuestLog(snapshot, state) {
       const log = snapshot?.questLog;
       const entries = log ? normalizeArray(log.entries) : stateEntries(state.quests || state.activeQuests)
@@ -1032,10 +1109,10 @@
       if (!entries.length) list.append(makeElement("li", "No active quests"));
       for (const quest of entries) {
         const row = makeElement("li");
-        row.append(makeElement("strong", quest.title
-          ? `${quest.title} (#${quest.questID})` : `Quest #${quest.questID}`));
+        row.append(makeElement("strong", questLabel(quest.questID, quest.title)));
         row.append(makeElement("span", quest.readyToTurnIn ? "Ready to turn in" : "In progress",
           "muted quest-log-status"));
+        row.append(makeElement("div", questLevelLabels(quest).join(" | "), "muted"));
         const objectives = makeElement("ul", undefined, "quest-objectives");
         for (const objective of normalizeArray(quest.objectives)) {
           let text = objective.text || `Objective ${objective.id}`;
@@ -1054,6 +1131,22 @@
       }
     }
 
+    function renderCompletedQuests(snapshot, state) {
+      const completed = snapshot?.questLog?.completedEntries;
+      const entries = completed
+        ? normalizeArray(completed).map((quest) => [quest.questID, quest])
+        : stateEntries(state.completedQuests).filter(([, value]) => value === true)
+          .sort(([a], [b]) => Number(a) - Number(b))
+          .map(([questID]) => [questID, {}]);
+      renderStateList("completed-quests-section", "completed-quests", "Completed quests",
+        entries, (questID, quest) => {
+          const label = makeElement("div");
+          label.append(makeElement("strong", questLabel(questID, quest.title)),
+            makeElement("div", questLevelLabels(quest).join(" | "), "muted"));
+          return label;
+        });
+    }
+
     function renderState(snapshot) {
       currentStateSnapshot = snapshot;
       const state = snapshot?.state || {};
@@ -1061,6 +1154,7 @@
       $("state-data").textContent = JSON.stringify(state, null, 2);
 
       renderQuestLog(snapshot, state);
+      renderCompletedQuests(snapshot, state);
       renderItemList("inventory", "Inventory", state.bags || state.bagItems, snapshot?.itemNames);
       renderItemList("bank", "Bank", state.bank || state.bankItems, snapshot?.itemNames);
       const skills = [
@@ -1079,10 +1173,14 @@
     function renderGoalFilters(filters) {
       const container = $("goal-filters");
       container.replaceChildren();
+      goalFilterInputs = [];
       currentFilters = { ...filters };
       FILTER_OPTIONS.forEach(({ id, label }) => {
         const input = document.createElement("input");
         input.type = "checkbox";
+        input.disabled = targetLoadActive
+          || activePlanJobStatus === "running" || activePlanJobStatus === "paused";
+        goalFilterInputs.push(input);
         const key = `source.${id}`;
         const saved = savedInput(key);
         input.checked = saved === null ? filters[id] === true : saved === "true";
@@ -1101,6 +1199,7 @@
 
     function invalidateSourceFilters() {
       ++requestID;
+      loadedTargetGoalsKey = null;
       currentGoalIDs = [];
       availableGoals = [];
       availableObjectives = [];
@@ -1108,25 +1207,24 @@
       objectiveWarnings = [];
       $("goal-options").replaceChildren();
       $("objective-options").replaceChildren();
-      $("goal-status").textContent = "Source filters changed. Find goal candidates to refresh discovery.";
+      $("goal-status").textContent = "Source filters changed. Load tasks to refresh discovery.";
       $("goal-status").className = "status";
-      $("objective-status").textContent =
-        "Build goal breakdowns for the updated candidates.";
+      $("objective-status").textContent = "Load tasks to inspect their requirements.";
       $("objective-status").className = "status";
       $("goal-filter-status").textContent = "Source filters apply to discovery, available actions, and optimization.";
       $("goal-filter-status").className = "status";
-      $("convert-goals").disabled = true;
       currentCandidatePreview = null;
+      candidateTraversalRootIndex = selectedRouteStateIndex;
       unmappedTasks = [];
       renderCandidateList();
-      $("task-status").textContent = "Source filters changed. Refresh candidates to see matching actions.";
-      $("get-tasks").disabled = constraintsDirty || !currentStateSnapshot;
+      $("task-status").textContent = "Source filters changed. Refresh actions to see matching candidates.";
       $("plan-summary-details").hidden = true;
       $("search-tree-details").hidden = true;
       activeSearchTree = null;
       $("plan-status").textContent =
-        "Source filters changed. Existing route history is kept; optimize again to use the new filters.";
+        "Source filters changed. Existing route history is kept; load tasks before building with the new filters.";
       $("plan-status").className = "status";
+      updatePathConstraintStatus();
     }
 
     function appendTaskDetails(card, task) {
@@ -1279,7 +1377,8 @@
       goalWarnings = normalizeArray(snapshot.warnings)
         .filter((warning) => typeof warning === "string" && warning !== "");
       renderGoalList();
-      $("convert-goals").disabled = currentGoalIDs.length === 0;
+      $("goal-data-section").open = true;
+      $("goal-results-section").open = true;
     }
 
     function renderGoalList() {
@@ -1538,6 +1637,8 @@
           const metadata = [
             step.source === "optimized" ? "Optimized action" : "Manual action",
             TASK_KIND_LABELS[task.kind] || task.kind,
+            ...(["availableQuest", "objective", "turnin"].includes(task.kind)
+              ? questLevelLabels(task) : []),
             Number.isFinite(step.task?.estimatedTaskSeconds)
               ? `task ${Math.round(step.task.estimatedTaskSeconds)}s` : "",
             routeTravelLabel(task, stateSnapshot.state?.worldPosition,
@@ -1565,6 +1666,7 @@
     }
 
     function markGoalDiscoveryStale() {
+      loadedTargetGoalsKey = null;
       currentGoalIDs = [];
       availableGoals = [];
       availableObjectives = [];
@@ -1572,29 +1674,88 @@
       objectiveWarnings = [];
       $("goal-options").replaceChildren();
       $("objective-options").replaceChildren();
-      $("goal-status").textContent = "The selected state changed. Find goal candidates again.";
-      $("objective-status").textContent =
-        "Find goal candidates, then build their breakdowns for this state.";
-      $("convert-goals").disabled = true;
+      $("goal-status").textContent = "The selected state changed. Load tasks again.";
+      $("objective-status").textContent = "Load tasks to inspect their requirements.";
+      updatePathConstraintStatus();
     }
 
-    function renderSearchTree(goalSearch) {
+    function renderSearchTree(goalSearch, snapshot) {
       const entries = normalizeArray(goalSearch?.searchTree);
       const details = $("search-tree-details");
       const container = $("search-tree");
       container.replaceChildren();
-      activeSearchTree = entries.length ? {
+      const activeBranch = goalSearch?.activeBranch;
+      const summary = snapshot?.summary || {};
+      const route = normalizeArray(snapshot?.route);
+      activeSearchTree = entries.length || goalSearch?.terminationReason
+        || activeBranch ? {
         nodes: entries,
         limit: goalSearch.searchTreeLimit,
-        omittedNodes: goalSearch.searchTreeOmittedNodes || 0
+        omittedNodes: goalSearch.searchTreeOmittedNodes || 0,
+        run: {
+          status: goalSearch.status || null,
+          terminationReason: goalSearch.terminationReason || null,
+          terminationMessage: goalSearch.terminationMessage || null,
+          expandedStates: goalSearch.expandedStates,
+          memoizedStatePrunes: goalSearch.memoizedStatePrunes || 0,
+          lowerBoundPrunes: goalSearch.lowerBoundPrunes || 0,
+          incumbentBranchPrunes: goalSearch.incumbentBranchPrunes || 0,
+          maxExpansions: goalSearch.maxExpansions,
+          exact: goalSearch.exact === true,
+          bestEstimatedSeconds: goalSearch.bestEstimatedSeconds,
+          activeBranch: activeBranch || null,
+        },
+        bestRoute: {
+          estimatedSeconds: goalSearch.bestEstimatedSeconds
+            ?? summary.estimatedTotalSeconds,
+          actions: route.map((step) => ({
+            routeKey: step.routeKey || step.taskID || null,
+            kind: step.kind || null,
+            task: step.questTitle || step.objectiveText || step.name
+              || step.routeKey || step.taskID || null,
+            estimatedTravelSeconds: step.estimatedTravelSeconds,
+            estimatedTaskSeconds: step.estimatedTaskSeconds,
+          })),
+        },
       } : null;
-      details.hidden = entries.length === 0;
-      if (!entries.length) return;
+      details.hidden = !activeSearchTree;
+      if (!activeSearchTree) return;
 
       const omitted = activeSearchTree.omittedNodes;
-      $("search-tree-summary").textContent = omitted
+      const traceSummary = omitted
         ? `${entries.length} trace entries captured; ${omitted} later search node(s) omitted after the ${activeSearchTree.limit}-entry limit.`
         : `${entries.length} trace entr${entries.length === 1 ? "y" : "ies"} captured.`;
+      const stopReason = goalSearch?.terminationReason;
+      const reasonLabels = {
+        maxExpansions: "expansion limit",
+        cancelled: "cancellation",
+        searchWorkStopped: "search-work callback stop",
+        discoveryFailed: "quest discovery failure",
+        materializeFailed: "route materialization failure",
+      };
+      const statusSummary = stopReason
+        ? `Stopped: ${goalSearch.terminationMessage
+          || reasonLabels[stopReason] || stopReason}${Number.isFinite(goalSearch.expandedStates)
+          ? ` (${goalSearch.expandedStates} states expanded)` : ""}.`
+        : "";
+      const pruneSummary = `Pruned: memoized ${goalSearch.memoizedStatePrunes || 0}, lower bound ${goalSearch.lowerBoundPrunes || 0}, incumbent ${goalSearch.incumbentBranchPrunes || 0}.`;
+      const branchActions = normalizeArray(activeBranch?.actions);
+      const lastAction = branchActions[branchActions.length - 1];
+      const lastStop = lastAction?.stop || {};
+      const cutoffTask = lastStop.questTitle || lastStop.objectiveText
+        || lastStop.name || lastAction?.routeKey;
+      const choiceCursor = activeBranch?.choiceCursor;
+      const remainingCandidates = normalizeArray(choiceCursor?.remainingCandidates);
+      const remainingTravelChoices =
+        normalizeArray(choiceCursor?.remainingTravelChoices);
+      const nextCandidate = remainingCandidates[0];
+      const nextCandidateLabel = nextCandidate?.task || nextCandidate?.routeKey;
+      const branchSummary = activeBranch
+        ? `Active branch depth ${activeBranch.depth} (${activeBranch.phase || "unknown phase"})${cutoffTask ? `; next state: ${cutoffTask}` : ""}${choiceCursor ? `; ${remainingCandidates.length} candidate(s) and ${remainingTravelChoices.length} travel choice(s) remain to check` : ""}${nextCandidateLabel ? `; next candidate: ${nextCandidateLabel}` : ""}.`
+        : "";
+      $("search-tree-summary").textContent =
+        [traceSummary, statusSummary, pruneSummary, branchSummary]
+          .filter(Boolean).join(" ");
       const containers = new Map();
       const statusText = {
         incumbent: "New best solution",
@@ -1641,6 +1802,9 @@
         if (entry.incumbentPruneCount) {
           metrics.push(`${entry.incumbentPruneCount} pruned by current best`);
         }
+        if (entry.interruptionReason) {
+          metrics.push(`interruption: ${entry.interruptionReason}`);
+        }
         body.append(makeElement("div", metrics.filter(Boolean).join(" | "), "search-tree-meta"));
         branch.append(body);
         const parent = containers.get(entry.parentID);
@@ -1675,6 +1839,7 @@
       routeSteps = routeSteps.slice(0, prefixIndex);
       routeStates = routeStates.slice(0, prefixIndex + 1);
       routeStates[prefixIndex] = { ...stateSnapshots[0], history: prefixHistory };
+      candidateTraversalRootIndex = prefixIndex;
 
       route.forEach((step, index) => {
         const title = routeStepTitle(step, index);
@@ -1710,7 +1875,7 @@
         [goalSearch.discoveryWarning], snapshot.status === "failed");
       $("plan-summary").textContent = JSON.stringify(summary, null, 2);
       $("plan-summary-details").hidden = false;
-      renderSearchTree(summary.goalSearch || {});
+      renderSearchTree(summary.goalSearch || {}, snapshot);
       renderRoute();
       renderState(currentStateSnapshot);
     }
@@ -1782,14 +1947,6 @@
       const search = $("task-search").value.trim().toLowerCase();
       const candidates = normalizeArray(currentCandidatePreview?.candidates)
         .map((candidate) => ({ candidate, task: candidatePresentation(candidate) }))
-        .sort((left, right) => {
-          const travelTime = ({ task }) =>
-            Number.isFinite(task.estimatedTravelSeconds) && task.estimatedTravelSeconds >= 0
-              ? task.estimatedTravelSeconds : Infinity;
-          const leftTime = travelTime(left);
-          const rightTime = travelTime(right);
-          return leftTime === rightTime ? 0 : leftTime < rightTime ? -1 : 1;
-        })
         .filter(({ candidate, task }) => {
         if (!search) return true;
         const searchable = [
@@ -1899,7 +2056,10 @@
       $("task-status").className = "status";
       $("task-options").replaceChildren();
       try {
-        const result = await postJSON("/api/candidates", scenarioRequest({ prefix: [] }));
+        const result = await postJSON(
+          "/api/candidates",
+          candidateTraversalRequest()
+        );
         if (thisRequest !== requestID) return;
         if (!isStateSnapshot(result.stateSnapshot)
           || !result.candidatePreview || typeof result.candidatePreview !== "object"
@@ -1915,7 +2075,7 @@
         $("task-status").textContent = error.message;
         $("task-status").className = "status error";
       } finally {
-        if (thisRequest === requestID) $("get-tasks").disabled = false;
+        if (thisRequest === requestID) updatePathConstraintStatus();
       }
     }
 
@@ -1929,6 +2089,9 @@
       const stateSnapshot = routeStates[index];
       if (!stateSnapshot?.stateExport) return;
       const thisRequest = ++requestID;
+      if (index < candidateTraversalRootIndex) {
+        candidateTraversalRootIndex = index;
+      }
       selectedRouteStateIndex = index;
       currentStateSnapshot = stateSnapshot;
       currentCandidatePreview = null;
@@ -1939,57 +2102,53 @@
     }
 
     async function getGoals() {
-      if (constraintsDirty) return;
       const thisRequest = ++requestID;
+      targetLoadActive = true;
+      setScenarioRequestPending(true);
+      updatePathConstraintStatus();
       $("get-goals").disabled = true;
-      $("convert-goals").disabled = true;
-      $("goal-filter-status").textContent = "Finding goal candidates with the selected source filters...";
+      loadedTargetGoalsKey = null;
+      $("goal-filter-status").textContent = "Loading target tasks with the selected options...";
       $("goal-filter-status").className = "status";
-      $("goal-status").textContent = "Finding goal candidates...";
+      $("goal-status").textContent = "Loading goal candidates...";
       $("goal-status").className = "status";
       $("goal-options").replaceChildren();
       $("objective-options").replaceChildren();
       availableObjectives = [];
       try {
+        if (constraintsDirty) {
+          const applied = await applyPathConstraintsToCurrentState(thisRequest, true);
+          if (!applied || thisRequest !== requestID) return;
+        }
         const result = await postJSON("/api/goals",
           scenarioRequest({ goalFilters: currentFilters }));
         if (thisRequest !== requestID) return;
         renderGoals(result.goalSnapshot || {}, currentStateSnapshot || result.stateSnapshot);
+        if (currentGoalIDs.length > 0) {
+          $("objective-status").textContent = "Loading task requirements...";
+          const taskResult = await postJSON("/api/objectives", scenarioRequest({
+            goalIDs: currentGoalIDs,
+            goalFilters: currentFilters
+          }));
+          if (thisRequest !== requestID) return;
+          renderObjectives(taskResult.objectiveSnapshot || {},
+            currentStateSnapshot || taskResult.stateSnapshot);
+        } else {
+          objectiveWarnings = [];
+          renderObjectiveList();
+        }
+        loadedTargetGoalsKey = targetGoalsInputKey();
         $("goal-filter-status").textContent =
-          "Goal discovery is ready. Expand Goal candidates and breakdowns to inspect the results.";
+          "Target tasks are loaded. Review them below, then build the route.";
         $("goal-filter-status").className = "status";
       } catch (error) {
         if (thisRequest !== requestID) return;
         $("goal-filter-status").textContent = error.message;
         $("goal-filter-status").className = "status error";
       } finally {
-        if (thisRequest === requestID) $("get-goals").disabled = false;
-      }
-    }
-
-    async function convertGoals() {
-      if (constraintsDirty) return;
-      if (!currentGoalIDs.length) return;
-      const thisRequest = ++requestID;
-      $("convert-goals").disabled = true;
-      $("objective-status").textContent = "Building goal breakdowns...";
-      $("objective-status").className = "status";
-      $("objective-options").replaceChildren();
-      try {
-        const result = await postJSON("/api/objectives", scenarioRequest({
-          goalIDs: currentGoalIDs,
-          goalFilters: currentFilters
-        }));
-        if (thisRequest !== requestID) return;
-        renderObjectives(result.objectiveSnapshot || {}, currentStateSnapshot || result.stateSnapshot);
-      } catch (error) {
-        if (thisRequest !== requestID) return;
-        $("objective-status").textContent = error.message;
-        $("objective-status").className = "status error";
-      } finally {
-        if (thisRequest === requestID) {
-          $("convert-goals").disabled = currentGoalIDs.length === 0;
-        }
+        targetLoadActive = false;
+        setScenarioRequestPending(false);
+        if (thisRequest === requestID) updatePathConstraintStatus();
       }
     }
 
@@ -2008,7 +2167,7 @@
       $("task-status").className = "status";
       $("task-options").replaceChildren();
       try {
-        const result = await postJSON("/api/candidate/apply", scenarioRequest({
+        const result = await postJSON("/api/candidate/apply", candidateTraversalRequest({
           routeKey: candidate.routeKey,
           hearthstone: candidate.hearthstone === true
         }));
@@ -2052,6 +2211,9 @@
       routeSteps = routeSteps.slice(0, targetIndex);
       routeStates = routeStates.slice(0, targetIndex + 1);
       selectedRouteStateIndex = targetIndex;
+      if (targetIndex < candidateTraversalRootIndex) {
+        candidateTraversalRootIndex = targetIndex;
+      }
       currentStateSnapshot = routeStates[targetIndex];
       renderRoute();
       await selectRouteState(targetIndex);
@@ -2074,6 +2236,7 @@
         routeStates = [result.stateSnapshot];
         routeSteps = [];
         selectedRouteStateIndex = 0;
+        candidateTraversalRootIndex = 0;
         currentStateSnapshot = result.stateSnapshot;
         syncPathConstraints(result.stateSnapshot);
         currentCandidatePreview = null;
@@ -2084,9 +2247,9 @@
         objectiveWarnings = [];
         $("goal-options").replaceChildren();
         $("objective-options").replaceChildren();
-        $("goal-status").textContent = "Find goal candidates to see matching goals.";
-        $("objective-status").textContent = "Build goal breakdowns to inspect quest requirements and prerequisites.";
-        $("goal-filter-status").textContent = "Template restarted. Find goal candidates to refresh discovery.";
+        $("goal-status").textContent = "Load tasks to see matching goals.";
+        $("objective-status").textContent = "Load tasks to inspect their requirements.";
+        $("goal-filter-status").textContent = "Template restarted. Load tasks to refresh target goals.";
         $("goal-data-section").open = false;
         $("goal-results-section").open = false;
         $("plan-summary-details").hidden = true;
@@ -2119,6 +2282,7 @@
       routeStates = [currentStateSnapshot];
       routeSteps = [];
       selectedRouteStateIndex = 0;
+      candidateTraversalRootIndex = 0;
       currentCandidatePreview = null;
       availableGoals = [];
       availableObjectives = [];
@@ -2130,14 +2294,13 @@
       $("task-options").replaceChildren();
       $("route-nodes").replaceChildren();
       $("plan-summary-details").hidden = true;
-      $("goal-status").textContent = "Find goal candidates to apply the updated path constraints.";
-      $("objective-status").textContent =
-        "Find goal candidates, then build their breakdowns for this state.";
+      $("goal-status").textContent = "Load tasks to apply the updated path options.";
+      $("objective-status").textContent = "Load tasks to inspect their requirements.";
       $("task-status").textContent = "Loading candidates with the updated path constraints...";
       $("plan-status").textContent =
-        "Constraints applied. Exploration restarted from the selected state.";
+        "Path options applied. Load tasks to refresh target goals.";
       $("plan-status").className = "status";
-      $("convert-goals").disabled = true;
+      loadedTargetGoalsKey = null;
       $("restart").disabled = false;
       renderRoute();
       renderState(currentStateSnapshot);
@@ -2149,23 +2312,6 @@
       return true;
     }
 
-    async function applyPathConstraints() {
-      const thisRequest = ++requestID;
-      $("constraint-status").textContent = "Applying path constraints to the selected state...";
-      $("constraint-status").className = "status";
-      try {
-        const applied = await applyPathConstraintsToCurrentState(thisRequest, true);
-        if (!applied || thisRequest !== requestID) return;
-        $("constraint-status").textContent =
-          "Path constraints applied. Exploration restarted from the selected state.";
-        $("constraint-status").className = "status";
-      } catch (error) {
-        if (thisRequest !== requestID) return;
-        $("constraint-status").textContent = error.message;
-        $("constraint-status").className = "status error";
-      }
-    }
-
     async function pollPlanJob() {
       const response = await fetch("/api/plan/job");
       const result = await response.json();
@@ -2175,19 +2321,54 @@
       return result.job;
     }
 
-    async function cancelPlanJob() {
+    async function togglePlanPause() {
+      if (activePlanJobStatus !== "running" && activePlanJobStatus !== "paused") return;
+      const path = activePlanJobStatus === "paused"
+        ? "/api/plan/resume" : "/api/plan/pause";
+      planPauseRequestPending = true;
+      updatePathConstraintStatus();
       try {
-        await fetch("/api/plan/cancel", {
+        const response = await fetch(path, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: "{}"
         });
-      } catch {
-        // The job poll reports the final job state.
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result.error || `Could not ${path.endsWith("pause")
+            ? "pause" : "resume"} the plan build.`);
+        }
+        activePlanJobStatus = result.job?.status || activePlanJobStatus;
+        if (activePlanJobStatus === "paused") {
+          $("plan-status").textContent =
+            "Optimization paused. The current route is preserved; resume to continue.";
+        } else {
+          $("plan-status").textContent =
+            result.job?.progress || "Resuming route optimization...";
+        }
+        $("plan-status").className = "status";
+      } catch (error) {
+        $("plan-status").textContent = error.message;
+        $("plan-status").className = "status error";
+      } finally {
+        planPauseRequestPending = false;
+        updatePathConstraintStatus();
       }
     }
 
     async function buildPlan() {
+      if (activePlanJobStatus === "running" || activePlanJobStatus === "paused") {
+        await togglePlanPause();
+        return;
+      }
+      if (constraintsDirty || loadedTargetGoalsKey === null
+        || loadedTargetGoalsKey !== targetGoalsInputKey()) {
+        $("plan-status").textContent =
+          "Load target tasks for the current state and options before building.";
+        $("plan-status").className = "status warning";
+        updatePathConstraintStatus();
+        return;
+      }
       const thisRequest = ++requestID;
       $("build-plan").disabled = true;
       $("plan-status").textContent = "Optimizing a route from the selected state...";
@@ -2197,10 +2378,6 @@
       $("search-tree").replaceChildren();
       activeSearchTree = null;
       try {
-        if (constraintsDirty) {
-          const applied = await applyPathConstraintsToCurrentState(thisRequest, false);
-          if (!applied || thisRequest !== requestID) return;
-        }
         const captureSearchTree = $("capture-search-tree").checked;
         const planRequest = scenarioRequest({ captureSearchTree });
         if (captureSearchTree) {
@@ -2212,18 +2389,25 @@
           throw new Error("The API did not start a plan build job.");
         }
         setScenarioRequestPending(true);
-        $("cancel-plan").hidden = false;
-        $("cancel-plan").disabled = false;
+        activePlanJobStatus = job.status;
+        updatePathConstraintStatus();
         try {
-          while (job.status === "running") {
-            $("plan-status").textContent =
-              job.progress || "Optimizing a route from the selected state...";
+          while (job.status === "running" || job.status === "paused") {
+            activePlanJobStatus = job.status;
+            updatePathConstraintStatus();
+            $("plan-status").textContent = job.status === "paused"
+              ? "Optimization paused. The current route is preserved; resume to continue."
+              : job.progress || "Optimizing a route from the selected state...";
+            $("plan-status").className = "status";
             await new Promise((resolve) => setTimeout(resolve, 750));
             job = await pollPlanJob();
           }
         } finally {
-          $("cancel-plan").hidden = true;
+          activePlanJobStatus = null;
+          planPauseRequestPending = false;
+          targetLoadActive = false;
           setScenarioRequestPending(false);
+          updatePathConstraintStatus();
         }
         if (thisRequest !== requestID) return;
         if (job.status !== "done") {
@@ -2236,7 +2420,7 @@
         $("plan-status").textContent = error.message;
         $("plan-status").className = "status error";
       } finally {
-        if (thisRequest === requestID) $("build-plan").disabled = false;
+        if (thisRequest === requestID) updatePathConstraintStatus();
       }
     }
 
@@ -2251,17 +2435,14 @@
 
     $("undo").addEventListener("click", undoTask);
     $("restart").addEventListener("click", restartState);
-    $("cancel-plan").addEventListener("click", cancelPlanJob);
     $("download-search-tree").addEventListener("click", downloadSearchTree);
     $("load-state").addEventListener("click", loadPastedState);
-    $("apply-path-constraints").addEventListener("click", applyPathConstraints);
     rememberInput("state-export-input");
     rememberInput("quest-level-gap", updatePathConstraintStatus);
     rememberInput("planning-horizon-levels", updatePathConstraintStatus);
     rememberInput("capture-search-tree", null, true);
     rememberInput("search-expansion-limit");
     $("get-goals").addEventListener("click", getGoals);
-    $("convert-goals").addEventListener("click", convertGoals);
     $("get-tasks").addEventListener("click", getTasks);
     $("build-plan").addEventListener("click", buildPlan);
     $("unmapped-open").addEventListener("click", () => {

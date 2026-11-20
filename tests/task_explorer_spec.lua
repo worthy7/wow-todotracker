@@ -969,6 +969,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:GetText() return self.text end
       function frame:SetChecked(checked) self.checked = checked end
       function frame:GetChecked() return self.checked end
+      function frame:Disable() self.disabled = true end
+      function frame:Enable() self.disabled = false end
       function frame:SetSize(width) self.width = width end
       function frame:SetWidth(width) self.width = width end
       function frame:GetWidth() return self.width end
@@ -997,7 +999,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local oldBuildPlannerInputSnapshot =
       flightToDo.RouteAnalysis.BuildPlannerInputSnapshot
     local oldGoalFilters = flightToDo.GoalFilters
+    local oldPlanUI = flightToDo.PlanUI
     local filterState = { quests = false }
+    local questLevelGap = 2
+    local questLevelGapApplyCount = 0
     local taskLoadCount = 0
     flightToDo.GoalFilters = {
       GetExplorerOptions = function(tabID)
@@ -1011,9 +1016,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         return true
       end,
     }
+    flightToDo.PlanUI = {
+      GetQuestLevelGap = function() return questLevelGap end,
+      ApplyQuestLevelGap = function(edit)
+        questLevelGap = tonumber(edit:GetText())
+        questLevelGapApplyCount = questLevelGapApplyCount + 1
+      end,
+    }
+    local loadedPlannerSnapshot
     flightToDo.RouteAnalysis.BuildPlannerInputSnapshot = function()
       taskLoadCount = taskLoadCount + 1
-      return {
+      loadedPlannerSnapshot = {
         tasks = {
           {
             routeKey = "quest-objective:9001:1",
@@ -1048,8 +1061,20 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
             points = {},
           },
         },
+        conditionalTasks = {
+          {
+            routeKey = "future-objective:9001:2",
+            kind = "objective",
+            questTitle = "Prepared quest",
+            objectiveText = "Complete the unlocked stage",
+            questID = 9001,
+            conditionalAvailabilityQuestID = 9100,
+            points = {},
+          },
+        },
         warnings = {},
       }
+      return loadedPlannerSnapshot
     end
     local staleReason = "Available quest #9001 was not in the planned route."
     Harness.assertTrue(flightToDo.RouteStaleness.Mark(staleReason))
@@ -1058,6 +1083,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.TaskExplorer.Open()
     Harness.assertTrue(taskExplorerWindow and taskExplorerWindow.shown,
       "Task Explorer opens before the map action")
+    Harness.assertEqual(
+      "Exclude tasks at or above player level +",
+      taskExplorerWindow.questLevelGapLabel.text)
+    Harness.assertEqual("2", taskExplorerWindow.questLevelGapInput.text)
+    taskExplorerWindow.questLevelGapInput:SetText("0")
+    taskExplorerWindow.questLevelGapInput.scripts.OnEnterPressed(
+      taskExplorerWindow.questLevelGapInput)
+    Harness.assertEqual(0, questLevelGap)
+    Harness.assertEqual(1, questLevelGapApplyCount)
     Harness.assertEqual(0, taskLoadCount, "opening Task Explorer does not load planner tasks")
     Harness.assertEqual("Load tasks", taskExplorerWindow.refreshButton.text)
     taskExplorerWindow.refreshButton.scripts.OnClick()
@@ -1079,6 +1113,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         "Location", "Progress", "Level", "Requires", "Notes",
         "2/5", "Quest 10", "dungeon-entry:9001",
         "Quest objective location resolved", "Enemy · Raven Hill Graveyard",
+        "Conditional · quest #9100",
       }) do
       Harness.assertTrue(shownValues[expected], "Target Goals displays " .. expected)
     end
@@ -1111,20 +1146,62 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(filterCheck ~= nil, "quest source filter is available")
     filterCheck:SetChecked(true)
     filterCheck.scripts.OnClick(filterCheck)
-    Harness.assertEqual(2, taskLoadCount, "changing a source filter reloads planner tasks")
+    Harness.assertEqual(1, taskLoadCount,
+      "changing a source filter marks the loaded tasks dirty instead of reloading")
+    Harness.assertStringContains(taskExplorerWindow.status.text, "need reloading")
+    taskExplorerWindow.refreshButton.scripts.OnClick()
+    Harness.assertEqual(2, taskLoadCount, "Load tasks refreshes the changed options")
     taskExplorerWindow.tabs.quests.scripts.OnClick()
     Harness.assertEqual(2, taskLoadCount, "tab changes reuse the loaded planner snapshot")
     taskExplorerWindow.questSearch:SetText("prepared")
     taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
     Harness.assertEqual(2, taskLoadCount, "searching filters the rendered snapshot")
-    Harness.assertEqual("Rebuild", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
     Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
     local routeBuildCount = 0
+    local routeBuildSnapshot
     local originalBuildRoute = flightToDo.RouteAnalysis.BuildRoute
-    flightToDo.RouteAnalysis.BuildRoute = function() routeBuildCount = routeBuildCount + 1 end
+    flightToDo.RouteAnalysis.BuildRoute = function(snapshot)
+      routeBuildCount = routeBuildCount + 1
+      routeBuildSnapshot = snapshot
+      return true
+    end
     taskExplorerWindow.buildRouteButton.scripts.OnClick()
     Harness.assertEqual(1, routeBuildCount)
+    Harness.assertEqual(loadedPlannerSnapshot, routeBuildSnapshot,
+      "Build route receives the exact Target Goals snapshot")
     flightToDo.RouteAnalysis.BuildRoute = originalBuildRoute
+    local originalGetBuildState = flightToDo.RouteAnalysis.GetBuildState
+    local originalPauseBuild = flightToDo.RouteAnalysis.PauseBuild
+    local originalResumeBuild = flightToDo.RouteAnalysis.ResumeBuild
+    local buildState = { active = true }
+    local pauseCount, resumeCount = 0, 0
+    flightToDo.RouteAnalysis.GetBuildState = function() return buildState end
+    flightToDo.RouteAnalysis.PauseBuild = function()
+      pauseCount = pauseCount + 1
+      buildState.paused = true
+      return true
+    end
+    flightToDo.RouteAnalysis.ResumeBuild = function()
+      resumeCount = resumeCount + 1
+      buildState.paused = false
+      return true
+    end
+    flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertEqual("Pause", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertTrue(taskExplorerWindow.refreshButton.disabled,
+      "loaded tasks cannot be refreshed during a build")
+    Harness.assertTrue(filterCheck.disabled,
+      "Target Goals options cannot change during a build")
+    taskExplorerWindow.buildRouteButton.scripts.OnClick()
+    Harness.assertEqual(1, pauseCount)
+    flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertEqual("Resume", taskExplorerWindow.buildRouteButton.text)
+    taskExplorerWindow.buildRouteButton.scripts.OnClick()
+    Harness.assertEqual(1, resumeCount)
+    flightToDo.RouteAnalysis.GetBuildState = originalGetBuildState
+    flightToDo.RouteAnalysis.PauseBuild = originalPauseBuild
+    flightToDo.RouteAnalysis.ResumeBuild = originalResumeBuild
     Harness.assertTrue(flightToDo.RouteStaleness.Clear())
     flightToDo.TaskExplorer.UpdateRouteStatus()
     Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
@@ -1136,6 +1213,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "placing a quest waypoint leaves Task Explorer open")
     flightToDo.RouteAnalysis.BuildPlannerInputSnapshot = oldBuildPlannerInputSnapshot
     flightToDo.GoalFilters = oldGoalFilters
+    flightToDo.PlanUI = oldPlanUI
   end)
 
   Harness.test("FakeWoW character-state export separates positions and excludes planner settings", function()

@@ -52,6 +52,22 @@ local function validateGoalIDs(value, required)
   return value
 end
 
+local function validateCandidatePrefix(value)
+  if value == nil then return json.util.InitArray({}) end
+  if not isArray(value) then badRequest("Candidate prefix must be a JSON array.") end
+  if #value > API.MAX_ACTIONS then
+    badRequest("At most 500 candidate choices may be replayed at once.")
+  end
+  for index, choice in ipairs(value) do
+    if not isObject(choice) or type(choice.routeKey) ~= "string"
+      or choice.routeKey:match("^%s*$") or type(choice.hearthstone) ~= "boolean" then
+      badRequest("Candidate choice " .. index
+        .. " needs a route key and boolean hearthstone.")
+    end
+  end
+  return value
+end
+
 local function validateState(value)
   local state = value.state
   if type(state) ~= "string" then
@@ -117,11 +133,14 @@ local job = {
 }
 
 local function jobStatus(record)
+  local now = record.status == "paused" and record.pausedAt
+    or record.finishedAt or os.clock()
   local status = {
     id = record.id,
     status = record.status,
     progress = record.progress,
-    elapsedSeconds = (record.finishedAt or os.clock()) - record.startedAt,
+    elapsedSeconds = math.max(0,
+      now - record.startedAt - (record.pausedSeconds or 0)),
   }
   if record.status == "done" then status.planSnapshot = record.snapshot end
   if record.error then status.error = record.error end
@@ -130,7 +149,7 @@ end
 
 local function requireNoActiveJob()
   if job.active then
-    conflict("A plan build job is running; wait for it to finish or cancel it.")
+    conflict("A plan build job is active; resume it or wait for it to finish.")
   end
 end
 
@@ -151,6 +170,39 @@ local function execute(path, payload, runtime)
     end
     job.active.stepper.Cancel()
     job.active.cancelRequested = true
+    job.active.status = "running"
+    return { formatVersion = 1, job = jobStatus(job.active) }
+  end
+  if path == "/api/plan/pause" then
+    if not job.active then
+      return nil, { status = 404, error = "No plan build job is running." }
+    end
+    if job.active.status == "paused" then
+      return { formatVersion = 1, job = jobStatus(job.active) }
+    end
+    if job.active.status ~= "running" then
+      conflict("The plan build job is not running and cannot be paused.")
+    end
+    job.active.status = "paused"
+    job.active.pausedAt = os.clock()
+    job.active.progress = "Plan build paused."
+    return { formatVersion = 1, job = jobStatus(job.active) }
+  end
+  if path == "/api/plan/resume" then
+    if not job.active then
+      return nil, { status = 404, error = "No plan build job is running." }
+    end
+    if job.active.status == "running" then
+      return { formatVersion = 1, job = jobStatus(job.active) }
+    end
+    if job.active.status ~= "paused" then
+      conflict("The plan build job is not paused and cannot be resumed.")
+    end
+    job.active.pausedSeconds = (job.active.pausedSeconds or 0)
+      + os.clock() - job.active.pausedAt
+    job.active.pausedAt = nil
+    job.active.status = "running"
+    job.active.progress = "Resuming plan build..."
     return { formatVersion = 1, job = jobStatus(job.active) }
   end
 
@@ -264,16 +316,7 @@ local function execute(path, payload, runtime)
       }),
     }
   elseif path == "/api/candidates" then
-    local prefix = payload.prefix
-    if prefix == nil then prefix = json.util.InitArray({}) end
-    if not isArray(prefix) then badRequest("Candidate prefix must be a JSON array.") end
-    for index, choice in ipairs(prefix) do
-      if not isObject(choice) or type(choice.routeKey) ~= "string"
-        or choice.routeKey:match("^%s*$") or type(choice.hearthstone) ~= "boolean" then
-        badRequest("Candidate choice " .. index
-          .. " needs a route key and boolean hearthstone.")
-      end
-    end
+    local prefix = validateCandidatePrefix(payload.prefix)
     local preview = runtime:get_candidates(state, {
       settings = settings,
       prefix = prefix,
@@ -292,8 +335,9 @@ local function execute(path, payload, runtime)
     if type(payload.hearthstone) ~= "boolean" then
       badRequest("Candidate hearthstone choice must be a boolean.")
     end
+    local prefix = validateCandidatePrefix(payload.prefix)
     local applied = runtime:apply_candidate(state, payload.routeKey,
-      payload.hearthstone, { settings = settings })
+      payload.hearthstone, { settings = settings, prefix = prefix })
     return {
       formatVersion = 1,
       applied = applied.task,
@@ -330,7 +374,7 @@ end
 -- this between requests so polling stays responsive during long builds.
 function API.StepJob(sliceSeconds)
   local record = job.active
-  if not record then return end
+  if not record or record.status ~= "running" then return end
   local deadline = os.clock() + (sliceSeconds or 0.1)
   while true do
     local ok, result = pcall(record.stepper.Step)
