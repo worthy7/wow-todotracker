@@ -43,8 +43,8 @@ core\PlayerStateProvider.lua
 core\MasterDataCatalog.lua
 core\TaskGoalCatalog.lua
 core\TaskGoalReconciler.lua
-core\TaskDiscovery.lua
 core\QuestObjectiveRules.lua
+core\TaskDiscovery.lua
 core\QuestStopCollector.lua
 core\RouteInputs.lua
 core\WalkRouteRefinement.lua

@@ -1,6 +1,121 @@
 return function(Harness, ToDo, questieDB, mapwise, testStates)
   return {
     {
+      name = "Quest 348 route discovers and completes child quest 349 first",
+      callback = function()
+        local stateFixture =
+          testStates.load_default_human_paladin_state({ level = 60 })
+        local state = ToDo.ActionState.Create(stateFixture.plannerState)
+        local identityOK, identityError =
+        ToDo.GoalQuestDiscovery.IdentityMasks(state, {}, questieDB)
+        Harness.assertTrue(identityOK, identityError)
+        local provider = ToDo.QuestAvailability.FromQuestie({}, questieDB)
+        local quest348 = provider:GetQuest(348)
+        local childQuestID = type(quest348) == "table"
+          and tonumber(type(quest348.childQuests) == "table" and quest348.childQuests[1])
+        Harness.assertEqual(349, childQuestID,
+          "QuestieDB parent metadata links Stranglethorn Fever 348 to 349")
+
+        local initialAvailability = provider:Evaluate(state)
+        local _, _, requiredChildQuestIDs = ToDo.GoalQuestDiscovery.RelevantQuestIDs(
+          { goals = {
+            { id = 1, type = ToDo.GoalModel.TYPE_QUEST, target = 348 },
+          } }, state, initialAvailability, provider)
+        Harness.assertTrue(requiredChildQuestIDs[349],
+          "the child quest is marked as a goal-specific repeatable exception")
+        Harness.assertFalse(initialAvailability.available[349] == true,
+          "the child quest is unavailable before accepting its parent")
+        local parentPickup = {
+          kind = "availableQuest",
+          questID = 348,
+          questLevel = tonumber(quest348.questLevel),
+        }
+        local parentStops, _, parentError =
+          ToDo.AvailableQuest.AttachFutureStages(
+            mapwise, { parentPickup }, function() end)
+        Harness.assertNil(parentError)
+        local parentObjective
+        for _, stop in ipairs(parentStops) do
+          if stop.kind == "objective" and stop.questID == 348 then
+            parentObjective = stop
+          end
+        end
+        Harness.assertNotNil(parentObjective,
+          "the parent quest's real objective is mapped from Questie and MapWise data")
+
+        local sources = {
+          collectStarters = function(_, questIDs)
+            local stops = {}
+            for _, questID in ipairs(questIDs) do
+              local quest = provider:GetQuest(questID)
+              stops[#stops + 1] = {
+                kind = "availableQuest",
+                questID = questID,
+                questLevel = tonumber(quest and quest.questLevel),
+                noLocation = true,
+              }
+            end
+            return stops
+          end,
+          attachFutureStages = function(stops)
+            return ToDo.AvailableQuest.AttachFutureStages(
+              mapwise, stops, function() end)
+          end,
+        }
+        local discovery, discoveryError = ToDo.GoalQuestDiscovery.ForBuild(
+          parentStops,
+          state,
+          { goals = {
+            { id = 1, type = ToDo.GoalModel.TYPE_QUEST, target = 348 },
+          } },
+          provider,
+          initialAvailability,
+          60,
+          false,
+          sources)
+        Harness.assertNotNil(discovery, discoveryError)
+        Harness.assertTrue(discovery.relevantQuestIDs[349])
+
+        local childAvailableState = ToDo.ActionState.Create(state)
+        childAvailableState.activeQuests[348] = true
+        local childAvailability = provider:Evaluate(childAvailableState)
+        Harness.assertEqual("repeatable", childAvailability.excluded[349],
+          "the general available-quest list continues to exclude repeatable quests")
+        local childStops, _, childError =
+          discovery.discoverStops(childAvailableState, discovery.initialAvailability)
+        Harness.assertNotNil(childStops, childError)
+        local childObjective, childTurnin
+        local preparedChildKinds = {}
+        for _, stop in ipairs(discovery.conditionalStops) do
+          if stop.questID == 349 then
+            preparedChildKinds[#preparedChildKinds + 1] = tostring(stop.kind)
+          end
+        end
+        for _, stop in ipairs(childStops) do
+          if stop.questID == 349 and stop.kind == "objective" then
+            childObjective = stop
+          elseif stop.questID == 349 and stop.kind == "turnin" then
+            childTurnin = stop
+          end
+        end
+        Harness.assertNotNil(childObjective,
+          "Questie and MapWise provide the child Gorilla Fang objective; discovered="
+            .. tostring(#childStops) .. ", prepared="
+            .. table.concat(preparedChildKinds, ",") .. ", warning="
+            .. tostring(discovery.initialWarning))
+        Harness.assertTrue(type(childObjective.points) == "table"
+          and #childObjective.points > 0,
+          "the child objective has a routeable location")
+        Harness.assertNotNil(childTurnin, "the child quest has a mapped hand-in")
+        local requiresChildTurnin = false
+        for _, key in ipairs(parentObjective.requiredStopKeys or {}) do
+          if key == childTurnin.routeKey then requiresChildTurnin = true end
+        end
+        Harness.assertTrue(requiresChildTurnin,
+          "every parent objective waits for the child's hand-in")
+      end,
+    },
+    {
       name = "goal candidate preview replays planner branches through ApplyStop",
       callback = function()
         local state = ToDo.ActionState.Create({
@@ -10,7 +125,6 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
           simulationReady = true,
         })
         local plan = {
-          constraints = { questLevelGap = 0 },
           goals = {
             { id = 1, type = ToDo.GoalModel.TYPE_QUEST, target = 1 },
           },
@@ -150,7 +264,6 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
         })
         local state = ToDo.ActionState.Create(fixture.plannerState)
         local plan = {
-          constraints = { questLevelGap = 0 },
           goals = {
             { id = 1, type = ToDo.GoalModel.TYPE_LEVEL, target = 4 },
           },
@@ -162,8 +275,8 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
           if type(name) ~= "string" then return nil end
           return { name = name }
         end
-        local availability = ToDo.QuestAvailability.FromQuestie(
-          questieDBModule, questieDB, { availableQuestLevelGap = 5 })
+        local availability =
+          ToDo.QuestAvailability.FromQuestie(questieDBModule, questieDB)
         local identityOK, identityError =
           ToDo.GoalQuestDiscovery.IdentityMasks(state, {}, questieDB)
         Harness.assertTrue(identityOK, identityError)
@@ -342,7 +455,7 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
       end,
     },
     {
-      name = "real QuestieDB quest actions follow the one-level simulated constraint",
+      name = "real QuestieDB actions have no level-gap eligibility filter",
       callback = function()
         local projection = ToDo.QuestXPProjection
         local xpState, xpError = projection.CreateState(1, 0, 400, 60)
@@ -359,8 +472,8 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
           if type(name) ~= "string" then return nil end
           return { name = name }
         end
-        local availability = ToDo.QuestAvailability.FromQuestie(
-          questieDBModule, questieDB, { availableQuestLevelGap = 5 })
+        local availability =
+          ToDo.QuestAvailability.FromQuestie(questieDBModule, questieDB)
         local mapPoints = ToDo.QuestieSources
         local initialAvailability = availability:Evaluate(state)
         local outsideWindowQuest
@@ -488,7 +601,6 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
         Harness.assertNotNil(origin, originError)
         local function search(candidate, startState)
           return ToDo.GoalPlanner.SearchRoute(questStages(candidate), {
-            constraints = { questLevelGap = 2 },
             planningHorizonLevels = 4,
             goals = {
               { id = 1, type = ToDo.GoalModel.TYPE_QUEST, target = candidate.id },
@@ -501,7 +613,7 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
         local levelTwoRoute, _, levelTwoError =
           search(levelTwoCandidate, state)
         Harness.assertNotNil(levelTwoRoute, levelTwoError,
-          "the one-level constraint admits a real level-two QuestieDB task at level one")
+          "a real level-two QuestieDB task is available at level one")
 
         local levelUpRoute, _, levelUpError = search(levelUpCandidate, state)
         Harness.assertNotNil(levelUpRoute, levelUpError)
@@ -536,9 +648,9 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
           "a real level-three quest remains in the level-one task pool")
         local levelThreeRoute, levelThreeInfo =
           search(levelThreeCandidate, state)
-        Harness.assertNil(levelThreeRoute,
-          "the real level-three pickup is blocked while the simulated player is level one")
-        Harness.assertEqual("unreachable", levelThreeInfo.status)
+        Harness.assertNotNil(levelThreeRoute,
+          "the real level-three pickup is not hard-blocked at player level one")
+        Harness.assertEqual("optimalWithinCandidates", levelThreeInfo.status)
 
         local activeState, activeError = ToDo.ActionState.Reduce(state, {
           type = "acceptQuest",
@@ -551,8 +663,7 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
         Harness.assertNotNil(activeState, activeError)
         local activeObjectiveRoute, activeObjectiveInfo =
           ToDo.GoalPlanner.SearchRoute(
-            { levelThreeStages[2], levelThreeStages[3] }, {
-              constraints = { questLevelGap = 2 },
+            levelThreeStages, {
               goals = {
                 {
                   id = 1,
@@ -561,9 +672,9 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
                 },
               },
             }, activeState, origin, function() return 1 end)
-        Harness.assertNil(activeObjectiveRoute,
-          "the real level-three objective is blocked while the player is level one")
-        Harness.assertEqual("unreachable", activeObjectiveInfo.status)
+        Harness.assertNotNil(activeObjectiveRoute,
+          "the real level-three objective is not hard-blocked at player level one")
+        Harness.assertEqual("optimalWithinCandidates", activeObjectiveInfo.status)
 
         local postLevelRoute, _, postLevelError =
           search(levelThreeCandidate, simulatedState)

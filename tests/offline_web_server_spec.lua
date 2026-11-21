@@ -33,7 +33,7 @@ return function(Harness)
       })
     end
     local body = '{"state":"TTFW2:encoded-state",'
-      .. '"settings":{"constraints":{"questLevelGap":61}}}'
+      .. '"settings":{"constraints":{"planningHorizonLevels":61}}}'
     local clients = {
       clientFor("GET /api/states HTTP/1.1\r\n"
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
@@ -73,7 +73,7 @@ return function(Harness)
     Harness.assertStringContains(responses[1], "X-Content-Type-Options: nosniff")
     Harness.assertStringContains(responses[2], "HTTP/1.1 403 Forbidden")
     Harness.assertStringContains(responses[3], "HTTP/1.1 400 Bad Request")
-    Harness.assertStringContains(responses[3], "Quest-level gap")
+    Harness.assertStringContains(responses[3], "Planning horizon")
     Harness.assertStringContains(responses[4], "HTTP/1.1 413 Payload Too Large")
   end)
 end

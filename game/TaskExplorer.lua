@@ -1510,6 +1510,9 @@ local ROW_HEIGHT = 42
 local plannerRows, plannerInputSnapshot, lastWarning, lastError, lastRefreshedAt
 local plannerSnapshotDirty = false
 local plannerSnapshotDirtyReason
+local plannerSnapshotLoading = false
+local plannerSnapshotLoadProgress
+local plannerSnapshotLoadGeneration = 0
 local questSearchText = ""
 local render, loadPlannerTasks
 
@@ -1594,11 +1597,79 @@ local function updateTabs()
   end
 end
 
+local function currentTargetGoalOptions()
+  local routeAnalysis = ToDo.RouteAnalysis
+  if type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetTargetGoalOptions) == "function" then
+    local options = routeAnalysis.GetTargetGoalOptions()
+    if type(options) == "table" then return options end
+  end
+  return {
+    planTarget = { mode = ToDo.PlanTarget.ALL_TASKS, level = ToDo.PlanTarget.DEFAULT_LEVEL },
+    constraints = { planningHorizonLevels = 4 },
+  }
+end
+
+local function markTargetGoalOptionsChanged(reason)
+  local changed, changeError = reason()
+  if changed == nil then
+    window.status:SetText(tostring(changeError or "Could not update Target Goals."))
+    return false
+  end
+  if changed then
+    Explorer.MarkPlannerInputsDirty(
+      "Target Goal options changed. Reload tasks before building.")
+  end
+  render()
+  return true
+end
+
+local function updateTargetOptions()
+  if not window then return false end
+  local options = currentTargetGoalOptions()
+  local target = ToDo.PlanTarget.Normalize(options.planTarget)
+  local constraints = ToDo.RouteConstraints.Normalize(options.constraints)
+  local levelMode = target.mode == ToDo.PlanTarget.REACH_LEVEL
+  window.allTasksRadio:SetChecked(not levelMode)
+  window.reachLevelRadio:SetChecked(levelMode)
+  if not window.targetLevelInput:HasFocus() then
+    window.targetLevelInput:SetText(tostring(target.level))
+  end
+  if not window.horizonInput:HasFocus() then
+    window.horizonInput:SetText(tostring(constraints.planningHorizonLevels))
+  end
+  if levelMode then
+    window.horizonLabel:SetText(
+      "Quest data window: automatic through level " .. tostring(target.level))
+    window.horizonInput:Hide()
+    window.targetDescription:SetText(
+      "All task sources are considered; eligible tasks are optional, and planning stops at the target level.")
+  else
+    window.horizonLabel:SetText("Quest data window: player level +")
+    window.horizonInput:Show()
+    window.targetDescription:SetText(
+      "Every task from the selected sources is required. The route minimizes estimated total time.")
+  end
+  if plannerSnapshotLoading then
+    window.allTasksRadio:Disable()
+    window.reachLevelRadio:Disable()
+  else
+    window.allTasksRadio:Enable()
+    window.reachLevelRadio:Enable()
+  end
+  if levelMode and not plannerSnapshotLoading then window.targetLevelInput:Enable()
+  else window.targetLevelInput:Disable() end
+  if levelMode or plannerSnapshotLoading then window.horizonInput:Disable()
+  else window.horizonInput:Enable() end
+  return levelMode
+end
+
 local function updateGoalFilters()
+  local levelMode = updateTargetOptions()
   local options = ToDo.GoalFilters.GetExplorerOptions(activeTab)
   local perRow = 4
   local cellWidth = math.max(150, (window.filterPanel:GetWidth() - 12) / perRow)
-  local rowCount = math.max(1, math.ceil(#options / perRow))
+  local rowCount = levelMode and 0 or math.max(1, math.ceil(#options / perRow))
   for index, option in ipairs(options) do
     local check = window.filterChecks[index]
     if not check then
@@ -1616,25 +1687,8 @@ local function updateGoalFilters()
           window.status:SetText(tostring(reason))
           return
         end
-        local staleness = ToDo.RouteStaleness
-        local staleMessage = "Target Goal options changed. Reload tasks before building."
-        plannerSnapshotDirty = true
-        plannerSnapshotDirtyReason = staleMessage
-        if type(staleness) == "table" and type(staleness.Mark) == "function" then
-          staleness.Mark(staleMessage)
-        else
-          local plannerInputs = ToDo.RoutePlannerInputSnapshot
-          if type(plannerInputs) == "table"
-            and type(plannerInputs.MarkStale) == "function" then
-            plannerInputs.MarkStale(staleMessage)
-          end
-        end
-        if type(staleness) == "table"
-          and type(staleness.UpdateTaskExplorer) == "function" then
-          staleness.UpdateTaskExplorer()
-        else
-          render()
-        end
+        Explorer.MarkPlannerInputsDirty(
+          "Target Goals changed. Reload tasks, then build a new route.")
       end)
       window.filterChecks[index] = check
     end
@@ -1653,45 +1707,12 @@ local function updateGoalFilters()
     window.filterChecks[index]:Hide()
   end
 
-  local planUI = ToDo.PlanUI
-  local showQuestConstraints = activeTab == "quests"
-    and type(planUI) == "table"
-    and type(planUI.GetQuestLevelGap) == "function"
-    and type(planUI.ApplyQuestLevelGap) == "function"
-    and type(planUI.GetEliteQuestLevelLead) == "function"
-    and type(planUI.ApplyEliteQuestLevelLead) == "function"
-  if showQuestConstraints then
-    window.questLevelGapLabel:ClearAllPoints()
-    window.questLevelGapLabel:SetPoint("TOPLEFT", window.filterPanel, "TOPLEFT",
-      0, -(rowCount * 24 + 2))
-    window.questLevelGapLabel:SetWidth(280)
-    window.questLevelGapLabel:SetText("Exclude tasks at or above player level +")
-    window.questLevelGapLabel:Show()
-    if not window.questLevelGapInput:HasFocus() then
-      window.questLevelGapInput:SetText(tostring(planUI.GetQuestLevelGap()))
-    end
-    window.questLevelGapInput:Show()
-    window.eliteQuestLeadLabel:ClearAllPoints()
-    window.eliteQuestLeadLabel:SetPoint("TOPLEFT", window.filterPanel, "TOPLEFT",
-      0, -(rowCount * 24 + 30))
-    window.eliteQuestLeadLabel:SetWidth(280)
-    window.eliteQuestLeadLabel:SetText("Require Elite quests at player level +")
-    window.eliteQuestLeadLabel:Show()
-    if not window.eliteQuestLeadInput:HasFocus() then
-      window.eliteQuestLeadInput:SetText(tostring(planUI.GetEliteQuestLevelLead()))
-    end
-    window.eliteQuestLeadInput:Show()
-  else
-    window.questLevelGapLabel:Hide()
-    window.questLevelGapInput:Hide()
-    window.eliteQuestLeadLabel:Hide()
-    window.eliteQuestLeadInput:Hide()
-  end
-  local filterHeight = rowCount * 24 + (showQuestConstraints and 56 or 0)
+  local filterHeight = rowCount * 24
   window.filterPanel:SetHeight(filterHeight)
+  window.filterPanel:SetShown(not levelMode)
   window.refreshButton:ClearAllPoints()
   window.refreshButton:SetPoint("TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -6)
-  local headerOffset = 160 + filterHeight
+  local headerOffset = 238 + filterHeight
   window.columnHeader:ClearAllPoints()
   window.columnHeader:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -headerOffset)
   window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
@@ -1767,6 +1788,7 @@ end
 
 local function updatePlanStatus()
   if not window then return end
+  updateTargetOptions()
   local reason
   local staleness = ToDo.RouteStaleness
   if type(staleness) == "table" and type(staleness.GetReason) == "function" then
@@ -1784,33 +1806,32 @@ local function updatePlanStatus()
   local snapshotDirty = plannerSnapshotDirty
     or type(snapshotReason) == "string" and snapshotReason ~= ""
   for _, check in ipairs(window.filterChecks or {}) do
-    if buildState.active then check:Disable() else check:Enable() end
-  end
-  if window.questLevelGapInput then
-    if buildState.active then window.questLevelGapInput:Disable()
-    else window.questLevelGapInput:Enable() end
-  end
-  if window.eliteQuestLeadInput then
-    if buildState.active then window.eliteQuestLeadInput:Disable()
-    else window.eliteQuestLeadInput:Enable() end
+    if plannerSnapshotLoading then check:Disable() else check:Enable() end
   end
   if window.refreshButton then
-    window.refreshButton:SetText(plannerRows and "Reload tasks" or "Load tasks")
-    if buildState.active then window.refreshButton:Disable()
+    window.refreshButton:SetText(plannerSnapshotLoading and "Loading..."
+      or plannerRows and "Reload tasks" or "Load tasks")
+    if buildState.active or plannerSnapshotLoading then window.refreshButton:Disable()
     else window.refreshButton:Enable() end
   end
   if window.buildRouteButton then
-    if buildState.active then
-      window.buildRouteButton:SetText(buildState.pauseRequested
-        and "Pausing..." or buildState.paused and "Resume" or "Pause")
-      if snapshotDirty or buildState.pauseRequested then
+    if plannerSnapshotLoading then
+      window.buildRouteButton:SetText("Loading...")
+      window.buildRouteButton:Disable()
+    elseif buildState.active then
+      window.buildRouteButton:SetText(buildState.cancelRequested
+        and "Stopping..." or buildState.pauseRequested
+          and "Pausing..." or buildState.paused and "Resume" or "Pause")
+      if buildState.cancelRequested or buildState.pauseRequested then
         window.buildRouteButton:Disable()
       else
         window.buildRouteButton:Enable()
       end
     else
-      window.buildRouteButton:SetText("Build route")
-      if plannerRows and type(plannerInputSnapshot) == "table" and not snapshotDirty then
+      window.buildRouteButton:SetText(snapshotDirty
+        and (plannerRows and "Reload + build" or "Load + build")
+        or plannerRows and "Build route" or "Load + build")
+      if snapshotDirty or type(plannerInputSnapshot) == "table" or not plannerRows then
         window.buildRouteButton:Enable()
       else
         window.buildRouteButton:Disable()
@@ -1818,10 +1839,12 @@ local function updatePlanStatus()
     end
   end
   if window.status then
-    local statusText = snapshotDirty
-      and ("Target Goals need reloading: "
-        .. tostring(snapshotReason or plannerSnapshotDirtyReason or "Inputs changed."))
-      or reason and ("Plan needs rebuilding: " .. reason)
+    local statusText = plannerSnapshotLoading
+      and (plannerSnapshotLoadProgress or "Loading Target Goals...")
+      or snapshotDirty
+      and "Changes saved. Reload tasks, then build a new route."
+      or reason and ("Existing route needs rebuilding: " .. reason
+        .. " Target Goals are loaded; click Build route.")
       or window.entryStatusText or ""
     window.status:SetText(statusText)
   end
@@ -1906,7 +1929,7 @@ local function plannerRowsByTab(snapshot)
         local title = task.objectiveText or task.questTitle or task.name
           or task.dungeonName or task.location or "Planner task"
         if task.kind == "objective" and task.questTitle and task.objectiveText then
-          title = task.questTitle .. ": " .. task.objectiveText
+          title = task.title or (task.questTitle .. ": " .. task.objectiveText)
         elseif task.kind == "bookPickup" then
           title = "Pick up: " .. tostring(task.bookName or task.questTitle or "Library book")
         elseif task.kind == "bookTurnIn" then
@@ -1982,7 +2005,7 @@ render = function()
     window.questSearch:ClearFocus()
   end
   window.status:ClearAllPoints()
-  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -101)
+  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -176)
   if isQuestPage then
     window.status:SetPoint("RIGHT", window.questSearchLabel, "LEFT", -8, 0)
   else
@@ -2061,6 +2084,7 @@ function Explorer.UsePlannerInputSnapshot(snapshot)
   end
   plannerRows = rows
   plannerInputSnapshot = snapshot
+  plannerSnapshotLoadProgress = nil
   local plannerInputs = ToDo.RoutePlannerInputSnapshot
   plannerSnapshotDirty = type(plannerInputs) == "table"
     and type(plannerInputs.staleReason) == "string"
@@ -2084,6 +2108,15 @@ function Explorer.MarkPlannerInputsDirty(reason)
   plannerSnapshotDirty = true
   plannerSnapshotDirtyReason = reason
     or "Target Goal options changed. Reload tasks before building."
+  local routeAnalysis = ToDo.RouteAnalysis
+  local buildState = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetBuildState) == "function"
+    and routeAnalysis.GetBuildState() or {}
+  if buildState.active
+    and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
+    routeAnalysis.CancelBuildForSettingsChange(
+      "Target Goals changed. Reload tasks, then build a new route.")
+  end
   local staleness = ToDo.RouteStaleness
   if type(staleness) == "table" and type(staleness.Mark) == "function" then
     staleness.Mark(plannerSnapshotDirtyReason)
@@ -2098,31 +2131,73 @@ function Explorer.MarkPlannerInputsDirty(reason)
   end
 end
 
-loadPlannerTasks = function()
+loadPlannerTasks = function(buildAfterLoad)
   if not window then return end
+  if plannerSnapshotLoading then return end
   local routeAnalysis = ToDo.RouteAnalysis
   if type(routeAnalysis) ~= "table"
-    or type(routeAnalysis.BuildPlannerInputSnapshot) ~= "function" then
+    or type(routeAnalysis.BeginBuildPlannerInputSnapshot) ~= "function" then
     plannerRows = nil
     plannerInputSnapshot = nil
     lastWarning = nil
-    lastError = "The route planner input loader is unavailable."
+    lastError = "The asynchronous route planner input loader is unavailable."
     lastRefreshedAt = nil
     render()
     return
   end
-  local snapshot, snapshotError = routeAnalysis.BuildPlannerInputSnapshot()
-  if type(snapshot) ~= "table" then
-    plannerRows = nil
-    plannerInputSnapshot = nil
-    lastWarning = nil
-    lastError = snapshotError or "The planner did not return a task snapshot."
-    lastRefreshedAt = nil
-    render()
+  local buildState = type(routeAnalysis.GetBuildState) == "function"
+    and routeAnalysis.GetBuildState() or {}
+  if buildState.active then
+    window.status:SetText("Wait for the route build to finish before reloading Target Goals.")
     return
   end
-  plannerSnapshotDirty = false
-  Explorer.UsePlannerInputSnapshot(snapshot)
+  plannerSnapshotLoadGeneration = plannerSnapshotLoadGeneration + 1
+  local generation = plannerSnapshotLoadGeneration
+  plannerSnapshotLoading = true
+  plannerSnapshotLoadProgress = "Preparing Target Goals..."
+  lastError = nil
+  updatePlanStatus()
+
+  local started, loadError = routeAnalysis.BeginBuildPlannerInputSnapshot(
+    function(progress)
+      if generation ~= plannerSnapshotLoadGeneration then return end
+      plannerSnapshotLoadProgress = type(progress) == "string" and progress ~= ""
+        and ("Loading Target Goals: " .. progress) or "Loading Target Goals..."
+      if window and window.status then
+        window.status:SetText(plannerSnapshotLoadProgress)
+      end
+    end,
+    function(snapshot, snapshotError)
+      if generation ~= plannerSnapshotLoadGeneration then return end
+      plannerSnapshotLoading = false
+      plannerSnapshotLoadProgress = nil
+      if type(snapshot) ~= "table" then
+        plannerRows = nil
+        plannerInputSnapshot = nil
+        lastWarning = nil
+        lastError = snapshotError or "The planner did not return a task snapshot."
+        lastRefreshedAt = nil
+        render()
+        return
+      end
+      plannerSnapshotDirty = false
+      Explorer.UsePlannerInputSnapshot(snapshot)
+      if buildAfterLoad and not plannerSnapshotDirty then
+        local built, buildError = routeAnalysis.BuildRoute(snapshot)
+        if built == false and window and window.status then
+          window.status:SetText(tostring(buildError or "Could not build from Target Goals."))
+        end
+      elseif buildAfterLoad and window and window.status then
+        window.status:SetText(
+          "Planner inputs changed while loading. Reload Target Goals before building.")
+      end
+    end)
+  if started == false then
+    plannerSnapshotLoading = false
+    plannerSnapshotLoadProgress = nil
+    lastError = tostring(loadError or "Could not start Target Goals loading.")
+    render()
+  end
 end
 
 local function refresh()
@@ -2277,104 +2352,117 @@ local function createWindow()
     end)
     window.tabs[tabID] = button
   end
+  window.allTasksRadio = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
+  window.allTasksRadio:SetSize(22, 22)
+  window.allTasksRadio:SetPoint("TOPLEFT", window, "TOPLEFT", 12, -79)
+  window.allTasksRadio.label =
+    window.allTasksRadio:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.allTasksRadio.label:SetPoint("LEFT", window.allTasksRadio, "RIGHT", 1, 0)
+  window.allTasksRadio.label:SetText("Complete all tasks")
+  window.allTasksRadio:SetScript("OnClick", function()
+    markTargetGoalOptionsChanged(function()
+      return ToDo.RouteAnalysis.SetPlanTarget(ToDo.PlanTarget.ALL_TASKS)
+    end)
+  end)
+  window.reachLevelRadio = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
+  window.reachLevelRadio:SetSize(22, 22)
+  window.reachLevelRadio:SetPoint("TOPLEFT", window, "TOPLEFT", 190, -79)
+  window.reachLevelRadio.label =
+    window.reachLevelRadio:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.reachLevelRadio.label:SetPoint("LEFT", window.reachLevelRadio, "RIGHT", 1, 0)
+  window.reachLevelRadio.label:SetText("Reach level")
+  window.reachLevelRadio:SetScript("OnClick", function()
+    markTargetGoalOptionsChanged(function()
+      local options = currentTargetGoalOptions()
+      local target = ToDo.PlanTarget.Normalize(options.planTarget)
+      return ToDo.RouteAnalysis.SetPlanTarget(
+        ToDo.PlanTarget.REACH_LEVEL, target.level)
+    end)
+  end)
+  window.targetLevelInput = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
+  window.targetLevelInput:SetAutoFocus(false)
+  window.targetLevelInput:SetNumeric(true)
+  window.targetLevelInput:SetMaxLetters(2)
+  window.targetLevelInput:SetSize(42, 22)
+  window.targetLevelInput:SetPoint("LEFT", window.reachLevelRadio, "LEFT", 135, 0)
+  window.targetLevelInput:SetScript("OnEnterPressed", function(edit)
+    markTargetGoalOptionsChanged(function()
+      return ToDo.RouteAnalysis.SetPlanTarget(
+        ToDo.PlanTarget.REACH_LEVEL, edit:GetText())
+    end)
+    edit:ClearFocus()
+  end)
+  window.targetLevelInput:SetScript("OnEditFocusLost", function(edit)
+    local options = currentTargetGoalOptions()
+    local target = ToDo.PlanTarget.Normalize(options.planTarget)
+    if target.mode == ToDo.PlanTarget.REACH_LEVEL
+      and tonumber(edit:GetText()) == target.level then return end
+    local apply = edit:GetScript("OnEnterPressed")
+    if type(apply) == "function" then apply(edit) end
+  end)
+  window.targetLevelInput:SetScript("OnEscapePressed", function(edit)
+    local target = ToDo.PlanTarget.Normalize(
+      currentTargetGoalOptions().planTarget)
+    edit:SetText(tostring(target.level))
+    edit:ClearFocus()
+  end)
+  window.horizonLabel = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.horizonLabel:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -106)
+  window.horizonLabel:SetWidth(210)
+  window.horizonLabel:SetJustifyH("LEFT")
+  window.horizonInput = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
+  window.horizonInput:SetAutoFocus(false)
+  window.horizonInput:SetNumeric(true)
+  window.horizonInput:SetMaxLetters(2)
+  window.horizonInput:SetSize(38, 22)
+  window.horizonInput:SetPoint("LEFT", window.horizonLabel, "RIGHT", 4, 0)
+  window.horizonInput:SetScript("OnEnterPressed", function(edit)
+    markTargetGoalOptionsChanged(function()
+      return ToDo.RouteAnalysis.SetPlanningHorizonLevels(edit:GetText())
+    end)
+    edit:ClearFocus()
+  end)
+  window.horizonInput:SetScript("OnEditFocusLost", function(edit)
+    local constraints = currentTargetGoalOptions().constraints
+    local normalized = ToDo.RouteConstraints.Normalize(constraints)
+    if tonumber(edit:GetText()) == normalized.planningHorizonLevels then return end
+    local apply = edit:GetScript("OnEnterPressed")
+    if type(apply) == "function" then apply(edit) end
+  end)
+  window.horizonInput:SetScript("OnEscapePressed", function(edit)
+    local constraints = ToDo.RouteConstraints.Normalize(
+      currentTargetGoalOptions().constraints)
+    edit:SetText(tostring(constraints.planningHorizonLevels))
+    edit:ClearFocus()
+  end)
+  window.targetDescription = window:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -131)
+  window.targetDescription:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  window.targetDescription:SetHeight(22)
+  window.targetDescription:SetJustifyH("LEFT")
+  window.targetDescription:SetWordWrap(true)
+  colorText(window.targetDescription, { 0.7, 0.75, 0.8 })
+  window.editHint = window:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -158)
+  window.editHint:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  window.editHint:SetHeight(34)
+  window.editHint:SetJustifyH("LEFT")
+  window.editHint:SetWordWrap(true)
+  window.editHint:SetText(
+    "You can change Target Goals during a build. Changes stop the current build; reload tasks and build again.")
+  colorText(window.editHint, { 0.45, 0.9, 0.8 })
   window.filterPanel = CreateFrame("Frame", nil, window)
-  window.filterPanel:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -124)
+  window.filterPanel:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -202)
   window.filterPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
-  window.questLevelGapLabel = window.filterPanel:CreateFontString(
-    nil, "OVERLAY", "GameFontHighlightSmall")
-  colorText(window.questLevelGapLabel, { 0.82, 0.85, 0.88 })
-  window.questLevelGapInput = CreateFrame(
-    "EditBox", nil, window.filterPanel, "InputBoxTemplate")
-  window.questLevelGapInput:SetAutoFocus(false)
-  window.questLevelGapInput:SetNumeric(true)
-  window.questLevelGapInput:SetMaxLetters(2)
-  window.questLevelGapInput:SetSize(38, 22)
-  window.questLevelGapInput:SetPoint("LEFT", window.questLevelGapLabel, "RIGHT", 4, 0)
-  window.questLevelGapInput:SetScript("OnEnterPressed", function(edit)
-    local planUI = ToDo.PlanUI
-    if type(planUI) == "table" and type(planUI.ApplyQuestLevelGap) == "function" then
-      planUI.ApplyQuestLevelGap(edit, window.status)
-    end
-  end)
-  window.questLevelGapInput:SetScript("OnEditFocusLost", function(edit)
-    local planUI = ToDo.PlanUI
-    if type(planUI) ~= "table" or type(planUI.ApplyQuestLevelGap) ~= "function"
-      or type(planUI.GetQuestLevelGap) ~= "function"
-      or tonumber(edit:GetText()) == planUI.GetQuestLevelGap() then
-      return
-    end
-    planUI.ApplyQuestLevelGap(edit, window.status)
-  end)
-  window.questLevelGapInput:SetScript("OnEscapePressed", function(edit)
-    local planUI = ToDo.PlanUI
-    if type(planUI) == "table" and type(planUI.GetQuestLevelGap) == "function" then
-      edit:SetText(tostring(planUI.GetQuestLevelGap()))
-    end
-    edit:ClearFocus()
-  end)
-  window.questLevelGapInput:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Task level constraint", 1, 1, 1)
-    GameTooltip:AddLine(
-      "The planner reevaluates task level eligibility as the simulated character gains levels. Set to 0 to disable.",
-      0.75, 0.8, 0.82, true)
-    GameTooltip:Show()
-  end)
-  window.questLevelGapInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  window.questLevelGapLabel:Hide()
-  window.questLevelGapInput:Hide()
-  window.eliteQuestLeadLabel = window.filterPanel:CreateFontString(
-    nil, "OVERLAY", "GameFontHighlightSmall")
-  colorText(window.eliteQuestLeadLabel, { 0.82, 0.85, 0.88 })
-  window.eliteQuestLeadInput = CreateFrame(
-    "EditBox", nil, window.filterPanel, "InputBoxTemplate")
-  window.eliteQuestLeadInput:SetAutoFocus(false)
-  window.eliteQuestLeadInput:SetNumeric(true)
-  window.eliteQuestLeadInput:SetMaxLetters(2)
-  window.eliteQuestLeadInput:SetSize(38, 22)
-  window.eliteQuestLeadInput:SetPoint(
-    "LEFT", window.eliteQuestLeadLabel, "RIGHT", 4, 0)
-  window.eliteQuestLeadInput:SetScript("OnEnterPressed", function(edit)
-    local planUI = ToDo.PlanUI
-    if type(planUI) == "table"
-      and type(planUI.ApplyEliteQuestLevelLead) == "function" then
-      planUI.ApplyEliteQuestLevelLead(edit, window.status)
-    end
-  end)
-  window.eliteQuestLeadInput:SetScript("OnEditFocusLost", function(edit)
-    local planUI = ToDo.PlanUI
-    if type(planUI) ~= "table"
-      or type(planUI.ApplyEliteQuestLevelLead) ~= "function"
-      or type(planUI.GetEliteQuestLevelLead) ~= "function"
-      or tonumber(edit:GetText()) == planUI.GetEliteQuestLevelLead() then
-      return
-    end
-    planUI.ApplyEliteQuestLevelLead(edit, window.status)
-  end)
-  window.eliteQuestLeadInput:SetScript("OnEscapePressed", function(edit)
-    local planUI = ToDo.PlanUI
-    if type(planUI) == "table"
-      and type(planUI.GetEliteQuestLevelLead) == "function" then
-      edit:SetText(tostring(planUI.GetEliteQuestLevelLead()))
-    end
-    edit:ClearFocus()
-  end)
-  window.eliteQuestLeadInput:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Elite quest level lead", 1, 1, 1)
-    GameTooltip:AddLine(
-      "Elite-tagged quests become available to the search only when the simulated player is at least this many levels above the quest level. Set to 0 to disable.",
-      0.75, 0.8, 0.82, true)
-    GameTooltip:Show()
-  end)
-  window.eliteQuestLeadInput:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  window.eliteQuestLeadLabel:Hide()
-  window.eliteQuestLeadInput:Hide()
   window.filterChecks = {}
   window.refreshButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.refreshButton:SetSize(92, 24)
   window.refreshButton:SetText("Load tasks")
-  window.refreshButton:SetScript("OnClick", loadPlannerTasks)
+  window.refreshButton:SetScript("OnClick", function()
+    loadPlannerTasks(false)
+  end)
   window.buildRouteButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.buildRouteButton:SetSize(120, 24)
   window.buildRouteButton:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 12)
@@ -2395,11 +2483,12 @@ local function createWindow()
       end
       return
     end
+    if plannerSnapshotLoading then return end
     local plannerInputs = ToDo.RoutePlannerInputSnapshot
     if plannerSnapshotDirty or type(plannerInputs) == "table"
       and type(plannerInputs.staleReason) == "string"
       and plannerInputs.staleReason ~= "" then
-      window.status:SetText("Reload Target Goals before building from the changed data.")
+      loadPlannerTasks(true)
       return
     end
     if type(routeAnalysis) ~= "table" or type(routeAnalysis.BuildRoute) ~= "function" then
@@ -2407,7 +2496,7 @@ local function createWindow()
       return
     end
     if type(plannerInputSnapshot) ~= "table" then
-      window.status:SetText("Load Target Goals before building from this snapshot.")
+      loadPlannerTasks(true)
       return
     end
     local built, buildError = routeAnalysis.BuildRoute(plannerInputSnapshot)
@@ -2463,11 +2552,11 @@ local function createWindow()
     precedingButton = button
   end
   window.sourceNote = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  window.sourceNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -82)
+  window.sourceNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -153)
   window.sourceNote:SetText(TAB_SOURCE_NOTES.flight)
   colorText(window.sourceNote, { 0.45, 0.9, 0.8 })
   window.status = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -101)
+  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -176)
   window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.status:SetHeight(24)
   window.status:SetJustifyH("LEFT")
@@ -2476,7 +2565,7 @@ local function createWindow()
 
   window.questSearch = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
   window.questSearch:SetSize(190, 22)
-  window.questSearch:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -101)
+  window.questSearch:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -176)
   window.questSearch:SetAutoFocus(false)
   window.questSearch:SetMaxLetters(80)
   window.questSearch:SetText(questSearchText)

@@ -93,6 +93,22 @@
   [EVENT_REFRESH.md](EVENT_REFRESH.md), and distinguish an evaluation from an
   actual route reorder/rebuild in diagnostics.
 
+## Investigating provided planner states
+
+- Start with `lua offline\inspect_state.lua <named-state-or-export-file>` to
+  report the character snapshot, travel-ranked tasks, tasks added by widening
+  the planning horizon, and tasks added at higher simulated player levels.
+- The default report avoids the expensive exact planner search. Add `--preview`
+  only when exact candidate order is needed; task travel-time order is not
+  necessarily the planner's full candidate order.
+- When a nearby quest is missing, distinguish its minimum player level,
+  Questie quest level versus the configured planning horizon, unmet
+  prerequisites, identity restrictions, and source filters before changing
+  planner ranking.
+- Reuse one `planner_service` Runtime for related probes so QuestieDB and
+  MapWise initialization is not repeated. Avoid full-plan builds unless the
+  candidate and task snapshots do not explain the behavior.
+
 ## Tests and existing project workflow
 
 - Before changing test behavior or fixtures, read [tests/README.md](tests/README.md).

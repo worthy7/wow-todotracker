@@ -94,6 +94,24 @@
       margin: 12px 0;
     }
     .constraint-grid label { display: grid; gap: 5px; }
+    .target-mode-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px 20px;
+      margin: 12px 0;
+    }
+    .target-mode-controls label { display: inline-flex; align-items: center; gap: 7px; }
+    .target-level-input {
+      width: 76px;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      color: #e6edf3;
+      font: inherit;
+      padding: 6px 8px;
+    }
+    #target-description { margin: 8px 0; }
     .constraint-input {
       width: 120px;
       border: 1px solid #536474;
@@ -230,6 +248,13 @@
       gap: 8px;
       font-weight: 600;
     }
+    .route-action-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .route-action-icon {
       display: inline-grid;
       place-items: center;
@@ -249,6 +274,13 @@
     .route-action-meta { color: #9ecbff; font-size: 13px; }
     .route-action-description { color: #b7c3cf; font-size: 13px; }
     .route-action-description p { margin: 3px 0 0; }
+    .route-action-estimate {
+      color: #d7e4f0;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .route-action-details { margin: 4px 0 0 34px; font-size: 12px; }
+    .route-action-details summary { color: #91a6b8; cursor: pointer; }
     .state-column details {
       background: #111820;
       border: 1px solid #344250;
@@ -318,29 +350,34 @@
 
   <section id="simulator" hidden>
     <section class="goal-controls">
-      <h2>Path constraints</h2>
-      <p class="muted">The quest-level gap is checked against the player level at each simulated step.</p>
-      <div class="constraint-grid">
-        <label for="quest-level-gap">
-          Exclude quests this many or more levels above the simulated player
-          <input id="quest-level-gap" class="constraint-input" type="number"
-            min="0" max="60" step="1" value="2">
-          <span class="muted">0 disables this constraint; 2 excludes quests 2+ levels above.</span>
+      <h2>Target Goals</h2>
+      <p class="muted">Choose the route objective first. Load tasks after changing options to refresh the target list.</p>
+      <div class="target-mode-controls" role="group" aria-label="Plan target">
+        <label>
+          <input id="target-all-tasks" name="plan-target-mode" type="radio" value="allTasks">
+          Complete all tasks
+        </label>
+        <label>
+          <input id="target-reach-level" name="plan-target-mode" type="radio" value="reachLevel">
+          Reach level
+          <input id="target-level" class="target-level-input" type="number"
+            min="1" max="60" step="1" value="60" aria-label="Target level">
         </label>
       </div>
-    </section>
-
-    <section class="goal-controls">
-      <h2>Quest and task filters</h2>
-      <p class="muted">Load tasks after changing options to refresh the target list before building.</p>
-      <div id="goal-filters" class="filter-options"></div>
+      <p id="target-description" class="muted"></p>
       <div class="constraint-grid">
-        <label for="planning-horizon-levels">
-          Quest planning horizon above the starting level
+        <label id="planning-window-control" for="planning-horizon-levels">
+          Quest data window above the starting level
           <input id="planning-horizon-levels" class="constraint-input" type="number"
             min="1" max="60" step="1" value="4">
-          <span class="muted">Caps the quest levels included in the plan. The cap stays fixed as you level up along the route.</span>
+          <span class="muted">For “Complete all tasks,” this limits quest data loaded for the target list.</span>
         </label>
+        <p id="planning-window-auto" class="muted" hidden></p>
+      </div>
+      <div id="goal-filter-section">
+        <h3>Task source filters</h3>
+        <p class="muted">For “Complete all tasks,” selected sources become required route tasks.</p>
+        <div id="goal-filters" class="filter-options"></div>
       </div>
       <div class="controls">
         <label class="search-tree-toggle muted">
@@ -354,7 +391,7 @@
           states
         </label>
       </div>
-      <div id="constraint-status" class="status" role="status">Load a starting state to edit the horizon and level gap.</div>
+      <div id="constraint-status" class="status" role="status">Load a starting state to edit the planning horizon.</div>
       <button id="get-goals" type="button">Load tasks</button>
       <div id="goal-filter-status" class="status" role="status">Choose task sources for discovery, actions, and optimization.</div>
     </section>
@@ -477,6 +514,9 @@
     let loadedTargetGoalsKey = null;
     let activePlanJobStatus = null;
     let planPauseRequestPending = false;
+    let planCancelRequestPending = false;
+    let planInvalidated = false;
+    let planBuildInputSnapshot = null;
     let targetLoadActive = false;
     let currentStateSnapshot = null;
     let currentCandidatePreview = null;
@@ -608,39 +648,91 @@
     }
 
     function pathConstraintValues() {
-      const questLevelGap = Number($("quest-level-gap").value);
       const planningHorizonLevels = Number($("planning-horizon-levels").value);
-      if (!Number.isInteger(questLevelGap) || questLevelGap < 0 || questLevelGap > 60) {
-        return { error: "Quest-level gap must be a whole number from 0 to 60." };
-      }
       if (!Number.isInteger(planningHorizonLevels)
         || planningHorizonLevels < 1 || planningHorizonLevels > 60) {
         return { error: "Planning horizon must be a whole number from 1 to 60." };
       }
-      return { questLevelGap, planningHorizonLevels };
+      return { planningHorizonLevels };
+    }
+
+    function planTargetValues() {
+      if (!$("target-reach-level").checked) {
+        return { mode: "allTasks", level: 60 };
+      }
+      const level = Number($("target-level").value);
+      if (!Number.isInteger(level) || level < 1 || level > 60) {
+        return { error: "Target level must be a whole number from 1 to 60." };
+      }
+      return { mode: "reachLevel", level };
+    }
+
+    function effectiveGoalFilters() {
+      if (planTargetValues().mode === "reachLevel") {
+        return Object.fromEntries(FILTER_OPTIONS.map(({ id }) => [id, true]));
+      }
+      return { ...(currentFilters || DEFAULT_GOAL_FILTERS) };
+    }
+
+    function updateTargetModeVisibility() {
+      const target = planTargetValues();
+      const levelMode = $("target-reach-level").checked;
+      const filterSection = $("goal-filter-section");
+      const filterContainer = $("goal-filters");
+      filterSection.hidden = levelMode;
+      $("planning-window-control").hidden = levelMode;
+      $("planning-window-auto").hidden = !levelMode;
+      if (levelMode) {
+        filterContainer.hidden = true;
+      } else if (filterContainer.hidden) {
+        renderGoalFilters(currentFilters || DEFAULT_GOAL_FILTERS);
+      }
+      $("planning-horizon-levels").disabled = levelMode
+        || targetLoadActive
+        || planPauseRequestPending || planCancelRequestPending;
+      $("target-level").disabled = !levelMode
+        || targetLoadActive
+        || planPauseRequestPending || planCancelRequestPending;
+      $("planning-window-auto").textContent = target.error
+        || `Quest data loads automatically through level ${target.level}.`;
+      $("target-description").textContent = levelMode
+        ? "All task sources are considered; eligible tasks are optional, and planning stops at the target level."
+        : "Every task from the selected sources is required. The route minimizes estimated total time.";
+      if (target.error) {
+        $("target-description").textContent = target.error;
+        $("target-description").className = "status error";
+      } else {
+        $("target-description").className = "muted";
+      }
     }
 
     function settingsWithSourceFilters(base = {}) {
       const settings = JSON.parse(JSON.stringify(base));
-      if (currentFilters) {
-        const { includeDungeons, ...goalFilters } = currentFilters;
-        settings.goalFilters = { ...(settings.goalFilters || {}), ...goalFilters };
-        settings.includeDungeons = includeDungeons;
-      }
+      const filters = effectiveGoalFilters();
+      const { includeDungeons, ...goalFilters } = filters;
+      settings.goalFilters = goalFilters;
+      settings.includeDungeons = includeDungeons;
+      const target = planTargetValues();
+      if (target.error) throw new Error(target.error);
+      settings.planTarget = target;
       return settings;
     }
 
     function settingsWithPathConstraints() {
+      const target = planTargetValues();
+      if (target.error) throw new Error(target.error);
       const values = pathConstraintValues();
-      if (values.error) throw new Error(values.error);
+      if (values.error && target.mode !== "reachLevel") throw new Error(values.error);
       const base = activePlannerSettings
         || currentStateSnapshot?.state?.plannerSettings
         || {};
       const settings = settingsWithSourceFilters(base);
+      const originalConstraints = activePlannerSettings?.constraints
+        || activePlannerSettings?.goalPlan?.constraints || {};
       settings.constraints = {
-        ...(settings.constraints || {}),
-        questLevelGap: values.questLevelGap,
         planningHorizonLevels: values.planningHorizonLevels
+          || Number(originalConstraints.planningHorizonLevels)
+          || 4
       };
       return settings;
     }
@@ -652,69 +744,129 @@
         : null;
       const constraints = activePlannerSettings?.constraints
         || activePlannerSettings?.goalPlan?.constraints || {};
-      const questLevelGap = Number(constraints.questLevelGap
-        ?? activePlannerSettings?.questLevelGap);
       const planningHorizonLevels = Number(constraints.planningHorizonLevels
         ?? activePlannerSettings?.goalPlan?.planningHorizonLevels);
-      $("quest-level-gap").value = savedInput("quest-level-gap") ?? (Number.isInteger(questLevelGap)
-        && questLevelGap >= 0 && questLevelGap <= 60 ? questLevelGap : 2);
+      const storedTarget = activePlannerSettings?.planTarget || {};
+      const savedMode = savedInput("plan-target-mode");
+      const savedLevel = savedInput("target-level");
+      const mode = savedMode === "allTasks" || savedMode === "reachLevel"
+        ? savedMode
+        : storedTarget.mode === "reachLevel" ? "reachLevel" : "allTasks";
+      $("target-all-tasks").checked = mode === "allTasks";
+      $("target-reach-level").checked = mode === "reachLevel";
+      $("target-level").value = savedLevel
+        ?? (Number.isInteger(Number(storedTarget.level))
+          && Number(storedTarget.level) >= 1 && Number(storedTarget.level) <= 60
+          ? Number(storedTarget.level) : 60);
       $("planning-horizon-levels").value = savedInput("planning-horizon-levels")
         ?? (Number.isInteger(planningHorizonLevels)
         && planningHorizonLevels >= 1 && planningHorizonLevels <= 60
         ? planningHorizonLevels : 4);
-      renderGoalFilters({
+      currentFilters = {
         ...DEFAULT_GOAL_FILTERS,
         ...activePlannerSettings?.goalFilters,
         includeDungeons: activePlannerSettings?.includeDungeons !== false
+      };
+      renderGoalFilters({
+        ...currentFilters
       });
       updatePathConstraintStatus();
     }
 
     function updatePathConstraintStatus() {
       const values = pathConstraintValues();
+      const target = planTargetValues();
+      updateTargetModeVisibility();
+      if ((activePlanJobStatus === "running" || activePlanJobStatus === "paused")
+        && !planInvalidated
+        && planBuildInputSnapshot !== null
+        && planBuildInputSnapshot !== planBuildInputKey()) {
+        discardActivePlan();
+      }
       const original = activePlannerSettings?.constraints
         || activePlannerSettings?.goalPlan?.constraints || {};
-      const originalGap = Number(original.questLevelGap
-        ?? activePlannerSettings?.questLevelGap ?? 2);
       const originalHorizon = Number(original.planningHorizonLevels
         ?? activePlannerSettings?.goalPlan?.planningHorizonLevels ?? 4);
-      constraintsDirty = Boolean(values.error)
-        || values.questLevelGap !== originalGap
-        || values.planningHorizonLevels !== originalHorizon;
-      const needsApply = Boolean(values.error) || constraintsDirty;
+      const originalTarget = activePlannerSettings?.planTarget || {};
+      const targetDirty = target.error
+        || target.mode !== (originalTarget.mode === "reachLevel"
+          ? "reachLevel" : "allTasks")
+        || target.mode === "reachLevel"
+          && target.level !== (Number(originalTarget.level) || 60);
+      const optionError = target.error
+        || target.mode !== "reachLevel" && values.error;
+      constraintsDirty = Boolean(optionError)
+        || targetDirty
+        || target.mode !== "reachLevel"
+          && values.planningHorizonLevels !== originalHorizon;
+      const needsApply = Boolean(optionError) || constraintsDirty;
       const targetGoalsLoaded = loadedTargetGoalsKey !== null
         && loadedTargetGoalsKey === targetGoalsInputKey();
       const planActive = activePlanJobStatus === "running"
         || activePlanJobStatus === "paused";
       const requestBusy = activeScenarioRequests > 0 || targetLoadActive;
-      $("get-goals").disabled = Boolean(values.error) || !currentStateSnapshot
+      $("get-goals").disabled = Boolean(optionError) || !currentStateSnapshot
         || planActive || requestBusy;
       $("get-tasks").disabled = needsApply || !currentStateSnapshot
         || planActive || requestBusy;
-      $("build-plan").textContent = activePlanJobStatus === "running" ? "Pause"
-        : activePlanJobStatus === "paused" ? "Resume" : "Build route";
+      $("build-plan").textContent = activePlanJobStatus === "running"
+        ? planCancelRequestPending ? "Stopping..." : "Pause"
+        : activePlanJobStatus === "paused"
+          ? planInvalidated
+            ? planCancelRequestPending ? "Stopping..." : "Try again"
+            : "Resume"
+          : "Build route";
       $("build-plan").disabled = planActive
-        ? planPauseRequestPending
+        ? planPauseRequestPending || planCancelRequestPending
         : needsApply || !targetGoalsLoaded || !currentStateSnapshot
           || requestBusy;
-      if (values.error) {
-        $("constraint-status").textContent = values.error;
+      if (optionError) {
+        $("constraint-status").textContent = optionError;
         $("constraint-status").className = "status error";
       } else {
         $("constraint-status").textContent = constraintsDirty
-          ? "Path options changed; Load tasks to apply them and refresh the task list."
+          ? "Target options changed; Load tasks to apply them and refresh the task list."
           : targetGoalsLoaded
           ? "Loaded tasks match the selected state and options."
           : "Set the options, then Load tasks before building a route.";
         $("constraint-status").className = "status";
       }
+      updatePlanInputAvailability();
+    }
+
+    function updatePlanInputAvailability() {
+      const canEdit = activeScenarioRequests === 0 && !targetLoadActive
+        && !planPauseRequestPending && !planCancelRequestPending;
+      const levelMode = $("target-reach-level").checked;
+      $("target-all-tasks").disabled = !canEdit;
+      $("target-reach-level").disabled = !canEdit;
+      $("planning-horizon-levels").disabled = !canEdit || levelMode;
+      $("target-level").disabled = !canEdit || !levelMode;
+      $("capture-search-tree").disabled = !canEdit;
+      $("capture-search-events").disabled = !canEdit;
+      $("search-expansion-limit").disabled = !canEdit
+        || !$("capture-search-tree").checked;
+      goalFilterInputs.forEach((input) => { input.disabled = !canEdit; });
     }
 
     function targetGoalsInputKey() {
       return JSON.stringify({
         state: currentStateSnapshot?.stateExport || null,
         constraints: pathConstraintValues(),
-        filters: currentFilters || {}
+        target: planTargetValues(),
+        filters: effectiveGoalFilters()
+      });
+    }
+
+    function planBuildInputKey() {
+      const captureSearchTree = $("capture-search-tree").checked;
+      return JSON.stringify({
+        constraints: pathConstraintValues(),
+        target: planTargetValues(),
+        filters: effectiveGoalFilters(),
+        captureSearchTree,
+        captureSearchEvents: $("capture-search-events").checked,
+        maxExpansions: captureSearchTree ? $("search-expansion-limit").value : null
       });
     }
 
@@ -760,7 +912,7 @@
         xpState: { level: 1, xp: 0, maxLevel: 60 },
         plannerSettings: {
           planTarget: { mode: "reachLevel", level: 2 },
-          constraints: { questLevelGap: 2, planningHorizonLevels: 4 },
+          constraints: { planningHorizonLevels: 4 },
           goalFilters: {
             quests: true,
             turnIns: true,
@@ -769,7 +921,6 @@
             availableQuestMobDrops: true,
             availableQuestOther: true,
             pvpQuests: true,
-            bookQuests: false,
             classSkills: false,
             flightPathsUndiscovered: false
           },
@@ -801,6 +952,9 @@
         || currentStateSnapshot?.stateExport || rootStateExport;
       request.settings = settingsWithSourceFilters(request.settings
         || activePlannerSettings || currentStateSnapshot?.state?.plannerSettings || {});
+      if (Object.hasOwn(request, "goalFilters")) {
+        request.goalFilters = effectiveGoalFilters();
+      }
       return request;
     }
 
@@ -865,11 +1019,7 @@
         });
         savedScenarioControlStates = null;
       }
-      const planActive = activePlanJobStatus === "running"
-        || activePlanJobStatus === "paused";
-      goalFilterInputs.forEach((input) => {
-        input.disabled = targetLoadActive || planActive;
-      });
+      updatePlanInputAvailability();
     }
 
     async function postJSON(path, body) {
@@ -896,8 +1046,13 @@
       activePlannerSettings = null;
       constraintsDirty = false;
       loadedTargetGoalsKey = null;
-      activePlanJobStatus = null;
-      planPauseRequestPending = false;
+      if (activePlanJobStatus !== "running" && activePlanJobStatus !== "paused") {
+        activePlanJobStatus = null;
+        planPauseRequestPending = false;
+        planCancelRequestPending = false;
+        planInvalidated = false;
+        planBuildInputSnapshot = null;
+      }
       currentCandidatePreview = null;
       routeStates = [];
       routeSteps = [];
@@ -1179,12 +1334,17 @@
       const container = $("goal-filters");
       container.replaceChildren();
       goalFilterInputs = [];
-      currentFilters = { ...filters };
+      if (!currentFilters || planTargetValues().mode !== "reachLevel") {
+        currentFilters = { ...filters };
+      }
+      container.hidden = planTargetValues().mode === "reachLevel";
+      if (container.hidden) return;
+      container.hidden = false;
       FILTER_OPTIONS.forEach(({ id, label }) => {
         const input = document.createElement("input");
         input.type = "checkbox";
         input.disabled = targetLoadActive
-          || activePlanJobStatus === "running" || activePlanJobStatus === "paused";
+          || planPauseRequestPending || planCancelRequestPending;
         goalFilterInputs.push(input);
         const key = `source.${id}`;
         const saved = savedInput(key);
@@ -1480,8 +1640,23 @@
     }
 
     function routeStepTitle(step, index) {
-      return step.title || step.questTitle || step.objectiveText || step.name
-        || `Route step ${index + 1}`;
+      if (step.kind === "availableQuest") {
+        const starter = step.point?.targetName || step.targetName
+          || step.locationName || step.name;
+        const quest = step.questTitle || `quest #${step.questID ?? "unknown"}`;
+        return starter ? `Pick up ${quest} (${starter})` : `Pick up ${quest}`;
+      }
+      if (step.kind === "turnin") {
+        return `Turn in ${step.questTitle || `quest #${step.questID ?? "unknown"}`}`;
+      }
+      return step.title || step.objectiveText || step.taskTitle
+        || step.questTitle || step.name || `Route step ${index + 1}`;
+    }
+
+    function routeActionEstimate(task, step) {
+      const taskSeconds = task.estimatedTaskSeconds ?? step.estimatedTaskSeconds;
+      return Number.isFinite(taskSeconds) && taskSeconds >= 0
+        ? `task ~${Math.round(taskSeconds)}s` : "";
     }
 
     function routeActionIcon(task) {
@@ -1637,32 +1812,36 @@
           const task = step.task || step;
           const actionItem = makeElement("li", undefined, "route-action");
           const title = makeElement("div", undefined, "route-action-title");
-          title.append(routeActionIcon(task), makeElement("span", routeStepTitle(task, index)));
+          title.append(
+            routeActionIcon(task),
+            makeElement("span", routeStepTitle(task, index), "route-action-name")
+          );
+          const estimate = routeActionEstimate(task, step);
+          if (estimate) {
+            title.append(makeElement("span", estimate, "route-action-estimate"));
+          }
           actionItem.append(title);
           const metadata = [
             step.source === "optimized" ? "Optimized action" : "Manual action",
             TASK_KIND_LABELS[task.kind] || task.kind,
             ...(["availableQuest", "objective", "turnin"].includes(task.kind)
               ? questLevelLabels(task) : []),
-            Number.isFinite(step.task?.estimatedTaskSeconds)
-              ? `task ${Math.round(step.task.estimatedTaskSeconds)}s` : "",
             routeTravelLabel(task, stateSnapshot.state?.worldPosition,
               routeStates[index + 1]?.state?.worldPosition)
           ].filter(Boolean);
           if (metadata.length) {
             actionItem.append(makeElement("div", metadata.join(" | "), "route-action-meta"));
           }
-          appendTaskDescription(
-            actionItem,
-            task,
-            false,
-            "route-action-description"
-          );
+          const taskDetails = makeElement("details", undefined, "route-action-details");
+          taskDetails.open = false;
+          taskDetails.append(makeElement("summary", "Task details"));
+          appendTaskDescription(taskDetails, task, false, "route-action-description");
           if (!task.noLocation) {
-            actionItem.append(makeElement(
+            taskDetails.append(makeElement(
               "div", `Destination: ${taskLocationText(task)}`, "route-action-description"
             ));
           }
+          actionItem.append(taskDetails);
           options.append(actionItem);
         }
       });
@@ -2304,7 +2483,7 @@
       $("objective-status").textContent = "Load tasks to inspect their requirements.";
       $("task-status").textContent = "Loading candidates with the updated path constraints...";
       $("plan-status").textContent =
-        "Path options applied. Load tasks to refresh target goals.";
+        "Target options applied. Load tasks to refresh Target Goals.";
       $("plan-status").className = "status";
       loadedTargetGoalsKey = null;
       $("restart").disabled = false;
@@ -2333,6 +2512,8 @@
 
     async function togglePlanPause() {
       if (activePlanJobStatus !== "running" && activePlanJobStatus !== "paused") return;
+      if (planInvalidated || planCancelRequestPending) return;
+      const resuming = activePlanJobStatus === "paused";
       const path = activePlanJobStatus === "paused"
         ? "/api/plan/resume" : "/api/plan/pause";
       planPauseRequestPending = true;
@@ -2351,7 +2532,7 @@
         activePlanJobStatus = result.job?.status || activePlanJobStatus;
         if (activePlanJobStatus === "paused") {
           $("plan-status").textContent =
-            "Optimization paused. The current route is preserved; resume to continue.";
+            "Route building is paused. Your current route is saved. Change settings to stop and start over, or resume.";
         } else {
           $("plan-status").textContent =
             result.job?.progress || "Resuming route optimization...";
@@ -2366,7 +2547,41 @@
       }
     }
 
+    async function discardActivePlan() {
+      if ((activePlanJobStatus !== "running" && activePlanJobStatus !== "paused")
+        || planCancelRequestPending) return;
+      planInvalidated = true;
+      planCancelRequestPending = true;
+      ++requestID;
+      $("plan-status").textContent =
+        "Your settings changed. Stopping the current route build...";
+      $("plan-status").className = "status";
+      updatePathConstraintStatus();
+      try {
+        const response = await fetch("/api/plan/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result.error || "Could not stop the current route build.");
+        }
+        activePlanJobStatus = result.job?.status || "running";
+      } catch (error) {
+        planCancelRequestPending = false;
+        $("plan-status").textContent =
+          "Couldn't stop the current route build. Please try again.";
+        $("plan-status").className = "status error";
+      }
+      updatePathConstraintStatus();
+    }
+
     async function buildPlan() {
+      if (activePlanJobStatus === "paused" && planInvalidated) {
+        await discardActivePlan();
+        return;
+      }
       if (activePlanJobStatus === "running" || activePlanJobStatus === "paused") {
         await togglePlanPause();
         return;
@@ -2389,6 +2604,9 @@
       activeSearchTree = null;
       try {
         const captureSearchTree = $("capture-search-tree").checked;
+        planBuildInputSnapshot = planBuildInputKey();
+        planInvalidated = false;
+        planCancelRequestPending = false;
         const planRequest = scenarioRequest({
           captureSearchTree,
           captureSearchEvents: $("capture-search-events").checked
@@ -2401,26 +2619,44 @@
         if (!job || typeof job !== "object") {
           throw new Error("The API did not start a plan build job.");
         }
-        setScenarioRequestPending(true);
         activePlanJobStatus = job.status;
         updatePathConstraintStatus();
         try {
           while (job.status === "running" || job.status === "paused") {
             activePlanJobStatus = job.status;
             updatePathConstraintStatus();
-            $("plan-status").textContent = job.status === "paused"
-              ? "Optimization paused. The current route is preserved; resume to continue."
+            $("plan-status").textContent = planCancelRequestPending
+              ? "Stopping the current route build. Your changes will be used in a new build."
+              : planInvalidated
+                ? "Your changes mean this route build can't continue. Try again before starting a new build."
+              : job.status === "paused"
+                ? "Route building is paused. Your current route is saved. Change settings to stop and start over, or resume."
               : job.progress || "Optimizing a route from the selected state...";
             $("plan-status").className = "status";
             await new Promise((resolve) => setTimeout(resolve, 750));
             job = await pollPlanJob();
           }
         } finally {
+          const discardedForChangedSettings = planInvalidated;
           activePlanJobStatus = null;
           planPauseRequestPending = false;
+          planCancelRequestPending = false;
+          planInvalidated = false;
+          planBuildInputSnapshot = null;
           targetLoadActive = false;
-          setScenarioRequestPending(false);
           updatePathConstraintStatus();
+          if (discardedForChangedSettings) {
+            $("plan-status").textContent =
+              loadedTargetGoalsKey === targetGoalsInputKey()
+                ? "The earlier route build was stopped. Build a new route to use your changes."
+                : "The earlier route build was stopped. Load tasks for your changes, then build a new route.";
+            $("plan-status").className = "status";
+          } else if (thisRequest !== requestID) {
+            $("plan-status").textContent = job.status === "done"
+              ? "The route build finished. Your current state and navigation were kept."
+              : "The route build stopped. Your current state and navigation were kept.";
+            $("plan-status").className = "status";
+          }
         }
         if (thisRequest !== requestID) return;
         if (job.status !== "done") {
@@ -2451,11 +2687,21 @@
     $("open-search-tree").addEventListener("click", openSearchTree);
     $("load-state").addEventListener("click", loadPastedState);
     rememberInput("state-export-input");
-    rememberInput("quest-level-gap", updatePathConstraintStatus);
     rememberInput("planning-horizon-levels", updatePathConstraintStatus);
-    rememberInput("capture-search-tree", null, true);
-    rememberInput("capture-search-events", null, true);
-    rememberInput("search-expansion-limit");
+    document.querySelectorAll('input[name="plan-target-mode"]').forEach((input) => {
+      input.addEventListener("change", () => {
+        saveInput("plan-target-mode", input.value);
+        saveInput("target-level", $("target-level").value);
+        updatePathConstraintStatus();
+      });
+    });
+    $("target-level").addEventListener("input", () => {
+      saveInput("target-level", $("target-level").value);
+      updatePathConstraintStatus();
+    });
+    rememberInput("capture-search-tree", updatePathConstraintStatus, true);
+    rememberInput("capture-search-events", updatePathConstraintStatus, true);
+    rememberInput("search-expansion-limit", updatePathConstraintStatus);
     $("get-goals").addEventListener("click", getGoals);
     $("get-tasks").addEventListener("click", getTasks);
     $("build-plan").addEventListener("click", buildPlan);

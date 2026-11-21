@@ -4,11 +4,6 @@ ToDo = ToDo or {}
 local GoalActionProvider = {}
 ToDo.GoalActionProvider = GoalActionProvider
 
-local function number(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
-end
-
 local function addObjectiveCatalogEntry(catalog, stop)
   local questID = tonumber(stop.questID)
   local objectiveID = tonumber(stop.questObjectiveIndex)
@@ -41,17 +36,11 @@ local function objectiveCatalog(route)
 end
 
 local function actionDefinition(stop, index)
-  local isQuestTask = stop.kind == "availableQuest"
-    or stop.kind == "objective" or stop.kind == "turnin"
   return {
     index = index,
     stop = stop,
     requiredPlayerLevel = tonumber(stop.requiredPlayerLevel),
     availabilityQuestID = tonumber(stop.goalAvailabilityQuestID),
-    isQuestTask = isQuestTask,
-    isEliteQuest = stop.isEliteQuest == true,
-    taskLevel = tonumber(stop.taskLevel or stop.questLevel),
-    hasTaskLevel = stop.taskLevel ~= nil or stop.questLevel ~= nil,
     requiredStopKeys = stop.requiredStopKeys or {},
     noLocation = stop.noLocation == true,
   }
@@ -137,7 +126,7 @@ function GoalActionProvider.AppendDiscoveredStops(route, context, stops)
   return appended, nil, discoveredQuestIDs
 end
 
-function GoalActionProvider.GetApplicableAction(stop, index, node, plan, context, options)
+function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, context, options)
   options = type(options) == "table" and options or {}
   if type(options.isDone) ~= "function" and type(options.done) ~= "string" then
     return nil, "Goal action eligibility requires a completed-action snapshot."
@@ -167,34 +156,6 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, plan, context
 
   local requiredLevel = action.requiredPlayerLevel
   if requiredLevel and (tonumber(node.state.level) or 0) < requiredLevel then
-    return nil, nil, "levelBlocked"
-  end
-
-  -- The action provider receives the planner's already normalized plan.
-  local questLevelGap = plan.constraints.questLevelGap
-  local checkTaskLevel = action.hasTaskLevel
-    or action.isQuestTask and questLevelGap > 0
-  local withinTaskLevelConstraint = not checkTaskLevel
-    or ToDo.RouteConstraints.AllowsQuestLevelAtGap(
-      questLevelGap, node.state, action.taskLevel)
-  if checkTaskLevel and not withinTaskLevelConstraint then
-    if not number(action.taskLevel) then
-      return nil, string.format(
-        "The task-level constraint cannot evaluate %s because its level is unavailable.",
-        tostring(stop.questTitle or stop.questID or "a task"))
-    end
-    return nil, nil, "levelBlocked"
-  end
-
-  local eliteQuestLevelLead = plan.constraints.eliteQuestLevelLead
-  if action.isEliteQuest and eliteQuestLevelLead > 0
-    and not ToDo.RouteConstraints.AllowsEliteQuestAtLevelLead(
-      eliteQuestLevelLead, node.state, action.taskLevel) then
-    if not number(action.taskLevel) then
-      return nil, string.format(
-        "The Elite quest constraint cannot evaluate %s because its level is unavailable.",
-        tostring(stop.questTitle or stop.questID or "a quest"))
-    end
     return nil, nil, "levelBlocked"
   end
 

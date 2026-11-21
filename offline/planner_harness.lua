@@ -633,6 +633,13 @@ local function initializeMasterData()
   end
   ToDo.GoalPlanner.SearchRoute = function(route, plan, state, origin, travelTime, options)
     options = options or {}
+    if options.requireAllTasks == true then
+      if type(ROUTE_SEARCH_ALGORITHM) == "string" then
+        options.searchAlgorithm = ROUTE_SEARCH_ALGORITHM
+      end
+      local maxQueuedStates = tonumber(ROUTE_SEARCH_MAX_QUEUED_STATES)
+      if maxQueuedStates then options.maxQueuedStates = maxQueuedStates end
+    end
     if ROUTE_CAPTURE_SEARCH_TREE == true then
       options.captureSearchTree = true
       local maxExpansions = tonumber(ROUTE_SEARCH_MAX_EXPANSIONS)
@@ -698,7 +705,8 @@ local function initializeMasterData()
           + profile.evaluationSeconds + profile.costSeconds
         io.stderr:write(string.format(
           "GOAL_SEARCH_PROFILE expanded=%d candidates=%d elapsed=%.1fs "
-            .. "visited=%d active=%d peak_active=%d memoized=%d memo_resets=%d "
+            .. "visited=%d active=%d peak_active=%d queued=%d peak_queued=%d "
+              .. "memoized=%d memo_resets=%d "
             .. "best_seconds=%.0f lua_heap_kb=%.0f "
             .. "apply=%.1fs/%d eligibility=%.1fs/%d cost=%.1fs/%d "
             .. "discovery=%.1fs/%d eval=%.1fs/%d travel=%.1fs/%d "
@@ -707,6 +715,8 @@ local function initializeMasterData()
           metrics and metrics.visitedStates or 0,
           metrics and metrics.activeStates or 0,
           metrics and metrics.peakActiveStates or 0,
+          metrics and metrics.queuedStates or 0,
+          metrics and metrics.peakQueuedStates or 0,
           metrics and metrics.memoizedStates or 0,
           metrics and metrics.memoizationResets or 0,
           tonumber(metrics and metrics.bestEstimatedSeconds) or -1,
@@ -729,8 +739,9 @@ local function initializeMasterData()
     end
     io.stderr:write(string.format(
       "GOAL_SEARCH_RESULT status=%s elapsed_seconds=%.3f "
-        .. "expanded=%d visited=%d active=%d "
-        .. "peak_active=%d memoized=%d memo_resets=%d best_seconds=%.0f "
+        ..         "expanded=%d visited=%d active=%d "
+          .. "peak_active=%d queued=%d peak_queued=%d algorithm=%s "
+          .. "memoized=%d memo_resets=%d best_seconds=%.0f "
         .. "lua_heap_kb=%.0f error=%s\n",
       tostring(info and info.status or "unknown"),
       searchElapsedSeconds,
@@ -738,6 +749,9 @@ local function initializeMasterData()
       tonumber(info and info.visitedStates) or 0,
       tonumber(info and info.activeStates) or 0,
       tonumber(info and info.peakActiveStates) or 0,
+      tonumber(info and info.queuedStates) or 0,
+      tonumber(info and info.peakQueuedStates) or 0,
+      tostring(info and info.searchAlgorithm or "depthFirst"),
       tonumber(info and info.memoizedStates) or 0,
       tonumber(info and info.memoizationResets) or 0,
       tonumber(info and info.bestEstimatedSeconds) or -1,
@@ -975,6 +989,10 @@ local function discoverySources()
 end
 
 local function taskSnapshot(filters, goalIDs, rankByTravelTime)
+  filters = ToDo.RouteSettings.EffectiveGoalFilters(
+    routeSettings and routeSettings.planTarget,
+    filters,
+    routeSettings and routeSettings.includeDungeons)
   local snapshot, snapshotError =
     ToDo.TaskDiscovery.GetAvailableTasks(discoverySources(), filters, goalIDs)
   if type(snapshot) ~= "table" then
@@ -985,6 +1003,10 @@ local function taskSnapshot(filters, goalIDs, rankByTravelTime)
 end
 
 local function goalSnapshot(filters)
+  filters = ToDo.RouteSettings.EffectiveGoalFilters(
+    routeSettings and routeSettings.planTarget,
+    filters,
+    routeSettings and routeSettings.includeDungeons)
   local snapshot, snapshotError =
     ToDo.TaskDiscovery.GetAvailableGoals(discoverySources(), filters)
   if type(snapshot) ~= "table" then
@@ -994,6 +1016,10 @@ local function goalSnapshot(filters)
 end
 
 local function objectiveSnapshot(goalIDs, filters)
+  filters = ToDo.RouteSettings.EffectiveGoalFilters(
+    routeSettings and routeSettings.planTarget,
+    filters,
+    routeSettings and routeSettings.includeDungeons)
   local snapshot, snapshotError =
     ToDo.TaskDiscovery.GetAvailableObjectives(discoverySources(), goalIDs, filters)
   if type(snapshot) ~= "table" then
@@ -1193,7 +1219,7 @@ function runtime.ApplyTask(taskID, filters, goalIDs)
   return result
 end
 
-local function buildSnapshot(candidatePreview, onProgress)
+local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress)
   local planStart
   if candidatePreview == nil then
     local copied, state = pcall(ToDo.ActionState.Create, wow.actionState)
@@ -1209,7 +1235,8 @@ local function buildSnapshot(candidatePreview, onProgress)
     }
   end
   local snapshot, snapshotError =
-    ToDo.RouteAnalysis.BuildSnapshot(routeSettings, candidatePreview, nil, onProgress)
+    ToDo.RouteAnalysis.BuildSnapshot(routeSettings, candidatePreview, nil, onProgress,
+      yieldBetweenProgress)
   if not snapshot then
     error(snapshotError or "Route analysis failed.", 0)
   end
@@ -1462,9 +1489,8 @@ function runtime.BeginBuild()
   local cancelRequested = false
   local co = coroutine.create(function()
     return buildSnapshot(nil, function(progress)
-      coroutine.yield(progress)
       return cancelRequested
-    end)
+    end, true)
   end)
   local stepper = {}
   function stepper.Cancel()
@@ -1479,13 +1505,15 @@ function runtime.BeginBuild()
       return { done = true, cancelled = true }
     end
     started = true
-    local ok, result = coroutine.resume(co)
+    local resumeCancelled = cancelRequested
+    cancelRequested = false
+    local ok, result = coroutine.resume(co, resumeCancelled)
     if not ok then
       finished = true
       return {
         done = true,
         error = tostring(result),
-        cancelled = cancelRequested,
+        cancelled = resumeCancelled,
       }
     end
     if coroutine.status(co) == "dead" then

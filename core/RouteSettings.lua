@@ -45,8 +45,17 @@ end
 Settings.SourceDefaults = sourceDefaults
 Settings.QuestObjectiveFallbacks = QUEST_OBJECTIVE_FALLBACKS
 
-local function finiteNumber(value)
-  return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+function Settings.EffectiveGoalFilters(planTarget, filters, includeDungeons)
+  filters = type(filters) == "table" and filters or {}
+  local target = ToDo.PlanTarget.Normalize(planTarget)
+  local includeAllSources = target.mode == ToDo.PlanTarget.REACH_LEVEL
+  local effective = {}
+  for id in pairs(sourceDefaults) do
+    effective[id] = includeAllSources or filters[id] == nil
+      and sourceDefaults[id] or filters[id] == true
+  end
+  effective.includeDungeons = includeAllSources or includeDungeons ~= false
+  return effective
 end
 
 -- The caller owns this table (working settings or the addon's saved variables).
@@ -105,12 +114,7 @@ function Settings.NormalizeInPlace(db)
   local legacyGoalPlan = type(db.goalPlan) == "table" and db.goalPlan or {}
   local savedConstraints = type(db.constraints) == "table" and db.constraints
     or type(legacyGoalPlan.constraints) == "table" and legacyGoalPlan.constraints or {}
-  local hadQuestLevelConstraint = finiteNumber(tonumber(savedConstraints.questLevelGap))
-  local legacyQuestLevelGap = tonumber(db.questLevelGap)
   db.constraints = ToDo.RouteConstraints.Normalize({
-    questLevelGap = hadQuestLevelConstraint
-        and savedConstraints.questLevelGap or legacyQuestLevelGap,
-    eliteQuestLevelLead = savedConstraints.eliteQuestLevelLead,
     planningHorizonLevels = savedConstraints.planningHorizonLevels
       or legacyGoalPlan.planningHorizonLevels,
   })

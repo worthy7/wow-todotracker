@@ -218,6 +218,12 @@ assert.match(elements.get("route-nodes").textContent,
   /Destination: Eagan Peltskin.*UI map #1429: 48\.00, 42\.00/);
 assert.match(elements.get("route-nodes").textContent, /travel ~10s \| 5 yd straight-line/);
 assert.match(elements.get("route-nodes").textContent, /Quest pickup \| Required level: 1 \| Quest level: 2/);
+const pickupRouteAction = elements.get("route-nodes").children[1];
+assert.match(pickupRouteAction.children[0].textContent,
+  /Pick up Wolves Across the Border \(Eagan Peltskin\)/);
+assert.equal(pickupRouteAction.children[2].tagName, "details");
+assert.equal(pickupRouteAction.children[2].open, false,
+  "verbose route details are collapsed by default");
 const transitionIcon = () => elements.get("route-nodes").children[1].children[0].children[0];
 assert.equal(transitionIcon().textContent, "!");
 assert.equal(transitionIcon()["aria-hidden"], "true");
@@ -426,6 +432,8 @@ run(`renderCandidates({ candidates: [], unmapped: [{ title: "Available quests", 
   diagnostics: { sources: ["direct NPC #123"], reasons: ["direct NPC #123: no coordinates"] }
 }] }] })`);
 const unmapped = elements.get("unmapped-options").textContent;
+assert.equal(elements.get("unmapped-options").children[0].children[0].textContent,
+  "Missing starter");
 assert.match(unmapped, /Quest #34/);
 assert.match(unmapped, /Starters checked\s+direct NPC #123/);
 assert.match(unmapped, /Lookup details\s+direct NPC #123: no coordinates/);
@@ -448,7 +456,7 @@ async function sourceFilterRegression() {
         plannerSettings: {
           goalFilters: { availableQuestMobDrops: true, bookQuests: false },
           includeDungeons: false,
-          constraints: { questLevelGap: 2, planningHorizonLevels: 4 }
+          constraints: { planningHorizonLevels: 4 }
         }
       },
       stateExport: "TTFW2:source-filter-fixture"
@@ -531,6 +539,48 @@ async function sourceFilterRegression() {
   console.log("PASS shared source filters control discovery, actions, and optimization");
 }
 
+function targetModeRegression() {
+  const page = openPage();
+  page.run(`
+    currentFilters = Object.fromEntries(
+      FILTER_OPTIONS.map(({ id }) => [id, false])
+    );
+    currentFilters.includeDungeons = false;
+    renderGoalFilters(currentFilters);
+    $("target-reach-level").checked = true;
+    $("target-level").value = "42";
+    updateTargetModeVisibility();
+  `);
+  assert.equal(page.elements.get("goal-filter-section").hidden, true);
+  assert.equal(page.elements.get("planning-window-control").hidden, true);
+  assert.equal(page.elements.get("planning-window-auto").hidden, false);
+  assert.match(page.elements.get("planning-window-auto").textContent, /through level 42/);
+  assert.match(page.elements.get("target-description").textContent, /optional/);
+  const levelSettings = JSON.parse(page.run(
+    "JSON.stringify(settingsWithSourceFilters())"
+  ));
+  assert.deepEqual(levelSettings.planTarget, { mode: "reachLevel", level: 42 });
+  assert.equal(levelSettings.includeDungeons, true);
+  assert.ok(Object.values(levelSettings.goalFilters).every(Boolean),
+    "reach-level settings include all sources despite hidden saved filters");
+
+  page.run(`
+    $("target-reach-level").checked = false;
+    $("target-all-tasks").checked = true;
+    updateTargetModeVisibility();
+  `);
+  assert.equal(page.elements.get("goal-filter-section").hidden, false);
+  assert.equal(page.elements.get("planning-window-control").hidden, false);
+  const allTaskSettings = JSON.parse(page.run(
+    "JSON.stringify(settingsWithSourceFilters())"
+  ));
+  assert.deepEqual(allTaskSettings.planTarget, { mode: "allTasks", level: 60 });
+  assert.equal(allTaskSettings.includeDungeons, false);
+  assert.ok(Object.values(allTaskSettings.goalFilters).every((enabled) => !enabled),
+    "returning to all-tasks mode restores the user's source selections");
+  console.log("PASS target modes switch optional tasks, filters, and quest data scope");
+}
+
 function openVisualizerRegression() {
   elements.get("open-optimizer-visualizer").listeners.get("click")();
   assert.deepEqual(openedWindows[0], [
@@ -544,7 +594,6 @@ async function inputReloadRegression() {
   const page = openPage(storage);
   for (const [id, value] of Object.entries({
     "state-export-input": "TTFW2:paste-draft",
-    "quest-level-gap": "0",
     "planning-horizon-levels": "6",
     "search-expansion-limit": "4000",
     "goal-search": "scout",
@@ -571,7 +620,7 @@ async function inputReloadRegression() {
     const body = JSON.parse(options.body);
     requests.push({ endpoint, body });
     const stateSnapshot = { state: { plannerSettings: body.settings || {
-      constraints: { questLevelGap: 2, planningHorizonLevels: 4 }
+      constraints: { planningHorizonLevels: 4 }
     } }, stateExport: "TTFW2:fixture" };
     return { ok: true, json: async () => ({
       stateSnapshot, candidatePreview: { candidates: [] }
@@ -583,9 +632,10 @@ async function inputReloadRegression() {
   assert.equal(reloaded.elements.get("search-expansion-limit").value, "4000");
   await reloaded.run('selectTemplate("level1", "TTFW2:fixture")');
   for (const [id, value] of Object.entries({
-    "quest-level-gap": "0", "planning-horizon-levels": "6",
+    "planning-horizon-levels": "6",
     "goal-search": "scout", "objective-search": "meat", "task-search": "wolf",
   })) assert.equal(reloaded.elements.get(id).value, value, id);
+  assert.equal(reloaded.elements.has("quest-level-gap"), false);
   assert.equal(reloaded.run("currentFilters.availableQuestMobDrops"), false);
   assert.deepEqual(requests.map(({ endpoint }) => endpoint), ["/api/state"]);
   assert.equal(reloaded.elements.get("build-plan").disabled, true,
@@ -595,8 +645,7 @@ async function inputReloadRegression() {
   await reloaded.run("getGoals()");
   const settings = requests.find(({ endpoint, body }) =>
     endpoint === "/api/state" && body.settings).body.settings;
-  assert.equal(settings.constraints.questLevelGap, 0);
-  assert.equal(settings.constraints.planningHorizonLevels, 6);
+  assert.deepEqual(settings.constraints, { planningHorizonLevels: 6 });
   assert.equal(requests.some(({ endpoint }) => endpoint === "/api/goals"), true);
   assert.equal(reloaded.elements.get("build-plan").disabled, false,
     "loading tasks for the current state and options enables route building");
@@ -622,13 +671,43 @@ async function planPauseRegression() {
       json: async () => ({ job: { status: endpoint.endsWith("/pause") ? "paused" : "running" } })
     };
   });
-  page.run(`routeSteps = [{ source: "existing route" }];
+  page.run(`
+    routeSteps = [{ source: "existing route" }];
+    activePlannerSettings = {
+      planTarget: { mode: "allTasks" },
+      constraints: { planningHorizonLevels: 4 }
+    };
+    currentStateSnapshot = {
+      state: { plannerSettings: activePlannerSettings },
+      stateExport: "TTFW2:pause-controls"
+    };
+    currentFilters = { ...DEFAULT_GOAL_FILTERS };
+    renderGoalFilters(currentFilters);
+    $("planning-horizon-levels").value = "4";
+    $("target-all-tasks").checked = true;
+    $("target-reach-level").checked = false;
     activePlanJobStatus = "running";
+    loadedTargetGoalsKey = targetGoalsInputKey();
+    planBuildInputSnapshot = planBuildInputKey();
     updatePathConstraintStatus();`);
+  page.run(`
+    $("target-all-tasks").disabled = true;
+    $("target-reach-level").disabled = true;
+    $("planning-horizon-levels").disabled = true;
+    goalFilterInputs.forEach((input) => { input.disabled = true; });
+  `);
   assert.equal(page.elements.get("build-plan").textContent, "Pause");
   await page.run("togglePlanPause()");
   assert.deepEqual(requests, ["/api/plan/pause"]);
   assert.equal(page.elements.get("build-plan").textContent, "Resume");
+  assert.equal(page.elements.get("planning-horizon-levels").disabled, false,
+    "planning settings are editable after pausing a running search");
+  assert.equal(page.run("goalFilterInputs.every((input) => !input.disabled)"), true,
+    "target goal filters are editable after pausing a running search");
+  assert.notEqual(page.run('$("target-all-tasks").disabled'), true,
+    "target mode is editable after pausing a running search");
+  assert.equal(page.elements.get("capture-search-events").disabled, false,
+    "search settings are editable after pausing a running search");
   assert.equal(page.run("routeSteps[0].source"), "existing route",
     "pausing preserves the current route");
   await page.run("togglePlanPause()");
@@ -639,11 +718,132 @@ async function planPauseRegression() {
   console.log("PASS plan pause and resume preserve the route");
 }
 
-assert.ok(html.indexOf('id="quest-level-gap"') < html.indexOf('id="get-goals"'));
+async function pausedPlanSettingsRegression() {
+  const requests = [];
+  const page = openPage(new Map(), async (endpoint) => {
+    requests.push(endpoint);
+    return {
+      ok: true,
+      json: async () => ({ job: { status: "running" } })
+    };
+  });
+  page.run(`
+    activePlannerSettings = {
+      planTarget: { mode: "allTasks" },
+      constraints: { planningHorizonLevels: 4 }
+    };
+    currentStateSnapshot = {
+      state: { plannerSettings: activePlannerSettings },
+      stateExport: "TTFW2:paused-settings"
+    };
+    currentFilters = { ...DEFAULT_GOAL_FILTERS };
+    renderGoalFilters(currentFilters);
+    $("planning-horizon-levels").value = "4";
+    $("target-all-tasks").checked = true;
+    $("target-reach-level").checked = false;
+    activePlanJobStatus = "paused";
+    loadedTargetGoalsKey = targetGoalsInputKey();
+    planBuildInputSnapshot = planBuildInputKey();
+    updatePathConstraintStatus();
+  `);
+  page.run('$("state-export-input"); $("load-state");');
+  assert.equal(page.elements.get("planning-horizon-levels").disabled, false,
+    "planning settings are editable while paused");
+  assert.equal(page.elements.get("build-plan").textContent, "Resume");
+  assert.equal(page.elements.get("build-plan").disabled, false,
+    "the paused search remains resumable until a setting changes");
+  assert.equal(page.run("goalFilterInputs.every((input) => !input.disabled)"), true,
+    "source filters are editable while paused");
+  assert.equal(page.elements.get("get-goals").disabled, true,
+    "task loading remains locked until the paused search is discarded");
+
+  page.run(`
+    $("target-reach-level").checked = true;
+    $("target-level").value = "40";
+    updatePathConstraintStatus();
+  `);
+  assert.deepEqual(requests, ["/api/plan/cancel"]);
+  assert.equal(page.run("planInvalidated"), true);
+  assert.equal(page.elements.get("build-plan").textContent, "Stopping...");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(page.run("activePlanJobStatus"), "running",
+    "the server processes cancellation before another plan can be built");
+  assert.equal(requests.includes("/api/plan/resume"), false,
+    "changed settings never resume the old search");
+
+  page.run(`
+    activePlanJobStatus = null;
+    planCancelRequestPending = false;
+    planInvalidated = false;
+    planBuildInputSnapshot = null;
+    updatePathConstraintStatus();
+  `);
+  assert.equal(page.elements.get("get-goals").disabled, false,
+    "target tasks can be reloaded after cancellation");
+  assert.equal(page.elements.get("build-plan").disabled, true,
+    "the changed target settings require loading tasks before rebuilding");
+  console.log("PASS changing settings while paused cancels and invalidates the search");
+}
+
+async function runningPlanControlsRegression() {
+  const requests = [];
+  const page = openPage(new Map(), async (endpoint) => {
+    requests.push(endpoint);
+    return {
+      ok: true,
+      json: async () => ({ job: { status: "running" } })
+    };
+  });
+  page.run(`
+    activePlannerSettings = {
+      planTarget: { mode: "allTasks" },
+      constraints: { planningHorizonLevels: 4 }
+    };
+    currentStateSnapshot = {
+      state: { plannerSettings: activePlannerSettings },
+      stateExport: "TTFW2:running-settings"
+    };
+    currentFilters = { ...DEFAULT_GOAL_FILTERS };
+    renderGoalFilters(currentFilters);
+    $("planning-horizon-levels").value = "4";
+    $("target-all-tasks").checked = true;
+    $("target-reach-level").checked = false;
+    activePlanJobStatus = "running";
+    loadedTargetGoalsKey = targetGoalsInputKey();
+    planBuildInputSnapshot = planBuildInputKey();
+    updatePathConstraintStatus();
+  `);
+  assert.equal(page.elements.get("planning-horizon-levels").disabled, false,
+    "planning settings stay editable while a search runs");
+  assert.equal(page.run("goalFilterInputs.every((input) => !input.disabled)"), true,
+    "task source settings stay editable while a search runs");
+  assert.notEqual(page.elements.get("state-export-input").disabled, true,
+    "state exports remain available while a search runs");
+  assert.notEqual(page.elements.get("load-state").disabled, true,
+    "starting states remain selectable while a search runs");
+  assert.equal(page.elements.get("get-goals").disabled, true,
+    "target tasks cannot be replaced until the running search stops");
+  assert.equal(page.elements.get("build-plan").textContent, "Pause");
+
+  page.run(`
+    $("planning-horizon-levels").value = "5";
+    updatePathConstraintStatus();
+  `);
+  assert.deepEqual(requests, ["/api/plan/cancel"]);
+  assert.equal(page.run("planInvalidated"), true,
+    "changed planner inputs cancel the search built from the old options");
+  console.log("PASS running plans leave independent controls available and cancel on setting changes");
+}
+
+assert.equal(html.includes('id="quest-level-gap"'), false);
+assert.ok(html.indexOf('id="target-all-tasks"') < html.indexOf('id="get-goals"'));
+assert.ok(html.indexOf('id="planning-horizon-levels"') < html.indexOf('id="get-goals"'));
 assert.ok(html.indexOf('id="get-goals"') < html.indexOf('id="goal-data-section"'));
 assert.ok(html.indexOf('id="goal-data-section"') < html.indexOf('id="build-plan"'));
-Promise.resolve().then(sourceFilterRegression).then(inputReloadRegression)
-  .then(planPauseRegression).then(openVisualizerRegression).catch((error) => {
+Promise.resolve().then(targetModeRegression).then(sourceFilterRegression).then(inputReloadRegression)
+  .then(planPauseRegression).then(pausedPlanSettingsRegression)
+  .then(runningPlanControlsRegression)
+  .then(openVisualizerRegression).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

@@ -75,8 +75,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       },
     }
     local npcExperienceLevels = {
-      [303] = { 12, 14 },
-      [304] = { 20, 20 },
+      [303] = { 12, 14, 0 },
+      [304] = { 20, 20, 1 },
     }
     local questieDB = {
       Enum = { npcFlags = { TRAINER = 16 } },
@@ -94,7 +94,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     function questieDB.Npc.GetAll(id, fields)
       if type(fields) == "table" and fields[1] == "minLevel" then
         local levels = npcExperienceLevels[id]
-        return levels and { levels[1], levels[2] }
+        return levels and { levels[1], levels[2], levels[3] }
       end
       return npcRows[id]
     end
@@ -203,6 +203,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertTrue(names["Dust Howler"])
       Harness.assertEqual(303, sources.questieMobDropIDs[1])
       Harness.assertEqual(304, sources.questieMobDropIDs[2])
+      Harness.assertEqual("Sand Crawler", sources.questieMobDropDetails[1].name)
+      Harness.assertEqual(12, sources.questieMobDropDetails[1].minLevel)
+      Harness.assertEqual(14, sources.questieMobDropDetails[1].maxLevel)
+      Harness.assertEqual(0, sources.questieMobDropDetails[1].rank)
+      Harness.assertEqual(1, sources.questieMobDropDetails[2].rank)
       Harness.assertEqual("enemy",
         sources.questieMobDropPoints[1].locationEntityType)
       Harness.assertEqual("QuestieDB",
@@ -225,12 +230,14 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       local originalX = first.questieMobDropPoints[1].x
       first.questieMobDropPoints[1].x = -1
       first.questieMobDropNames[1] = "changed"
+      first.questieMobDropDetails[1].name = "changed"
       first.details[1] = "changed"
       local second = context.sources.ItemObjectiveSources(
         context.api, 6011, nil, { "farming" })
       Harness.assertEqual(1, reads, "Static drop definitions should not be queried per action.")
       Harness.assertEqual(originalX, second.questieMobDropPoints[1].x)
       Harness.assertTrue(second.questieMobDropNames[1] ~= "changed")
+      Harness.assertTrue(second.questieMobDropDetails[1].name ~= "changed")
       Harness.assertTrue(second.details[1] ~= "changed")
       Harness.assertEqual(0, #first.farmingPoints)
       Harness.assertEqual(2, #second.farmingPoints)

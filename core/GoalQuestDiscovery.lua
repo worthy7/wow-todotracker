@@ -7,9 +7,16 @@ local function Number(value)
   return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
+local function lookup(values, id)
+  if type(values) ~= "table" then return nil end
+  local value = values[id]
+  if value == nil then value = values[tostring(id)] end
+  return value
+end
+
 function Discovery.RelevantQuestIDs(goalPlan, goalState,
   initialAvailability, provider, includeAllNewQuestsForAllTasks)
-  local relevantQuestIDs, pendingQuestIDs = {}, {}
+  local relevantQuestIDs, pendingQuestIDs, requiredChildQuestIDs = {}, {}, {}
   local includeAllNewQuests = includeAllNewQuestsForAllTasks == true
   local function addRelevantQuest(questID)
     questID = math.abs(tonumber(questID) or 0)
@@ -71,18 +78,26 @@ function Discovery.RelevantQuestIDs(goalPlan, goalState,
       end
       addRelevantQuest(quest.parentQuest)
       addRelevantQuest(quest.availableStartingWith)
+      for _, childQuestID in ipairs(type(quest.childQuests) == "table"
+          and quest.childQuests or {}) do
+        local numericChildQuestID = tonumber(childQuestID)
+        if numericChildQuestID and numericChildQuestID > 0 then
+          requiredChildQuestIDs[numericChildQuestID] = true
+        end
+        addRelevantQuest(childQuestID)
+      end
     end
     for _, predecessorID in ipairs(chainPredecessors[questID] or {}) do
       addRelevantQuest(predecessorID)
     end
   end
-  return relevantQuestIDs, includeAllNewQuests
+  return relevantQuestIDs, includeAllNewQuests, requiredChildQuestIDs
 end
 
 -- Keep eligibility and discovered-starter caches local to a single goal search.
 function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAvailability,
     planningMaxQuestLevel, includeAllNewQuestsForAllTasks, sources)
-  local relevantQuestIDs, includeAllNewQuests =
+  local relevantQuestIDs, includeAllNewQuests, requiredChildQuestIDs =
     Discovery.RelevantQuestIDs(
       goalPlan, goalState, initialAvailability, provider,
       includeAllNewQuestsForAllTasks)
@@ -100,6 +115,7 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
   end
   local missingWindowQuestLevels = {}
   local routeQuestLevels = {}
+  local discoveryQuestLevels = {}
   local knownQuestIDs = {}
   for _, stop in ipairs(routeStops or {}) do
     local questID = stop.kind == "availableQuest" and tonumber(stop.questID)
@@ -124,7 +140,9 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
 
   local questIDs
   if type(provider.EvaluatePotential) == "function" then
-    questIDs = provider:EvaluatePotential(goalState).questIDs
+    questIDs = provider:EvaluatePotential(goalState, {
+      allowRepeatableQuestIDs = requiredChildQuestIDs,
+    }).questIDs
   else
     questIDs = provider:GetQuestIDs()
   end
@@ -141,10 +159,19 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
         or provider:GetQuest(questID)
       local questLevel = routeQuestLevels[questID]
         or tonumber(type(quest) == "table" and (quest.questLevel or quest.level))
+      if requiredChildQuestIDs[questID] and type(quest) == "table" then
+        local parentQuestID = tonumber(quest.parentQuest)
+        local parent = parentQuestID and provider:GetQuest(parentQuestID)
+        questLevel = routeQuestLevels[parentQuestID]
+          or tonumber(type(parent) == "table" and (parent.questLevel or parent.level))
+          or questLevel
+          or tonumber(type(parent) == "table" and parent.requiredLevel)
+      end
       local withinWindow = ToDo.RouteConstraints.WithinPlanningWindow(questLevel, planningMaxQuestLevel)
       if withinWindow == nil then
         missingWindowQuestLevels[questID] = true
       elseif withinWindow then
+        discoveryQuestLevels[questID] = questLevel
         local requiredLevel = tonumber(type(quest) == "table" and quest.requiredLevel)
         discoveryQuests[#discoveryQuests + 1] = {
           id = questID,
@@ -171,6 +198,13 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
         return nil, stageWarning or "Could not prepare future quest objectives and hand-ins."
       end
       if stageWarning then warning = warning and (warning .. " " .. stageWarning) or stageWarning end
+      for _, stop in ipairs(plannedStops) do
+        local questID = tonumber(stop.questID)
+        if questID and requiredChildQuestIDs[questID]
+          and discoveryQuestLevels[questID] ~= nil then
+          stop.questLevel = discoveryQuestLevels[questID]
+        end
+      end
       local filtered, excluded, filterError =
         ToDo.GoalPlanner.FilterStopsByPlanningHorizon(plannedStops, goalPlan, goalState)
       if not filtered then return nil, filterError end
@@ -203,6 +237,28 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
           bucket[#bucket + 1] = stop
         end
       end
+    end
+  end
+  local childTurnInKeys = {}
+  local function recordChildTurnIns(stops)
+    for _, stop in ipairs(stops or {}) do
+      local questID = tonumber(stop.questID)
+      if questID and stop.kind == "turnin"
+        and stop.routeKey == "quest-turnin:" .. tostring(questID) then
+        childTurnInKeys[questID] = true
+      end
+    end
+  end
+  recordChildTurnIns(routeStops)
+  for _, stops in pairs(preparedStops) do recordChildTurnIns(stops) end
+  for questID in pairs(requiredChildQuestIDs) do
+    local childState = lookup(goalState.completedQuests, questID)
+    local childCompleted = childState == true or childState == 1
+      or type(childState) == "table"
+    if not childCompleted and not childTurnInKeys[questID] then
+      local message = ("Required child quest #%d has no mapped hand-in task; parent objectives are blocked.")
+        :format(questID)
+      warning = warning and (warning .. " " .. message) or message
     end
   end
   local missingIDs = {}
@@ -285,6 +341,39 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     }, "|")
   end
 
+  local function addRequiredStopKey(stop, routeKey)
+    if type(routeKey) ~= "string" then return end
+    stop.requiredStopKeys = stop.requiredStopKeys or {}
+    for _, key in ipairs(stop.requiredStopKeys) do
+      if key == routeKey then return end
+    end
+    stop.requiredStopKeys[#stop.requiredStopKeys + 1] = routeKey
+  end
+  local function addChildQuestPrerequisites(stops)
+    for _, stop in ipairs(stops or {}) do
+      local parentQuestID = tonumber(stop.questID)
+      if parentQuestID and (stop.kind == "objective" or stop.kind == "turnin") then
+        local parent = provider:GetQuest(parentQuestID)
+        for _, childQuestID in ipairs(type(parent) == "table"
+            and type(parent.childQuests) == "table" and parent.childQuests or {}) do
+          childQuestID = tonumber(childQuestID)
+          if childQuestID and childQuestID > 0 then
+            local childState = lookup(goalState.completedQuests, childQuestID)
+            local childCompleted = childState == true or childState == 1
+              or type(childState) == "table"
+            if not childCompleted then
+              addRequiredStopKey(stop, "quest-turnin:" .. tostring(childQuestID))
+            end
+          end
+        end
+      end
+    end
+  end
+  addChildQuestPrerequisites(routeStops)
+  for _, stops in pairs(preparedStops) do
+    addChildQuestPrerequisites(stops)
+  end
+
   local conditionalStops = {}
   for questID, stops in pairs(preparedStops) do
     for _, stop in ipairs(stops) do
@@ -314,9 +403,14 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
         local evaluateIDs = provider.EvaluateQuestIDs
         local ok, evaluated
         if type(evaluateIDs) == "function" then
-          ok, evaluated = pcall(evaluateIDs, provider, state, discoveryIDsAtLevel(state.level))
+          ok, evaluated = pcall(evaluateIDs, provider, state,
+            discoveryIDsAtLevel(state.level), {
+              allowRepeatableQuestIDs = requiredChildQuestIDs,
+            })
         else
-          ok, evaluated = pcall(provider.Evaluate, provider, state)
+          ok, evaluated = pcall(provider.Evaluate, provider, state, {
+            allowRepeatableQuestIDs = requiredChildQuestIDs,
+          })
         end
         if not ok or type(evaluated) ~= "table" then
           return nil, nil, "Could not evaluate projected Questie availability: "

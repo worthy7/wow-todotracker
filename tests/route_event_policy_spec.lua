@@ -304,6 +304,35 @@ return function(Harness, loadAddonChunk, fixtures)
       "unrelated quest objectives are not re-read")
   end)
 
+  Harness.test("unchanged watched quest does not suppress a later objective change", function()
+    local client = fixtures.FakeWoWClient.new({
+      quests = { [48] = { active = true } },
+      questObjectives = {
+        [48] = {
+          [1] = {
+            text = "Find the spring",
+            current = 0,
+            required = 1,
+            complete = false,
+          },
+        },
+      },
+    })
+    local tracker = policy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+
+    local watchChanged = tracker:ObserveEvent("QUEST_WATCH_UPDATE", client, 48)
+    Harness.assertFalse(watchChanged)
+    Harness.assertFalse(tracker.suppressNextQuestLogUpdate)
+
+    client.actionState.questObjectives[48][1].current = 1
+    client.actionState.questObjectives[48][1].complete = true
+    local logChanged, diff = tracker:ObserveEvent("QUEST_LOG_UPDATE", client)
+    Harness.assertTrue(logChanged)
+    Harness.assertEqual(1, #diff.objectives)
+    Harness.assertEqual(1, diff.objectives[1].current.numFulfilled)
+  end)
+
   Harness.test("simulated quest actions update planned tasks in place without rescanning", function()
     local client = fixtures.FakeWoWClient.new({
       quests = {

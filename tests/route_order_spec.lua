@@ -30,37 +30,6 @@ return function(Harness, fixtures, loadAddonChunk)
     return loadAddonChunk(fileName, ToDo)
   end
 
-  Harness.test("Plan window creates both target controls", function()
-    local function newWidget()
-      return setmetatable({
-        CreateTexture = newWidget,
-        CreateFontString = newWidget,
-        GetWidth = function() return 400 end,
-        GetHeight = function() return 400 end,
-        SetScript = function(self, event, handler) self[event] = handler end,
-        SetText = function(self, text) self.text = text end,
-      }, {
-        __index = function(_, key)
-          if key:match("^[A-Z]") then return function() end end
-        end,
-      })
-    end
-    local client = fixtures.FakeWoWClient.new()
-    client.CreateFrame, client.UIParent = newWidget, newWidget()
-    local ui = loadPlanner(client)
-    ui.PlanUI.Create()
-    local window = ui.PlanUI.frame
-    Harness.assertEqual("Complete all selected tasks", window.allTasksRadio.label.text)
-    Harness.assertEqual("Reach level", window.reachLevelRadio.label.text)
-    Harness.assertNotNil(window.eliteQuestLeadInput)
-    local modes = {}
-    ui.PlanUI.ApplyTargetMode = function(mode) modes[#modes + 1] = mode end
-    window.allTasksRadio.OnClick()
-    window.reachLevelRadio.OnClick()
-    Harness.assertEqual(ui.PlanTarget.ALL_TASKS, modes[1])
-    Harness.assertEqual(ui.PlanTarget.REACH_LEVEL, modes[2])
-  end)
-
   Harness.test("shared route inputs keep enabled tasks and report missing source data", function()
     local library = {}
     for _, file in ipairs({ "QuestObjectiveRules.lua", "QuestStopCollector.lua", "RouteInputs.lua" }) do
@@ -255,6 +224,74 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(32, route.estimatedTravelSeconds)
   end)
 
+  Harness.test("bounded exact route ordering finds the shortest stop sequence", function()
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local coordinates = {
+      { 76, 36 }, { 55, 57 }, { 20, 29 },
+      { 39, 33 }, { 5, 10 }, { 5, 59 },
+    }
+    local stops = {}
+    for index, coordinate in ipairs(coordinates) do
+      stops[index] = {
+        kind = "objective",
+        routeKey = "stop:" .. tostring(index),
+        points = { { c = 0, x = coordinate[1], y = coordinate[2] } },
+      }
+    end
+    local route, _, _, reason = library.RouteOptimizer.OrderStops(stops,
+      { c = 0, x = 0, y = 0 }, {
+        travelTime = function(from, to)
+          return math.sqrt((to.x - from.x) ^ 2 + (to.y - from.y) ^ 2)
+        end,
+      })
+    Harness.assertNotNil(route, reason)
+    Harness.assertEqual("stop:5", route[1].routeKey)
+    Harness.assertTrue(math.abs(route.estimatedTravelSeconds - 170.2735605554) < 0.001)
+  end)
+
+  Harness.test("exact route ordering groups dependent dungeon tasks", function()
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local entry = {
+      kind = "dungeonEntry",
+      routeKey = "dungeon-entry:crypt",
+      points = { { c = 0, x = 50, y = 0 } },
+    }
+    local firstObjective = {
+      kind = "objective",
+      routeKey = "dungeon-objective:1",
+      requiredStopKeys = { entry.routeKey },
+      points = { { c = 0, x = 51, y = 0 } },
+    }
+    local secondObjective = {
+      kind = "objective",
+      routeKey = "dungeon-objective:2",
+      requiredStopKeys = { entry.routeKey },
+      points = { { c = 0, x = 52, y = 0 } },
+    }
+    local outsideTask = {
+      kind = "classSkill",
+      routeKey = "outside-task",
+      points = { { c = 0, x = 100, y = 0 } },
+    }
+    local route, _, _, reason = library.RouteOptimizer.OrderStops({
+      outsideTask, secondObjective, entry, firstObjective,
+    }, { c = 0, x = 0, y = 0 }, {
+      travelTime = function(from, to) return math.abs(to.x - from.x) end,
+    })
+    Harness.assertNotNil(route, reason)
+    Harness.assertEqual(entry, route[1])
+    Harness.assertEqual(firstObjective, route[2])
+    Harness.assertEqual(secondObjective, route[3])
+    Harness.assertEqual(outsideTask, route[4])
+    Harness.assertEqual(100, route.estimatedTravelSeconds)
+  end)
+
   local routeOrdering = ToDo.RouteOrdering
   local function noQuestGoalFilters()
     return {
@@ -327,6 +364,44 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(progress.goalSearchRootBranchCount)
   end)
 
+  Harness.test("goal search progress keeps the published solution when metrics omit it", function()
+    local status = ToDo.RouteProgress.FormatGoalSearchStatus(17, {
+      currentBranchDepth = 2,
+      currentBranchTaskCount = 5,
+      memoizedStates = 8,
+    }, true, 720)
+
+    Harness.assertEqual(
+      "Improving the verified goal route... (17 states explored; branch 2/5 tasks; 8 memoized; current best 12.0 min)",
+      status)
+  end)
+
+  Harness.test("route task labels separate quest information from task details", function()
+    local title, subtitle = ToDo.RouteOrdering.TaskLabels({
+      kind = "objective",
+      questID = 7042,
+      questTitle = "The Lost Supplies",
+      questLevel = 12,
+      objectiveText = "Collect 6 bundles of supplies",
+      progressText = "2/6",
+      futureQuestStage = true,
+    }, "Object · Northshire Abbey")
+
+    Harness.assertEqual("Level 12 · The Lost Supplies", title)
+    Harness.assertEqual(
+      "Future: Collect 6 bundles of supplies · 2/6 · Object · Northshire Abbey",
+      subtitle)
+
+    title, subtitle = ToDo.RouteOrdering.TaskLabels({
+      kind = "availableQuest",
+      questID = 7043,
+      questTitle = "A New Beginning",
+      questLevel = 1,
+    }, "NPC · Northshire")
+    Harness.assertEqual("Level 1 · A New Beginning", title)
+    Harness.assertEqual("Pick up quest · NPC · Northshire", subtitle)
+  end)
+
   Harness.test("legacy profession skill filters are removed from saved settings", function()
     local settings = ToDo.RouteAnalysis.InitializeSavedVariables({
       goalFilters = {
@@ -363,6 +438,47 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("classSkills", options[1].id)
   end)
 
+  Harness.test("reach-level target includes all source types without changing saved filters", function()
+    local filters = {
+      quests = false,
+      availableQuests = false,
+      availableQuestNPC = false,
+      availableQuestMobDrops = false,
+      availableQuestOther = false,
+      bookQuests = false,
+      turnIns = false,
+      pvpQuests = false,
+      flightPathsUndiscovered = false,
+      classSkills = false,
+    }
+    local effective = ToDo.RouteSettings.EffectiveGoalFilters({
+      mode = ToDo.PlanTarget.REACH_LEVEL,
+      level = 60,
+    }, filters, false)
+    for id in pairs(ToDo.RouteSettings.SourceDefaults) do
+      Harness.assertTrue(effective[id], id .. " is automatic for a level target")
+      Harness.assertFalse(filters[id], id .. " remains unchanged")
+    end
+    Harness.assertTrue(effective.includeDungeons)
+
+    local selected = ToDo.RouteSettings.EffectiveGoalFilters({
+      mode = ToDo.PlanTarget.ALL_TASKS,
+    }, filters, false)
+    for id in pairs(ToDo.RouteSettings.SourceDefaults) do
+      Harness.assertFalse(selected[id], id .. " follows the all-tasks filter")
+    end
+    Harness.assertFalse(selected.includeDungeons)
+
+    local defaults = ToDo.RouteSettings.EffectiveGoalFilters({
+      mode = ToDo.PlanTarget.ALL_TASKS,
+    }, {})
+    for id, enabled in pairs(ToDo.RouteSettings.SourceDefaults) do
+      Harness.assertEqual(enabled, defaults[id],
+        id .. " uses its configured default when no override is supplied")
+    end
+    Harness.assertTrue(defaults.includeDungeons)
+  end)
+
   Harness.test("legacy book-task filters cannot enable separate book routing", function()
     local settings = ToDo.RouteAnalysis.InitializeSavedVariables({
       goalFilters = {
@@ -383,7 +499,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(foundBookQuestFilter)
   end)
 
-  Harness.test("legacy single-level goals migrate to plan targets and constraints", function()
+  Harness.test("legacy level filters are discarded while the planning horizon migrates", function()
     local library = {}
     for _, file in ipairs({
       "RouteConstraints.lua", "PlanTarget.lua", "QuestObjectiveRules.lua",
@@ -407,8 +523,8 @@ return function(Harness, fixtures, loadAddonChunk)
     })
     Harness.assertEqual("reachLevel", settings.planTarget.mode)
     Harness.assertEqual(42, settings.planTarget.level)
-    Harness.assertEqual(5, settings.constraints.questLevelGap)
-    Harness.assertEqual(4, settings.constraints.eliteQuestLevelLead)
+    Harness.assertNil(settings.constraints.questLevelGap)
+    Harness.assertNil(settings.constraints.eliteQuestLevelLead)
     Harness.assertEqual(3, settings.constraints.planningHorizonLevels)
     Harness.assertTrue(settings.goalFilters.availableQuests)
     Harness.assertFalse(settings.goalFilters.availableQuestNPC)
@@ -416,7 +532,8 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(settings.taskFilters)
     local blank = library.RouteSettings.NormalizeInPlace({})
     Harness.assertTrue(blank.goalFilters.availableQuestNPC)
-    Harness.assertEqual(2, blank.constraints.eliteQuestLevelLead)
+    Harness.assertNil(blank.constraints.questLevelGap)
+    Harness.assertNil(blank.constraints.eliteQuestLevelLead)
     Harness.assertFalse(settings.goalFilters.availableQuestNPC)
   end)
 
@@ -474,7 +591,12 @@ return function(Harness, fixtures, loadAddonChunk)
       },
       [12] = { id = 12 },
       [13] = { id = 13 },
-      [20] = { id = 20, preQuestGroup = { 11, 12 } },
+      [20] = {
+        id = 20,
+        preQuestGroup = { 11, 12 },
+        childQuests = { 21 },
+      },
+      [21] = { id = 21, parentQuest = 20 },
     }
     local provider = {
       GetQuest = function(_, questID) return records[questID] end,
@@ -492,7 +614,135 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(relevant[13],
       "exclusive quest alternatives can satisfy a required group prerequisite")
     Harness.assertTrue(relevant[20])
+    Harness.assertTrue(relevant[21], "parent quest discovery includes its child quests")
     Harness.assertNil(relevant[30])
+  end)
+
+  Harness.test("goal quest child hand-ins precede parent objectives", function()
+    local library = {}
+    for _, file in ipairs({ "GoalModel.lua", "GoalPlanner.lua", "GoalQuestDiscovery.lua" }) do
+      loadAddonChunk(file, library)
+    end
+    local records = {
+      [20] = { id = 20, questLevel = 1, childQuests = { 21 } },
+      [21] = { id = 21, questLevel = 1, parentQuest = 20 },
+    }
+    local provider = {
+      GetQuestIDs = function() return { 20, 21 } end,
+      GetQuest = function(_, questID) return records[questID] end,
+      EvaluatePotential = function(_, state)
+        local childCompleted = state.completedQuests and state.completedQuests[21]
+        return { questIDs = childCompleted and { 20 } or { 20, 21 } }
+      end,
+      EvaluateQuestIDs = function(_, state)
+        local childAvailable = state.activeQuests and state.activeQuests[20] == true
+        return {
+          questIDs = childAvailable and { 21 } or {},
+          records = records,
+        }
+      end,
+    }
+    local goalState = { level = 10, activeQuests = {}, completedQuests = {} }
+    local routeStops = {
+      {
+        kind = "objective",
+        questID = 20,
+        questLevel = 1,
+        routeKey = "quest-objective:20:1",
+      },
+    }
+    local sources = {
+      collectStarters = function(_, questIDs)
+        local stops = {}
+        for _, questID in ipairs(questIDs) do
+          stops[#stops + 1] = {
+            kind = "availableQuest",
+            questID = questID,
+            questLevel = 1,
+            routeKey = "quest-accept:" .. tostring(questID),
+          }
+        end
+        return stops
+      end,
+      attachFutureStages = function(stops)
+        stops[#stops + 1] = {
+          kind = "objective",
+          questID = 20,
+          questLevel = 1,
+          routeKey = "quest-objective:20:future",
+        }
+        stops[#stops + 1] = {
+          kind = "objective",
+          questID = 21,
+          questLevel = 1,
+          routeKey = "quest-objective:21:1",
+        }
+        stops[#stops + 1] = {
+          kind = "turnin",
+          questID = 21,
+          questLevel = 1,
+          routeKey = "quest-turnin:21",
+        }
+        return stops
+      end,
+    }
+    local initialAvailability = { questIDs = {}, records = records }
+    local build, buildError = library.GoalQuestDiscovery.ForBuild(
+      routeStops, goalState,
+      { goals = { { id = 1, type = library.GoalModel.TYPE_QUEST, target = 20 } } },
+      provider, initialAvailability, 10, false, sources)
+    Harness.assertNotNil(build, buildError)
+    Harness.assertTrue(build.relevantQuestIDs[21])
+    local function requiresChildTurnin(stop)
+      for _, key in ipairs(stop.requiredStopKeys or {}) do
+        if key == "quest-turnin:21" then return true end
+      end
+      return false
+    end
+    Harness.assertTrue(requiresChildTurnin(routeStops[1]),
+      "the existing parent objective waits for the child hand-in")
+    local conditionalParentObjective
+    for _, stop in ipairs(build.conditionalStops) do
+      if stop.kind == "objective" and stop.questID == 20 then
+        conditionalParentObjective = stop
+      end
+    end
+    Harness.assertTrue(requiresChildTurnin(conditionalParentObjective),
+      "the projected parent objective preserves the child prerequisite")
+
+    local discovered, _, discoverError = build.discoverStops({
+      level = 10,
+      activeQuests = { [20] = true },
+      completedQuests = {},
+    }, build.initialAvailability)
+    Harness.assertNotNil(discovered, discoverError)
+    local childObjective, childTurnin
+    for _, stop in ipairs(discovered) do
+      if stop.questID == 21 and stop.kind == "objective" then childObjective = stop end
+      if stop.questID == 21 and stop.kind == "turnin" then childTurnin = stop end
+    end
+    Harness.assertNotNil(childObjective, "the required child objective is discovered")
+    Harness.assertNotNil(childTurnin, "the required child hand-in is discovered")
+
+    local completedChildState = {
+      level = 10,
+      activeQuests = {},
+      completedQuests = { [21] = true },
+    }
+    local completedRouteStops = { {
+        kind = "objective",
+        questID = 20,
+        questLevel = 1,
+        routeKey = "quest-objective:20:1",
+      } }
+    local completedBuild, completedError = library.GoalQuestDiscovery.ForBuild(
+      completedRouteStops,
+      completedChildState,
+      { goals = { { id = 1, type = library.GoalModel.TYPE_QUEST, target = 20 } } },
+      provider, initialAvailability, 10, false, sources)
+    Harness.assertNotNil(completedBuild, completedError)
+    Harness.assertFalse(requiresChildTurnin(completedRouteStops[1]),
+      "completed child quests must not block parent objectives")
   end)
 
   Harness.test("projected quest discovery keeps a fixed planning window and fresh build state", function()
@@ -1893,6 +2143,23 @@ return function(Harness, fixtures, loadAddonChunk)
     player.QuestLog_Update = nil
   end)
 
+  Harness.test("quest log button is available only for quests in the current log", function()
+    local previousQuestLog = player.C_QuestLog
+    player.C_QuestLog = {
+      GetLogIndexForQuestID = function(questID)
+        if questID == 7007 then return 2 end
+      end,
+    }
+
+    local current = ToDo.QuestOpening.IsCurrentQuest(7007)
+    local missing = ToDo.QuestOpening.IsCurrentQuest(7008)
+    local invalid = ToDo.QuestOpening.IsCurrentQuest("invalid")
+    player.C_QuestLog = previousQuestLog
+    Harness.assertTrue(current)
+    Harness.assertFalse(missing)
+    Harness.assertFalse(invalid)
+  end)
+
   Harness.test("route order follows the supplied travel-time costs", function()
     local route, _, _, failure = routeOrdering.OrderStops(
       makeStops(),
@@ -2913,6 +3180,34 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(1, fallbackCount,
       "an unknown objective count uses a flagged one-minute fallback")
 
+    local levelAdjustedStop = {
+      kind = "objective",
+      objectiveTaskType = "kill",
+      objectiveCurrent = 0,
+      objectiveCurrentKnown = true,
+      objectiveRequired = 2,
+      mobXPTargets = {
+        { npcID = 702, minLevel = 20, maxLevel = 20 },
+      },
+    }
+    local harderMultiplier =
+      projection.MobLevelTimeMultiplier(levelAdjustedStop, 15)
+    local easierMultiplier =
+      projection.MobLevelTimeMultiplier(levelAdjustedStop, 25)
+    Harness.assertEqual(2, harderMultiplier,
+      "five levels above the player doubles the task-time estimate")
+    Harness.assertEqual(0.5, easierMultiplier,
+      "five levels below the player halves the task-time estimate")
+    Harness.assertEqual(4 * 60,
+      projection.EstimateStopTaskSeconds(levelAdjustedStop, 15))
+    Harness.assertEqual(60,
+      projection.EstimateStopTaskSeconds(levelAdjustedStop, 25))
+    local durationCurve =
+      projection.EstimateTaskSecondsByPlayerLevel(levelAdjustedStop)
+    Harness.assertEqual(4 * 60, durationCurve[15])
+    Harness.assertEqual(2 * 60, durationCurve[20])
+    Harness.assertEqual(60, durationCurve[25])
+
     local function routeTime(from, to)
       if from == origin and to == highQuest.points[1] then return 1 end
       if from == origin and to == lowQuest.points[1] then return 1.05 end
@@ -2935,6 +3230,39 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(31, xpRoute.projectedPlayerLevelAfter)
     Harness.assertStringContains(
       xpRoute[1].details[1], "10000 XP at player level 30")
+
+    local levelUpState = projection.CreateState(20, 23000, 23200, 60)
+    local levelUpTurnIn = {
+      kind = "turnin",
+      questTitle = "Level-up turn-in",
+      questXPBase = 1000,
+      questXPLevel = 20,
+      questXPMultiplier = 1,
+      points = { { c = 0, x = 1, y = 0 } },
+    }
+    local higherLevelObjective = {
+      kind = "objective",
+      questTitle = "Higher-level mob objective",
+      objectiveTaskType = "kill",
+      objectiveCurrent = 0,
+      objectiveCurrentKnown = true,
+      objectiveRequired = 1,
+      mobXPTargets = { { npcID = 803, minLevel = 25, maxLevel = 25 } },
+      points = { { c = 0, x = 2, y = 0 } },
+    }
+    local initialObjectiveSeconds =
+      projection.EstimateStopTaskSeconds(higherLevelObjective, 20)
+    local levelAdjustedRoute, _, _, levelAdjustedError =
+      routeOrdering.OrderStops({ levelUpTurnIn, higherLevelObjective },
+        origin, planner, routeTime, nil, true, true, nil,
+        "travelTime", levelUpState)
+    Harness.assertNotNil(levelAdjustedRoute, levelAdjustedError)
+    Harness.assertEqual("Level-up turn-in",
+      levelAdjustedRoute[1].questTitle)
+    Harness.assertEqual(21, levelAdjustedRoute[2].projectedPlayerLevel)
+    Harness.assertTrue(
+      levelAdjustedRoute[2].estimatedTaskSeconds < initialObjectiveSeconds,
+      "route estimates must use the projected level at each stop")
     for _, step in ipairs(xpRoute) do
       Harness.assertNotNil(step.estimatedTravelSeconds)
       Harness.assertNotNil(step.estimatedTaskSeconds)

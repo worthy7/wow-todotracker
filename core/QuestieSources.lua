@@ -427,7 +427,7 @@ end
 
 local function loadNPCLevels(lib, id, info)
   if info.experienceLoaded then return true end
-  local ok, packed = pcall(lib.Npc.GetAll, id, { "minLevel", "maxLevel" })
+  local ok, packed = pcall(lib.Npc.GetAll, id, { "minLevel", "maxLevel", "rank" })
   if not ok then
     return nil, "QuestieDB could not read NPC levels for #" .. tostring(id)
       .. ": " .. tostring(packed)
@@ -435,6 +435,7 @@ local function loadNPCLevels(lib, id, info)
   if type(packed) == "table" then
     info.minLevel = tonumber(packed[1])
     info.maxLevel = tonumber(packed[2])
+    info.rank = tonumber(packed[3])
   end
   info.experienceLoaded = true
   return true
@@ -1673,6 +1674,7 @@ local function itemDropSources(lib, itemID, areaMap)
     questieMobDropPoints = {},
     questieMobDropNames = {},
     questieMobDropIDs = {},
+    questieMobDropDetails = {},
     questieMobDropKnown = false,
     questieMobDropUsesDungeonEntrance = false,
     questieObjectDropPoints = {},
@@ -1706,6 +1708,19 @@ local function itemDropSources(lib, itemID, areaMap)
         local canReadNPC = type(lib.Npc) == "table" and type(lib.Npc.GetAll) == "function"
         local npc = canReadNPC and npcInfo(lib, npcID)
         if not npc then complete = false end
+        if npc then
+          local levelsOK = loadNPCLevels(lib, numericNPCID, npc)
+          if not levelsOK then complete = false end
+          if type(npc.name) == "string" and npc.name ~= "" then
+            result.questieMobDropDetails[#result.questieMobDropDetails + 1] = {
+              npcID = numericNPCID,
+              name = npc.name,
+              minLevel = npc.minLevel,
+              maxLevel = npc.maxLevel,
+              rank = npc.rank,
+            }
+          end
+        end
         if type(npc) == "table" and type(npc.name) == "string" and npc.name ~= ""
           and not questieDropNameSeen[npc.name] then
           questieDropNameSeen[npc.name] = true
@@ -1769,6 +1784,9 @@ local function itemDropSources(lib, itemID, areaMap)
   end
   table.sort(result.questieMobDropNames)
   table.sort(result.questieMobDropIDs)
+  table.sort(result.questieMobDropDetails, function(left, right)
+    return left.npcID < right.npcID
+  end)
   if lib and areaMap and type(world) == "function" and complete
     and definitionFailures == failuresBefore then
     itemDropCache[itemID] = copyDefinition(result)

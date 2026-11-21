@@ -34,6 +34,43 @@ function Rules.Details(objective, fallback)
   return label, progressText
 end
 
+function Rules.ItemMobDetails(itemSources)
+  local targets = type(itemSources) == "table"
+    and itemSources.questieMobDropDetails or nil
+  if type(targets) ~= "table" then return nil end
+
+  local ranks = {
+    [0] = "normal",
+    [1] = "elite",
+    [2] = "rare elite",
+    [3] = "boss",
+    [4] = "rare",
+  }
+  local details = {}
+  for _, target in ipairs(targets) do
+    if type(target) == "table"
+      and type(target.name) == "string" and target.name ~= "" then
+      local attributes = {}
+      local minimum, maximum = tonumber(target.minLevel), tonumber(target.maxLevel)
+      if Number(minimum) and minimum > 0 and Number(maximum) and maximum > 0 then
+        attributes[#attributes + 1] = minimum == maximum
+          and ("level " .. tostring(minimum))
+          or ("levels " .. tostring(minimum) .. "-" .. tostring(maximum))
+      elseif Number(minimum) and minimum > 0 then
+        attributes[#attributes + 1] = "level " .. tostring(minimum) .. "+"
+      elseif Number(maximum) and maximum > 0 then
+        attributes[#attributes + 1] = "level " .. tostring(maximum)
+      end
+      local rank = ranks[tonumber(target.rank)]
+      if rank then attributes[#attributes + 1] = rank end
+      details[#details + 1] = target.name
+        .. (#attributes > 0 and (" (" .. table.concat(attributes, ", ") .. ")") or "")
+    end
+  end
+  if #details == 0 then return nil end
+  return "Enemies: " .. table.concat(details, "; ")
+end
+
 function Rules.IsComplete(objective)
   if type(objective) ~= "table" then return false end
   if objective.finished == true then return true end

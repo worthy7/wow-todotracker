@@ -216,7 +216,6 @@ return function(Harness, ToDo)
       goals = {
         { id = 1, type = ToDo.GoalModel.TYPE_QUEST, target = 42 },
       },
-      constraints = { questLevelGap = 0 },
     })
     local context = ToDo.GoalActionProvider.CreateContext(route)
     local done = {}
@@ -311,17 +310,16 @@ return function(Harness, ToDo)
     Harness.assertTrue(candidates[1].state.completedQuests[42])
   end)
 
-  Harness.test("book task levels use the simulated level constraint", function()
+  Harness.test("task levels do not gate actions but true requirements still do", function()
     local stop = {
       kind = "bookPickup",
       routeKey = "book-pickup:500",
       bookItemID = 500,
       taskLevel = 60,
+      requiredPlayerLevel = 60,
       noLocation = true,
     }
-    local plan = ToDo.GoalModel.NormalizePlan({
-      constraints = { questLevelGap = 2 },
-    })
+    local plan = ToDo.GoalModel.NormalizePlan()
     local context = ToDo.GoalActionProvider.CreateContext({ stop })
     local function applicableAt(level, actionContext)
       return ToDo.GoalActionProvider.GetApplicableAction(stop, 1, {
@@ -335,11 +333,14 @@ return function(Harness, ToDo)
       })
     end
 
-    Harness.assertNil(applicableAt(58))
-    Harness.assertNotNil(applicableAt(59))
+    Harness.assertNil(applicableAt(59))
+    Harness.assertNotNil(applicableAt(60))
+    stop.requiredPlayerLevel = nil
+    Harness.assertNotNil(applicableAt(
+      1, ToDo.GoalActionProvider.CreateContext({ stop })))
   end)
 
-  Harness.test("Elite quest actions require the configured simulated level lead", function()
+  Harness.test("quest level and Elite status do not gate simulated actions", function()
     local stop = {
       kind = "availableQuest",
       routeKey = "quest:206:accept",
@@ -349,9 +350,7 @@ return function(Harness, ToDo)
       isEliteQuest = true,
       noLocation = true,
     }
-    local plan = ToDo.GoalModel.NormalizePlan({
-      constraints = { questLevelGap = 0, eliteQuestLevelLead = 2 },
-    })
+    local plan = ToDo.GoalModel.NormalizePlan()
     local context = ToDo.GoalActionProvider.CreateContext({ stop })
     local function applicableAt(level, actionContext)
       return ToDo.GoalActionProvider.GetApplicableAction(stop, 1, {
@@ -365,8 +364,7 @@ return function(Harness, ToDo)
       })
     end
 
-    Harness.assertNil(applicableAt(47))
-    Harness.assertNotNil(applicableAt(48))
+    Harness.assertNotNil(applicableAt(1))
     stop.isEliteQuest = false
     Harness.assertNotNil(applicableAt(
       1, ToDo.GoalActionProvider.CreateContext({ stop })))

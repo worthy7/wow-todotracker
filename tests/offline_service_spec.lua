@@ -17,29 +17,21 @@ return function(Harness)
     Harness.assertTrue(type(result.stateSnapshot.stateExport) == "string")
   end)
 
-  Harness.test("Lua web API validates state exports and path constraints", function()
+  Harness.test("Lua web API validates state exports and planning horizons", function()
     local states = service.LoadNamedStates()
     local payload = json.decode('{"state":"  TTFW2:encoded-state  ","actions":[],'
-      .. '"settings":{"constraints":{"questLevelGap":0,'
-      .. '"eliteQuestLevelLead":3,"planningHorizonLevels":60}}}')
+      .. '"settings":{"constraints":{"planningHorizonLevels":60}}}')
     local state, actions, settings = api.ValidateRequest(payload)
     Harness.assertEqual("TTFW2:encoded-state", state)
     Harness.assertEqual(0, #actions)
     Harness.assertEqual(60, settings.constraints.planningHorizonLevels)
-    Harness.assertEqual(3, settings.constraints.eliteQuestLevelLead)
 
     local invalid = json.decode('{"state":"TTFW2:encoded-state",'
-      .. '"settings":{"constraints":{"questLevelGap":61}}}')
+      .. '"settings":{"constraints":{"planningHorizonLevels":61}}}')
     local ok, err = pcall(api.ValidateRequest, invalid)
     Harness.assertFalse(ok)
     Harness.assertEqual(400, err.status)
-    Harness.assertStringContains(err.message, "Quest-level gap")
-    invalid = json.decode('{"state":"TTFW2:encoded-state",'
-      .. '"settings":{"constraints":{"eliteQuestLevelLead":61}}}')
-    ok, err = pcall(api.ValidateRequest, invalid)
-    Harness.assertFalse(ok)
-    Harness.assertEqual(400, err.status)
-    Harness.assertStringContains(err.message, "Elite quest level lead")
+    Harness.assertStringContains(err.message, "Planning horizon")
     local tooManyActions = json.util.InitArray({})
     for index = 1, 501 do tooManyActions[index] = { type = "setCombat" } end
     ok, err = pcall(api.ValidateRequest, {
@@ -137,7 +129,7 @@ return function(Harness)
       local firstBranchRuntime = service.NewRuntime()
       local settings = {
         planTarget = { mode = "allTasks" },
-        constraints = { questLevelGap = 3, planningHorizonLevels = 2 },
+        constraints = { planningHorizonLevels = 2 },
       }
       local prefix = {}
       local choices = 0
@@ -212,7 +204,7 @@ return function(Harness)
     Harness.test("Lua web planner skips unsupported pickups but routes logged quests", function()
       local state = service.LoadNamedStates().lvl1human
       local options = { settings = {
-        constraints = { planningHorizonLevels = 1, questLevelGap = 1 },
+        constraints = { planningHorizonLevels = 1 },
         goalFilters = { pvpQuests = true },
       } }
       local excluded = {
@@ -400,12 +392,19 @@ return function(Harness)
       local originalAgain = runtime:get_candidates(state)
       Harness.assertNil(originalAgain.stateSnapshot.state.completedQuests[33])
       local acceptFound = false
+      local earlyQuest183
       for _, candidate in ipairs(originalAgain.candidates) do
         if candidate.routeKey == selected.routeKey then acceptFound = true end
-        Harness.assertTrue(candidate.routeKey ~= "quest-accept:183",
-          "Undo must reevaluate level-gated eligibility.")
+        if candidate.routeKey == "quest-accept:183" then
+          earlyQuest183 = candidate
+        end
       end
       Harness.assertTrue(acceptFound, "Undo after hand-in must restore acceptance.")
+      Harness.assertNotNil(earlyQuest183,
+        "A feasible over-level quest is not blocked by default.")
+      local requiredLevel = tonumber(earlyQuest183.stop.requiredPlayerLevel)
+      Harness.assertTrue(not requiredLevel or requiredLevel <= 1,
+        "Only an unmet required player level should block quest acceptance.")
     end)
 
     Harness.test("Lua stateless API applies a task and undoes it by resending the old export",
@@ -509,12 +508,13 @@ return function(Harness)
       local state = stateNearLevelTwo()
       local settings = {
         planTarget = { mode = "reachLevel", level = 2 },
-        constraints = { questLevelGap = 1, planningHorizonLevels = 1 },
+        constraints = { planningHorizonLevels = 1 },
       }
       local cancelled = runtime:begin_plan(state, { settings = settings })
       Harness.assertFalse(cancelled.Step().done) -- Load the character.
       local building = cancelled.Step()
-      Harness.assertFalse(building.done)
+      Harness.assertFalse(building.done, "the plan job should yield before completion"
+        .. (building.error and (": " .. building.error) or ""))
       Harness.assertTrue(type(building.progress) == "string")
       cancelled.Cancel()
       local stopped = building
@@ -535,10 +535,13 @@ return function(Harness)
       Harness.assertEqual("running", response.job.status)
       local jobID = response.job.id
 
-      -- Mutating requests are rejected while the job runs.
+      -- Independent scenario requests use another runtime while the job runs.
       status, response = api.Handle("/api/tasks",
         { state = states.lvl1human }, runtime)
-      Harness.assertEqual(409, status)
+      Harness.assertEqual(200, status)
+      Harness.assertNotNil(response.taskSnapshot)
+      Harness.assertTrue(runtime:is_busy(),
+        "state exploration must not reseed the active plan runtime")
 
       status, response = api.Handle("/api/plan/pause", {}, runtime)
       Harness.assertEqual(200, status)
@@ -552,7 +555,10 @@ return function(Harness)
         "a paused job must not advance when the server steps jobs")
       status, response = api.Handle("/api/tasks",
         { state = states.lvl1human }, runtime)
-      Harness.assertEqual(409, status)
+      Harness.assertEqual(200, status)
+      Harness.assertNotNil(response.taskSnapshot)
+      Harness.assertTrue(runtime:is_busy(),
+        "independent requests remain isolated while the plan is paused")
       status, response = api.Handle("/api/plan/resume", {}, runtime)
       Harness.assertEqual(200, status)
       Harness.assertEqual(jobID, response.job.id)
@@ -647,7 +653,7 @@ return function(Harness)
       local state = stateNearLevelTwo()
       local result = service.RunRouteAnalysis(state, { settings = {
         planTarget = { mode = "reachLevel", level = 2 },
-        constraints = { questLevelGap = 1, planningHorizonLevels = 1 },
+        constraints = { planningHorizonLevels = 1 },
       } })
       Harness.assertEqual("rebuilt", result.summary.status)
       Harness.assertTrue(#result.tasks > 0)

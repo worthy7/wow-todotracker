@@ -2,6 +2,7 @@ local _, ToDo = ...
 
 local Discovery = {}
 ToDo.TaskDiscovery = Discovery
+local QuestObjectiveRules = ToDo.QuestObjectiveRules
 
 local GOAL_FILTER_IDS = {
   "quests",
@@ -295,6 +296,11 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
             inventoryTracked = itemID ~= nil,
             isEliteQuest = isEliteQuest,
           }
+          task.enemyDetails = objective.kind == "item"
+            and type(QuestObjectiveRules) == "table"
+            and QuestObjectiveRules.ItemMobDetails(objective.itemSources) or nil
+          task.title = task.questTitle .. ": " .. task.objectiveText
+            .. (task.enemyDetails and (" - " .. task.enemyDetails) or "")
           objectiveTasks[#objectiveTasks + 1] = task
           questActions[#questActions + 1] = task
           questObjectives[#questObjectives + 1] = {
@@ -355,7 +361,7 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
               id = "quest:" .. tostring(questID) .. ":objective:"
                 .. tostring(task.questObjectiveIndex),
               kind = "objective",
-              title = task.questTitle .. ": " .. task.objectiveText,
+              title = task.title,
               questTitle = task.questTitle,
               questID = questID,
               status = blacklisted and "blacklisted" or "available",

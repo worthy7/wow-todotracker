@@ -374,8 +374,9 @@ function QuestLogTracker:ObserveQuest(api, questID, requirePresent)
   self.signatures = type(self.signatures) == "table" and self.signatures or {}
   self.signatures[questID] = recordSignature
   self.signature = composeQuestLogSignature(self.signatures)
-  self.suppressNextQuestLogUpdate = true
-  return next(diff.changedQuestIDs) ~= nil, diff
+  local changed = next(diff.changedQuestIDs) ~= nil
+  self.suppressNextQuestLogUpdate = changed
+  return changed, diff
 end
 
 function QuestLogTracker:ClearPendingQuestLogUpdate()

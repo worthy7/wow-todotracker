@@ -133,11 +133,13 @@ local function professionSkill(state, skillID)
   end
 end
 
-local function eligible(provider, state, quest)
+local function eligible(provider, state, quest, options)
   if type(quest) ~= "table" then return false, "missing_master_record" end
   local questID = tonumber(quest.id)
   if not number(questID) then return false, "invalid_quest_id" end
-  if repeatable(provider, quest) then return false, "repeatable" end
+  local allowRepeatable = type(options) == "table"
+    and hasID(options.allowRepeatableQuestIDs, questID)
+  if repeatable(provider, quest) and not allowRepeatable then return false, "repeatable" end
   if quest.hidden == true or quest.isHidden == true then return false, "hidden" end
   if completed(state, questID) or active(state, questID) then return false, "already_active_or_complete" end
   if quest.incompletePickup then return false, "incomplete_pickup" end
@@ -266,6 +268,7 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
     "exclusiveTo",
     "nextQuestInChain",
     "parentQuest",
+    "childQuests",
     "requiredMaxLevel",
     "availableUntilCompleted",
     "availableStartingWith",
@@ -405,7 +408,7 @@ function QuestAvailability:GetQuestIDs()
   return ids
 end
 
-local function evaluate(provider, state, rawIDs, sortIDs)
+local function evaluate(provider, state, rawIDs, sortIDs, options)
   if type(state) ~= "table" then error("projected player state must be a table", 2) end
   local ids, seen = {}, {}
   for _, rawID in ipairs(rawIDs) do
@@ -432,7 +435,7 @@ local function evaluate(provider, state, rawIDs, sortIDs)
     if not quest then
       result.missingRecords[questID] = true
     else
-      local allowed, reason = eligible(provider, state, quest)
+      local allowed, reason = eligible(provider, state, quest, options)
       if allowed then
         result.available[questID] = true
         result.questIDs[#result.questIDs + 1] = questID
@@ -444,18 +447,18 @@ local function evaluate(provider, state, rawIDs, sortIDs)
   return result
 end
 
-function QuestAvailability:Evaluate(state)
-  return evaluate(self, state, self:GetQuestIDs(), true)
+function QuestAvailability:Evaluate(state, options)
+  return evaluate(self, state, self:GetQuestIDs(), true, options)
 end
 
-function QuestAvailability:EvaluateQuestIDs(state, questIDs)
+function QuestAvailability:EvaluateQuestIDs(state, questIDs, options)
   if type(questIDs) ~= "table" then
     error("Quest availability evaluation requires a quest ID list", 2)
   end
-  return evaluate(self, state, questIDs, false)
+  return evaluate(self, state, questIDs, false, options)
 end
 
-function QuestAvailability:EvaluatePotential(state)
+function QuestAvailability:EvaluatePotential(state, options)
   if type(state) ~= "table" then error("projected player state must be a table", 2) end
   local rawIDs = self:GetQuestIDs()
   local ids, seen = {}, {}
@@ -481,8 +484,10 @@ function QuestAvailability:EvaluatePotential(state)
     result.records[questID] = quest
     if not quest then result.missingRecords[questID] = true end
 
+    local allowRepeatable = type(options) == "table"
+      and hasID(options.allowRepeatableQuestIDs, questID)
     local allowed, reason
-    if quest and repeatable(self, quest) then
+    if quest and repeatable(self, quest) and not allowRepeatable then
       reason = "repeatable"
     elseif completed(state, questID) then
       reason = "completed"

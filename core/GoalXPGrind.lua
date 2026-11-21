@@ -21,7 +21,7 @@ local function mobLevel(target)
   return level, level
 end
 
-function GoalXPGrind.CreateAction(state, xpState, nearestTargets, plan)
+function GoalXPGrind.CreateAction(state, xpState, nearestTargets, _plan)
   local projection = ToDo.QuestXPProjection
   if type(state) ~= "table" or type(xpState) ~= "table"
     or type(projection) ~= "table"
@@ -41,7 +41,7 @@ function GoalXPGrind.CreateAction(state, xpState, nearestTargets, plan)
     return nil, "The XP required for the next level is unavailable."
   end
 
-  local rejectedByConstraint, lookupError = false, nil
+  local lookupError
   for _, target in ipairs(nearestTargets) do
     local level, maximumLevel
     if type(target) == "table" then
@@ -49,10 +49,6 @@ function GoalXPGrind.CreateAction(state, xpState, nearestTargets, plan)
     end
     local npcID = type(target) == "table" and tonumber(target.npcID)
     if number(level) and number(maximumLevel) and number(npcID)
-      and npcID > 0
-      and (not ToDo.GoalModel.AllowsQuestLevel(plan, state, maximumLevel)) then
-      rejectedByConstraint = true
-    elseif number(level) and number(maximumLevel) and number(npcID)
       and npcID > 0 then
       local xpPerKill = projection.MobKillXP(level, xpState.level)
       if number(xpPerKill) and xpPerKill > 0 then
@@ -67,7 +63,7 @@ function GoalXPGrind.CreateAction(state, xpState, nearestTargets, plan)
           local kills = math.ceil((xpToNext - xpState.xp) / xpPerKill)
           local targetLevel = xpState.level + 1
           local name = tostring(target.name or ("NPC #" .. tostring(npcID)))
-          return {
+          local action = {
             kind = "xpGrind",
             routeKey = string.format("xp-grind:%d:%d:%s:%.2f:%.2f",
               targetLevel, npcID, tostring(point.c), point.x, point.y),
@@ -92,9 +88,15 @@ function GoalXPGrind.CreateAction(state, xpState, nearestTargets, plan)
               string.format(
                 "Nearest XP-yielding hostile: %s (level %d; about %d kills for the next level).",
                 name, level, kills),
-              "Kill-time estimate: 1 minute per enemy.",
             },
           }
+          local multiplier, targetLevel =
+            projection.MobLevelTimeMultiplier(action, xpState.level)
+          action.estimatedTaskSeconds = kills * 60 * multiplier
+          action.details[#action.details + 1] = string.format(
+            "Kill-time estimate: 1 minute per enemy, adjusted x%.2f for level-%d mobs at player level %d.",
+            multiplier, targetLevel or level, xpState.level)
+          return action
         end
         lookupError = target.locationError
           or "A nearby XP-yielding enemy has no resolved world location."
@@ -102,9 +104,6 @@ function GoalXPGrind.CreateAction(state, xpState, nearestTargets, plan)
     end
   end
 
-  if rejectedByConstraint then
-    return nil, "Nearby XP-yielding enemies exceed the configured task-level constraint."
-  end
   return nil, tostring(lookupError
     or "No nearby hostile enemy with known levels can award XP.")
 end

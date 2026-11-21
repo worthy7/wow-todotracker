@@ -126,6 +126,9 @@ source evaluation.
   projected action state advances without reevaluating global availability.
 - **Reorder:** No. The current route is not re-optimized; it is marked stale
   until the user reloads tasks and rebuilds it.
+- If a route search is active, it stops because the character state changed.
+  The previous route is kept unless reconciliation actually changed its steps;
+  a quest event by itself does not clear the route.
 
 ### A quest objective's progress changes
 
@@ -143,6 +146,10 @@ source evaluation.
   recollecting sources. A change that cannot be matched to an existing task, an
   objective definition change, or objective completion uses the conservative
   refresh path.
+- Unplanned-objective warnings compare against the current route, unmapped
+  tasks, and the active planner-input snapshot. An objective present in the
+  search's task set is not reported as unplanned just because it is absent from
+  the current best route.
 - **Reorder:** No for matched incomplete progress-only changes. Yes if
   objective or quest completion changes the route stops.
 
@@ -165,9 +172,9 @@ source evaluation.
   that API and falling back to a bag snapshot only when needed. Intermediate
   count changes update visible item rows in place; a full render occurs only
   when an objective becomes satisfied or unsatisfied. No-op bag events skip
-  route hashing and UI work. Quest progress is handled through
-  `QUEST_LOG_UPDATE`; possible library books are checked through `ITEM_PUSH`.
-- **Recollect:** No. Bag updates alone do not change tracked route sources.
+route hashing and UI work. Quest progress is handled through
+`QUEST_LOG_UPDATE`; possible library books are checked through `ITEM_PUSH`.
+- **Recollect:** No. Bag updates alone do not trigger route-source recollection.
 
 ### A library book is added
 

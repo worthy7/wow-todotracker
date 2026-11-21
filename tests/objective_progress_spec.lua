@@ -27,6 +27,39 @@ return function(Harness, fixtures, loadAddonChunk)
   local objectiveAPI = ToDo.QuestObjectiveProgress
   Harness.assertNotNil(objectiveAPI, "QuestObjectiveProgress should be exposed")
 
+  Harness.test("planner input objectives count as planned during route reconciliation", function()
+    local index = ToDo.RouteActionConfirmation.BuildPlannedQuestTaskIndex(
+      { { kind = "objective", questID = 617, questObjectiveIndex = 2 } },
+      {},
+      {
+        tasks = {
+          { kind = "objective", questID = 617, questObjectiveIndex = 1 },
+        },
+        optionalTasks = {
+          { kind = "availableQuest", questID = 618 },
+        },
+        planningContext = {
+          conditionalTasks = {
+            { kind = "turnin", questID = 619 },
+          },
+          unmappedRows = {
+            { task = { kind = "objective", questID = 620, questObjectiveIndex = 3 } },
+          },
+        },
+      })
+
+    Harness.assertTrue(index.objectives[617][1],
+      "the initial task snapshot covers objectives not on the current route")
+    Harness.assertTrue(index.objectives[617][2],
+      "current route tasks remain covered")
+    Harness.assertTrue(index.accepts[618], "optional tasks remain covered")
+    Harness.assertTrue(index.turnIns[619], "conditional tasks remain covered")
+    Harness.assertTrue(index.objectives[620][3],
+      "unmapped initial tasks remain covered")
+    Harness.assertNil(index.objectives[617][3],
+      "objectives absent from all planner inputs remain unplanned")
+  end)
+
   Harness.test("bag snapshots read only requested item counts when supported", function()
     local reads = {}
     local counts, reason = ToDo.CharacterSnapshot.ReadBagItems({
@@ -322,6 +355,33 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(updated[1].progressText,
       "progress already included in the objective label is not duplicated")
     Harness.assertEqual(1022, updated[2].questID)
+  end)
+
+  Harness.test("unchanged quest objective progress does not replace the route", function()
+    local step = {
+      kind = "objective",
+      questID = 48,
+      questObjectiveIndex = 1,
+      objectiveText = "Find the spring",
+      objectiveCurrent = 0,
+      objectiveRequired = 1,
+      progressText = "0/1",
+    }
+    local route = { step, { kind = "objective", questID = 1022 } }
+    local updated, nextIndex, applied =
+      ToDo.RouteActionConfirmation.ApplyToRoute(route, 1, {
+        status = "progress",
+        expected = { type = "completeQuestObjective" },
+        actual = {
+          current = 0,
+          required = 1,
+          text = "Find the spring",
+        },
+      })
+
+    Harness.assertFalse(applied)
+    Harness.assertEqual(route, updated)
+    Harness.assertEqual(1, nextIndex)
   end)
 
   Harness.test("partial progress updates a matching non-first quest task in place", function()

@@ -368,6 +368,8 @@ local function validateBuildOptions(options)
   options = options or {}
   local captureTree = options.captureSearchTree == true
   local maxExpansions = options.maxExpansions
+  local searchAlgorithm = options.searchAlgorithm
+  local maxQueuedStates = options.maxQueuedStates
   if maxExpansions ~= nil and (type(maxExpansions) ~= "number"
     or maxExpansions ~= math.floor(maxExpansions)
     or maxExpansions < 1 or maxExpansions > 1000000) then
@@ -376,7 +378,16 @@ local function validateBuildOptions(options)
   if maxExpansions ~= nil and not captureTree then
     fail("An expansion limit requires search-tree capture.")
   end
-  return captureTree, maxExpansions
+  if searchAlgorithm ~= nil and searchAlgorithm ~= "depthFirst"
+    and searchAlgorithm ~= "aStar" and searchAlgorithm ~= "dijkstra" then
+    fail("The search algorithm must be depthFirst, aStar, or dijkstra.")
+  end
+  if maxQueuedStates ~= nil and (type(maxQueuedStates) ~= "number"
+    or maxQueuedStates ~= math.floor(maxQueuedStates)
+    or maxQueuedStates < 1 or maxQueuedStates > 1000000) then
+    fail("The diagnostic queue limit must be a whole number from 1 to 1,000,000.")
+  end
+  return captureTree, maxExpansions, searchAlgorithm, maxQueuedStates
 end
 
 local function validatePlanSnapshot(result)
@@ -393,16 +404,23 @@ end
 -- Synchronous full-plan build.
 function Runtime:build_plan(stateExport, options)
   options = options or {}
-  local captureTree, maxExpansions = validateBuildOptions(options)
+  local captureTree, maxExpansions, searchAlgorithm, maxQueuedStates =
+    validateBuildOptions(options)
   self:_seed(stateExport, options.settings)
   local environment = self._environment
   local previousCapture = environment.ROUTE_CAPTURE_SEARCH_TREE
   local previousLimit = environment.ROUTE_SEARCH_MAX_EXPANSIONS
+  local previousAlgorithm = environment.ROUTE_SEARCH_ALGORITHM
+  local previousQueueLimit = environment.ROUTE_SEARCH_MAX_QUEUED_STATES
   environment.ROUTE_CAPTURE_SEARCH_TREE = captureTree
   environment.ROUTE_SEARCH_MAX_EXPANSIONS = maxExpansions
+  environment.ROUTE_SEARCH_ALGORITHM = searchAlgorithm
+  environment.ROUTE_SEARCH_MAX_QUEUED_STATES = maxQueuedStates
   local ok, result = pcall(self._runtime.BuildSnapshot)
   environment.ROUTE_CAPTURE_SEARCH_TREE = previousCapture
   environment.ROUTE_SEARCH_MAX_EXPANSIONS = previousLimit
+  environment.ROUTE_SEARCH_ALGORITHM = previousAlgorithm
+  environment.ROUTE_SEARCH_MAX_QUEUED_STATES = previousQueueLimit
   if not ok then fail("Could not build FakeWoW route snapshot: " .. tostring(result)) end
   return validatePlanSnapshot(result)
 end
@@ -416,7 +434,8 @@ function Runtime:begin_plan(stateExport, options)
   self:_requireIdle()
   stateExport = validateStateExport(stateExport)
   local settings = validateSettings(options.settings)
-  local captureTree, maxExpansions = validateBuildOptions(options)
+  local captureTree, maxExpansions, searchAlgorithm, maxQueuedStates =
+    validateBuildOptions(options)
   local job, stepper, environment = {}, nil, nil
   local cancelled, finished = false, false
   self._activeBuild = job
@@ -426,6 +445,8 @@ function Runtime:begin_plan(stateExport, options)
     if environment then
       environment.ROUTE_CAPTURE_SEARCH_TREE = nil
       environment.ROUTE_SEARCH_MAX_EXPANSIONS = nil
+      environment.ROUTE_SEARCH_ALGORITHM = nil
+      environment.ROUTE_SEARCH_MAX_QUEUED_STATES = nil
     end
     if self._runtime and type(self._runtime.SetSearchEventCallback) == "function" then
       self._runtime.SetSearchEventCallback(nil)
@@ -449,6 +470,8 @@ function Runtime:begin_plan(stateExport, options)
         environment = self._environment
         environment.ROUTE_CAPTURE_SEARCH_TREE = captureTree
         environment.ROUTE_SEARCH_MAX_EXPANSIONS = maxExpansions
+        environment.ROUTE_SEARCH_ALGORITHM = searchAlgorithm
+        environment.ROUTE_SEARCH_MAX_QUEUED_STATES = maxQueuedStates
         local callbackSet, callbackError =
           self._runtime.SetSearchEventCallback(options.onSearchEvent)
         if not callbackSet then

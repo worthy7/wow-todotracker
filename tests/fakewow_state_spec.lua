@@ -38,11 +38,7 @@ return function(Harness, ToDo, fixtures)
       xpState = { level = 35, xp = 1200, maxLevel = 60 },
       plannerSettings = {
         planTarget = { mode = "reachLevel", level = 45 },
-        constraints = {
-          questLevelGap = 2,
-          eliteQuestLevelLead = 3,
-          planningHorizonLevels = 4,
-        },
+        constraints = { planningHorizonLevels = 4 },
         goalFilters = { availableQuests = true, availableQuestNPC = false },
       },
       characterName = "must not be exported",
@@ -69,8 +65,8 @@ return function(Harness, ToDo, fixtures)
     Harness.assertEqual(1200, decoded.xpState.xp)
     Harness.assertEqual("reachLevel", decoded.plannerSettings.planTarget.mode)
     Harness.assertEqual(45, decoded.plannerSettings.planTarget.level)
-    Harness.assertEqual(2, decoded.plannerSettings.constraints.questLevelGap)
-    Harness.assertEqual(3, decoded.plannerSettings.constraints.eliteQuestLevelLead)
+    Harness.assertEqual(4,
+      decoded.plannerSettings.constraints.planningHorizonLevels)
     Harness.assertTrue(decoded.plannerSettings.goalFilters.availableQuests)
     Harness.assertNil(decoded.characterName)
     Harness.assertNil(decoded.guid)

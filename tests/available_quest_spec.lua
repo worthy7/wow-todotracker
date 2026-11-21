@@ -405,7 +405,6 @@ return function(Harness, fixtures, loadAddonChunk)
         if questID == 7001 then return 41, "PvP" end
       end
       local settings = {
-        availableQuestLevelGap = 0,
         availableQuestBlacklist = {},
         goalFilters = { pvpQuests = false },
       }
@@ -438,7 +437,6 @@ return function(Harness, fixtures, loadAddonChunk)
       local _, _, loadedQuestieDB = context.ToDo.AvailableQuest.QuestieModules()
       Harness.assertNotNil(loadedQuestieDB.GetQuest(7001), "QuestieDB port lookup")
       local settings = {
-        availableQuestLevelGap = 2,
         availableQuestBlacklist = {},
       }
       local stops, stats, warning = collect(context, settings)
@@ -523,7 +521,6 @@ return function(Harness, fixtures, loadAddonChunk)
       end
 
       local settings = {
-        availableQuestLevelGap = 2,
         availableQuestBlacklist = {},
       }
       local function plannedRoute()
@@ -657,6 +654,21 @@ return function(Harness, fixtures, loadAddonChunk)
             updated, { [9001] = 2 })
         Harness.assertTrue(completed[1].objectiveSatisfied)
         Harness.assertTrue(reachedThreshold)
+
+        local staleCompletion = {
+          kind = "objective",
+          inventoryTracked = true,
+          objectiveItemID = 9001,
+          objectiveRequired = 2,
+          objectiveCurrent = 2,
+          objectiveSatisfied = false,
+        }
+        local corrected, _, completionChanged =
+          context.ToDo.RouteActionConfirmation.ApplyBagItemProgress(
+            { staleCompletion }, { [9001] = 2 })
+        Harness.assertTrue(corrected[1].objectiveSatisfied)
+        Harness.assertTrue(completionChanged,
+          "a completion-state correction must trigger a full route render")
       end)
       questieSources.IsPrecollectableItem = previousPrecollectable
       Harness.assertTrue(ok, failure)
@@ -668,7 +680,6 @@ return function(Harness, fixtures, loadAddonChunk)
     callback = function()
       local context = makeContext()
       local settings = {
-        availableQuestLevelGap = 0,
         availableQuestBlacklist = { [7001] = true },
       }
       local stops, stats, warning = collect(context, settings)
@@ -699,7 +710,6 @@ return function(Harness, fixtures, loadAddonChunk)
     callback = function()
       local context = makeContext()
       local settings = {
-        availableQuestLevelGap = 0,
         availableQuestBlacklist = {},
       }
       local function collectAvailable()
@@ -794,7 +804,6 @@ return function(Harness, fixtures, loadAddonChunk)
         { npc = true, mobDrops = false, other = false },
         "Starter-location collection test",
         {
-          availableQuestLevelGap = 0,
           availableQuestBlacklist = {},
         }
       )
@@ -836,7 +845,6 @@ return function(Harness, fixtures, loadAddonChunk)
       end
 
       local stops, stats = collect(context, {
-        availableQuestLevelGap = 0,
         availableQuestBlacklist = {},
       })
 
@@ -853,8 +861,6 @@ return function(Harness, fixtures, loadAddonChunk)
       local provider = context.ToDo.QuestAvailability.New({
         GetQuestIDs = function() return ids end,
         GetQuest = function(_, questID) return context.masterQuestRows[questID] end,
-      }, {
-        availableQuestLevelGap = 2,
       })
       local planner = context.api.RoutePlanner
       local visibleRouteCalculations = 0
@@ -863,7 +869,6 @@ return function(Harness, fixtures, loadAddonChunk)
       end
 
       local settings = {
-        availableQuestLevelGap = 2,
         availableQuestBlacklist = {},
       }
       local replanCount = 0
@@ -990,8 +995,6 @@ return function(Harness, fixtures, loadAddonChunk)
       local provider = context.ToDo.QuestAvailability.New({
         GetQuestIDs = function() return questIDs end,
         GetQuest = function(_, questID) return context.masterQuestRows[questID] end,
-      }, {
-        availableQuestLevelGap = 2,
       })
       local planner = context.api.RoutePlanner
       local visibleRouteCalculations = 0
@@ -1000,7 +1003,6 @@ return function(Harness, fixtures, loadAddonChunk)
       end
 
       local settings = {
-        availableQuestLevelGap = 2,
         availableQuestBlacklist = {},
       }
       local function collectTasks(state, availability)
@@ -1074,7 +1076,6 @@ return function(Harness, fixtures, loadAddonChunk)
         visibleRouteCalculations = visibleRouteCalculations + 1
       end
       local settings = {
-        availableQuestLevelGap = 0,
         availableQuestBlacklist = {},
       }
 
@@ -1174,6 +1175,11 @@ return function(Harness, fixtures, loadAddonChunk)
       }
       local available = provider:Evaluate(state)
       local potential = provider:EvaluatePotential(state)
+      local goalChildIDs = { [8863] = true }
+      local goalAvailable = provider:EvaluateQuestIDs(
+        state, { 8863, 8864 }, { allowRepeatableQuestIDs = goalChildIDs })
+      local goalPotential = provider:EvaluatePotential(
+        state, { allowRepeatableQuestIDs = goalChildIDs })
 
       Harness.assertTrue(requestedFields.specialFlags)
       for _, questID in ipairs({ 8863, 8864 }) do
@@ -1182,6 +1188,12 @@ return function(Harness, fixtures, loadAddonChunk)
         Harness.assertFalse(potential.potential[questID])
         Harness.assertEqual("repeatable", potential.excluded[questID])
       end
+      Harness.assertTrue(goalAvailable.available[8863],
+        "a selected goal's required child quest may be repeatable")
+      Harness.assertFalse(goalAvailable.available[8864],
+        "the repeatable exception is limited to required child quests")
+      Harness.assertTrue(goalPotential.potential[8863])
+      Harness.assertFalse(goalPotential.potential[8864])
     end,
   }
 

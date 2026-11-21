@@ -82,24 +82,25 @@ Open the printed localhost URL and choose a starting state, or paste a
 TTFW1/TTFW2 state export. The built-in `level1` Human Paladin uses the same
 Elwynn world position as the saved `lvl1human` export, rather than the map
 center; its class and other template settings remain independent.
-Refreshing the same tab keeps the pasted export, path constraint inputs,
-task-source choices, search text, and search diagnostics. It does not reload a
-character or restore route history. Restored constraints that differ from the
-loaded character's settings still need to be applied.
-The planning horizon sits beside the source checkboxes and caps quest levels
-from the starting player level of each plan. Known out-of-range quests are
-filtered before starter classification and location lookup; the cap does not
-grow during the search. The quest-level gap is checked at each simulated level.
-Applying the horizon or gap restarts exploration from the selected state. Goal
-discovery identifies possible targets; the manual candidate view then uses
-`GoalActionProvider` to show actions applicable at the current simulated
-state. The preview uses `TravelTimeModel` to resolve a stop among its
-candidate points from the current simulated position, then `GoalActionCost`
-to show task and transport-time estimates separately. Manual candidate
-traversal sends its original search state and the selected route-key/travel
-prefix back to the planner, so each preview follows the same branch and action
-order as optimizer search. The displayed branch order is not a recommendation
-of a globally optimal next action.
+Refreshing the same tab keeps the pasted export, target selection,
+planning-horizon input, task-source choices, search text, and search
+diagnostics. It does not reload a character or restore route history.
+**Complete all tasks** makes every task from the selected sources required;
+the planning horizon caps quest levels from the starting player level, and the
+cap does not grow during search. Known out-of-range quests are filtered before
+starter classification and location lookup. **Reach level** considers every
+task source, makes eligible tasks optional, and stops at the selected level;
+quest data loads automatically through that level, without manual source
+filters or a planning-horizon setting. Goal discovery identifies possible
+targets; the manual candidate view then uses `GoalActionProvider` to show
+actions applicable at the current simulated state. The preview uses
+`TravelTimeModel` to resolve a stop among its candidate points from the current
+simulated position, then `GoalActionCost` to show task and transport-time
+estimates separately. Manual candidate traversal sends its original search
+state and the selected route-key/travel prefix back to the planner, so each
+preview follows the same branch and action order as optimizer search. The
+displayed branch order is not a recommendation of a globally optimal next
+action.
 For an incomplete reach-level goal, the web planner also offers a `Get XP`
 grind action when no other action is currently applicable; optimization uses
 the same fallback. The live game planner is not changed by this web-first
@@ -119,10 +120,13 @@ new pickups, without hiding quests already in the log. Search still checks eligi
 against each simulated state. Unknown quest levels are excluded and reported
 once with their quest IDs under **Diagnostics**.
 
-The task-source checkboxes control goal discovery, available actions, action
-application, and optimization using the addon's planner settings. Unless changed
-in the current tab, selections reflect the state's settings. Changing a source clears stale
-candidate actions; refresh candidates or optimize again. Route history is kept.
+In **Complete all tasks** mode, the task-source checkboxes control goal
+discovery, available actions, action application, and optimization using the
+addon's planner settings. Unless changed in the current tab, selections
+reflect the state's settings. Changing a source clears stale candidate
+actions; refresh candidates or optimize again. Route history is kept. In
+**Reach level** mode, saved source selections remain untouched but are ignored
+while all sources are considered.
 Disabling Mob-drop quests excludes item-started quests whose starter drops from NPCs,
 including quest 91741 (Nibbled-On Book, starter item 247834). This does not disable
 progress on an already accepted quest; active quests have their own source filter.
@@ -198,12 +202,18 @@ During route search, projected quest discovery reuses a shortlist per player
 level. Quests whose minimum acceptance level is above the player's level are
 not rechecked until the player reaches that level. Same-level prerequisite
 changes still trigger eligibility checks for the shortlist.
-The Target Goals flow puts path options before **Load tasks**, shows the loaded
-goals and task requirements, and enables **Build route** only while that loaded
-snapshot still matches the selected state and options. While a plan job is
-running, **Build route** becomes **Pause**; pausing preserves the current route
-and search, and the same control resumes that job. Selecting a planned step
-switches to that step's captured state export and refreshes the candidates.
+The Target Goals flow puts the target mode and applicable path options before
+**Load tasks**, shows the loaded goals and task requirements, and enables
+**Build route** only while that loaded snapshot still matches the selected
+state and options. While a plan job is running, **Build route** becomes
+**Pause**; pausing preserves the current route and search, and the same
+control resumes that job. State selection and route navigation remain
+available during a build. Those requests use a separate runtime so they
+cannot change the state being searched. Planning settings remain editable;
+changing them stops the current search and prevents using its result. If
+target-task inputs changed, load tasks again before building a replacement
+route. Selecting a planned step switches to that step's captured state export
+and refreshes the candidates.
 Build route can also capture a bounded search tree (up to 1,000 trace entries).
 Expand its branches to inspect costs, lower bounds, duplicate state prunes,
 incumbent improvements, and branches cut by the current best, or open the
@@ -250,6 +260,24 @@ local applied = runtime:apply_task(states.lvl1human, "quest:33:accept")
 local tasks = runtime:get_tasks(applied.stateExport)
 local plan = runtime:build_plan(applied.stateExport, { settings = ... })
 ```
+
+## Inspecting a provided state
+
+Use the state inspector instead of assembling ad hoc service calls when a
+Questie task is missing or unexpectedly ranked:
+
+```powershell
+lua offline\inspect_state.lua nearby_quest_not_available
+lua offline\inspect_state.lua tests\character_state.txt --top 15
+```
+
+It reports the state position and available tasks ranked by travel time, lists
+quest tasks that enter as the planning horizon is widened, and probes the next
+few player levels with a wide horizon to expose level-gated tasks. Use
+`--horizons N` and `--levels N` to control how far the diagnostic probes go.
+The default report
+uses the task snapshot's travel-time order; add `--preview` for the more
+expensive exact planner candidate order at the current and first widened horizon.
 
 The online addon's WoW client is the authority for live state. It reads
 snapshots and observes events through the live WoW adapter; it does not use

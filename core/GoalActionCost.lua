@@ -16,12 +16,16 @@ local function hasWorldPoint(point)
     and number(point.x) and number(point.y)
 end
 
-local function taskSeconds(stop)
+local function taskSeconds(stop, options)
+  if type(options.taskSecondsForState) == "function" then
+    local seconds, estimateError =
+      options.taskSecondsForState(stop, tonumber(options.playerLevel))
+    if seconds == nil then return nil, estimateError end
+    return tonumber(seconds)
+  end
   local seconds = stop.estimatedTaskSeconds
   if seconds == nil then return 0 end
-  seconds = tonumber(seconds)
-  if not number(seconds) or seconds < 0 then return nil end
-  return seconds
+  return tonumber(seconds)
 end
 
 local function estimateTravel(travelTime, fromPoint, toPoint, title, options)
@@ -45,8 +49,12 @@ function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
     return nil, "A task action is required to estimate its cost."
   end
 
-  local taskEstimate = taskSeconds(stop)
+  local taskEstimate, taskEstimateError = taskSeconds(stop, options)
   if taskEstimate == nil then
+    return nil, taskEstimateError or "The estimated task duration is invalid for "
+      .. tostring(stop.questTitle or stop.kind) .. ".", nil
+  end
+  if not number(taskEstimate) or taskEstimate < 0 then
     return nil, "The estimated task duration is invalid for "
       .. tostring(stop.questTitle or stop.kind) .. ".", nil
   end

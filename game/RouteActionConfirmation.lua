@@ -42,6 +42,61 @@ function Confirmation.ExpectedAction(step)
   end
 end
 
+function Confirmation.BuildPlannedQuestTaskIndex(steps, unmappedGroups,
+    plannerInputs)
+  local index = {
+    objectives = {},
+    accepts = {},
+    turnIns = {},
+  }
+  local function record(task)
+    if type(task) ~= "table" then return end
+    local questID = tonumber(task.questID)
+    local objectiveID = tonumber(task.questObjectiveIndex)
+    if task.kind == "objective" and questID and objectiveID then
+      index.objectives[questID] = index.objectives[questID] or {}
+      index.objectives[questID][objectiveID] = true
+    elseif task.kind == "availableQuest" and questID then
+      index.accepts[questID] = true
+    elseif task.kind == "turnin" and questID then
+      index.turnIns[questID] = true
+    elseif task.kind == "bookTurnIn" then
+      local bookQuestID = tonumber(task.bookQuestID or task.questID)
+      if bookQuestID then index.turnIns[bookQuestID] = true end
+      for _, book in ipairs(task.bookTasks or {}) do
+        local taskQuestID = type(book) == "table"
+          and tonumber(book.questID or book.bookQuestID)
+        if taskQuestID then index.turnIns[taskQuestID] = true end
+      end
+    end
+  end
+  local function recordTasks(tasks)
+    for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+      record(task)
+    end
+  end
+
+  recordTasks(steps)
+  for _, group in ipairs(type(unmappedGroups) == "table" and unmappedGroups or {}) do
+    for _, row in ipairs(group.items or {}) do
+      record(row.task)
+    end
+  end
+
+  if type(plannerInputs) == "table" then
+    recordTasks(plannerInputs.tasks)
+    recordTasks(plannerInputs.optionalTasks)
+    local context = plannerInputs.planningContext
+    if type(context) == "table" then
+      recordTasks(context.conditionalTasks)
+      for _, row in ipairs(context.unmappedRows or {}) do
+        record(row.task)
+      end
+    end
+  end
+  return index
+end
+
 local function copyFields(value)
   local copy = {}
   for key, item in pairs(type(value) == "table" and value or {}) do
@@ -223,7 +278,9 @@ function Confirmation.ApplyBagItemProgress(steps, bagItems)
           end
           replacement.progressText = string.format("%d/%d", current, required)
           changedCount = changedCount + 1
-          if (previous >= required) ~= satisfied then
+          if (step.objectiveSatisfied == true) ~= satisfied
+            or (step.preQuestCollectible == true
+              and (step.precollectSatisfied == true) ~= satisfied) then
             thresholdChanged = true
           end
         end
@@ -413,6 +470,12 @@ function Confirmation.ApplyToRoute(steps, index, result, replacements)
             updated.progressText = string.format("%s/%s",
               tostring(updated.objectiveCurrent), tostring(updated.objectiveRequired))
           end
+        end
+        if tonumber(updated.objectiveCurrent) == tonumber(step.objectiveCurrent)
+          and tonumber(updated.objectiveRequired) == tonumber(step.objectiveRequired)
+          and updated.objectiveText == step.objectiveText
+          and updated.progressText == step.progressText then
+          return steps, index, false
         end
       end
       nextSteps[#nextSteps + 1] = updated

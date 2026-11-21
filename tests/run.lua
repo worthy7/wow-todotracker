@@ -961,7 +961,9 @@ buildLifecycleSpecs(Harness, fixtures, loadAddonChunk)
 local buildSimulationSpecs = dofile(TESTS_DIR .. "\\simulation_spec.lua")
 buildSimulationSpecs(Harness, fixtures, loadAddonChunk)
 local buildGoalSpecs = dofile(TESTS_DIR .. "\\goal_spec.lua")
-buildGoalSpecs(Harness, ToDo, loadAddonChunk, testStates)
+local RouteSearchComparison =
+  dofile(TESTS_DIR .. "\\route_search_comparison.lua")
+buildGoalSpecs(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison)
 local buildGoalActionComponentsSpecs =
   dofile(TESTS_DIR .. "\\goal_action_components_spec.lua")
 buildGoalActionComponentsSpecs(Harness, ToDo)

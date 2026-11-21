@@ -20,6 +20,8 @@ fake quest/task candidates without loading QuestieDB:
 
 ```powershell
 lua tests\run_lua.lua "bounded goal search finds the cheapest feasible quest sequence"
+lua tests\run_lua.lua "all-task search batches town quests around unlocked chain stages"
+lua tests\run_lua.lua "goal-directed search reranks actions from the current point"
 lua tests\run_lua.lua "goal search handles more than 96 candidate tasks exactly"
 lua tests\run_lua.lua "all-task search adds a safe remaining-travel lower bound"
 lua tests\run_lua.lua "shared route optimizer orders quest prerequisites without a client"
@@ -31,15 +33,32 @@ lua tests\run_lua.lua "travel models isolate explicit character snapshots withou
 lua tests\run_lua.lua "all-task nearest-action ordering improves the early incumbent"
 ```
 
-The search-order comparison runs the same quest pickup/objective scenario with
-the current input order and the default nearest-action-first order. It
-reports the best route and action-hop count at capped expansion checkpoints,
-then verifies both orders reach the same exact final cost. The previous
-input-order strategy remains available for comparisons through
-`searchOrder = "input"`. It also runs 100 warm wall-clock trials with
-`socket.gettime()` and reports candidate-ranking, pure-sort, and search
-navigation time shares. Timing collection is opt-in through
-`searchTimingClock`; normal planner runs do not invoke the clock.
+The search-order comparison contrasts input ordering with nearest-action
+ordering for the same all-task quest scenario. It reports first-route quality,
+exact route cost, expansions, and runs 100 warm timing trials. Timing
+collection is opt-in through `searchTimingClock`; normal planner runs do not
+invoke the clock.
+
+Kill and collect task durations use the midpoint of the selected target's
+level range. The current estimate doubles per five mob levels above the
+simulated player level and bottoms out at one quarter for lower-level mobs.
+The planner re-estimates task time at each simulated level; travel cost remains
+separate. This multiplier is a provisional planning assumption, not a
+live-measured duration curve. Quest-level and Elite-level differences do not
+block simulated actions; actual `requiredPlayerLevel` requirements remain
+enforced.
+
+The town-chain scenario models two follow-up quests unlocked by hand-ins plus
+two town quests whose objectives share those chain locations. All stages are
+required tasks; follow-up pickups and their tasks are present but availability-
+gated until the prerequisite hand-in. The test checks the known-optimal travel
+path and records the first and first-optimal solutions. Candidate ordering is a
+search heuristic; quest-chain availability remains an exact state transition,
+and the travel-time function remains solely responsible for route cost. A separate small goal-directed test protects current-point
+candidate ranking for reach-level searches.
+`tests/route_search_comparison.lua` captures incumbent paths and applicable
+action-order events, then prints a reusable side-by-side path and split report
+for these synthetic search scenarios.
 
 The geometry boundary test loads a separate namespace without client ports or
 map APIs. XP-grind action tests likewise provide resolved enemy points without
@@ -68,6 +87,11 @@ node tests\offline_web_ui_spec.js
 node tests\optimizer_visualizer_spec.js
 ```
 
+The offline web UI test also checks that reach-level mode hides manual task
+filters, sends every source as enabled, and automatically scopes quest data
+through its target level, while returning to all-tasks mode restores the
+saved filter selections.
+
 This executes the actual page script with a small DOM fake and checks state
 summaries, candidate destinations, action tooltips, and manual/optimized route
 locations. It distinguishes normalized UI-map percentages from raw world
@@ -91,10 +115,23 @@ lua tests\run_lua.lua "all-task search proves a route without repeatedly spendin
 
 The benchmark runs the `lvl1human` level-two and all-selected-tasks targets
 with a one-level planning window. Its arguments are the expansion cap and
-the number of warm-runtime trials. Compare search time, expansion count,
-best route cost, and status together: a capped `bestFound` run is not an
-optimality proof. The focused Lua test checks exact solutions when
-Hearthstone helps and when it does not.
+the number of warm-runtime trials. An optional third argument selects
+`depthFirst`, `aStar`, or `dijkstra` ordering for the all-task search; an
+optional fourth argument caps its queued states. Reach-level searches remain
+depth-first. Compare search time, queue size, expansion count, best route cost,
+and status together: a capped `bestFound` run is not an optimality proof. The
+focused Lua test checks that best-first modes prove the same exact small-case
+route and report queue-limit interruptions. These modes are diagnostic only;
+the measured `lvl1human` case currently favors depth-first search, so it remains
+the production default.
+
+Travel-time route ordering also runs a dependency- and quest-log-aware exact
+stop-order search for routes of at most 12 located stops, capped at 100,000
+search states. It minimizes travel time over the current stop locations; XP
+objectives, unlocated stops, larger routes, and state-cap exhaustion retain
+the existing greedy plus dependency-safe 2-opt path. The exact-order regression
+checks a nontrivial Euclidean route and groups dungeon objectives after their
+entry without revisiting that location.
 
 For a single reach-level goal, the search reuses goal evaluations at the
 same projected level. XP and quest state still drive simulation, and the
@@ -177,6 +214,9 @@ pre-acceptance Blue Pearl objective is simulated as bag acquisition and seeds
 objective progress when the quest is accepted. Quest 338 also verifies that
 chapter items rewarded by child quests expand to their actual page objectives
 instead of appearing as unmapped item drops.
+Quest 348 verifies that its repeatable child quest 349 is discovered from
+QuestieDB parent/child metadata and that the child's mapped hand-in precedes the
+parent's objectives.
 Quest 1175 verifies that mob XP uses its 10/10/6 required kill counts from
 QuestieDB objective text rather than the icon slots in the raw objective tuples.
 Quest 94316 verifies that accepting a previously unplanned, item-started quest
@@ -262,9 +302,8 @@ The browser, Lua runtime, and usage instructions live in
   sources. A changed route input, player position, or planner setting makes the
   snapshot stale; reload Target Goals before building from it. Status,
   location, progress, level, requirements, and notes have separate columns.
-  The Quests tab also exposes the shared task-level gap constraint. The Location
-  column uses planner-usable route points, and tasks without one appear first
-  so missing locations are immediately visible.
+  The Location column uses planner-usable route points, and tasks without one
+  appear first so missing locations are immediately visible.
 - The master catalog snapshots route-transport data without traversing the
   world-map hierarchy or querying global taxi-node maps.
 - Quest availability consumers share a session-cached Questie provider; its
@@ -469,9 +508,9 @@ client is strict: missing WoW APIs do not fall through to real client globals.
   previews.
 - Quest candidates use a fixed planning window through the real player's build-time
   level plus four levels by default. Newly discovered Questie quests use that same
-  ceiling even after simulated level-ups; the separate quest-level path constraint
-  continues to evaluate each action against the simulated level. A real level-up
-  rebuilds the plan with a new window.
+  ceiling even after simulated level-ups. Quest difficulty affects estimated task
+  duration rather than action eligibility; a real level-up rebuilds the plan with
+  a new window.
 - `ToDo.RouteSimulation.Run(initialState, actions, availabilityProvider,
   dependencies)` evaluates the initial route and then recollects/reoptimizes
   after each action by default. Incremental update callbacks can handle other

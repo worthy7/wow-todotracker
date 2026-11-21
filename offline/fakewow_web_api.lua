@@ -3,7 +3,8 @@
 -- Every POST carries the TTFW state export it operates on and receives the
 -- resulting state export back; the browser owns its own undo history. The
 -- only server-side mutable slot is the single active plan-build job, which
--- the server loop advances between requests.
+-- the server loop advances between requests. While it runs, independent
+-- scenario requests use a separate runtime so they cannot reseed its state.
 local API = {}
 
 API.MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -95,17 +96,12 @@ local function validateSettings(value)
     if not isObject(constraints) then
       badRequest("Planner path constraints must be a JSON object.")
     end
-    for _, setting in ipairs({
-      { "questLevelGap", 0, 60, "Quest-level gap" },
-      { "eliteQuestLevelLead", 0, 60, "Elite quest level lead" },
-      { "planningHorizonLevels", 1, 60, "Planning horizon" },
-    }) do
-      local entry = constraints[setting[1]]
-      if entry ~= nil and (type(entry) ~= "number" or entry ~= math.floor(entry)
-        or entry < setting[2] or entry > setting[3]) then
-        badRequest(setting[4] .. " must be a whole number from "
-          .. setting[2] .. " to " .. setting[3] .. ".")
-      end
+    local planningHorizon = constraints.planningHorizonLevels
+    if planningHorizon ~= nil
+      and (type(planningHorizon) ~= "number"
+        or planningHorizon ~= math.floor(planningHorizon)
+        or planningHorizon < 1 or planningHorizon > 60) then
+      badRequest("Planning horizon must be a whole number from 1 to 60.")
     end
   end
   return settings
@@ -133,6 +129,7 @@ local job = {
   nextID = 1,
   active = nil,
   latest = nil,
+  interactionRuntime = nil,
 }
 
 local function jobStatus(record)
@@ -274,9 +271,8 @@ local function execute(path, payload, runtime)
     return { formatVersion = 1, job = jobStatus(job.active) }
   end
 
-  requireNoActiveJob()
-
   if path == "/api/plan" then
+    requireNoActiveJob()
     local state = validateState(payload)
     local settings = validateSettings(payload)
     local capture = payload.captureSearchTree or false
@@ -434,7 +430,16 @@ function API.ValidateRequest(value)
 end
 
 function API.Handle(path, payload, runtime)
-  local ok, result, errorResponse = pcall(execute, path, payload, runtime)
+  local requestRuntime = runtime
+  if job.active and path ~= "/api/plan" and path ~= "/api/plan/job"
+    and path ~= "/api/plan/events" and path ~= "/api/plan/cancel"
+    and path ~= "/api/plan/pause" and path ~= "/api/plan/resume" then
+    if not job.interactionRuntime then
+      job.interactionRuntime = service.NewRuntime()
+    end
+    requestRuntime = job.interactionRuntime
+  end
+  local ok, result, errorResponse = pcall(execute, path, payload, requestRuntime)
   if ok then
     if result then return 200, result end
     return errorResponse.status, errorResponse
@@ -463,6 +468,7 @@ function API.StepJob(sliceSeconds)
       record.finishedAt = os.clock()
       appendSearchEvent(record, { type = "finished", status = "failed" })
       job.active = nil
+      job.interactionRuntime = nil
       return
     end
     if result.done then
@@ -484,6 +490,7 @@ function API.StepJob(sliceSeconds)
         error = record.error,
       })
       job.active = nil
+      job.interactionRuntime = nil
       return
     end
     if result.progress then record.progress = result.progress end

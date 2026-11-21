@@ -651,6 +651,12 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               progressText = string.format("%d/%d", itemCount, itemRequired)
             end
           end
+          local itemMobDetails = goal.kind == "item"
+            and (sources.itemFallbackIncludes(fallbackOption, "farming")
+              or fallbackOption.id == "none")
+            and QuestObjectiveRules.ItemMobDetails(itemSources)
+          local objectiveTitle = label
+            .. (itemMobDetails and (" - " .. itemMobDetails) or "")
           local objectiveDetails = {}
           local mobXPTargets, mobXPReason
           local mobTargetIDs = QuestObjectiveRules.MobTargetIDs(
@@ -794,7 +800,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               objectiveCurrent = tonumber(objective.numFulfilled) or 0,
               objectiveRequired = tonumber(objective.numRequired),
               questTitle = questTitle,
-              objectiveText = label,
+              objectiveText = objectiveTitle,
               mobTargetName = mobTargetName,
               mobTargetNames = goal.kind == "item"
                 and (sources.itemFallbackIncludes(fallbackOption, "farming")
@@ -843,7 +849,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               objectiveCurrent = tonumber(objective.numFulfilled) or 0,
               objectiveRequired = tonumber(objective.numRequired),
               questTitle = questTitle,
-              objectiveText = label,
+              objectiveText = objectiveTitle,
               mobTargetName = mobTargetName,
               mobTargetNames = extraObjectiveNames
                 or (itemSources and itemSources.questieMobDropNames),

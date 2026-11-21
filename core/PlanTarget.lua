@@ -69,10 +69,6 @@ function PlanTarget.BuildRuntimeGoalPlan(value, constraints)
   return ToDo.GoalModel.NormalizePlan({
     goals = goals,
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
-    constraints = {
-      questLevelGap = normalizedConstraints.questLevelGap,
-      eliteQuestLevelLead = normalizedConstraints.eliteQuestLevelLead,
-    },
   })
 end
 

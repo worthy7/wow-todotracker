@@ -114,6 +114,90 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(lifecycle:IsBuildCurrent(firstBuild))
   end)
 
+  Harness.test("quest changes only prevent route restoration when reconciliation changed it", function()
+    local lifecycle = ToDo.RouteBuildLifecycle.New()
+    local frame = { buildingRoute = true }
+
+    Harness.assertFalse(lifecycle:MarkRouteChangedDuringBuild(frame, "route-a", "route-a"))
+    Harness.assertNil(frame.routeBuildStateChangedDuringBuild,
+      "an unrelated quest-state delta must not discard the previous route")
+    Harness.assertTrue(lifecycle:ShouldRestorePreviousRoute(
+      "stale", false, frame.routeBuildStateChangedDuringBuild))
+
+    Harness.assertTrue(lifecycle:MarkRouteChangedDuringBuild(frame, "route-a", "route-b"))
+    Harness.assertTrue(frame.routeBuildStateChangedDuringBuild,
+      "a confirmed planned action must preserve its in-place route reconciliation")
+    Harness.assertFalse(lifecycle:ShouldRestorePreviousRoute(
+      "stale", false, frame.routeBuildStateChangedDuringBuild))
+  end)
+
+  Harness.test("stale optimization restores the last visible route only when reconciliation empties it", function()
+    local lifecycle = ToDo.RouteBuildLifecycle.New()
+    local visibleRoute = {
+      { routeKey = "quest-objective:621:1" },
+      { routeKey = "quest-objective:700:1" },
+    }
+
+    Harness.assertTrue(lifecycle:ShouldRestoreVisibleRoute(
+      "stale", {}, visibleRoute))
+    Harness.assertFalse(lifecycle:ShouldRestoreVisibleRoute(
+      "stale", { { routeKey = "quest-objective:700:1" } }, visibleRoute),
+      "an already retained route is not replaced")
+    Harness.assertFalse(lifecycle:ShouldRestoreVisibleRoute(
+      "cancelled", {}, visibleRoute),
+      "manual cancellation keeps its existing behavior")
+    Harness.assertFalse(lifecycle:ShouldRestoreVisibleRoute(
+      "stale", {}, {}),
+      "an empty prior route is not restored")
+  end)
+
+  Harness.test("stale optimization restores confirmed objective progress, including an empty route", function()
+    local lifecycle = ToDo.RouteBuildLifecycle.New()
+
+    Harness.assertTrue(lifecycle:ShouldRestoreReconciledRoute(
+      "stale", true, { routeSteps = {} }))
+    Harness.assertFalse(lifecycle:ShouldRestoreReconciledRoute(
+      "stale", false, { routeSteps = {} }))
+    Harness.assertFalse(lifecycle:ShouldRestoreReconciledRoute(
+      "cancelled", true, { routeSteps = {} }))
+    Harness.assertFalse(lifecycle:ShouldRestoreReconciledRoute(
+      "stale", true, nil))
+  end)
+
+  Harness.test("stale optimization keeps remaining tasks after a kill objective completes", function()
+    Harness.assertTrue(confirmationLoaded, confirmationLoadError)
+    local lifecycle = ToDo.RouteBuildLifecycle.New()
+    local route = {
+      {
+        kind = "objective",
+        questID = 9001,
+        questObjectiveIndex = 1,
+        objectiveText = "Kill Captain Stillwater",
+        objectiveCurrent = 0,
+        objectiveRequired = 1,
+        routeKey = "quest-objective:9001:1",
+      },
+      {
+        kind = "objective",
+        questID = 9002,
+        questObjectiveIndex = 1,
+        objectiveText = "Complete the next task",
+        routeKey = "quest-objective:9002:1",
+      },
+    }
+
+    local remaining, _, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
+      route, 1, {
+        status = "confirmed",
+        expected = { type = "completeQuestObjective", questID = 9001 },
+      }, {})
+    Harness.assertTrue(applied)
+    Harness.assertEqual(1, #remaining)
+    Harness.assertEqual("quest-objective:9002:1", remaining[1].routeKey)
+    Harness.assertTrue(lifecycle:ShouldRestoreReconciledRoute(
+      "stale", true, { routeSteps = remaining }))
+  end)
+
   Harness.test("refreshes during a build are coalesced and survive until finish", function()
     local lifecycle = ToDo.RouteBuildLifecycle.New()
     local buildGeneration = lifecycle:BeginBuild(true)
@@ -145,7 +229,7 @@ return function(Harness, fixtures, loadAddonChunk)
           [13] = { requiredLevel = 1, level = 13, preQuestSingle = { 12 } },
         })[questID]
       end,
-    }, { availableQuestLevelGap = 5 })
+    })
     local client = fixtures.FakeWoWClient.new({
       level = 50,
       quests = { [12] = { active = true } },
