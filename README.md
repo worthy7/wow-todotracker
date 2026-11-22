@@ -105,11 +105,14 @@ Level-goal searches also prune with an optimistic remaining-XP bound: the
 cheapest activity time (objectives valued by mob XP plus a share of their
 turn-in XP, topped up by XP grinding when offered) that could earn the XP
 still needed. It ignores travel, so it is loose when travel dominates.
-Candidates are tried nearest-first from the current point. The ranking is
-cached per travel context (position, level, hearthstone use, known flight
-paths), because many search nodes share one position; finished tasks are
-skipped while iterating, so the cached order stays valid and route costs
-remain exact.
+Candidates are tried nearest-first from the current point, ranked by travel
+plus activity time; finished tasks sort last, and ranking only steers the
+search, so route costs remain exact. A dungeon entry's rank is divided among
+the pending in-dungeon objectives and hand-ins of quests already held, so the
+search enters a dungeon once several of its quests are in the log and does
+them in one visit. A dungeon visit is estimated at 20 minutes, scaled by the
+level of the mobs its quest objectives target (doubling per five levels above
+the player and halving per five below, as for open-world objectives).
 Rebuild the data after QuestieDB or MapWise updates with
 `lua offline\build_walk_network.lua` (about 40 minutes of MapWise
 measurement; `--continent`, `--cell`, `--radius`, `--neighbors`, and `--out`
@@ -140,7 +143,8 @@ During a build, the control pauses and resumes the same search; pausing keeps
 the current best route visible. Changing Target Goals options marks the loaded
 snapshot dirty and requires another load before a new build.
 
-The search explores routes up to 50 actions deep. When it finds a partial
+The search explores routes up to 1000 actions deep, enough for long leveling
+routes such as level 1 to 23 with one Deadmines visit. When it finds a partial
 route, it shows it while continuing to look for a faster one or a complete
 route, until the search finishes or reaches the in-game three-minute budget.
 Complete its steps and rebuild to plan the remaining work.

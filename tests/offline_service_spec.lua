@@ -157,7 +157,7 @@ return function(Harness)
       Harness.assertTrue(choices > 0)
     end)
 
-    Harness.test("depth-limited all-task build publishes a usable partial route", function()
+    Harness.test("all-task builds beyond 50 actions complete within the default depth", function()
       local function build(taskGrouping)
         return runtime:build_plan(service.LoadNamedStates().lvl1human, {
           captureSearchTree = true,
@@ -169,20 +169,14 @@ return function(Harness)
           },
         })
       end
+      -- Ungrouped, the route is longer than the former 50-action default.
       local snapshot = build("off")
       Harness.assertEqual("rebuilt", snapshot.status, snapshot.message)
-      Harness.assertEqual(50, #snapshot.route)
-      Harness.assertEqual("partial", snapshot.summary.goalSearch.status)
-      Harness.assertTrue(snapshot.summary.goalSearch.partial)
-      Harness.assertFalse(snapshot.summary.goalSearch.exact)
-      Harness.assertEqual("maxExpansions", snapshot.summary.goalSearch.terminationReason)
-      Harness.assertStringContains(snapshot.message, "partial route")
-      Harness.assertStringContains(snapshot.message, "rebuild")
-      Harness.assertNotNil(snapshot.route[1].routeKey)
-      Harness.assertEqual(51, #snapshot.stateSnapshots)
+      Harness.assertEqual("bestFound", snapshot.summary.goalSearch.status)
+      Harness.assertTrue(snapshot.summary.goalSearch.partial ~= true)
+      Harness.assertTrue(#snapshot.route > 50, tostring(#snapshot.route))
+      Harness.assertEqual(#snapshot.route + 1, #snapshot.stateSnapshots)
 
-      -- Default Fast grouping fits every selected task within the 50-action
-      -- depth by planning hub and area stops as single actions.
       local grouped = build(nil)
       Harness.assertEqual("rebuilt", grouped.status, grouped.message)
       Harness.assertEqual("replace", grouped.summary.goalSearch.taskGrouping)

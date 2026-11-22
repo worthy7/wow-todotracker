@@ -1366,13 +1366,13 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual("optimalWithinCandidates", info.status)
     Harness.assertTrue(info.exact)
     Harness.assertEqual(98, info.candidateCount)
-    Harness.assertEqual(50, info.maxDepth)
+    Harness.assertEqual(1000, info.maxDepth)
     Harness.assertEqual(2, #searched)
     Harness.assertEqual("book-turn-in:97", searched[1].routeKey)
     Harness.assertEqual("book-turn-in:98", searched[2].routeKey)
   end)
 
-  Harness.test("goal search enforces a configurable default action-depth limit", function()
+  Harness.test("goal search enforces a configurable action-depth limit", function()
     local bags, route = {}, {}
     local previousRouteKey
     for index = 1, 51 do
@@ -1411,6 +1411,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
         requireAllTasks = true,
         captureSearchTree = true,
         searchAlgorithm = "aStar",
+        maxDepth = 50,
       })
 
     Harness.assertNotNil(limited, limitError)
@@ -1429,7 +1430,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
       goals = { { id = 1, type = Goals.TYPE_BOOKS, target = 51 } },
     }
     local goalPartial, goalInfo, goalError = Planner.SearchRoute(
-      route, bookPlan, state, origin, travelTime)
+      route, bookPlan, state, origin, travelTime, { maxDepth = 50 })
     Harness.assertNotNil(goalPartial, goalError)
     Harness.assertEqual(50, #goalPartial)
     Harness.assertEqual("partial", goalInfo.status)
@@ -1441,7 +1442,8 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     local boundaryRoute = {}
     for index = 1, 50 do boundaryRoute[index] = route[index] end
     local boundary, boundaryInfo, boundaryError = Planner.SearchRoute(
-      boundaryRoute, plan, state, origin, travelTime, { requireAllTasks = true })
+      boundaryRoute, plan, state, origin, travelTime,
+      { requireAllTasks = true, maxDepth = 50 })
     Harness.assertNotNil(boundary, boundaryError)
     Harness.assertEqual(50, #boundary)
     Harness.assertEqual("optimalWithinCandidates", boundaryInfo.status)

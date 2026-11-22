@@ -136,6 +136,20 @@ route and report queue-limit interruptions. These modes are diagnostic only;
 the measured `lvl1human` case currently favors depth-first search, so it remains
 the production default.
 
+The Deadmines regression benchmark measures how quickly the first complete
+`lvl1human` route to level 23 groups The Deadmines:
+
+```powershell
+lua tests\benchmark_deadmines.lua [cpuBudgetSeconds=60] [targetLevel=23]
+```
+
+It passes (exit code 0) when the first complete route enters The Deadmines
+once, turns in all seven Deadmines quests, and does every Deadmines objective
+in that visit with no other quest's step in between, within the CPU budget.
+Setup (about 25 seconds) is not counted; the goal search currently takes about
+15 seconds. Without the dungeon-entry rank share, the first route skips The
+Deadmines.
+
 Travel-time route ordering also runs a dependency-aware exact
 stop-order search for routes of at most 12 located stops, capped at 100,000
 search states. It minimizes travel time over the current stop locations; XP
@@ -377,8 +391,10 @@ The browser, Lua runtime, and usage instructions live in
   turn-ins, book pickup/hand-in, and level transitions in a depth-first
   branch-and-bound shortest-estimated-time search over the collected candidate
   stops, including an available Hearthstone as an optional single-use travel
-  leg. Production search defaults to a 50-action depth limit, configurable
-  with the goal planner's `maxDepth` option. With `taskGrouping = "replace"`
+  leg. Production search defaults to a 1000-action depth limit, configurable
+  with the goal planner's `maxDepth` option. A level 1 to 23 route needs about
+  600 depth levels even with grouping (it reaches The Deadmines near action
+  680), so a 50-action limit cannot see that far. With `taskGrouping = "replace"`
   clusters are mandatory: area actions (every eligible objective within
   300 yd) and hub turn-ins (every eligible turn-in within 300 yd) stand in for
   the single actions they cover, each costing one depth level and simulated
@@ -474,6 +490,10 @@ The browser, Lua runtime, and usage instructions live in
 - Buying a collect objective from the Auction House costs no activity time, and
   the goal action cost picks an Auction House candidate over the travel-closest
   farm when its travel beats the farm's travel plus farming time.
+- QuestieDB dungeon entrances adopt the OneForAll key when the dungeon names
+  match (ignoring a leading "The"), so a quest mapped only by QuestieDB and one
+  mapped by OneForAll share a single `dungeon-entry:<key>` step. Wing-split
+  instances such as Scarlet Monastery keep separate QuestieDB keys.
 - Quest items sold only by vendors (Dry Times, 116) get vendor-category
   objective stops with no activity time, not the quest hand-in fallback.
 - A travel model built inside the route-build coroutine skips work-slice yields

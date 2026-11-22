@@ -483,7 +483,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   end
   local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
   local maxExpansions = tonumber(options.maxExpansions)
-  local maxDepth = options.maxDepth == nil and 50 or tonumber(options.maxDepth)
+  local maxDepth = options.maxDepth == nil and 1000 or tonumber(options.maxDepth)
   -- "replace": nearby-stop clusters are mandatory and stand in for the single
   -- actions they cover; "off": every task is its own action. Callers opt in;
   -- the addon setting defaults to "replace".
@@ -1091,6 +1091,37 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   -- last without a travel estimate, and estimates are kept for the candidate
   -- loop. Projected candidate states are not kept, so a deep path does not
   -- retain every sibling's state.
+  -- A dungeon entry's value is the held-quest work it unlocks, so its rank
+  -- (not its cost) is shared among those pending stops; the entry then sorts
+  -- early once several of its quests are in the log.
+  local entryDependents, entryDependentsRouteSize = {}, 0
+  local function entryRankShare(stop, node)
+    if stop.kind ~= "dungeonEntry" or type(stop.routeKey) ~= "string" then
+      return 1
+    end
+    if entryDependentsRouteSize ~= #route then
+      entryDependents, entryDependentsRouteSize = {}, #route
+      for index, candidate in ipairs(route) do
+        for _, key in ipairs(candidate.requiredStopKeys or {}) do
+          local list = entryDependents[key] or {}
+          entryDependents[key] = list
+          list[#list + 1] = index
+        end
+      end
+    end
+    local active = type(node.state) == "table"
+      and type(node.state.activeQuests) == "table" and node.state.activeQuests
+      or {}
+    local share = 0
+    for _, index in ipairs(entryDependents[stop.routeKey] or {}) do
+      local dependent = route[index]
+      if not isDone(node.done, index) and dependent.kind ~= "availableQuest"
+        and active[tonumber(dependent.questID)] then
+        share = share + 1
+      end
+    end
+    return math.max(1, share)
+  end
   local function getNodeCandidateOrder(node)
     if not nearestActionFirst and requireAllTasks then
       return orderCandidates()
@@ -1118,7 +1149,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         or entry.estimate.taskSeconds < 0 then
         return nil
       end
-      return travelSeconds + entry.estimate.taskSeconds
+      return (travelSeconds + entry.estimate.taskSeconds)
+        / entryRankShare(stop, node)
     end)
     return order, memo
   end

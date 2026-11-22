@@ -233,6 +233,14 @@ return function(Harness, fixtures, loadAddonChunk)
       points = { { c = 0, x = -12, y = 1502, questieDungeonEntrance = true,
         questieDungeonID = 1581 } },
     }
+    -- No OneForAll mapping: its QuestieDB entrance shares the OneForAll key.
+    local questiePickup = {
+      kind = "availableQuest",
+      questID = 9001,
+      questTitle = "Questie-only Deadmines starter",
+      points = { { c = 0, x = -12, y = 1502, questieDungeonEntrance = true,
+        questieDungeonID = 1581, dungeonKey = "deadmines" } },
+    }
     local sources = {
       getQuestTaskData = function()
         return { goals = {}, turnIns = { { name = "Baros",
@@ -249,21 +257,23 @@ return function(Harness, fixtures, loadAddonChunk)
         return {}
       end,
     }
-    local stops, _, warning = collector.AttachFutureStages({ pickup }, nil, {}, {
+    local stops, _, warning = collector.AttachFutureStages(
+      { pickup, questiePickup }, nil, {}, {
       collectFutureStops = function(options)
         return collector.Collect({}, {}, sources, options)
       end,
     })
     Harness.assertNotNil(stops, warning)
-    local entry
+    local entry, entryCount = nil, 0
     for _, stop in ipairs(stops) do
-      if stop.kind == "dungeonEntry" then entry = stop end
+      if stop.kind == "dungeonEntry" then entry, entryCount = stop, entryCount + 1 end
     end
-    Harness.assertNotNil(entry)
+    Harness.assertEqual(1, entryCount)
     Harness.assertEqual("dungeon-entry:deadmines", entry.routeKey)
     Harness.assertEqual("quest-accept:373", pickup.routeKey)
     Harness.assertEqual("dungeon-entry:deadmines", pickup.requiredStopKeys[1])
     Harness.assertEqual("deadmines", pickup.requiredDungeonKey)
+    Harness.assertEqual("dungeon-entry:deadmines", questiePickup.requiredStopKeys[1])
   end)
 
   Harness.test("unmapped objectives use only same-quest objective locations", function()

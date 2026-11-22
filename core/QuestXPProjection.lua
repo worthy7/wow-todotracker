@@ -485,9 +485,14 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
         or stop.questID
       if key and not dungeonKeys[key] then
         dungeonKeys[key] = true
-        seconds = seconds + 20 * 60
-        if annotate then stop.estimatedTaskSeconds = 20 * 60 end
-        addDetail(stop, "Estimated dungeon time: 20 minutes for all pending objectives.")
+        local playerLevel = projectedLevelForStop(playerLevelOrByStop, stop)
+        local duration = 20 * 60
+          * Projection.MobLevelTimeMultiplier(stop, playerLevel)
+        seconds = seconds + duration
+        if annotate then stop.estimatedTaskSeconds = duration end
+        addDetail(stop, string.format(
+          "Estimated dungeon time: %.0f minutes for all pending objectives.%s",
+          duration / 60, playerLevel and levelTimeDetail(stop, playerLevel) or ""))
       elseif annotate then
         stop.estimatedTaskSeconds = 0
       end
@@ -618,7 +623,7 @@ function Projection.EstimateStopTaskSeconds(stop, playerLevel, insideDungeon)
   if stop.kind == "objective"
     and (stop.objectiveTaskType == "kill"
       or stop.objectiveTaskType == "collect")
-    or stop.kind == "xpGrind" then
+    or stop.kind == "xpGrind" or stop.kind == "dungeonEntry" then
     return Projection.EstimateTaskSeconds({ stop }, false, playerLevel)
   end
   local seconds = tonumber(stop.estimatedTaskSeconds)

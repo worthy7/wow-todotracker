@@ -3226,6 +3226,21 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(21 * 60, dungeonSeconds,
       "dungeon objectives are covered by one 20-minute dungeon estimate")
 
+    local scaledEntry = {
+      kind = "dungeonEntry",
+      routeKey = "dungeon-entry:scaled",
+      mobXPTargets = {
+        { npcID = 801, minLevel = 17, maxLevel = 19 },
+        { npcID = 802, minLevel = 18, maxLevel = 18 },
+      },
+    }
+    Harness.assertEqual(40 * 60,
+      projection.EstimateStopTaskSeconds(scaledEntry, 13),
+      "a dungeon five levels above the player takes twice as long")
+    Harness.assertEqual(10 * 60,
+      projection.EstimateStopTaskSeconds(scaledEntry, 23),
+      "a dungeon five levels below the player takes half as long")
+
     local fallbackSeconds, fallbackCount = projection.EstimateTaskSeconds({
       { kind = "objective", objectiveTaskType = "kill" },
     })

@@ -2976,9 +2976,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
                     if #points > before then
                       -- The starter (or the mob dropping its item) is inside
                       -- the dungeon; this is only its entrance.
-                      local point = points[#points].point
-                      point.questieDungeonEntrance = true
-                      point.questieDungeonID = tonumber(areaID) or areaID
+                      ToDo.QuestieSources.MarkDungeonEntrance(points[#points].point, areaID)
                     end
                   end
                 end

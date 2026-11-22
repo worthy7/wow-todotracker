@@ -895,10 +895,30 @@ local function dungeonLocations(lib, areaID, cachedDungeons)
     type(dungeon[1]) == "string" and dungeon[1] or nil
 end
 
+-- QuestieDB area IDs and OneForAll instance IDs differ; the dungeon name is
+-- their shared identity, so both sources yield one entry stop per dungeon.
+local function dungeonNameIdentity(name)
+  return type(name) == "string" and name:lower():gsub("^the ", "") or nil
+end
+
+local function oneForAllDungeonKey(dungeonName)
+  local oneForAll = port("oneForAll")
+  local dungeons = type(oneForAll) == "table" and oneForAll.DUNGEONS
+  local identity = dungeonNameIdentity(dungeonName)
+  if not identity or type(dungeons) ~= "table" then return nil end
+  for _, dungeon in ipairs(dungeons) do
+    if type(dungeon) == "table" and dungeon.key
+      and dungeonNameIdentity(dungeon.name) == identity then
+      return tostring(dungeon.key)
+    end
+  end
+end
+
 local function markDungeonEntrance(point, dungeonID, dungeonName)
   point.questieDungeonEntrance = true
   point.questieDungeonID = dungeonID
   point.questieDungeonName = dungeonName
+  point.dungeonKey = oneForAllDungeonKey(dungeonName)
   return point
 end
 
@@ -2599,4 +2619,8 @@ end
 Q.TrackerObjectivePoints = trackerObjectivePoints
 Q.QuestExtraObjectivePoints = questExtraObjectivePoints
 Q.QuestDungeonEntrancePoints = questDungeonEntrancePoints
+Q.MarkDungeonEntrance = function(point, areaID)
+  local _, dungeonID, dungeonName = dungeonLocations(port("questieDB"), tonumber(areaID))
+  return markDungeonEntrance(point, dungeonID or tonumber(areaID) or areaID, dungeonName)
+end
 Q.QuestFinisherPoints = questFinisherPoints
