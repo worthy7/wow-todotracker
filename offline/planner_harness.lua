@@ -513,6 +513,26 @@ local function initializeMasterData()
   mapwise.Locale:Initialize(mapwise.db)
   ToDo.Ports.Set("mapwise", mapwise)
   ToDo.Ports.Set("polestar", dofile(ADDON_DIR .. "\\offline\\polestar_questdb.lua")(ADDON_DIR))
+  -- OneForAll's dungeon quest/entrance data, as used in game, when installed.
+  local oneForAllToc = ONEFORALL_DIR and io.open(ONEFORALL_DIR .. "\\OneForAll.toc", "r")
+  if oneForAllToc then
+    oneForAllToc:close()
+    local oneForAll = {}
+    local oneForAllFiles = {}
+    for line in io.lines(ONEFORALL_DIR .. "\\OneForAll.toc") do
+      local fileName = line:match("^([^#].-%.lua)%s*$")
+      if fileName and (fileName == "Data.lua" or fileName == "DungeonRegistry.lua"
+        or fileName == "DungeonData.lua" or fileName:find("^Data\\Dungeons\\")) then
+        oneForAllFiles[#oneForAllFiles + 1] = fileName
+      end
+    end
+    local oneForAllEnvironment = clientEnvironment(wowProxy)
+    for _, fileName in ipairs(oneForAllFiles) do
+      loadChunk(ONEFORALL_DIR .. "\\" .. fileName, "OneForAll", oneForAll,
+        oneForAllEnvironment)
+    end
+    ToDo.Ports.Set("oneForAll", oneForAll)
+  end
   local mapwiseReady, mapwiseError = mapwise.Provider:InitializeCatalogue()
   if not mapwiseReady then
     error(mapwiseError or "MapWise could not initialize its QuestieDB catalogue.", 0)

@@ -86,6 +86,10 @@ source evaluation.
 - **Detect:** `QUEST_ACCEPTED` plus the quest-log snapshot identifying an added
   quest ID. A mismatched or unconfirmed event is ignored; a later quest-log
   snapshot can confirm the action.
+- Added quests are only resolved into tasks once Questie reports
+  `API.isReady`. Quest-log snapshots taken during login, before Questie's
+  database initialization, are left to the route build, which also waits for
+  Questie.
 - **Source state:** `questObjectives`, `pvpQuests`, `availableQuests`, `books`.
 - **Tasks that may differ:** the new quest's objectives/turn-in, PvP tasks,
   prerequisite-unlocked quests, and book pickup/turn-in tasks.

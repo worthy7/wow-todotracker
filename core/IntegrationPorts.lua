@@ -92,7 +92,16 @@ end
 
 function Ports.Environment()
   return setmetatable({}, {
-    __index = function(_, key) return globalValue(key) end,
+    __index = function(environment, key)
+      local value = globalValue(key)
+      -- Language globals never change; caching them skips the port lookup
+      -- on every later access from hot planner loops. `print` stays dynamic
+      -- because clients may redirect output.
+      if value ~= nil and languageGlobals[key] and key ~= "print" then
+        rawset(environment, key, value)
+      end
+      return value
+    end,
     __newindex = function(_, key, value) setGlobalValue(key, value) end,
   })
 end

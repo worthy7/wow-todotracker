@@ -2475,13 +2475,9 @@ local function createWindow()
   window.taskGroupingButton:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:AddLine("Task grouping", 1, 1, 1)
-    GameTooltip:AddLine("Pickups/turn-ins at one hub and objectives in one area (300 yd) are planned as a single step.",
+    GameTooltip:AddLine("Clustered: all objectives in one area (300 yd) are done in one visit, completed quests at a hub are handed in together, and quests are picked up with others whose objectives share an area.",
       0.8, 0.8, 0.8, true)
-    GameTooltip:AddLine("Fast: groups replace individual choices (much faster, near-optimal).",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:AddLine("Exact: groups are tried alongside individual choices.",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:AddLine("Off: no grouping.", 0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine("Off: every task is planned individually.", 0.8, 0.8, 0.8, true)
     GameTooltip:Show()
   end)
   window.taskGroupingButton:SetScript("OnLeave", function() GameTooltip:Hide() end)

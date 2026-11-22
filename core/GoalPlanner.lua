@@ -484,9 +484,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   local evaluation = ToDo.GoalModel.EvaluatePlan(plan, state)
   local maxExpansions = tonumber(options.maxExpansions)
   local maxDepth = options.maxDepth == nil and 50 or tonumber(options.maxDepth)
-  -- "replace": nearby-stop bundles stand in for the single actions they cover
-  -- (fast, heuristic); "additive": bundles are extra branches (exact); "off".
-  -- Callers opt in; the addon setting defaults to "replace".
+  -- "replace": nearby-stop clusters are mandatory and stand in for the single
+  -- actions they cover; "off": every task is its own action. Callers opt in;
+  -- the addon setting defaults to "replace".
   local taskGrouping = options.taskGrouping == nil and "off" or options.taskGrouping
   local levelEvaluations = #plan.goals == 1
     and plan.goals[1].type == ToDo.GoalModel.TYPE_LEVEL and {} or nil
@@ -535,10 +535,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return nil, { status = "invalidBounds" },
       "The goal search depth limit must be a positive integer."
   end
-  if taskGrouping ~= "replace" and taskGrouping ~= "additive"
-    and taskGrouping ~= "off" then
+  if taskGrouping ~= "replace" and taskGrouping ~= "off" then
     return nil, { status = "invalidInput" },
-      "Task grouping must be replace, additive, or off."
+      "Task grouping must be replace or off."
   end
   if options.maxMemoizedStates ~= nil and (not number(maxMemoizedStates)
       or maxMemoizedStates < 1 or maxMemoizedStates ~= math.floor(maxMemoizedStates)) then
@@ -638,7 +637,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     return travelSeconds + estimate.taskSeconds
   end
-  local function orderCandidates(node)
+  local function orderCandidates(node, score)
+    score = score or function(stop) return estimateActionSeconds(stop, node) end
     if requireAllTasks then
       if not nearestActionFirst or not node then
         local indices = {}
@@ -651,8 +651,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         and searchTimingClock()
       local ranked = {}
       for index = 1, #route do
-        local stop = route[index]
-        local seconds = estimateActionSeconds(stop, node) or math.huge
+        local seconds = score(route[index], index) or math.huge
         ranked[index] = { index = index, seconds = seconds }
       end
       local sortStartedAt = orderStartedAt and searchTimingClock()
@@ -674,9 +673,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       end
       return indices
     end
-    return GoalSearchOrder.Order(route, plan, function(stop)
-      return estimateActionSeconds(stop, node)
-    end)
+    return GoalSearchOrder.Order(route, plan, score)
   end
   local function remainingTaskSeconds(done)
     local remaining = 0
@@ -1090,36 +1087,84 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return searchStateKey(done, availabilityPart, state, nextXPState,
       getPointKey(point), hearthstoneUsed)
   end
-  local orderedCandidateIndices = orderCandidates()
-  -- Per-node ranking depends only on where the node is and how it can travel,
-  -- not on which tasks are done (the loop skips those), so nodes sharing that
-  -- context reuse one order. Order only steers the search; costs stay exact.
-  local nodeOrderCache, nodeOrderCacheSize = {}, 0
-  local function knownFlightCount(state)
-    local count = 0
-    for _ in pairs(type(state.knownFlightPaths) == "table"
-      and state.knownFlightPaths or {}) do count = count + 1 end
-    for _ in pairs(type(state.flightPathStatuses) == "table"
-      and state.flightPathStatuses or {}) do count = count + 1 end
-    return count
-  end
+  -- Ranks a node's candidates in one pass: done or inapplicable stops sort
+  -- last without a travel estimate, and estimates are kept for the candidate
+  -- loop. Projected candidate states are not kept, so a deep path does not
+  -- retain every sibling's state.
   local function getNodeCandidateOrder(node)
     if not nearestActionFirst and requireAllTasks then
-      return orderedCandidateIndices
+      return orderCandidates()
     end
-    local state = node.state
-    local key = table.concat({ getPointKey(node.point), tostring(state.level),
-      tostring(node.hearthstoneUsed == true), knownFlightCount(state), #route }, "|")
-    local cached = nodeOrderCache[key]
-    if cached then return cached end
-    if nodeOrderCacheSize >= 5000 then
-      nodeOrderCache, nodeOrderCacheSize = {}, 0
-    end
-    cached = orderCandidates(node)
-    nodeOrderCache[key], nodeOrderCacheSize = cached, nodeOrderCacheSize + 1
-    return cached
+    local memo = {}
+    local order = orderCandidates(node, function(stop, index)
+      if isDone(node.done, index) then return nil end
+      actionEligibilityOptions.done = node.done
+      actionEligibilityOptions.captureActions = false
+      local candidate, candidateError, ineligibility =
+        GoalActionProvider.GetApplicableAction(stop, index, node, plan,
+          actionContext, actionEligibilityOptions)
+      local entry = {
+        candidateError = candidateError,
+        ineligibility = ineligibility,
+      }
+      memo[index] = entry
+      if not candidate then return nil end
+      entry.eligible = true
+      entry.estimate, entry.costError, entry.availableTaskSeconds,
+        entry.resolvedPoint = GoalActionCost.Estimate(stop, node.point,
+          travelTime, estimateOptions(node))
+      local travelSeconds = fastestTravelSeconds(entry.estimate)
+      if not travelSeconds or not number(entry.estimate.taskSeconds)
+        or entry.estimate.taskSeconds < 0 then
+        return nil
+      end
+      return travelSeconds + entry.estimate.taskSeconds
+    end)
+    return order, memo
   end
   local xpProjectionCache = {}
+  -- Memoized so the XP projection cache, keyed by stop, sees one table per point.
+  local resolvedStops = {}
+  local pointResolution = {}
+  function pointResolution.stop(stop, point)
+    if not hasRoutePoint(point) or stop.point == point then return stop end
+    local byPoint = resolvedStops[stop]
+    if not byPoint then
+      byPoint = {}
+      resolvedStops[stop] = byPoint
+    end
+    local resolved = byPoint[point]
+    if not resolved then
+      resolved = stopWithPoint(stop, point)
+      byPoint[point] = resolved
+    end
+    return resolved
+  end
+  local function recordIDOf(point)
+    return type(point) == "table" and tonumber(point.recordID) or nil
+  end
+  -- Mob XP depends on the target selected by the stop's point, so an action
+  -- simulated before its point was chosen is re-simulated on the resolved stop
+  -- to match route replay.
+  function pointResolution.action(candidate, stop, actionStop, node)
+    if actionStop == stop or type(stop.mobXPTargets) ~= "table"
+      or #stop.mobXPTargets == 0
+      or recordIDOf(actionStop.point) == recordIDOf(stop.point) then
+      return candidate
+    end
+    local nextState, nextXPState, _, transitionError =
+      GoalActionModel.ApplyStop(node.state, actionStop, node.xpState,
+        actionContext.catalog, true, xpProjectionCache, nil, {
+          copyOnWrite = true,
+          captureActions = false,
+        })
+    if not nextState then return nil, transitionError end
+    local resolved = {}
+    for key, value in pairs(candidate) do resolved[key] = value end
+    resolved.state = nextState
+    resolved.xpState = nextXPState
+    return resolved
+  end
   local searchTree = captureSearchTree and {} or nil
   local searchTreeOmittedNodes = 0
   local searchTreeSequence = 0
@@ -1402,9 +1447,6 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     for questID in pairs(newQuestIDs or {}) do
       discoveredQuestIDs[questID] = true
     end
-    if appended > 0 then
-      orderedCandidateIndices = orderCandidates()
-    end
     return appended
   end
 
@@ -1415,8 +1457,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return nodeEvaluation.complete
   end
 
-  -- Hub (pickup/turn-in) and area (objective) bundles: one search action that
-  -- greedily performs every eligible same-kind stop near the anchor.
+  -- Area (objective) bundles: one search action that greedily performs every
+  -- eligible objective near the anchor, replacing the anchor-only branch.
+  -- Hub bundles hand in every eligible quest nearby, but only pick up quests
+  -- whose objectives share an area with the anchor pickup's objectives, so
+  -- quests bound for other areas are not held early.
   local BUNDLE_RADIUS_YARDS = 300
   local bundleNeighbourCache, bundleBoundsCache = {}, {}
 
@@ -1500,6 +1545,69 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return entry.list
   end
 
+  local function nearestPointDistance(stop, point)
+    local best = math.huge
+    for _, candidate in ipairs(stopPoints(stop)) do
+      if hasRoutePoint(candidate) and candidate.c == point.c then
+        local distanceSquared = ToDo.WorldGeometry.DistanceSquared(point, candidate)
+        if distanceSquared and distanceSquared < best then best = distanceSquared end
+      end
+    end
+    return best
+  end
+
+  local questObjectiveBounds, objectiveBoundsScanned = {}, 0
+  local coClusterCache = {}
+  local function objectiveBoundsForQuest(questID)
+    if objectiveBoundsScanned < #route then
+      for index = objectiveBoundsScanned + 1, #route do
+        local stop = route[index]
+        local id = tonumber(stop.questID)
+        if id and stop.kind == "objective" and not stop.noLocation then
+          local list = questObjectiveBounds[id] or {}
+          questObjectiveBounds[id] = list
+          list[#list + 1] = stopBounds(stop)
+        end
+      end
+      objectiveBoundsScanned = #route
+      coClusterCache = {}
+    end
+    return questObjectiveBounds[tonumber(questID)]
+  end
+  local function coClustered(firstQuestID, secondQuestID)
+    local key = tostring(firstQuestID) .. ":" .. tostring(secondQuestID)
+    local cached = coClusterCache[key]
+    if cached ~= nil then return cached end
+    local result = false
+    local radius = BUNDLE_RADIUS_YARDS
+    for _, firstBounds in ipairs(objectiveBoundsForQuest(firstQuestID) or {}) do
+      for _, secondBounds in ipairs(objectiveBoundsForQuest(secondQuestID) or {}) do
+        for continent, a in pairs(firstBounds) do
+          local b = secondBounds[continent]
+          if b then
+            local gapX = math.max(0, a[1] - b[2], b[1] - a[2])
+            local gapY = math.max(0, a[3] - b[4], b[3] - a[4])
+            if gapX * gapX + gapY * gapY <= radius * radius then
+              result = true
+              break
+            end
+          end
+        end
+        if result then break end
+      end
+      if result then break end
+    end
+    coClusterCache[key] = result
+    return result
+  end
+  local function bundleMemberAllowed(anchorStop, stop)
+    if stop.kind ~= "availableQuest" then return true end
+    return anchorStop.kind == "availableQuest"
+      and coClustered(anchorStop.questID, stop.questID)
+  end
+
+  -- Returns the bundle child, or nil plus whether members were eligible (a
+  -- bundle that formed but was pruned still replaces the anchor-only branch).
   local function buildBundleChild(base, anchorStop)
     local kind = bundleKind(anchorStop)
     local anchorPoint = base.point
@@ -1524,42 +1632,63 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     local picked = true
     while picked and cost < bestCost do
       picked = false
-      local best
+      -- Rank eligible members by straight-line distance and estimate them in
+      -- that order, so each step costs one travel estimate instead of one per
+      -- neighbour.
+      local eligible = {}
       for _, neighbour in ipairs(neighbours) do
         local index = neighbour.index
         local stop = route[index]
-        if not isDone(current.done, index) then
+        if not isDone(current.done, index)
+          and bundleMemberAllowed(anchorStop, stop) then
           actionEligibilityOptions.done = current.done
           actionEligibilityOptions.captureActions = false
           local candidate = GoalActionProvider.GetApplicableAction(stop, index,
             current, plan, actionContext, actionEligibilityOptions)
-          local estimate = candidate and not candidate.noLocation
-            and GoalActionCost.Estimate(stop, current.point, travelTime,
-              estimateOptions(current, false))
-          local travelSeconds = fastestTravelSeconds(estimate)
-          local point = estimate and estimate.point
-          local distance = travelSeconds and hasRoutePoint(point)
-            and point.c == anchorPoint.c
-            and ToDo.WorldGeometry.Distance(point, anchorPoint)
-          if distance and distance <= BUNDLE_RADIUS_YARDS
-            and number(estimate.taskSeconds)
-            and (not best or travelSeconds < best.travelSeconds) then
-            best = {
+          if candidate and not candidate.noLocation then
+            eligible[#eligible + 1] = {
               index = index,
               stop = stop,
               candidate = candidate,
-              point = point,
-              travelSeconds = travelSeconds,
-              taskSeconds = estimate.taskSeconds,
+              distance = nearestPointDistance(stop, current.point),
             }
           end
         end
       end
+      table.sort(eligible, function(first, second)
+        if first.distance ~= second.distance then
+          return first.distance < second.distance
+        end
+        return first.index < second.index
+      end)
+      local best
+      for _, member in ipairs(eligible) do
+        local estimate = GoalActionCost.Estimate(member.stop, current.point,
+          travelTime, estimateOptions(current, false))
+        local travelSeconds = fastestTravelSeconds(estimate)
+        local point = estimate and estimate.point
+        local distance = travelSeconds and hasRoutePoint(point)
+          and point.c == anchorPoint.c
+          and ToDo.WorldGeometry.Distance(point, anchorPoint)
+        if distance and distance <= BUNDLE_RADIUS_YARDS
+          and number(estimate.taskSeconds) then
+          member.point = point
+          member.travelSeconds = travelSeconds
+          member.taskSeconds = estimate.taskSeconds
+          best = member
+          break
+        end
+      end
       if best then
+        local actionStop = pointResolution.stop(best.stop, best.point)
+        best.candidate = pointResolution.action(best.candidate, best.stop, actionStop,
+          current)
+      end
+      if best and best.candidate then
         cost = cost + best.travelSeconds + best.taskSeconds
         path = {
           previous = path,
-          stop = stopWithPoint(best.stop, best.point),
+          stop = pointResolution.stop(best.stop, best.point),
           hearthstone = false,
           travelSeconds = best.travelSeconds,
           taskSeconds = best.taskSeconds,
@@ -1584,7 +1713,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         break
       end
     end
-    if added == 0 or cost >= bestCost then return nil end
+    if added == 0 or cost >= bestCost then return nil, added > 0 end
     return {
       cost = cost,
       depth = base.depth,
@@ -1938,7 +2067,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     local forcedChoice = candidatePreview
       and candidatePreviewPrefix[node.depth + 1] or nil
-    local nodeCandidateOrder = getNodeCandidateOrder(node)
+    local nodeCandidateOrder, nodeCandidateMemo = getNodeCandidateOrder(node)
+    if captureCandidates then nodeCandidateMemo = nil end
     if node.depth == 0 and not node.bestFirstSearch then
       rootBranchCount = #nodeCandidateOrder
       if reportProgress then
@@ -1985,11 +2115,17 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       if bundledIndices[index] and not isDone(node.done, index) then
         groupedCandidateSkips = groupedCandidateSkips + 1
       elseif selectedCandidate and not isDone(node.done, index) then
-        actionEligibilityOptions.done = node.done
-        actionEligibilityOptions.captureActions = captureCandidates
-        local actionCandidate, candidateError, ineligibility =
-          GoalActionProvider.GetApplicableAction(stop, index, node, plan,
-            actionContext, actionEligibilityOptions)
+        local memo = nodeCandidateMemo and nodeCandidateMemo[index]
+        local actionCandidate, candidateError, ineligibility
+        if memo and not memo.eligible then
+          candidateError, ineligibility = memo.candidateError, memo.ineligibility
+        else
+          actionEligibilityOptions.done = node.done
+          actionEligibilityOptions.captureActions = captureCandidates
+          actionCandidate, candidateError, ineligibility =
+            GoalActionProvider.GetApplicableAction(stop, index, node, plan,
+              actionContext, actionEligibilityOptions)
+        end
         if ineligibility == "levelBlocked" then levelBlocked = true end
         if candidateError and not firstTransitionError then
           firstTransitionError = candidateError
@@ -1997,10 +2133,17 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         if actionCandidate then
           hasActionCandidate = true
           applicableActionCount = applicableActionCount + 1
-          local costEstimate, costError, availableTaskSeconds, resolvedPoint =
-            GoalActionCost.Estimate(stop, node.point, travelTime,
-              estimateOptions(node))
-          local actionStop = stopWithPoint(stop,
+          local costEstimate, costError, availableTaskSeconds, resolvedPoint
+          if memo then
+            costEstimate, costError, availableTaskSeconds, resolvedPoint =
+              memo.estimate, memo.costError, memo.availableTaskSeconds,
+              memo.resolvedPoint
+          else
+            costEstimate, costError, availableTaskSeconds, resolvedPoint =
+              GoalActionCost.Estimate(stop, node.point, travelTime,
+                estimateOptions(node))
+          end
+          local actionStop = pointResolution.stop(stop,
             costEstimate and costEstimate.point or resolvedPoint)
           if reportCallbacks.onActionCandidate then
             local estimatedTravelSeconds = fastestTravelSeconds(costEstimate)
@@ -2029,7 +2172,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
               travelEstimateError = costError,
             })
           end
-          if not costEstimate then
+          local pointError
+          actionCandidate, pointError = pointResolution.action(actionCandidate, stop,
+            actionStop, node)
+          if not actionCandidate then
+            if not firstTransitionError then firstTransitionError = pointError end
+          elseif not costEstimate then
             unestimatedCandidateCount = unestimatedCandidateCount + 1
             if not firstTransitionError then firstTransitionError = costError end
             if candidatePreview then
@@ -2157,18 +2305,17 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
                     estimatedTravelSeconds = travelChoice.seconds,
                   }
                 else
-                  local bundle = buildBundleChild(child, stop)
+                  local bundle, bundleFormed = buildBundleChild(child, stop)
                   if bundle then
                     generatedBranchCount = generatedBranchCount + 1
                     bundle.searchCursor = child.searchCursor
-                    if taskGrouping == "replace" then
-                      for _, member in ipairs(bundle.bundleMembers) do
-                        bundledIndices[member] = true
-                      end
+                    for _, member in ipairs(bundle.bundleMembers) do
+                      bundledIndices[member] = true
                     end
                     scheduleChild(bundle)
+                  elseif not bundleFormed and child.cost < bestCost then
+                    scheduleChild(child)
                   end
-                  if child.cost < bestCost then scheduleChild(child) end
                 end
                 if limitReached or searchFailure then break end
               else
@@ -2249,7 +2396,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           local costEstimate, costError, availableTaskSeconds, resolvedPoint =
             GoalActionCost.Estimate(grindStop, node.point, travelTime,
               estimateOptions(node))
-          local actionStop = stopWithPoint(grindStop,
+          local actionStop = pointResolution.stop(grindStop,
             costEstimate and costEstimate.point or resolvedPoint)
           if not costEstimate then
             unestimatedCandidateCount = unestimatedCandidateCount + 1

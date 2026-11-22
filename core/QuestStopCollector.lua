@@ -1475,6 +1475,20 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       if questLevel ~= false then stop.questLevel = questLevel end
     end
   end
+  -- A pickup whose starter (or starter item's source) is inside a dungeon can
+  -- only happen after entering it.
+  for _, pickup in ipairs(options.dungeonStarterPickups or {}) do
+    local entry = EnsureDungeonEntry(tonumber(pickup.questID), pickup.questTitle, pickup.points)
+    if entry.routeKey then
+      local keys = pickup.requiredStopKeys or {}
+      local present = false
+      for _, key in ipairs(keys) do present = present or key == entry.routeKey end
+      if not present then keys[#keys + 1] = entry.routeKey end
+      pickup.requiredStopKeys = keys
+      pickup.requiredDungeonKey = entry.key or entry.routeKey
+      pickup.requiredZoneName = entry.name
+    end
+  end
   if type(sources.isEliteQuest) == "function" then
     local eliteStatusByQuestID = {}
     for _, stop in ipairs(stops) do
@@ -1671,10 +1685,20 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
 
   if #questIDs == 0 then return availableStops or {}, 0, chainWarning, {} end
 
+  local dungeonStarterPickups = {}
+  for _, stop in ipairs(pickups) do
+    for _, point in ipairs(type(stop.points) == "table" and stop.points or {}) do
+      if type(point) == "table" and point.questieDungeonEntrance == true then
+        dungeonStarterPickups[#dungeonStarterPickups + 1] = stop
+        break
+      end
+    end
+  end
   local precollectRequirements, objectiveFreeQuestIDs = {}, {}
   local futureStops, missing, reason, unmapped = sources.collectFutureStops({
       futureQuestIDs = questIDs,
       pickupRouteKeys = pickupRouteKeys,
+      dungeonStarterPickups = dungeonStarterPickups,
       precollectRequirements = precollectRequirements,
       objectiveFreeQuestIDs = objectiveFreeQuestIDs,
     })

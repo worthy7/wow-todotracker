@@ -170,6 +170,55 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(snapshot.onQuest)
   end)
 
+  Harness.test("pickup started by an in-dungeon drop waits for the dungeon entry", function()
+    -- The Unsent Letter (373) starts from an item VanCleef drops inside The
+    -- Deadmines; its starter location is only the dungeon entrance.
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local collector = library.QuestStopCollector
+    local entrance = { c = 0, x = -10, y = 1500, dungeonKey = "deadmines",
+      dungeonName = "The Deadmines" }
+    local pickup = {
+      kind = "availableQuest",
+      questID = 373,
+      questTitle = "The Unsent Letter",
+      points = { { c = 0, x = -12, y = 1502, questieDungeonEntrance = true,
+        questieDungeonID = 1581 } },
+    }
+    local sources = {
+      getQuestTaskData = function()
+        return { goals = {}, turnIns = { { name = "Baros",
+          points = { { c = 0, x = 900, y = 300 } } } } }
+      end,
+      getQuestSnapshot = function() return nil end,
+      displayTitle = function() return "The Unsent Letter" end,
+      candidatePoint = function(point) return point end,
+      getObjectiveData = function() return nil end,
+      questXPReward = function() return 100, 22 end,
+      questXPDetail = function() return "100 XP" end,
+      dungeonEntrancePoints = function(questID)
+        if questID == 373 then return { entrance } end
+        return {}
+      end,
+    }
+    local stops, _, warning = collector.AttachFutureStages({ pickup }, nil, {}, {
+      collectFutureStops = function(options)
+        return collector.Collect({}, {}, sources, options)
+      end,
+    })
+    Harness.assertNotNil(stops, warning)
+    local entry
+    for _, stop in ipairs(stops) do
+      if stop.kind == "dungeonEntry" then entry = stop end
+    end
+    Harness.assertNotNil(entry)
+    Harness.assertEqual("dungeon-entry:deadmines", entry.routeKey)
+    Harness.assertEqual("quest-accept:373", pickup.routeKey)
+    Harness.assertEqual("dungeon-entry:deadmines", pickup.requiredStopKeys[1])
+    Harness.assertEqual("deadmines", pickup.requiredDungeonKey)
+  end)
+
   Harness.test("unmapped objectives use only same-quest objective locations", function()
     local library = {}
     loadAddonChunk("QuestObjectiveRules.lua", library)

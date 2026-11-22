@@ -77,7 +77,10 @@ The real quest 2398 test checks that a hand-in whose finisher is inside a
 dungeon gets an "Enter <dungeon>" step (with the dungeon time estimate) that
 the hand-in requires. OneForAll's quest mapping is preferred; otherwise the
 step uses QuestieDB's entrance under a `questie:<dungeonID>` key, which the
-already-inside-dungeon removal does not match.
+already-inside-dungeon removal does not match. Pickups work the same way when
+the starter, or the mob dropping the starter item, is inside a dungeon (for
+example The Unsent Letter, 373, from VanCleef): the pickup requires the
+dungeon's entry step, so it is planned during the dungeon visit.
 
 The default Lua run includes the unit, FakeQuestie, real QuestieDB, and offline
 service integration tests. Use `--unit-only` to skip tests that load the
@@ -125,7 +128,7 @@ with a one-level planning window. Its arguments are the expansion cap and
 the number of warm-runtime trials. An optional third argument selects
 `depthFirst`, `aStar`, or `dijkstra` ordering for the all-task search; an
 optional fourth argument caps its queued states; an optional fifth selects
-task grouping (`replace`, the default, `additive`, or `off`). Reach-level searches remain
+task grouping (`replace`, the default, or `off`). Reach-level searches remain
 depth-first. Compare search time, queue size, expansion count, best route cost,
 and status together: a capped `bestFound` run is not an optimality proof. The
 focused Lua test checks that best-first modes prove the same exact small-case
@@ -375,13 +378,14 @@ The browser, Lua runtime, and usage instructions live in
   branch-and-bound shortest-estimated-time search over the collected candidate
   stops, including an available Hearthstone as an optional single-use travel
   leg. Production search defaults to a 50-action depth limit, configurable
-  with the goal planner's `maxDepth` option. The `taskGrouping` option adds
-  hub actions (every eligible pickup or turn-in within 300 yd) and area
-  actions (every eligible objective within 300 yd), each costing one depth
-  level and simulated nearest-first. `"replace"` lets a group stand in for
-  the single actions it covers and reports the result as not proven optimal;
-  `"additive"` keeps the single actions too; `"off"` (the planner default)
-  disables grouping. The addon's Task grouping setting defaults to
+  with the goal planner's `maxDepth` option. With `taskGrouping = "replace"`
+  clusters are mandatory: area actions (every eligible objective within
+  300 yd) and hub turn-ins (every eligible turn-in within 300 yd) stand in for
+  the single actions they cover, each costing one depth level and simulated
+  nearest-first. A hub pickup only adds quests whose objective bounds lie
+  within 300 yd of the anchor quest's objectives, so quests are not held
+  longer than their shared area visit needs. The result is reported as not
+  proven optimal. `"off"` (the planner default) disables grouping. The addon's Task grouping setting defaults to
   `"replace"`. Search states are memoized by quest content, so transposed
   hand-ins reaching the same state merge. At the limit it publishes a
   replay-verified partial route and continues searching other branches for a

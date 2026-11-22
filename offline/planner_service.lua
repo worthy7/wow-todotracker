@@ -174,6 +174,7 @@ local function newEnvironment(fields)
   environment.ADDON_DIR = addonDir
   environment.QUESTIE_DB_DIR = questieDBDir
   environment.MAPWISE_DIR = mapwiseDir
+  environment.ONEFORALL_DIR = addonsDir .. "\\OneForAll"
   for key, value in pairs(fields or {}) do
     environment[key] = value
   end

@@ -28,8 +28,7 @@ local QUEST_OBJECTIVE_FALLBACKS = {
   { id = "none", label = "Questie sources only", categories = {} },
 }
 local TASK_GROUPING_MODES = {
-  { id = "replace", label = "Fast" },
-  { id = "additive", label = "Exact" },
+  { id = "replace", label = "Clustered" },
   { id = "off", label = "Off" },
 }
 

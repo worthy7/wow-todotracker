@@ -61,10 +61,10 @@ local function RememberRouteForBuildRecovery(stateChanged)
     return false
   end
   frame.routeBuildLastVisibleRouteState = {
-    routeSteps = ToDo.RouteSourceCache.Clone(routeSteps),
+    routeSteps = ToDo.RouteSourceCache.CloneRoute(routeSteps),
     activeStepIndex = activeStepIndex,
     routeTravelTime = routeTravelTime,
-    unmappedGroups = ToDo.RouteSourceCache.Clone(unmappedGroups),
+    unmappedGroups = ToDo.RouteSourceCache.CloneRoute(unmappedGroups),
   }
   if stateChanged then frame.routeBuildStateUpdatedDuringBuild = true end
   return true
@@ -790,8 +790,12 @@ RenderOpenWindows = function()
   local targeting = ToDo.Targeting
   if windows.frame and windows.frame:IsShown() and windows.frame.Render then
     windows.frame:Render()
-  elseif type(targeting) == "table" and type(targeting.UpdateSavedMacro) == "function" then
-    targeting.UpdateSavedMacro()
+  else
+    -- A hidden route window is rendered when shown; keep its other effects.
+    if type(targeting) == "table" and type(targeting.UpdateSavedMacro) == "function" then
+      targeting.UpdateSavedMacro()
+    end
+    StartSourceTaskCountRefresh()
   end
   if windows.settingsFrame and windows.settingsFrame:IsShown() and windows.settingsFrame.Render then windows.settingsFrame:Render() end
   local explorer = ToDo.TaskExplorer
@@ -1564,6 +1568,29 @@ function ToDo.RouteSourceCache.Clone(value, seen)
   seen[value] = copy
   for key, item in pairs(value) do
     copy[key] = ToDo.RouteSourceCache.Clone(item, seen)
+  end
+  return copy
+end
+
+-- Source location lists are built once during collection and never mutated by
+-- route state, so route copies share them instead of deep-copying thousands of
+-- spawn points on every route publication.
+local STATIC_ROUTE_FIELDS = {
+  points = true,
+  routeCandidates = true,
+  mobXPTargets = true,
+}
+
+function ToDo.RouteSourceCache.CloneRoute(value, seen)
+  if type(value) ~= "table" then return value end
+  if Number(value.c) and Number(value.x) and Number(value.y) then return value end
+  seen = seen or {}
+  if seen[value] then return seen[value] end
+  local copy = {}
+  seen[value] = copy
+  for key, item in pairs(value) do
+    copy[key] = STATIC_ROUTE_FIELDS[key] and item
+      or ToDo.RouteSourceCache.CloneRoute(item, seen)
   end
   return copy
 end
@@ -2943,8 +2970,16 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
               if ok and type(locations) == "table" then
                 for _, location in ipairs(locations) do
                   if type(location) == "table" then
+                    local before = #points
                     addWorldPoint(points, category, location[1], location[2], location[3], starterName,
                       diagnostic, sourceLabel, targetName, entityType)
+                    if #points > before then
+                      -- The starter (or the mob dropping its item) is inside
+                      -- the dungeon; this is only its entrance.
+                      local point = points[#points].point
+                      point.questieDungeonEntrance = true
+                      point.questieDungeonID = tonumber(areaID) or areaID
+                    end
                   end
                 end
                 if #locations == 0 then
@@ -4920,10 +4955,8 @@ ToDo.RouteActionIntegration.AppendUnplannedQuestTasks = function(stops, unmapped
     ToDo.RouteOrdering.TravelPath = nil
     ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
       routeSteps, routeTravelTime, db and db.hearthstoneDestination)
-    if windows.frame then windows.frame:Render() end
     RenderOpenWindows()
   elseif addedUnmappedCount > 0 then
-    if windows.frame then windows.frame:Render() end
     RenderOpenWindows()
   end
 
@@ -5094,7 +5127,6 @@ function ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, descript
     SetStatus(message)
   end
   RememberRouteForBuildRecovery(true)
-  if windows.frame then windows.frame:Render() end
   RenderOpenWindows()
   return #removed, removedUnmapped
 end
@@ -5176,7 +5208,6 @@ function ToDo.RouteActionIntegration.ReconcileBookPickup(itemID, trigger)
   else
     SetStatus(actionMessage)
   end
-  if windows.frame then windows.frame:Render() end
   RenderOpenWindows()
   return true
 end
@@ -5211,7 +5242,6 @@ function ToDo.RouteActionIntegration.ApplyConfirmation(index, result, trigger)
       end
       if not activeStepIndex then activeStepIndex = nextIndex end
     end
-    if windows.frame then windows.frame:Render() end
     RenderOpenWindows()
     return true
   end
@@ -5384,7 +5414,6 @@ function ToDo.RouteActionIntegration.ApplyConfirmation(index, result, trigger)
     end
   end
   RememberRouteForBuildRecovery(true)
-  if windows.frame then windows.frame:Render() end
   RenderOpenWindows()
   return true, false
 end
@@ -5473,7 +5502,6 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
         ClearToDoRouteDisplays()
       end
       InvalidateSourceTaskCounts()
-      if windows.frame then windows.frame:Render() end
       RenderOpenWindows()
     end
   end
@@ -5524,7 +5552,6 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
       end
       if removedUnmappedTask then
         handled = true
-        if not routeTaskIndex and windows.frame then windows.frame:Render() end
         RenderOpenWindows()
       end
     end
@@ -5554,7 +5581,6 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
         "Updated progress for %d objective task(s) in place; route order unchanged.",
         updatedTaskCount))
       RememberRouteForBuildRecovery(true)
-      if windows.frame then windows.frame:Render() end
       RenderOpenWindows()
       return true
     end
@@ -5595,6 +5621,9 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
         addedQuestIDs[#addedQuestIDs + 1] = addedQuestID
       end
     end
+    -- Questie's database is incomplete until its login initialization finishes;
+    -- the route build waits for it and will collect these quests then.
+    if not QuestieReadyForSelectedSources() then addedQuestIDs = {} end
     table.sort(addedQuestIDs)
     for _, addedQuestID in ipairs(addedQuestIDs) do
       reportedUnexpectedQuestIDs[addedQuestID] = true
@@ -5845,7 +5874,6 @@ function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event)
   RememberRouteForBuildRecovery(true)
   if thresholdChanged then
     SetStatus("Item objective state updated from your bags.")
-    if windows.frame then windows.frame:Render() end
     RenderOpenWindows()
   elseif windows.frame
     and type(windows.frame.UpdateItemProgress) == "function" then
@@ -5961,7 +5989,6 @@ function ToDo.RouteActionIntegration.ReconcileClassSkillObjectives(event)
     ClearToDoRouteDisplays()
   end
   SetStatus("Class-skill objectives updated from player state.")
-  if windows.frame then windows.frame:Render() end
   RenderOpenWindows()
   return true
 end
@@ -7344,7 +7371,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   end
   local function publishRouteIncumbent(candidate)
     if headless then return end
-    local candidateCopy = ToDo.RouteSourceCache.Clone(candidate)
+    local candidateCopy = ToDo.RouteSourceCache.CloneRoute(candidate)
     routeSteps, activeStepIndex = preserveRouteProgress(candidateCopy, true)
     routeSteps.routePlanningInputSignature = routePlanningInputSignature
     routeSteps.routeBuildProvisional = true
@@ -7372,7 +7399,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         #routeSteps)
     end
     RememberRouteForBuildRecovery()
-    if windows.frame then windows.frame:Render() end
     RenderOpenWindows()
     SetStatus(status)
     return status
@@ -7454,7 +7480,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
 
       local previousActiveStep = routeSteps[activeStepIndex]
       local previousActiveKey = routeProgressKey(previousActiveStep)
-      local candidateCopy = ToDo.RouteSourceCache.Clone(candidate)
+      local candidateCopy = ToDo.RouteSourceCache.CloneRoute(candidate)
       local refreshed = {}
       for key, value in pairs(candidateCopy) do
         if type(key) ~= "number" then refreshed[key] = value end
@@ -7507,22 +7533,25 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         end
       end
       if not activeStepIndex and #routeSteps > 0 then activeStepIndex = 1 end
-      RememberRouteForBuildRecovery()
+      local recoveryState = RememberRouteForBuildRecovery()
+        and windows.frame.routeBuildLastVisibleRouteState
       ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
         routeSteps, routeTravelTime, db and db.hearthstoneDestination)
       if windows.frame then
         windows.frame.goalSearchHasIncumbent = true
-        windows.frame.goalSearchLastVerifiedRoute =
-          ToDo.RouteSourceCache.Clone(routeSteps)
-        windows.frame.goalSearchLastVerifiedUnmappedGroups =
-          ToDo.RouteSourceCache.Clone(unmappedGroups)
+        -- Both recovery snapshots are read-only until a restore clones them.
+        windows.frame.goalSearchLastVerifiedRoute = recoveryState
+          and recoveryState.routeSteps
+          or ToDo.RouteSourceCache.CloneRoute(routeSteps)
+        windows.frame.goalSearchLastVerifiedUnmappedGroups = recoveryState
+          and recoveryState.unmappedGroups
+          or ToDo.RouteSourceCache.CloneRoute(unmappedGroups)
         windows.frame.goalSearchLastVerifiedActiveStepIndex = activeStepIndex
         windows.frame.goalSearchLastVerifiedTravelTime = routeTravelTime
         if windows.settingsFrame and windows.settingsFrame.routeButton then
           windows.settingsFrame.routeButton:Enable()
           windows.settingsFrame.routeButton:SetText("Pause")
         end
-        windows.frame:Render()
       end
       RenderOpenWindows()
       if not final then
@@ -7563,7 +7592,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         expandedStates = 0,
       })
       routeSteps.routeBuildPhase = "firstSolution"
-      windows.frame:Render()
       RenderOpenWindows()
       YieldRouteBuild("Searching for a goal-complete route...")
     end
@@ -7820,7 +7848,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       end
       if (goalSearchInfo.groupedCandidateSkips or 0) > 0 then
         message = message .. string.format(
-          " Fast task grouping replaced %d individual hub/area choice(s); use Exact grouping for a proof.",
+          " Task clustering replaced %d individual hub/area choice(s); turn grouping off for a proof.",
           goalSearchInfo.groupedCandidateSkips)
       end
       if not goalSearchInfo.exact and (goalSearchInfo.discoveredQuestCount or 0) > 0 then
@@ -8639,7 +8667,6 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
       windows.frame.routeBuildPauseRequested = false
       windows.frame.routeBuildPaused = true
       SetStatus("Route build paused. The best route is preserved.")
-      if windows.frame then windows.frame:Render() end
       RenderOpenWindows()
       resumeInProgress = false
       return
@@ -8696,7 +8723,6 @@ ToDo.RouteAnalysis.CancelBuildForSettingsChange = function(message)
   frame.routeBuildPauseRequested = false
   frame.routeBuildPaused = false
   SetStatus("Stopping the current build because settings changed...")
-  frame:Render()
   RenderOpenWindows()
   if type(frame.routeBuildResume) == "function" then
     frame.routeBuildResume()
@@ -8712,7 +8738,6 @@ ToDo.RouteAnalysis.PauseBuild = function()
   if frame.routeBuildPaused or frame.routeBuildPauseRequested then return true end
   frame.routeBuildPauseRequested = true
   SetStatus("Pausing route build...")
-  frame:Render()
   RenderOpenWindows()
   return true
 end
@@ -9729,7 +9754,6 @@ ToDo.HandleAddonEvent = function(event, ...)
       end
     end
     if event == "QUEST_TURNED_IN" and not routeActionHandled then
-      if windows.frame then windows.frame:Render() end
       RenderOpenWindows()
     end
     if event == "QUEST_TURNED_IN" and routeActionHandled and not routeActionNeedsRefresh

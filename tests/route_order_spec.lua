@@ -118,6 +118,54 @@ return function(Harness, fixtures, loadAddonChunk)
     ToDo.RouteStaleness.Clear()
   end)
 
+  Harness.test("accepted-quest reconciliation waits for Questie initialization", function()
+    loadAddonChunk("RouteActionConfirmation.lua", ToDo)
+    ToDo.RouteAnalysis.InitializeSavedVariables({})
+    local oldQuestie = ToDo.Ports.Get("questie")
+    local imports = 0
+    local fakeQuestie = {
+      API = { isReady = false },
+      ImportModule = function()
+        imports = imports + 1
+        error("Questie database is not initialized")
+      end,
+    }
+    ToDo.Ports.Set("questie", fakeQuestie)
+    local diff = { addedQuestIDs = { [49] = true }, objectives = {}, quests = {} }
+    local ok, failure = pcall(function()
+      local handled, _, summary = ToDo.RouteActionIntegration.ReconcileQuest(
+        "QUEST_LOG_UPDATE", nil, diff)
+      Harness.assertFalse(handled)
+      Harness.assertEqual(0, #summary.tasks)
+      Harness.assertEqual(0, imports, "Questie modules must not be read before it is ready")
+      fakeQuestie.API.isReady = true
+      local readyHandled = ToDo.RouteActionIntegration.ReconcileQuest(
+        "QUEST_LOG_UPDATE", nil, diff)
+      Harness.assertTrue(readyHandled, "a ready Questie surfaces the accepted quest")
+    end)
+    ToDo.Ports.Set("questie", oldQuestie)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("route copies isolate step progress but share source locations", function()
+    local spawn = { c = 0, x = 1, y = 2 }
+    local route = { {
+      objectiveCurrent = 1,
+      details = { "Kill wolves" },
+      points = { spawn },
+      routeCandidates = { { point = spawn, weight = 1 } },
+    }, hearthstoneAvailable = true }
+    local copy = ToDo.RouteSourceCache.CloneRoute(route)
+    copy[1].objectiveCurrent = 5
+    copy[1].details[1] = "changed"
+    Harness.assertEqual(1, route[1].objectiveCurrent)
+    Harness.assertEqual("Kill wolves", route[1].details[1])
+    Harness.assertTrue(copy.hearthstoneAvailable)
+    Harness.assertTrue(copy[1].points == route[1].points,
+      "static spawn lists are not deep-copied per publication")
+    Harness.assertTrue(copy[1].routeCandidates == route[1].routeCandidates)
+  end)
+
   Harness.test("shared route inputs keep enabled tasks and report missing source data", function()
     local library = {}
     for _, file in ipairs({ "QuestObjectiveRules.lua", "QuestStopCollector.lua", "RouteInputs.lua" }) do

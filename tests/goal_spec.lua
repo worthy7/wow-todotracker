@@ -952,9 +952,9 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertStringContains(comparisonReport,
       "First split after 8 shared actions")
     Harness.assertStringContains(comparisonReport,
-      "#4/15 objective Town quest: C")
+      "#1/15 objective Town quest: C")
     Harness.assertStringContains(comparisonReport,
-      "#9/15 turnin Chain: B")
+      "#2/15 turnin Chain: B")
     io.write(comparisonReport, "\n")
   end)
 
@@ -2395,28 +2395,24 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
       return Planner.SearchRoute(route, plan, state, { c = 0, x = 0, y = 0 },
         function(from, to) return math.abs(to.x - from.x) end, {
           requireAllTasks = true,
-          maxDepth = 4,
+          maxDepth = 5,
           taskGrouping = grouping,
         })
     end
 
-    -- Pick up all three, do the two near objectives, the far one, then hand in.
-    for _, grouping in ipairs({ "replace", "additive" }) do
-      local searched, info, searchError = search(grouping)
-      Harness.assertNotNil(searched, grouping .. ": " .. tostring(searchError))
-      Harness.assertEqual(9, #searched, grouping)
-      Harness.assertTrue(searched.goalSearch.partial ~= true, grouping)
-      Harness.assertEqual(grouping, info.taskGrouping)
-      local keys = {}
-      for index, stop in ipairs(searched) do keys[index] = stop.routeKey end
-      Harness.assertEqual("quest-objective:203:1", keys[6], grouping)
-      if grouping == "replace" then
-        Harness.assertTrue(info.groupedCandidateSkips > 0)
-        Harness.assertFalse(info.exact)
-      else
-        Harness.assertEqual(0, info.groupedCandidateSkips)
-      end
-    end
+    -- 201 and 202 share an objective area, so they are picked up together;
+    -- 203 is a separate pickup. Then the two near objectives, the far one, and
+    -- the hand-ins together.
+    local searched, info, searchError = search("replace")
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(9, #searched)
+    Harness.assertTrue(searched.goalSearch.partial ~= true)
+    Harness.assertEqual("replace", info.taskGrouping)
+    local keys = {}
+    for index, stop in ipairs(searched) do keys[index] = stop.routeKey end
+    Harness.assertEqual("quest-objective:203:1", keys[6])
+    Harness.assertTrue(info.groupedCandidateSkips > 0)
+    Harness.assertFalse(info.exact)
 
     local partial, offInfo = search("off")
     Harness.assertTrue(offInfo.depthLimitReached)
@@ -2686,6 +2682,65 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
       "searching must not mutate the starting character level")
   end)
 
+  Harness.test("level search projects mob XP for the point it travels to", function()
+    -- Averaged over both targets one kill would level up; the nearest point
+    -- only has the weaker mob, so the search must not count the level early.
+    local state = ToDo.ActionState.Create({
+      level = 1,
+      faction = "Alliance",
+      simulationReady = true,
+      activeQuests = { [701] = true, [702] = true },
+      questObjectives = {
+        [701] = { [1] = { current = 0, required = 1, complete = false } },
+        [702] = { [1] = { current = 0, required = 1, complete = false } },
+      },
+    })
+    local function killStop(questID, targets, points)
+      return {
+        kind = "objective",
+        routeKey = "quest:" .. questID .. ":objective:1",
+        questID = questID,
+        questObjectiveIndex = 1,
+        objectiveTaskType = "kill",
+        objectiveCurrent = 0,
+        objectiveCurrentKnown = true,
+        objectiveRequired = 1,
+        mobXPTargets = targets,
+        points = points,
+      }
+    end
+    local route, _, routeError = Planner.SearchRoute({
+      killStop(701, {
+        { npcID = 7011, minLevel = 1, maxLevel = 1 },
+        { npcID = 7012, minLevel = 5, maxLevel = 5 },
+      }, {
+        { c = 0, x = 0, y = 0, recordID = 7011 },
+        { c = 0, x = 1000, y = 0, recordID = 7012 },
+      }),
+      killStop(702, { { npcID = 7021, minLevel = 1, maxLevel = 1 } },
+        { { c = 0, x = 20, y = 0, recordID = 7021 } }),
+    }, Goals.NormalizePlan({
+      goals = { { id = 1, type = Goals.TYPE_LEVEL, target = 2 } },
+    }), state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end, {
+        initialXPState = ToDo.QuestXPProjection.CreateState(1, 340, 400, 60),
+        closestStopPoint = function(stop, from)
+          local best
+          for _, point in ipairs(stop.points) do
+            if not best or math.abs(point.x - from.x) < math.abs(best.x - from.x) then
+              best = point
+            end
+          end
+          return best
+        end,
+      })
+
+    Harness.assertNotNil(route, routeError)
+    Harness.assertEqual(2, #route)
+    Harness.assertEqual(7011, route[1].point.recordID)
+    Harness.assertEqual("quest:702:objective:1", route[2].routeKey)
+  end)
+
   Harness.test("all-task BnB inserts an XP grind for a true player-level requirement", function()
     local state = ToDo.ActionState.Create({
       level = 1,
@@ -2882,7 +2937,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(objectiveKeys(route), objectiveKeys(boundedRoute))
   end)
 
-  Harness.test("goal search ranks candidates once per shared travel context", function()
+  Harness.test("goal search estimates only applicable candidates, once per node", function()
     local state = ToDo.ActionState.Create({
       level = 1,
       faction = "Alliance",
@@ -2908,23 +2963,43 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
         requiredStopKeys = { prefix .. ":objective" },
         routeKey = prefix .. ":turnin", point = town }
     end
-    local orderCalls = 0
-    local originalOrder = ToDo.GoalSearchOrder.Order
-    ToDo.GoalSearchOrder.Order = function(...)
-      orderCalls = orderCalls + 1
-      return originalOrder(...)
+    -- Each estimate must follow an applicable result for the same stop at
+    -- the same position, and no (position, stop) pair is estimated twice
+    -- in a row without a new eligibility check.
+    local applicable, pending, estimates, unexpected = 0, {}, 0, {}
+    local originalApplicable = ToDo.GoalActionProvider.GetApplicableAction
+    local originalEstimate = ToDo.GoalActionCost.Estimate
+    ToDo.GoalActionProvider.GetApplicableAction = function(stop, index, node, ...)
+      local candidate, candidateError, ineligibility =
+        originalApplicable(stop, index, node, ...)
+      if candidate then
+        applicable = applicable + 1
+        pending[stop] = (pending[stop] or 0) + 1
+      end
+      return candidate, candidateError, ineligibility
+    end
+    ToDo.GoalActionCost.Estimate = function(stop, ...)
+      estimates = estimates + 1
+      if (pending[stop] or 0) <= 0 then
+        unexpected[#unexpected + 1] = stop.routeKey
+      else
+        pending[stop] = pending[stop] - 1
+      end
+      return originalEstimate(stop, ...)
     end
     local ok, route, info, searchError = pcall(Planner.SearchRoute, candidates,
       plan, state, town, function(from, to) return math.abs(from.x - to.x) end, {
         initialXPState = ToDo.QuestXPProjection.CreateState(1, 0, 400, 60),
         initialAvailability = initialAvailability,
       })
-    ToDo.GoalSearchOrder.Order = originalOrder
+    ToDo.GoalActionProvider.GetApplicableAction = originalApplicable
+    ToDo.GoalActionCost.Estimate = originalEstimate
     Harness.assertTrue(ok, route)
     Harness.assertNotNil(route, searchError)
     Harness.assertTrue(info.expandedStates > 20)
-    -- One initial order plus town and camp at each simulated level.
-    Harness.assertTrue(orderCalls <= 5, "order calls: " .. orderCalls)
+    Harness.assertEqual(0, #unexpected, table.concat(unexpected, ","))
+    Harness.assertTrue(estimates <= applicable,
+      string.format("estimates %d, applicable %d", estimates, applicable))
   end)
 
   Harness.test("all-task search does not level-grind for a task with unmet prerequisites", function()

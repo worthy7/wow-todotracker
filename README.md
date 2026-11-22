@@ -139,13 +139,15 @@ route, it shows it while continuing to look for a faster one or a complete
 route, until the search finishes or reaches the in-game three-minute budget.
 Complete its steps and rebuild to plan the remaining work.
 
-The **Task grouping** button in Target Goals treats every pickup or turn-in at
-one hub, and every objective within 300 yards, as a single search step:
-- **Fast** (default): groups replace the individual choices. This is much
-  faster and covers more of the route within the depth limit, but optimality
-  is not proven.
-- **Exact**: groups are tried alongside the individual choices.
-- **Off**: no grouping.
+The **Task grouping** button in Target Goals controls area clustering:
+- **Clustered** (default): every eligible objective within 300 yards is done
+  in one visit (for example, all Deadmines objectives at once), completed
+  quests at one hub are handed in together, and a pickup also takes the other
+  quests whose objectives share an area with it. Clusters replace the
+  individual choices, which makes the search much faster; optimality is not
+  proven. Completed quests can be held safely because reward XP is fixed at
+  turn-in by the level difference, not by when the objectives finished.
+- **Off**: every task is planned individually.
 
 Planning ignores the 25-quest log limit. If the route would exceed it, the
 build status names the first step where you need to abandon or turn in quests.
