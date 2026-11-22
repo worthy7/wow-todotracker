@@ -1226,6 +1226,46 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(5, info.estimatedSeconds)
   end)
 
+  Harness.test("goal search ranks candidates by exact cost, not their distance bound", function()
+    local state = PlayerState.FromSnapshot({
+      level = 20,
+      faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = {},
+      completedQuests = {},
+      questObjectives = {},
+      questReadyToTurnIn = {},
+      bags = { [1] = 1, [2] = 1, [3] = 1 },
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+    }, { level = 20, completedQuests = {}, booksHandedIn = 0 })
+    local route = {}
+    for itemID, x in ipairs({ 5, 40, 45 }) do
+      route[itemID] = {
+        kind = "bookTurnIn",
+        bookItemID = itemID,
+        bookTasks = { { itemID = itemID } },
+        routeKey = "book:" .. itemID,
+        point = { c = 0, x = x, y = 0 },
+      }
+    end
+    -- The nearest book by straight line is the slowest to reach.
+    local seconds = { [5] = 100, [40] = 40, [45] = 50 }
+    local _, info = Planner.SearchRoute(route, {
+      goals = { { id = 1, type = Goals.TYPE_BOOKS, target = 3 } },
+    }, state, { c = 0, x = 0, y = 0 }, function(from, to)
+      return from.x == 0 and seconds[to.x] or math.abs(to.x - from.x)
+    end, { maxExpansions = 1, captureSearchTree = true, distanceSpeedCeiling = 1 })
+
+    local order = { info.activeBranch.actions[1].stop.routeKey }
+    for _, candidate in ipairs(info.activeBranch.choiceCursor.remainingCandidates) do
+      order[#order + 1] = candidate.routeKey
+    end
+    Harness.assertEqual("book:2,book:3,book:1", table.concat(order, ","))
+  end)
+
   Harness.test("bounded goal search accounts for a ready hearthstone", function()
     local state = PlayerState.FromSnapshot({
       level = 20,

@@ -1086,11 +1086,6 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return searchStateKey(done, availabilityPart, state, nextXPState,
       getPointKey(point), hearthstoneUsed)
   end
-  -- Ranks a node's candidates in one pass: done or inapplicable stops sort
-  -- last without a travel estimate, and estimates are kept for the candidate
-  -- loop. Ranking checks only the eligibility gates; a candidate is simulated
-  -- when the loop reaches it, so a deep path neither simulates nor retains
-  -- every sibling's state.
   -- A dungeon entry's value is the held-quest work it unlocks, so its rank
   -- (not its cost) is shared among those pending stops; the entry then sorts
   -- early once several of its quests are in the log.
@@ -1122,39 +1117,180 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     return math.max(1, share)
   end
-  local function getNodeCandidateOrder(node)
-    if not nearestActionFirst and requireAllTasks then
-      return orderCandidates()
+  -- Cheap admissible bound on a stop's ranking seconds: straight-line travel
+  -- over the fastest transport (to the stop's bounding box when it has
+  -- several locations) plus its task time, which instant item sources can
+  -- reduce to zero.
+  local stopBoxes = setmetatable({}, { __mode = "k" })
+  local function stopBoxesFor(stop)
+    local boxes = stopBoxes[stop]
+    if boxes then return boxes end
+    boxes = {}
+    local points = hasRoutePoint(stop.point) and { stop.point }
+      or type(stop.points) == "table" and stop.points or {}
+    for _, point in ipairs(points) do
+      if hasRoutePoint(point) then
+        local box = boxes[point.c]
+        if not box then
+          boxes[point.c] = { point.x, point.x, point.y, point.y }
+        else
+          if point.x < box[1] then box[1] = point.x end
+          if point.x > box[2] then box[2] = point.x end
+          if point.y < box[3] then box[3] = point.y end
+          if point.y > box[4] then box[4] = point.y end
+        end
+      end
     end
-    local memo = {}
-    local order = orderCandidates(node, function(stop, index)
-      if isDone(node.done, index) then return nil end
-      actionEligibilityOptions.done = node.done
-      actionEligibilityOptions.captureActions = false
-      actionEligibilityOptions.gatesOnly = true
-      local candidate, candidateError, ineligibility =
-        GoalActionProvider.GetApplicableAction(stop, index, node, plan,
-          actionContext, actionEligibilityOptions)
-      actionEligibilityOptions.gatesOnly = nil
-      local entry = {
-        candidateError = candidateError,
-        ineligibility = ineligibility,
-      }
-      memo[index] = entry
-      if not candidate then return nil end
-      entry.eligible = true
+    stopBoxes[stop] = boxes
+    return boxes
+  end
+  local function lowerBoundTravelToStop(from, stop)
+    -- Candidate preview is a one-off diagnostic that does no geometry work.
+    if candidatePreview or not hasRoutePoint(from) then return 0 end
+    local best
+    for c, box in pairs(stopBoxesFor(stop)) do
+      local seconds
+      if c ~= from.c then
+        seconds = fastestCrossContinentTransitSeconds or 0
+      elseif distanceSpeedCeiling
+        and type(geometry) == "table" and type(geometry.Distance) == "function" then
+        local distance = geometry.Distance(from, {
+          c = c,
+          x = math.min(math.max(from.x, box[1]), box[2]),
+          y = math.min(math.max(from.y, box[3]), box[4]),
+        })
+        seconds = number(distance) and distance >= 0
+          and distance / distanceSpeedCeiling or 0
+        if fastestCrossContinentTransitSeconds then
+          seconds = math.min(seconds, 2 * fastestCrossContinentTransitSeconds)
+        end
+      else
+        seconds = 0
+      end
+      if not best or seconds < best then best = seconds end
+    end
+    return best or 0
+  end
+  local function lowerBoundActionSeconds(stop, node)
+    local task = 0
+    if stop.objectiveTaskType ~= "collect" then
+      task = tonumber((actionEligibilityOptions.taskDurationEstimator.forState(
+        stop, tonumber(node.state.level)))) or 0
+      if not number(task) or task < 0 then task = 0 end
+    end
+    if stop.noLocation == true then return task end
+    local travel = lowerBoundTravelToStop(node.point, stop)
+    if hearthstoneAvailable and node.hearthstoneUsed ~= true then
+      travel = math.min(travel,
+        lowerBoundTravelToStop(hearthstoneDestination, stop) + 10)
+    end
+    return task + travel
+  end
+  -- Ranks a node's candidates lazily: done or inapplicable stops sort last
+  -- without a travel estimate. Eligible stops are taken in lower-bound order
+  -- and a stop's exact estimate is emitted once it beats every remaining
+  -- bound, so the order matches a full sort while a deep dive (which almost
+  -- always takes the first candidate) estimates only a few siblings. Ranking
+  -- checks only the eligibility gates; a candidate is simulated when the
+  -- loop reaches it. Estimates are kept for the candidate loop.
+  local function getNodeCandidateOrder(node)
+    local count = #route
+    if not nearestActionFirst and requireAllTasks then
+      return orderCandidates(), nil, count
+    end
+    local memo, pending, unranked = {}, {}, {}
+    for index = 1, count do
+      local stop = route[index]
+      if isDone(node.done, index) then
+        unranked[#unranked + 1] = index
+      else
+        actionEligibilityOptions.done = node.done
+        actionEligibilityOptions.captureActions = false
+        actionEligibilityOptions.gatesOnly = true
+        local candidate, candidateError, ineligibility =
+          GoalActionProvider.GetApplicableAction(stop, index, node, plan,
+            actionContext, actionEligibilityOptions)
+        actionEligibilityOptions.gatesOnly = nil
+        local entry = {
+          candidateError = candidateError,
+          ineligibility = ineligibility,
+        }
+        memo[index] = entry
+        if candidate then
+          entry.eligible = true
+          local share = entryRankShare(stop, node)
+          entry.share = share
+          pending[#pending + 1] = {
+            index = index,
+            bound = lowerBoundActionSeconds(stop, node) / share,
+          }
+        else
+          unranked[#unranked + 1] = index
+        end
+      end
+    end
+    table.sort(pending, function(left, right)
+      if left.bound ~= right.bound then return left.bound < right.bound end
+      return left.index < right.index
+    end)
+    local rankingPlan = not requireAllTasks and plan or nil
+    local compare = GoalSearchOrder.ComparePriority
+    local estimated, nextPending, emitted = {}, 1, 0
+    local unrankedSorted = false
+    local order = {}
+    local function evaluate(index)
+      local stop, entry = route[index], memo[index]
       entry.estimate, entry.costError, entry.availableTaskSeconds,
         entry.resolvedPoint = GoalActionCost.Estimate(stop, node.point,
           travelTime, estimateOptions(node))
       local travelSeconds = fastestTravelSeconds(entry.estimate)
-      if not travelSeconds or not number(entry.estimate.taskSeconds)
-        or entry.estimate.taskSeconds < 0 then
-        return nil
+      local priority
+      if travelSeconds and number(entry.estimate.taskSeconds)
+        and entry.estimate.taskSeconds >= 0 then
+        priority = GoalSearchOrder.Priority(route, rankingPlan, index,
+          (travelSeconds + entry.estimate.taskSeconds) / entry.share)
       end
-      return (travelSeconds + entry.estimate.taskSeconds)
-        / entryRankShare(stop, node)
-    end)
-    return order, memo
+      if priority then
+        estimated[#estimated + 1] = priority
+      else
+        unranked[#unranked + 1] = index
+      end
+    end
+    local function nextIndex()
+      while true do
+        local bestPosition
+        for position, priority in ipairs(estimated) do
+          if not bestPosition or compare(priority, estimated[bestPosition]) then
+            bestPosition = position
+          end
+        end
+        local bound = pending[nextPending] and pending[nextPending].bound
+        if bestPosition and (not bound or estimated[bestPosition].seconds < bound) then
+          return table.remove(estimated, bestPosition).index
+        end
+        if not bound then break end
+        nextPending = nextPending + 1
+        evaluate(pending[nextPending - 1].index)
+      end
+      if not unrankedSorted then
+        table.sort(unranked)
+        unrankedSorted = true
+      end
+      return unranked[emitted - (count - #unranked)]
+    end
+    setmetatable(order, { __index = function(_, position)
+      if type(position) ~= "number" or position > count then return nil end
+      while emitted < position do
+        emitted = emitted + 1
+        rawset(order, emitted, nextIndex())
+      end
+      return rawget(order, position)
+    end })
+    if captureSearchTree then
+      local _ = order[count]
+      setmetatable(order, nil)
+    end
+    return order, memo, count
   end
   local xpProjectionCache = {}
   -- Memoized so the XP projection cache, keyed by stop, sees one table per point.
@@ -2102,10 +2238,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     local forcedChoice = candidatePreview
       and candidatePreviewPrefix[node.depth + 1] or nil
-    local nodeCandidateOrder, nodeCandidateMemo = getNodeCandidateOrder(node)
+    local nodeCandidateOrder, nodeCandidateMemo, nodeCandidateCount =
+      getNodeCandidateOrder(node)
     if captureCandidates then nodeCandidateMemo = nil end
     if node.depth == 0 and not node.bestFirstSearch then
-      rootBranchCount = #nodeCandidateOrder
+      rootBranchCount = nodeCandidateCount
       if reportProgress then
         reportProgress(expanded, searchMetrics(node, nodeEvaluation))
       end
@@ -2116,7 +2253,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     local rootXPGrindBranchPending = false
     local lastCheckedBestCost = bestCost
     local orderPosition = 1
-    while orderPosition <= #nodeCandidateOrder do
+    while orderPosition <= nodeCandidateCount do
       if (requireAllTasks or xpBoundTargetLevel) and bestCost < lastCheckedBestCost then
         lastCheckedBestCost = bestCost
         -- A child may have found a route as cheap as this entire subtree.
@@ -2186,7 +2323,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
               expandedStates = expanded,
               prefix = previewPath(node),
               candidateOrderPosition = orderPosition,
-              candidateOrderCount = #nodeCandidateOrder,
+              candidateOrderCount = nodeCandidateCount,
               routeKey = stop.routeKey,
               kind = stop.kind,
               task = stop.questTitle or stop.objectiveText
@@ -2377,7 +2514,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       end
       if limitReached or searchFailure then break end
       if node.depth == 0 and not node.bestFirstSearch then
-        if orderPosition == #nodeCandidateOrder and requireAllTasks
+        if orderPosition == nodeCandidateCount and requireAllTasks
           and getXPGrindAction and not hasActionCandidate and levelBlocked then
           rootBranchCount = rootBranchCount + 1
           rootXPGrindBranchPending = true
@@ -2478,7 +2615,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
               }
               child.searchCursor = captureSearchTree and {
                 phase = "afterBranch",
-                candidatePosition = #nodeCandidateOrder,
+                candidatePosition = nodeCandidateCount,
                 candidateOrder = nodeCandidateOrder,
                 currentRouteKey = grindStop.routeKey,
               } or nil
@@ -2530,7 +2667,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
                 }
                 child.searchCursor = captureSearchTree and {
                   phase = "afterBranch",
-                  candidatePosition = #nodeCandidateOrder,
+                  candidatePosition = nodeCandidateCount,
                   candidateOrder = nodeCandidateOrder,
                   currentRouteKey = grindStop.routeKey,
                   travelChoices = travelChoices,
@@ -2587,7 +2724,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
 
     if treeNode then
-      treeNode.candidateCount = #nodeCandidateOrder
+      treeNode.candidateCount = nodeCandidateCount
       treeNode.applicableActionCount = applicableActionCount
       treeNode.generatedBranchCount = generatedBranchCount
       treeNode.incumbentPruneCount = incumbentPruneCount

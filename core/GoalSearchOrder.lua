@@ -25,6 +25,26 @@ local function comparePriority(left, right)
   if left.xp ~= right.xp then return left.xp > right.xp end
   return left.index < right.index
 end
+GoalSearchOrder.ComparePriority = comparePriority
+
+-- Returns the ranking entry for a usable estimate, or nil when the stop
+-- keeps route order after the ranked stops.
+function GoalSearchOrder.Priority(route, plan, index, seconds)
+  if type(seconds) ~= "number" or seconds < 0 or seconds >= math.huge then
+    return nil
+  end
+  local stop = route[index]
+  if not plan then
+    return { index = index, seconds = seconds, goalMatch = 0, xp = 0 }
+  end
+  return {
+    index = index,
+    seconds = seconds,
+    goalMatch = goalMatchCount(stop, plan),
+    xp = math.max(0, tonumber(stop.projectedXP)
+      or tonumber(stop.questXPBase) or 0),
+  }
+end
 
 -- Stops without a usable estimate keep route order after the ranked ones.
 function GoalSearchOrder.Order(route, plan, estimateActionSeconds)
@@ -32,14 +52,9 @@ function GoalSearchOrder.Order(route, plan, estimateActionSeconds)
   for index, stop in ipairs(route or {}) do
     local seconds = type(estimateActionSeconds) == "function"
       and estimateActionSeconds(stop, index) or nil
-    if type(seconds) == "number" and seconds >= 0 and seconds < math.huge then
-      ranked[#ranked + 1] = {
-        index = index,
-        seconds = seconds,
-        goalMatch = goalMatchCount(stop, plan),
-        xp = math.max(0, tonumber(stop.projectedXP)
-          or tonumber(stop.questXPBase) or 0),
-      }
+    local priority = GoalSearchOrder.Priority(route, plan or {}, index, seconds)
+    if priority then
+      ranked[#ranked + 1] = priority
     else
       unranked[#unranked + 1] = index
     end
