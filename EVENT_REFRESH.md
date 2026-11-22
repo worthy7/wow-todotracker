@@ -34,8 +34,11 @@ Adding a quest blacklist entry queues the active-quest, PvP, and available-quest
 sources for refresh. It also removes the quest's tasks, and any tasks that
 depend on them, from the current route and the Target Goals snapshot. Only the
 location choices next to each gap are updated, followed by fresh travel
-estimates. No build or reorder runs. While a build or input reload is running,
-the change marks the planner inputs stale instead. Removing a blacklist entry
+estimates. No build or reorder runs. During a build the same removal is
+applied to the displayed route, and a running goal search restarts without the
+blacklisted tasks (a blacklist revision counter cancels the current search
+run). Only while Target Goals inputs are being reloaded does the change mark
+the planner inputs stale instead. Removing a blacklist entry
 marks the inputs stale, because the quest must be planned again. Blacklisting
 does not change the quest log, and later quest events do not add blacklisted
 tasks.

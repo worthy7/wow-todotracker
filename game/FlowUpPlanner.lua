@@ -81,6 +81,7 @@ local function PlannerSettingsSnapshot(settings)
   snapshot.flightPathLog = nil
   snapshot.routeBuildLog = nil
   snapshot.routeDisplays = nil
+  snapshot.goalSearchMinutes = nil
   return snapshot
 end
 
@@ -153,13 +154,6 @@ ToDo.AvailableQuest.GetBlacklistRows = function()
   table.sort(result, function(first, second) return first.questID < second.questID end)
   return result
 end
-local function RouteInputsBusy()
-  local routeAnalysis = ToDo.RouteAnalysis
-  local buildState = type(routeAnalysis) == "table"
-    and type(routeAnalysis.GetBuildState) == "function"
-    and routeAnalysis.GetBuildState() or {}
-  return buildState.active == true or activePlannerInputSnapshotJob ~= nil
-end
 local function MarkBlacklistInputsDirty(reason, trigger)
   if activePlannerInputSnapshotJob then
     activePlannerInputSnapshotJob.cancelRequested = true
@@ -172,17 +166,35 @@ local function MarkBlacklistInputsDirty(reason, trigger)
     ToDo.RouteStaleness.MarkForCurrentRoute(reason, trigger)
   end
 end
+-- A shared dungeon entrance is never blacklisted by itself; RemoveRouteTasks
+-- drops it once no remaining task needs it.
+local function BlacklistedTask(task)
+  if type(task) ~= "table" or task.kind == "dungeonEntry" then return false end
+  if task.kind == "classSkill" then
+    local spellID = tonumber(task.spellID)
+    local list = db and db.classSkillBlacklist
+    return spellID ~= nil and type(list) == "table"
+      and (list[spellID] ~= nil or list[tostring(spellID)] ~= nil)
+  end
+  local isBlacklisted = ToDo.AvailableQuest.IsBlacklisted
+  return isBlacklisted(task.questID) or isBlacklisted(task.bookQuestID)
+    or isBlacklisted(task.plannedForAvailableQuestID)
+end
+-- Running goal searches restart without blacklisted tasks when this changes.
+local blacklistRevision = 0
 -- Blacklisting only removes work, so the current route and Target Goals drop
--- the tasks in place. Un-blacklisting adds work that still needs planning.
-local function removeBlacklistedTasks(shouldRemove, trigger, description, dirtyReason)
+-- the tasks in place, and a running build keeps going without them.
+-- Un-blacklisting adds work that still needs planning.
+local function removeBlacklistedTasks(trigger, description, dirtyReason)
   if InvalidateSourceTaskCounts then InvalidateSourceTaskCounts() end
-  if not RouteInputsBusy()
-    and type(ToDo.RouteActionIntegration) == "table"
-    and type(ToDo.RouteActionIntegration.RemoveTasks) == "function" then
-    ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, description)
+  if activePlannerInputSnapshotJob
+    or not (type(ToDo.RouteActionIntegration) == "table"
+      and type(ToDo.RouteActionIntegration.RemoveTasks) == "function") then
+    MarkBlacklistInputsDirty(dirtyReason, trigger)
     return
   end
-  MarkBlacklistInputsDirty(dirtyReason, trigger)
+  blacklistRevision = blacklistRevision + 1
+  ToDo.RouteActionIntegration.RemoveTasks(BlacklistedTask, trigger, description)
 end
 local function questBlacklistChanged(questID, added)
   if type(ToDo.RouteSourceCache) == "table" then
@@ -196,11 +208,8 @@ local function questBlacklistChanged(questID, added)
     MarkBlacklistInputsDirty(reason, "Quest blacklist changed")
     return
   end
-  removeBlacklistedTasks(function(task)
-    return type(task) == "table" and (tonumber(task.questID) == questID
-      or tonumber(task.bookQuestID) == questID
-      or tonumber(task.plannedForAvailableQuestID) == questID)
-  end, "Quest blacklisted", "Quest #" .. tostring(questID) .. " blacklisted", reason)
+  removeBlacklistedTasks("Quest blacklisted",
+    "Quest #" .. tostring(questID) .. " blacklisted", reason)
 end
 ToDo.AvailableQuest.AddClassSkillBlacklist = function(spellID, title)
   spellID = tonumber(spellID)
@@ -211,10 +220,8 @@ ToDo.AvailableQuest.AddClassSkillBlacklist = function(spellID, title)
     and db.classSkillBlacklist or {}
   db.classSkillBlacklist[spellID] = type(title) == "string" and title ~= ""
     and title or ("Class skill #" .. tostring(spellID))
-  removeBlacklistedTasks(function(task)
-    return type(task) == "table" and task.kind == "classSkill"
-      and tonumber(task.spellID) == spellID
-  end, "Class skill blacklisted", "Class skill #" .. tostring(spellID) .. " blacklisted",
+  removeBlacklistedTasks("Class skill blacklisted",
+    "Class skill #" .. tostring(spellID) .. " blacklisted",
     "Class skill blacklist changed. Reload tasks, then build a new route.")
   return true
 end
@@ -5039,6 +5046,17 @@ function ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, descript
       for key, value in pairs(current) do updated[key] = value end
       updated.tasks = tasks
       updated.conditionalTasks = conditional
+      local context = current.planningContext
+      if type(context) == "table" and type(context.settings) == "table" then
+        -- The snapshot now matches the current blacklists.
+        local settings = {}
+        for key, value in pairs(context.settings) do settings[key] = value end
+        settings.availableQuestBlacklist = db and db.availableQuestBlacklist
+        settings.classSkillBlacklist = db and db.classSkillBlacklist
+        updated.planningContext = {}
+        for key, value in pairs(context) do updated.planningContext[key] = value end
+        updated.planningContext.settings = settings
+      end
       local previousReason = plannerInputs.staleReason
       plannerInputs.Set(updated, true)
       if previousReason then plannerInputs.MarkStale(previousReason) end
@@ -5880,7 +5898,6 @@ function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event)
   return true, thresholdChanged
 end
 
-local GOAL_SEARCH_TIME_BUDGET_SECONDS = 180
 local BAG_ITEM_PROGRESS_DEBOUNCE_SECONDS = 0.15
 local bagItemProgressUpdatePending = false
 
@@ -7438,7 +7455,13 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     CountStopsOfKind(routeSteps, "objective") + CountStopsOfKind(routeSteps, "dungeonEntry")
   local goalSearchInfo
   local goalSearchTimeBudgetReached = false
+  local goalSearchBudgetMinutes
   if goalSearchEnabled then
+    local confirmation = ToDo.RouteActionConfirmation
+    local removeBlacklisted = type(confirmation) == "table"
+      and confirmation.RemoveRouteTasks or function(steps) return steps end
+    -- A quest blacklisted while inputs were collected is still in this preview.
+    routeSteps = removeBlacklisted(routeSteps, BlacklistedTask)
     local searchRoute = ToDo.RouteSourceCache.Clone(routeSteps)
     local completedSearchRouteKeys = {}
     local goalRoutePublished = false
@@ -7598,7 +7621,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     local goalSearchYieldAt = goalSearchStartedAt
     local headlessSearchWork = 0
     local goalSearchProgressMessage = "Searching for a goal-complete route..."
-    local searched, searchInfo, searchError = ToDo.GoalPlanner.SearchRoute(
+    local searched, searchInfo, searchError = ToDo.GoalPlanner.SearchRouteWithExclusions(
       searchRoute, goalPlan, goalState, playerPoint, routeTravelTime,
       {
         initialXPState = initialXPState,
@@ -7620,9 +7643,19 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           routeFastestCrossContinentTransitSeconds,
         initialAvailability = goalQuestDiscovery
           and goalQuestDiscovery.initialAvailability,
-        discoverStops = goalQuestDiscovery
-          and goalQuestDiscovery.createDiscoverStops
-          and goalQuestDiscovery.createDiscoverStops(),
+        createDiscoverStops = goalQuestDiscovery
+          and goalQuestDiscovery.createDiscoverStops,
+        removeExcluded = function(stops)
+          return (removeBlacklisted(stops, BlacklistedTask))
+        end,
+        exclusionRevision = function() return blacklistRevision end,
+        onExclusionRestart = function()
+          goalSearchStartedAt = not headless and ToDo.Ports.NowMilliseconds() or 0
+          goalSearchBestEstimatedSeconds = nil
+          goalSearchProgressMessage =
+            "Blacklist changed; searching again without the blacklisted tasks..."
+          if not headless then SetStatus(goalSearchProgressMessage) end
+        end,
         onSearchEvent = searchEventCallback,
         onProgress = function(expanded, metrics)
           if not headless then ToDo.RouteProgress.SetGoalSearch(metrics) end
@@ -7647,9 +7680,12 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           end
           if windows.frame.routeBuildCancelRequested then return true end
           local now = ToDo.Ports.NowMilliseconds()
-          if now - goalSearchStartedAt
-            >= GOAL_SEARCH_TIME_BUDGET_SECONDS * 1000 then
+          local budgetMinutes =
+            ToDo.RouteSettings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
+          if budgetMinutes > 0
+            and now - goalSearchStartedAt >= budgetMinutes * 60000 then
             goalSearchTimeBudgetReached = true
+            goalSearchBudgetMinutes = budgetMinutes
             return true
           end
           if now - goalSearchYieldAt >= 5 then
@@ -7706,14 +7742,25 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     elseif searchInfo and searchInfo.status == "limit" then
       local limitMessage = goalSearchTimeBudgetReached
         and string.format(
-          "Goal search reached its %d-minute time budget before finding a verified route. The displayed route remains unverified.",
-          math.floor(GOAL_SEARCH_TIME_BUDGET_SECONDS / 60))
+          "Goal search reached its %d-minute time budget before finding a verified route.",
+          goalSearchBudgetMinutes)
         or tostring(searchError or "Goal-directed search reached its diagnostic limit.")
-      SetNoRouteStatus(limitMessage
-        .. (not headless and searchInfo.discoveryWarning and (" " .. searchInfo.discoveryWarning) or ""))
+      if headless or #routeSteps == 0 then
+        SetNoRouteStatus(limitMessage
+          .. (not headless and searchInfo.discoveryWarning and (" " .. searchInfo.discoveryWarning) or ""))
+        routeSteps.goalSearch = searchInfo
+        goalSearchInfo = searchInfo
+        return "failed"
+      end
+      -- Keep the displayed ordering preview instead of clearing the list.
+      searchInfo.unverified = true
+      searchInfo.limitMessage = limitMessage
       routeSteps.goalSearch = searchInfo
+      routeSteps.goalReached = false
+      routeSteps.routeBuildProvisional = nil
+      routeSteps.routeBuildGoalUnverified = true
+      routeSteps.routeBuildPhase = nil
       goalSearchInfo = searchInfo
-      return "failed"
     elseif searchInfo and searchInfo.status == "discoveryFailed" then
       SetNoRouteStatus("Goal-directed quest discovery could not verify the level goal: "
         .. tostring(searchError or "Quest availability data is incomplete.")
@@ -7727,7 +7774,8 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       return "failed"
     end
   end
-  if goalSearchEnabled and not goalRoutePublished then
+  if goalSearchEnabled and not goalRoutePublished
+    and not (goalSearchInfo and goalSearchInfo.unverified) then
     if allTasksTarget then
       routeSteps.goalReached = not (goalSearchInfo and goalSearchInfo.partial)
       routeSteps.goalSearch = goalSearchInfo or routeSteps.goalSearch
@@ -7825,7 +7873,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       or xpObjective and "Using greedy order with XP-per-time improvement."
       or "Using greedy travel-time order."
     if goalSearchInfo then
-      ordering = goalSearchInfo.partial
+      ordering = goalSearchInfo.unverified
+        and "Showing the greedy ordering preview; goal search did not verify a route."
+        or goalSearchInfo.partial
         and "Using a simulated partial route; the goal is not yet reached."
         or goalSearchInfo.exact
         and "Using exact branch-and-bound task planning."
@@ -7839,7 +7889,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         message = message .. string.format(
           " Planner search proved the shortest estimated-time sequence among %d candidate tasks after exploring %d states.",
           goalSearchInfo.candidateCount or 0, goalSearchInfo.expandedStates or 0)
-      elseif not goalSearchInfo.partial then
+      elseif not goalSearchInfo.partial and not goalSearchInfo.unverified then
         message = message .. string.format(
           " Planner search found a verified sequence among %d candidate tasks after exploring %d states; optimality was not proven.",
           goalSearchInfo.candidateCount or 0, goalSearchInfo.expandedStates or 0)
@@ -7862,10 +7912,12 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           " %d applicable action transition(s) lacked a usable cost estimate; optimality is not established.",
           goalSearchInfo.unestimatedCandidateCount)
       end
-      if goalSearchTimeBudgetReached then
+      if goalSearchInfo.limitMessage then
+        message = message .. " " .. goalSearchInfo.limitMessage
+      elseif goalSearchTimeBudgetReached then
         message = message .. string.format(
           " In-game search stopped at its %d-minute time budget; optimality was not proven.",
-          math.floor(GOAL_SEARCH_TIME_BUDGET_SECONDS / 60))
+          goalSearchBudgetMinutes)
       end
     end
     if Number(routeSteps.projectedRouteXP) and Number(routeSteps.xpPerEstimatedHour) then

@@ -1541,6 +1541,34 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual("partial", info.status)
     Harness.assertEqual("searchWorkStopped", info.terminationReason)
     Harness.assertEqual(2, #result)
+
+    local excluded, revision, restarted = {}, 0, 0
+    result, info = Planner.SearchRouteWithExclusions(route, { goals = {} }, state,
+      { c = 0, x = 0, y = 0 }, travel, {
+        requireAllTasks = true, searchOrder = "input",
+        removeExcluded = function(stops)
+          local kept = {}
+          for _, stop in ipairs(stops) do
+            if not excluded[stop.routeKey] then kept[#kept + 1] = stop end
+          end
+          return kept
+        end,
+        exclusionRevision = function() return revision end,
+        onExclusionRestart = function() restarted = restarted + 1 end,
+        onSolution = function()
+          if not excluded["flight:1"] then
+            excluded["flight:1"] = true
+            revision = revision + 1
+          end
+        end,
+      })
+    Harness.assertNotNil(result)
+    Harness.assertEqual(1, restarted)
+    Harness.assertEqual(1, info.exclusionRestarts)
+    Harness.assertEqual(2, #result, "the restarted search excludes the blacklisted task")
+    for _, step in ipairs(result) do
+      Harness.assertTrue(step.routeKey ~= "flight:1")
+    end
   end)
 
   Harness.test("depth-limited search prefers a later complete goal route", function()

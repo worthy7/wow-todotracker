@@ -80,8 +80,11 @@ return function(Harness, fixtures, loadAddonChunk)
     } }, false)
     ToDo.RouteSourceCache.pending = {}
     local originalBuild = ToDo.RouteAnalysis.BuildRoute
+    local originalBuildState = ToDo.RouteAnalysis.GetBuildState
     local rebuilds = 0
     ToDo.RouteAnalysis.BuildRoute = function() rebuilds = rebuilds + 1 end
+    -- A running build keeps going; the blacklist strips tasks in place.
+    ToDo.RouteAnalysis.GetBuildState = function() return { active = true } end
 
     local ok, failure = pcall(function()
       local added, reason = ToDo.AvailableQuest.AddBlacklist(123, "Ignored quest")
@@ -112,6 +115,7 @@ return function(Harness, fixtures, loadAddonChunk)
         "a restored quest needs planning again")
     end)
     ToDo.RouteAnalysis.BuildRoute = originalBuild
+    ToDo.RouteAnalysis.GetBuildState = originalBuildState
     Harness.assertTrue(ok, tostring(failure))
     inputs.Invalidate("test cleanup")
     ToDo.RouteSourceCache.pending = {}
@@ -362,6 +366,20 @@ return function(Harness, fixtures, loadAddonChunk)
       steps, function() return false end)
     Harness.assertEqual(steps, unchanged)
     Harness.assertEqual(0, #none)
+
+    local dungeonSteps = {
+      { name = "entry", kind = "dungeonEntry", questID = 9, routeKey = "entry-dm" },
+      { name = "boss", questID = 9, requiredStopKeys = { "entry-dm" } },
+      { name = "shared-entry", kind = "dungeonEntry", questID = 9, routeKey = "entry-sfk" },
+      { name = "sfk-9", questID = 9, requiredStopKeys = { "entry-sfk" } },
+      { name = "sfk-10", questID = 10, requiredStopKeys = { "entry-sfk" } },
+    }
+    local kept = library.RouteActionConfirmation.RemoveRouteTasks(dungeonSteps,
+      function(step) return step.kind ~= "dungeonEntry" and step.questID == 9 end)
+    names = {}
+    for _, step in ipairs(kept) do names[#names + 1] = step.name end
+    Harness.assertEqual("shared-entry,sfk-10", table.concat(names, ","),
+      "an entrance only removed objectives needed is removed too")
   end)
 
   Harness.test("route stop location is re-picked for its new neighbours", function()

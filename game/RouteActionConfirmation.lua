@@ -523,8 +523,9 @@ function Confirmation.ApplyClassSkillProgress(steps, knownSpells)
 end
 
 -- Removes matching steps plus steps that require a removed step's route key,
--- keeping the remaining order. Gaps are the new indices of the first step after
--- each removed run, so callers can remap only the legs around a removal.
+-- keeping the remaining order. A dungeon entrance that only removed steps
+-- needed goes too. Gaps are the new indices of the first step after each
+-- removed run, so callers can remap only the legs around a removal.
 function Confirmation.RemoveRouteTasks(steps, shouldRemove)
   if type(steps) ~= "table" or type(shouldRemove) ~= "function" then
     return steps, {}, {}
@@ -546,6 +547,20 @@ function Confirmation.RemoveRouteTasks(steps, shouldRemove)
           changed = true
         end
       end
+    end
+  end
+  local neededByRemoved, neededByKept = {}, {}
+  for index, step in ipairs(steps) do
+    local needed = removed[index] and neededByRemoved or neededByKept
+    for _, key in ipairs(type(step.requiredStopKeys) == "table"
+        and step.requiredStopKeys or {}) do
+      needed[key] = true
+    end
+  end
+  for index, step in ipairs(steps) do
+    if not removed[index] and step.kind == "dungeonEntry"
+      and neededByRemoved[step.routeKey] and not neededByKept[step.routeKey] then
+      removed[index] = true
     end
   end
 

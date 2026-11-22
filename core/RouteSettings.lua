@@ -57,6 +57,18 @@ function Settings.NormalizeTaskGrouping(value)
   return TASK_GROUPING_MODES[1].id
 end
 
+Settings.DEFAULT_GOAL_SEARCH_MINUTES = 10
+Settings.MAX_GOAL_SEARCH_MINUTES = 999
+
+-- In-game goal-search time budget in whole minutes; 0 means no time limit.
+function Settings.NormalizeGoalSearchMinutes(value)
+  value = tonumber(value)
+  if not value or value ~= value or value < 0 then
+    return Settings.DEFAULT_GOAL_SEARCH_MINUTES
+  end
+  return math.min(Settings.MAX_GOAL_SEARCH_MINUTES, math.floor(value))
+end
+
 function Settings.EffectiveGoalFilters(planTarget, filters, includeDungeons)
   filters = type(filters) == "table" and filters or {}
   local target = ToDo.PlanTarget.Normalize(planTarget)
@@ -172,6 +184,7 @@ function Settings.NormalizeInPlace(db)
   if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
   db.questObjectiveFallback = Settings.NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
   db.taskGrouping = Settings.NormalizeTaskGrouping(db.taskGrouping)
+  db.goalSearchMinutes = Settings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
   db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
   return db, planTargetWarning
 end

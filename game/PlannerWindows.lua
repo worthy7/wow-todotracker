@@ -503,26 +503,30 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.autoLoadCatalogsToggle:SetChecked(db and db.autoLoadCatalogs == true)
     windows.settingsFrame.autoOpenToggle:Enable()
     windows.settingsFrame.autoLoadCatalogsToggle:Enable()
+    if not windows.settingsFrame.searchMinutesInput:HasFocus() then
+      windows.settingsFrame.searchMinutesInput:SetText(tostring(
+        ToDo.RouteSettings.NormalizeGoalSearchMinutes(db and db.goalSearchMinutes)))
+    end
 
     local sourceWidth = math.max(160, windows.settingsFrame:GetWidth() - 52)
     windows.settingsFrame.fakeWoWStateHeading:ClearAllPoints()
-    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -164)
+    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -194)
     windows.settingsFrame.fakeWoWStateHeading:SetText("FAKEWOW TEST STATE")
     windows.settingsFrame.fakeWoWStateDescription:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateDescription:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -184)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -214)
     windows.settingsFrame.fakeWoWStateDescription:SetWidth(sourceWidth)
     windows.settingsFrame.fakeWoWStateDescription:SetHeight(54)
     windows.settingsFrame.fakeWoWStateDescription:SetText(
       "Exports character state and XP, not planner settings, so the same start can be tested with different settings. Character name, realm, and GUID are excluded. Copy to offline/states.json or paste into the web simulator (lua offline\\fakewow_web.lua).")
     windows.settingsFrame.fakeWoWStateButton:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateButton:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -243)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -273)
     windows.settingsFrame.fakeWoWStateButton:SetSize(sourceWidth, 24)
     windows.settingsFrame.fakeWoWStateButton:Enable()
     windows.settingsFrame.fakeWoWStateEditBox:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateEditBox:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -272)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -302)
     windows.settingsFrame.fakeWoWStateEditBox:SetSize(sourceWidth, 104)
 
     windows.settingsFrame.sourceHeading:Hide()
@@ -1550,6 +1554,50 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     windows.settingsFrame.autoLoadCatalogsToggle:SetScript(
       "OnLeave", function() GameTooltip:Hide() end)
+
+    local function applySearchMinutes(edit)
+      local db = read.Settings()
+      db.goalSearchMinutes = ToDo.RouteSettings.NormalizeGoalSearchMinutes(
+        tonumber(edit:GetText()) or db.goalSearchMinutes)
+      edit:SetText(tostring(db.goalSearchMinutes))
+      edit:ClearFocus()
+    end
+    windows.settingsFrame.searchMinutesLabel =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.settingsFrame.searchMinutesLabel:SetPoint(
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 16, -164)
+    windows.settingsFrame.searchMinutesLabel:SetText("Route search time limit")
+    SetColor(windows.settingsFrame.searchMinutesLabel, TEXT)
+    windows.settingsFrame.searchMinutesInput = CreateFrame("EditBox", nil,
+      windows.settingsFrame, "InputBoxTemplate")
+    windows.settingsFrame.searchMinutesInput:SetSize(36, 18)
+    windows.settingsFrame.searchMinutesInput:SetPoint(
+      "LEFT", windows.settingsFrame.searchMinutesLabel, "RIGHT", 10, 0)
+    windows.settingsFrame.searchMinutesInput:SetAutoFocus(false)
+    windows.settingsFrame.searchMinutesInput:SetNumeric(true)
+    windows.settingsFrame.searchMinutesInput:SetMaxLetters(3)
+    windows.settingsFrame.searchMinutesInput:SetScript("OnEnterPressed", applySearchMinutes)
+    windows.settingsFrame.searchMinutesInput:SetScript("OnEditFocusLost", applySearchMinutes)
+    windows.settingsFrame.searchMinutesInput:SetScript("OnEscapePressed", function(edit)
+      edit:SetText(tostring(read.Settings().goalSearchMinutes))
+      edit:ClearFocus()
+    end)
+    windows.settingsFrame.searchMinutesInput:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Route search time limit", 1, 1, 1)
+      GameTooltip:AddLine(string.format(
+        "Minutes the in-game goal search keeps improving the route before it stops with the best route found. 0 means no limit. Changes apply to a running search. Default: %d.",
+        ToDo.RouteSettings.DEFAULT_GOAL_SEARCH_MINUTES), 0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    windows.settingsFrame.searchMinutesInput:SetScript(
+      "OnLeave", function() GameTooltip:Hide() end)
+    windows.settingsFrame.searchMinutesSuffix =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.settingsFrame.searchMinutesSuffix:SetPoint(
+      "LEFT", windows.settingsFrame.searchMinutesInput, "RIGHT", 6, 0)
+    windows.settingsFrame.searchMinutesSuffix:SetText("minutes (0 = no limit)")
+    SetColor(windows.settingsFrame.searchMinutesSuffix, MUTED)
 
     windows.settingsFrame.sourceHeading = windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     windows.settingsFrame.sourceHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -132)

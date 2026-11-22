@@ -2734,6 +2734,58 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   return nil, searchInfo("unreachable", unestimatedCandidateCount == 0), message
 end
 
+-- Runs SearchRoute over the stops left by options.removeExcluded(stops). When
+-- options.exclusionRevision() changes mid-search (a task was blacklisted), the
+-- run is abandoned, including its incumbent and cost bound, and the search
+-- restarts over the remaining stops. options.createDiscoverStops supplies a
+-- fresh discovery function for each run.
+function GoalPlanner.SearchRouteWithExclusions(
+    route, plan, state, origin, travelTime, options)
+  options = options or {}
+  local removeExcluded = options.removeExcluded
+  local exclusionRevision = options.exclusionRevision
+  if type(removeExcluded) ~= "function" or type(exclusionRevision) ~= "function" then
+    return GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
+  end
+  local restarts = 0
+  while true do
+    local revision = exclusionRevision()
+    local runOptions = {}
+    for key, value in pairs(options) do runOptions[key] = value end
+    if type(options.potentialStops) == "table" then
+      runOptions.potentialStops = removeExcluded(options.potentialStops)
+    end
+    local discover = type(options.createDiscoverStops) == "function"
+      and options.createDiscoverStops() or options.discoverStops
+    if type(discover) == "function" then
+      runOptions.discoverStops = function(...)
+        local stops, availability, reason = discover(...)
+        if type(stops) == "table" then stops = removeExcluded(stops) end
+        return stops, availability, reason
+      end
+    end
+    local excludedMidSearch = false
+    runOptions.shouldCancel = function()
+      if exclusionRevision() ~= revision then
+        excludedMidSearch = true
+        return true
+      end
+      return type(options.shouldCancel) == "function" and options.shouldCancel() == true
+    end
+    local result, info, failure = GoalPlanner.SearchRoute(
+      removeExcluded(route), plan, state, origin, travelTime, runOptions)
+    if exclusionRevision() ~= revision then excludedMidSearch = true end
+    if not excludedMidSearch then
+      if type(info) == "table" and restarts > 0 then info.exclusionRestarts = restarts end
+      return result, info, failure
+    end
+    restarts = restarts + 1
+    if type(options.onExclusionRestart) == "function" then
+      options.onExclusionRestart(restarts)
+    end
+  end
+end
+
 function GoalPlanner.ReplayRoutePrefix(
   route, state, initialXPState, completedSteps, collectStates)
   if type(route) ~= "table" or type(state) ~= "table"

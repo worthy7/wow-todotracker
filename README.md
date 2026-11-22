@@ -146,7 +146,10 @@ snapshot dirty and requires another load before a new build.
 The search explores routes up to 1000 actions deep, enough for long leveling
 routes such as level 1 to 23 with one Deadmines visit. When it finds a partial
 route, it shows it while continuing to look for a faster one or a complete
-route, until the search finishes or reaches the in-game three-minute budget.
+route, until the search finishes or reaches the **Route search time limit**
+in Settings (default 10 minutes; 0 means no limit; a change applies to a
+running search). If the limit is reached before any route is verified, the
+ordering preview stays in the list, marked unverified.
 Complete its steps and rebuild to plan the remaining work.
 
 The **Task grouping** button in Target Goals controls area clustering:
@@ -171,7 +174,8 @@ quest** to exclude all its stages, including objectives and turn-ins for
 accepted quests. This does not abandon the quest. Its steps, plus any steps
 that depend on them, are removed from the current route immediately. Only the
 location choices next to the gap are updated; the route is not rebuilt. If a
-build is running, the change is applied by the next build instead. Abandoned
+build is running, it keeps the stripped route visible and its search restarts
+without the quest, so the result never depends on it. Abandoned
 quests and other out-of-order changes are removed from the route the same way.
 Use **View blacklist** on the Quests tab to remove an entry.
 
