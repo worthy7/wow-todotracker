@@ -147,8 +147,9 @@ It passes (exit code 0) when the first complete route enters The Deadmines
 once, turns in all seven Deadmines quests, and does every Deadmines objective
 in that visit with no other quest's step in between, within the CPU budget.
 Setup (about 25 seconds) is not counted; the goal search currently takes about
-15 seconds. Without the dungeon-entry rank share, the first route skips The
-Deadmines.
+6 seconds. Without the held-quest entry gate and the leave/re-enter state, the
+first route either never enters The Deadmines or does some of its objectives
+after leaving.
 
 Travel-time route ordering also runs a dependency-aware exact
 stop-order search for routes of at most 12 located stops, capped at 100,000
@@ -231,13 +232,13 @@ definitions or locations; it remains available for transport and walking-route
 assistance. When Polestar and Polestar_QuestDB are installed beside ToDoTracker,
 the harness loads them through `offline/polestar_questdb.lua` as the
 quest-data fallback; otherwise the Polestar real-data test is reported as
-skipped. That coverage checks quests 96085 (Krek the Noxious
-target macro), 95561 (Fresh Apple pickups) and 95124 (Lamora's Loot). The
-95124 sibling-objective test disables Polestar so the approximate-location
-fallback stays covered. The harness covers quest 1382's QuestieDB mob fallback, quest 95534's
+skipped. That coverage checks quest 714's Gyrochronatom, whose only located
+source is Polestar's Compact Harvest Reaper. The quest 2459 (Tallonkai's
+Jewel) sibling-objective test disables Polestar so the approximate-location
+fallback stays covered. The harness covers quest 1382's QuestieDB mob fallback, quest 96771's
 native WoW quest-map marker fallback when no applicable QuestieDB coordinates exist,
-and quest 86620's clearly labeled hand-in-location fallback when its item objective
-has no coordinates. It also covers
+and quest 92066's clearly labeled hand-in-location fallback when its Totem of Ursoc
+objective has no coordinates. It also covers
 quest 2398's QuestieDB finisher fallback to Uldaman's known entrances, and
 quest 1022's objective-to-turn-in transition on confirmed completion. The
 Quest 705 regression uses this same runtime and real data to verify that its
@@ -438,7 +439,7 @@ The browser, Lua runtime, and usage instructions live in
   target names and route points when an active objective has no routeable
   objective or tracker points; the real-data quest 1382 test disables
   `mapwise.QuestTargets` during production collection and verifies Questie's
-  spawn data produces a routeable stop rather than an unmapped task. Quest 95534
+  spawn data produces a routeable stop rather than an unmapped task. Quest 96771
   verifies that the WoW client's quest-map marker is used as the final fallback
   when no applicable database source has a location;
   quest 2398 verifies the real QuestieDB Baelog finisher spawn is routed to
@@ -494,6 +495,10 @@ The browser, Lua runtime, and usage instructions live in
   match (ignoring a leading "The"), so a quest mapped only by QuestieDB and one
   mapped by OneForAll share a single `dungeon-entry:<key>` step. Wing-split
   instances such as Scarlet Monastery keep separate QuestieDB keys.
+- A dungeon entry applies only while a held quest has unfinished work inside
+  (not for the quest that creates it or a pickup inside). In-dungeon work
+  requires being inside; any outside step leaves, and the entry can then be
+  applied again.
 - Quest items sold only by vendors (Dry Times, 116) get vendor-category
   objective stops with no activity time, not the quest hand-in fallback.
 - A travel model built inside the route-build coroutine skips work-slice yields

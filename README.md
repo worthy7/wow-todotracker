@@ -113,6 +113,11 @@ search enters a dungeon once several of its quests are in the log and does
 them in one visit. A dungeon visit is estimated at 20 minutes, scaled by the
 level of the mobs its quest objectives target (doubling per five levels above
 the player and halving per five below, as for open-world objectives).
+Entering is offered only while a held quest still has work inside. Any step
+outside the dungeon leaves it, so later in-dungeon work needs another entry
+and pays the visit cost again. Quests whose objectives OneForAll notes as
+outside the instance (The Deadmines' 167 and 168) are routed in the open
+world, because QuestieDB places inside and outside mobs on the same zone map.
 Rebuild the data after QuestieDB or MapWise updates with
 `lua offline\build_walk_network.lua` (about 40 minutes of MapWise
 measurement; `--continent`, `--cell`, `--radius`, `--neighbors`, and `--out`
@@ -440,8 +445,8 @@ Polestar_QuestDB data loads on demand through Polestar's own loader) does it
 act as a fallback; otherwise those objectives stay on the sibling-objective
 approximation or remain unmapped. Polestar
 fills an objective's locations, target names, or start/hand-in records only
-where QuestieDB has none. It adds a missing objective (for example quest
-95124's Lamora's Loot) only when every QuestieDB objective for that quest
+where QuestieDB has none. It adds a missing objective only when every
+QuestieDB objective for that quest
 matched a Polestar objective. Polestar never overrides QuestieDB data, only
 live-frame Polestar spawns are used, and its points and details are labelled
 "Polestar" in Task Explorer. Bookgiver quests are ordinary Questie quests.

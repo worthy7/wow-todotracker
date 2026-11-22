@@ -1,35 +1,35 @@
 return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
   return {
     {
-      name = "Quest 95124 routes Lamora's Loot near the other objective",
+      name = "Quest 2459 routes Tallonkai's Jewel near the other objective",
       callback = function()
-        -- Polestar locates this loot; disable it to cover the sibling fallback.
+        -- Disable Polestar so the test covers only the sibling fallback.
         local polestar = ToDo.Ports.Get("polestar")
         ToDo.Ports.Set("polestar", {})
         local ok, failure = pcall(function()
-        local plan, err = ToDo.MasterDataCatalog.GetQuestTaskData(95124)
+        local plan, err = ToDo.MasterDataCatalog.GetQuestTaskData(2459)
         Harness.assertNotNil(plan, err)
-        Harness.assertEqual("Admiral Lamora", plan.title)
+        Harness.assertEqual("Ferocitas the Dream Eater", plan.title)
         Harness.assertTrue(#plan.goals[1].points > 0)
-        Harness.assertEqual("Lamora's Loot", plan.goals[2].label)
+        Harness.assertEqual("Tallonkai's Jewel", plan.goals[2].label)
         Harness.assertEqual(0, #plan.goals[2].points)
         local fixture = ToDo.RealQuestFixture
-        local oldTitle = fixture.questTitles[95124]
-        local oldObjectives = fixture.objectivesByQuest[95124]
-        fixture.questTitles[95124] = plan.title
-        fixture.objectivesByQuest[95124] = {
-          { text = "Admiral Lamora slain", type = "monster",
-            numFulfilled = 0, numRequired = 1, finished = false },
-          { text = "Lamora's Loot", type = "item",
+        local oldTitle = fixture.questTitles[2459]
+        local oldObjectives = fixture.objectivesByQuest[2459]
+        fixture.questTitles[2459] = plan.title
+        fixture.objectivesByQuest[2459] = {
+          { text = "Gnarlpine Mystic slain: 0/7", type = "monster",
+            numFulfilled = 0, numRequired = 7, finished = false },
+          { text = "Tallonkai's Jewel", type = "item",
             numFulfilled = 0, numRequired = 1, finished = false },
         }
-        fixture.questIDs[#fixture.questIDs + 1] = 95124
+        fixture.questIDs[#fixture.questIDs + 1] = 2459
         local ok, stops, missing, collectionError, unmapped = pcall(
           ToDo.QuestObjectiveProgress.CollectStops,
-          mapwise, { 95124 }, {}, function() end)
+          mapwise, { 2459 }, {}, function() end)
         table.remove(fixture.questIDs)
-        fixture.questTitles[95124] = oldTitle
-        fixture.objectivesByQuest[95124] = oldObjectives
+        fixture.questTitles[2459] = oldTitle
+        fixture.objectivesByQuest[2459] = oldObjectives
         Harness.assertTrue(ok, stops)
         Harness.assertNil(collectionError)
         Harness.assertEqual(0, missing)
@@ -64,7 +64,7 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
           "Approximate area")
 
         local future, futureMissing, futureError = ToDo.QuestObjectiveProgress.CollectStops(
-          mapwise, {}, {}, function() end, { futureQuestIDs = { 95124 } })
+          mapwise, {}, {}, function() end, { futureQuestIDs = { 2459 } })
         Harness.assertNotNil(future, futureError)
         Harness.assertEqual(0, futureMissing)
         local futureLoot, futureTurnIn
@@ -78,7 +78,7 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertNotNil(futureLoot)
         Harness.assertTrue(futureLoot.assumedSiblingObjective)
         Harness.assertTrue(futureLoot.futureUntilAccepted)
-        Harness.assertEqual("quest-accept:95124", futureLoot.requiredStopKeys[1])
+        Harness.assertEqual("quest-accept:2459", futureLoot.requiredStopKeys[1])
         Harness.assertNotNil(futureTurnIn)
         local requiresLoot = false
         for _, key in ipairs(futureTurnIn.requiredStopKeys or {}) do
@@ -469,55 +469,79 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
       end,
     },
     {
-      name = "Quest 95534 uses the WoW quest-map marker when sources have no coordinates",
+      name = "Quest 96771 uses the WoW quest-map marker when sources have no coordinates",
       callback = function()
-        Harness.assertTrue(questieDB.Quest.Exists(95534), "QuestieDB quest 95534")
-        Harness.assertEqual("Strahnbrad Mystery", questieDB.Quest.Get(95534, "name"))
-        local plan = mapwise.QuestTargets:Plan(95534)
+        local questID, title = 96771, "Vengeance of the Highborne"
+        Harness.assertTrue(questieDB.Quest.Exists(questID), "QuestieDB quest " .. questID)
+        Harness.assertEqual(title, questieDB.Quest.Get(questID, "name"))
+        local plan = mapwise.QuestTargets:Plan(questID)
         Harness.assertTrue(#plan.goals == 0
           or #(plan.goals[1].points or {}) == 0,
-          "Questie/MapWise has no database coordinates for quest 95534")
+          "Questie/MapWise has no database coordinates for quest " .. questID)
 
-        local snapshot = mapwise.QuestTargets:Snapshot(95534, "objective")
-        Harness.assertTrue(snapshot.onQuest, "fake WoW quest state is active")
-        Harness.assertEqual(1, #snapshot.objectives)
-        Harness.assertNil(snapshot.reason, "client quest POI resolves the MapWise snapshot")
-        Harness.assertEqual(1, #snapshot.targets)
-        Harness.assertEqual("client", snapshot.targets[1].source)
-        Harness.assertEqual(0.25, snapshot.targets[1].point.mx)
-        Harness.assertEqual(0.75, snapshot.targets[1].point.my)
+        local fixture = ToDo.RealQuestFixture
+        local questLog = fixture.wow.C_QuestLog
+        local getQuestsOnMap = questLog.GetQuestsOnMap
+        fixture.questIDs[#fixture.questIDs + 1] = questID
+        fixture.questTitles[questID] = title
+        fixture.objectivesByQuest[questID] = {
+          { text = "Zalfan Moonshadow slain: 0/1", type = "monster",
+            numFulfilled = 0, numRequired = 1, finished = false },
+        }
+        questLog.GetQuestsOnMap = function(mapID)
+          if mapID ~= 101 then return {} end
+          return { { questID = questID, x = 0.25, y = 0.75,
+            isQuestStart = false, inProgress = true } }
+        end
+        local ok, failure = pcall(function()
+          local snapshot = mapwise.QuestTargets:Snapshot(questID, "objective")
+          Harness.assertTrue(snapshot.onQuest, "fake WoW quest state is active")
+          Harness.assertEqual(1, #snapshot.objectives)
+          Harness.assertNil(snapshot.reason, "client quest POI resolves the MapWise snapshot")
+          Harness.assertEqual(1, #snapshot.targets)
+          Harness.assertEqual("client", snapshot.targets[1].source)
+          Harness.assertEqual(0.25, snapshot.targets[1].point.mx)
+          Harness.assertEqual(0.75, snapshot.targets[1].point.my)
 
-        local stops, missing, collectionError, unmapped =
-          ToDo.QuestObjectiveProgress.CollectStops(mapwise, { 95534 }, {}, function() end)
-        Harness.assertNil(collectionError)
-        Harness.assertEqual(0, #unmapped,
-          "quest 95534 should not return as an unmapped task")
-        Harness.assertEqual(0, missing)
-        Harness.assertEqual(2, #stops)
-        Harness.assertEqual(95534, stops[1].questID)
-        Harness.assertEqual("objective", stops[1].kind)
-        Harness.assertEqual(1, #stops[1].points)
-        Harness.assertEqual(0.25, stops[1].points[1].mx)
-        Harness.assertEqual(0.75, stops[1].points[1].my)
-        Harness.assertEqual(
-          "Using the WoW client quest-map marker as a final location fallback.",
-          stops[1].details[1])
+          local stops, missing, collectionError, unmapped =
+            ToDo.QuestObjectiveProgress.CollectStops(mapwise, { questID }, {}, function() end)
+          Harness.assertNil(collectionError)
+          Harness.assertEqual(0, #unmapped,
+            "quest " .. questID .. " should not return as an unmapped task")
+          Harness.assertEqual(0, missing)
+          Harness.assertEqual(2, #stops)
+          Harness.assertEqual(questID, stops[1].questID)
+          Harness.assertEqual("objective", stops[1].kind)
+          Harness.assertEqual(1, #stops[1].points)
+          Harness.assertEqual(0.25, stops[1].points[1].mx)
+          Harness.assertEqual(0.75, stops[1].points[1].my)
+          local usesClientMarker = false
+          for _, detail in ipairs(stops[1].details or {}) do
+            usesClientMarker = usesClientMarker or detail
+              == "Using the WoW client quest-map marker as a final location fallback."
+          end
+          Harness.assertTrue(usesClientMarker, "objective explains the client marker fallback")
+        end)
+        questLog.GetQuestsOnMap = getQuestsOnMap
+        table.remove(fixture.questIDs)
+        fixture.questTitles[questID], fixture.objectivesByQuest[questID] = nil, nil
+        if not ok then error(failure, 0) end
       end,
     },
     {
-      name = "Quest 86620 assumes its hand-in location when the Lost Gryphon Egg has no coordinates",
+      name = "Quest 92066 assumes its hand-in location when the Totem of Ursoc has no coordinates",
       callback = function()
-        local questID, itemID, starterID = 86620, 279229, 5636
+        local questID, itemID, starterID = 92066, 249694, 249853
         local rawObjectives = questieDB.Quest.Get(questID, "objectives")
         local itemObjectiveFound = false
         for _, row in ipairs(rawObjectives and rawObjectives[3] or {}) do
           if tonumber(row[1]) == itemID then itemObjectiveFound = true end
         end
         Harness.assertTrue(itemObjectiveFound,
-          "QuestieDB links Lost Gryphon Egg #279229 to quest #86620")
-        Harness.assertEqual("Lost Gryphon Egg", questieDB.Item.Get(itemID, "name"))
+          "QuestieDB links Totem of Ursoc #249694 to quest #92066")
+        Harness.assertEqual("Totem of Ursoc", questieDB.Item.Get(itemID, "name"))
         local objectDrops = questieDB.Item.Get(itemID, "objectDrops") or {}
-        Harness.assertEqual(669115, objectDrops[1])
+        Harness.assertEqual(570890, objectDrops[1])
         Harness.assertFalse(questieDB.Object.Exists(objectDrops[1]),
           "the listed object drop has no QuestieDB object record")
 
@@ -544,15 +568,12 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         local previousObjectives = fixture.objectivesByQuest[questID]
         local previousTitle = fixture.questTitles[questID]
         fixture.objectivesByQuest[questID] = {
-          {
-            text = "Collect 6 Lost Gryphon Eggs for Gryphon Master Talonaxe.",
-            type = "item",
-            numFulfilled = 0,
-            numRequired = 6,
-            finished = false,
-          },
+          { text = "Totem of Ursoc: 0/1", type = "item",
+            numFulfilled = 0, numRequired = 1, finished = false },
+          { text = "Totem of Ursol: 0/1", type = "item",
+            numFulfilled = 0, numRequired = 1, finished = false },
         }
-        fixture.questTitles[questID] = "Fledgling Rescue"
+        fixture.questTitles[questID] = "The Twin Bears"
         if not existedInQuestLog then fixture.questIDs[#fixture.questIDs + 1] = questID end
 
         local catalog = ToDo.MasterDataCatalog
@@ -590,13 +611,14 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertEqual(0, #unmapped)
         local objectiveStop
         for _, stop in ipairs(stops) do
-          if stop.kind == "objective" and stop.questID == questID then
+          if stop.kind == "objective" and stop.questID == questID
+            and stop.questObjectiveIndex == 1 then
             objectiveStop = stop
             break
           end
         end
         Harness.assertTrue(type(objectiveStop) == "table",
-          "the egg objective remains routable")
+          "the totem objective remains routable")
         local usesStarter = false
         for _, objectivePoint in ipairs(objectiveStop.points or {}) do
           for _, starterPoint in ipairs(starterPoints) do

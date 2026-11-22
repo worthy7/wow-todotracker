@@ -355,6 +355,12 @@ local function markDone(done, index)
   return prefix .. string.char(byte + bitValue) .. string.sub(done, byteIndex + 1)
 end
 
+-- A used dungeon entry stays a candidate: leaving the dungeon makes later
+-- work inside it need the entry again.
+local function candidateDone(done, route, index)
+  return isDone(done, index) and route[index].kind ~= "dungeonEntry"
+end
+
 local function allTasksDone(done, route, requiredTaskCount)
   for index = 1, requiredTaskCount do
     local stop = route[index]
@@ -373,6 +379,7 @@ local function searchStateKey(done, availabilityKey,
     .. "|" .. tostring(state.level) .. "|" .. tostring(xpLevel) .. "|"
     .. tostring(xp) .. "|" .. tostring(books) .. "|" .. pointKey
     .. "|" .. tostring(hearthstoneUsed == true)
+    .. "|" .. tostring(state.insideDungeon or "")
 end
 
 local function hasRoutePoint(point)
@@ -1098,33 +1105,13 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   -- A dungeon entry's value is the held-quest work it unlocks, so its rank
   -- (not its cost) is shared among those pending stops; the entry then sorts
   -- early once several of its quests are in the log.
-  local entryDependents, entryDependentsRouteSize = {}, 0
   local function entryRankShare(stop, node)
     if stop.kind ~= "dungeonEntry" or type(stop.routeKey) ~= "string" then
       return 1
     end
-    if entryDependentsRouteSize ~= #route then
-      entryDependents, entryDependentsRouteSize = {}, #route
-      for index, candidate in ipairs(route) do
-        for _, key in ipairs(candidate.requiredStopKeys or {}) do
-          local list = entryDependents[key] or {}
-          entryDependents[key] = list
-          list[#list + 1] = index
-        end
-      end
-    end
-    local active = type(node.state) == "table"
-      and type(node.state.activeQuests) == "table" and node.state.activeQuests
-      or {}
-    local share = 0
-    for _, index in ipairs(entryDependents[stop.routeKey] or {}) do
-      local dependent = route[index]
-      if not isDone(node.done, index) and dependent.kind ~= "availableQuest"
-        and active[tonumber(dependent.questID)] then
-        share = share + 1
-      end
-    end
-    return math.max(1, share)
+    actionEligibilityOptions.done = node.done
+    return math.max(1, GoalActionProvider.PendingEntryDependents(stop, node,
+      actionContext, actionEligibilityOptions))
   end
   -- Cheap admissible bound on a stop's ranking seconds: straight-line travel
   -- over the fastest transport (to the stop's bounding box when it has
@@ -1212,7 +1199,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     for index = 1, count do
       if searchPace and index % 64 == 0 then searchPace() end
       local stop = route[index]
-      if isDone(node.done, index) then
+      if candidateDone(node.done, route, index) then
         unranked[#unranked + 1] = index
       else
         actionEligibilityOptions.done = node.done
@@ -2294,9 +2281,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       if searchCheckpoint(false, node, cursor) then break end
       local selectedCandidate = not candidatePreview or captureCandidates
         or forcedChoice and stop.routeKey == forcedChoice.routeKey
-      if bundledIndices[index] and not isDone(node.done, index) then
+      if bundledIndices[index] and not candidateDone(node.done, route, index) then
         groupedCandidateSkips = groupedCandidateSkips + 1
-      elseif selectedCandidate and not isDone(node.done, index) then
+      elseif selectedCandidate and not candidateDone(node.done, route, index) then
         local memo = nodeCandidateMemo and nodeCandidateMemo[index]
         local actionCandidate, candidateError, ineligibility
         if memo and not memo.eligible then
@@ -2977,6 +2964,7 @@ function GoalPlanner.ReplayRoutePrefix(
         return nil, nil, nil, "Could not replay dungeon-entry step "
           .. tostring(index) .. ": " .. tostring(copiedState)
       end
+      copiedState.insideDungeon = stop.routeKey
       nextState, nextXPState = copiedState, xpState
     else
       nextState, nextXPState, _, transitionError = GoalActionModel.ApplyStop(

@@ -3393,7 +3393,8 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     local route = {}
     for index = 1, 8 do
       route[index] = {
-        kind = "dungeonEntry",
+        kind = "flightPath",
+        flightPathID = 7100 + index,
         routeKey = "progress-test:" .. tostring(index),
         point = { c = 0, x = index * 10, y = 0 },
       }

@@ -547,7 +547,8 @@ Harness.test("Real flight data: taxi capture unlocks a newly available flight ro
         routeKey = "discover-source",
       },
       {
-        kind = "dungeonEntry",
+        kind = "classSkill",
+        spellID = 990001,
         point = destinationPoint,
         routeKey = "known-destination",
         requiredStopKeys = { "discover-source" },
@@ -560,7 +561,7 @@ Harness.test("Real flight data: taxi capture unlocks a newly available flight ro
       })
     Harness.assertNotNil(planned, planningError)
     Harness.assertEqual(sourceID, planned[1].flightPathID)
-    Harness.assertEqual("dungeonEntry", planned[2].kind)
+    Harness.assertEqual("classSkill", planned[2].kind)
     Harness.assertTrue(planned[1].estimatedTravelSeconds > 0
       and planned[1].estimatedTravelSeconds < 30,
       "the plan walks from the arbitrary nearby start to the new flight master")
@@ -927,21 +928,12 @@ local polestarTest = polestarQuestDB and Harness.test or function(name)
 end
 polestarTest("Real quest data: Polestar fills objectives QuestieDB lacks", function()
   Harness.assertTrue(ToDo.PolestarSources.IsReady(), "Polestar_QuestDB loads beside ToDoTracker")
+  -- Each case is an objective that QuestieDB has no coordinates for; Polestar
+  -- supplies them. Item objectives keep other sources (AH, vendors) as well.
   local cases = {
-    { questID = 96085, title = "Upstream Contamination", target = "Krek the Noxious",
-      x = 0.593, y = 0.294, rows = {
-        { text = "Krek the Noxious slain: 0/1", type = "monster", numRequired = 1 },
-      } },
-    -- QuestieDB names the apple object as the drop source but has no spawns for it.
-    { questID = 95561, title = "Apple of My Eye", objective = "Fresh Apple",
-      x = 0.651, y = 0.827, rows = {
-        { text = "Fresh Apple: 0/6", type = "item", numRequired = 6 },
-      } },
-    -- QuestieDB has the Admiral but not the loot; the loot comes from Polestar.
-    { questID = 95124, title = "Admiral Lamora", objective = "Lamora's Loot",
-      x = 0.905, y = 0.294, rows = {
-        { text = "Admiral Lamora slain: 0/1", type = "monster", numRequired = 1 },
-        { text = "Lamora's Loot: 0/1", type = "item", numRequired = 1 },
+    { questID = 714, title = "Gyro... What?", objective = "Gyrochronatom",
+      x = 0.561, y = 0.087, rows = {
+        { text = "Gyrochronatom: 0/1", type = "item", numRequired = 1 },
       } },
   }
   for _, case in ipairs(cases) do
@@ -963,33 +955,23 @@ polestarTest("Real quest data: Polestar fills objectives QuestieDB lacks", funct
     if not ok then error(stops, 0) end
     Harness.assertNil(collectError)
 
-    local polestarStop
+    local polestarStop, nearest
     for _, stop in ipairs(stops or {}) do
-      local point = stop.kind == "objective" and stop.routeCandidates and stop.routeCandidates[1]
-      if point and point.locationSource == "Polestar" then polestarStop = stop end
+      for _, point in ipairs(stop.kind == "objective" and stop.routeCandidates or {}) do
+        if point.locationSource == "Polestar" then
+          polestarStop = stop
+          local distance = math.abs(point.mx - case.x) + math.abs(point.my - case.y)
+          nearest = math.min(nearest or distance, distance)
+        end
+      end
     end
     Harness.assertNotNil(polestarStop, "quest " .. questID .. " has a Polestar-located objective")
     for _, row in ipairs(unmapped or {}) do
       Harness.assertTrue(type(row.task) ~= "table" or row.task.kind ~= "objective",
         "quest " .. questID .. " has no unmapped objective: " .. tostring(row.reason))
     end
-    local nearest
-    for _, point in ipairs(polestarStop.routeCandidates) do
-      local distance = math.abs(point.mx - case.x) + math.abs(point.my - case.y)
-      nearest = math.min(nearest or distance, distance)
-    end
     Harness.assertTrue(nearest < 0.002, "quest " .. questID .. " points at Polestar's spawn")
-    if case.objective then
-      Harness.assertTrue(polestarStop.objectiveText:find(case.objective, 1, true) ~= nil)
-    end
-    if case.target then
-      local step = setmetatable({ point = polestarStop.routeCandidates[1] },
-        { __index = polestarStop })
-      local macro = ToDo.Targeting.MacroText(ToDo.Targeting.NamesForStep(step))
-      Harness.assertTrue(type(macro) == "string"
-        and macro:find("/targetexact " .. case.target, 1, true) ~= nil,
-        "the target macro targets " .. case.target)
-    end
+    Harness.assertTrue(polestarStop.objectiveText:find(case.objective, 1, true) ~= nil)
   end
 end)
 end

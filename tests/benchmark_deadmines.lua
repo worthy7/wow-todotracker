@@ -1,8 +1,10 @@
 -- Run from the repository root with the installed QuestieDB and MapWise data:
 --   lua tests\benchmark_deadmines.lua [cpuBudgetSeconds=60] [targetLevel=23]
--- Passes when the first complete lvl1human route enters The Deadmines once
--- and does every Deadmines quest objective in that visit, within the CPU
--- budget for the goal search (setup time is not counted).
+-- Passes when the first complete lvl1human route enters The Deadmines once,
+-- does every objective that requires the entry in that visit, and turns in
+-- every Deadmines quest, within the CPU budget for the goal search (setup
+-- time is not counted). Objectives outside the entrance (quest 168's mobs)
+-- may be done anywhere.
 local cpuBudget = tonumber(arg[1]) or 60
 local targetLevel = tonumber(arg[2]) or 23
 local DEADMINES_QUESTS = { 166, 167, 168, 214, 373, 2040, 92753 }
@@ -17,13 +19,20 @@ local ToDo = runtime._runtime.Addon()
 local deadminesQuest = {}
 for _, questID in ipairs(DEADMINES_QUESTS) do deadminesQuest[questID] = true end
 
+local function requiresEntry(stop)
+  for _, key in ipairs(stop.requiredStopKeys or {}) do
+    if key == ENTRY_KEY then return true end
+  end
+  return false
+end
+
 local function check(route)
   local entries, objectives, turnIns = {}, {}, {}
   for index, stop in ipairs(route) do
     local questID = tonumber(stop.questID)
     if stop.kind == "dungeonEntry" and stop.routeKey == ENTRY_KEY then
       entries[#entries + 1] = index
-    elseif deadminesQuest[questID] and stop.kind == "objective" then
+    elseif stop.kind == "objective" and requiresEntry(stop) then
       objectives[#objectives + 1] = index
     elseif deadminesQuest[questID] and stop.kind == "turnin" then
       turnIns[questID] = true

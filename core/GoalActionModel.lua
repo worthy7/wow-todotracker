@@ -119,5 +119,16 @@ function GoalActionModel.ApplyStop(state, stop, xpState, catalog, suppressStopMu
     end
   end
   if projectedXP then nextState.xpState = projectedXP end
+  -- The simulated player stays inside a dungeon only while doing work that
+  -- needs its entry; anything else leaves it, so later work inside re-enters.
+  if stop.kind == "dungeonEntry" then
+    nextState.insideDungeon = stop.routeKey
+  elseif nextState.insideDungeon ~= nil then
+    local stays = false
+    for _, key in ipairs(stop.requiredStopKeys or {}) do
+      if key == nextState.insideDungeon then stays = true; break end
+    end
+    if not stays then nextState.insideDungeon = nil end
+  end
   return nextState, projectedXP, xpReward
 end

@@ -1267,7 +1267,17 @@ local function questFinisherPoints(_, questID)
   return points, nil, names, usedDungeonEntrance
 end
 
+-- OneForAll lists these under a dungeon, but its notes place their objectives
+-- outside the instance (confirmed in game), so they need no entry.
+local OUTSIDE_INSTANCE_QUESTS = {
+  [167] = true, -- Oh Brother. . .: Foreman Thistlenettle is in the tunnel outside.
+  [168] = true, -- Collecting Memories: the miners walk the side tunnel outside.
+}
+
 local function questDungeonEntrancePoints(_, questID)
+  if OUTSIDE_INSTANCE_QUESTS[tonumber(questID)] then
+    return {}, "OneForAll notes this quest's objectives are outside the instance."
+  end
   local oneForAll = port("oneForAll")
   local dungeons = type(oneForAll) == "table" and oneForAll.DUNGEONS
   if type(dungeons) ~= "table" then

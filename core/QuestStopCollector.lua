@@ -1229,14 +1229,18 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         or "quest-accept:" .. tostring(questID)
       for stopIndex = firstQuestStopIndex, #stops do
         local stop = stops[stopIndex]
-        stop.futureQuestStage = true
-        stop.plannedForAvailableQuestID = questID
-        if not stop.preQuestCollectible then
-          stop.futureUntilAccepted = true
-        end
-        if not stop.preQuestCollectible and type(pickupRouteKey) == "string" then
-          stop.requiredStopKeys = stop.requiredStopKeys or {}
-          stop.requiredStopKeys[#stop.requiredStopKeys + 1] = pickupRouteKey
+        -- A dungeon entry is shared by every quest inside; it is not a stage
+        -- of whichever quest happened to create it.
+        if stop.kind ~= "dungeonEntry" then
+          stop.futureQuestStage = true
+          stop.plannedForAvailableQuestID = questID
+          if not stop.preQuestCollectible then
+            stop.futureUntilAccepted = true
+            if type(pickupRouteKey) == "string" then
+              stop.requiredStopKeys = stop.requiredStopKeys or {}
+              stop.requiredStopKeys[#stop.requiredStopKeys + 1] = pickupRouteKey
+            end
+          end
         end
       end
       for unmappedIndex = firstQuestUnmappedIndex, #unmapped do

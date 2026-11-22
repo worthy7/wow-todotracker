@@ -55,6 +55,31 @@ local function actionIsDone(options, index)
   return options.isDone(index)
 end
 
+local function addDependents(context, stop, index)
+  for _, key in ipairs(stop.requiredStopKeys or {}) do
+    local list = context.dependents[key] or {}
+    context.dependents[key] = list
+    list[#list + 1] = index
+  end
+end
+
+-- Counts the pending work of held quests that needs this dungeon entry:
+-- not-done stops (other than pickups) requiring it whose quest is active.
+function GoalActionProvider.PendingEntryDependents(stop, node, context, options)
+  local active = type(node.state) == "table"
+    and type(node.state.activeQuests) == "table" and node.state.activeQuests
+    or {}
+  local count = 0
+  for _, index in ipairs(context.dependents[stop.routeKey] or {}) do
+    local dependent = context.actions[index].stop
+    if dependent.kind ~= "availableQuest" and not actionIsDone(options, index)
+      and active[tonumber(dependent.questID)] then
+      count = count + 1
+    end
+  end
+  return count
+end
+
 local function stopSatisfiedByState(stop, state)
   if type(stop) ~= "table" or type(state) ~= "table" then return false end
   local questID = tonumber(stop.questID)
@@ -86,6 +111,7 @@ function GoalActionProvider.CreateContext(route)
   local context = {
     routeKeyIndices = {},
     actions = {},
+    dependents = {},
     catalog = objectiveCatalog(route),
   }
   for index, stop in ipairs(route or {}) do
@@ -96,6 +122,7 @@ function GoalActionProvider.CreateContext(route)
   end
   for index, stop in ipairs(route or {}) do
     context.actions[index] = actionDefinition(stop, index)
+    addDependents(context, stop, index)
   end
   return context
 end
@@ -122,6 +149,7 @@ function GoalActionProvider.AppendDiscoveredStops(route, context, stops)
   end
   for _, index in ipairs(addedIndices) do
     context.actions[index] = actionDefinition(route[index], index)
+    addDependents(context, route[index], index)
   end
   return appended, nil, discoveredQuestIDs
 end
@@ -135,7 +163,10 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   if type(action) ~= "table" or action.stop ~= stop then
     action = actionDefinition(stop, index)
   end
-  if actionIsDone(options, index) then return nil end
+  -- A dungeon entry can be repeated after leaving; its done bit only records
+  -- that it was used.
+  local isEntry = stop.kind == "dungeonEntry"
+  if not isEntry and actionIsDone(options, index) then return nil end
 
   local availabilityQuestID = action.availabilityQuestID
   if availabilityQuestID
@@ -147,9 +178,11 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   for _, key in ipairs(action.requiredStopKeys) do
     local dependencyIndex = context.routeKeyIndices[key]
     local dependency = dependencyIndex and context.actions[dependencyIndex]
-    if type(dependency) ~= "table"
-      or not actionIsDone(options, dependencyIndex)
-        and not stopSatisfiedByState(dependency.stop, node.state) then
+    if type(dependency) ~= "table" then return nil end
+    if dependency.stop.kind == "dungeonEntry" then
+      if node.state.insideDungeon ~= key then return nil end
+    elseif not actionIsDone(options, dependencyIndex)
+      and not stopSatisfiedByState(dependency.stop, node.state) then
       return nil
     end
   end
@@ -157,6 +190,11 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   local requiredLevel = action.requiredPlayerLevel
   if requiredLevel and (tonumber(node.state.level) or 0) < requiredLevel then
     return nil, nil, "levelBlocked"
+  end
+  -- Entering a dungeon is only useful for held quests' work inside it.
+  if isEntry and (node.state.insideDungeon == stop.routeKey
+    or GoalActionProvider.PendingEntryDependents(stop, node, context, options) == 0) then
+    return nil
   end
   -- Candidate ranking only needs the gates; the chosen action is simulated
   -- when it is expanded.
