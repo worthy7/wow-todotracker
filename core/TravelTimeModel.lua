@@ -322,8 +322,9 @@ function TravelTimeModel.Build(options)
     if modelProgressActive and buildingHubMatrix then
       setProgress(modelProgressCompleted, modelProgressTotal)
     end
-    yieldProgress(buildingHubMatrix and HUB_TRAVEL_MODEL_MESSAGE
-      or ROUTE_ORDER_MESSAGE)
+    -- Later lookups run inside other build phases, so they keep that phase's
+    -- status text.
+    yieldProgress(buildingHubMatrix and HUB_TRAVEL_MODEL_MESSAGE or nil)
     workSliceStartedAt = nowMilliseconds()
   end
   local function AdvanceModelProgress(workUnits)

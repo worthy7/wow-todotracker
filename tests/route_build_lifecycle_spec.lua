@@ -198,6 +198,59 @@ return function(Harness, fixtures, loadAddonChunk)
       "stale", true, { routeSteps = remaining }))
   end)
 
+  Harness.test("a build cancelled on its draft restores the previous goal route with event progress", function()
+    Harness.assertTrue(confirmationLoaded, confirmationLoadError)
+    local function key(step) return step and step.routeKey end
+    local goalSearch = { status = "complete", exact = true }
+    local previous = {
+      { kind = "objective", questID = 9001, questObjectiveIndex = 1,
+        objectiveText = "Kill Captain Stillwater", objectiveCurrent = 0,
+        objectiveRequired = 1, routeKey = "quest-objective:9001:1" },
+      { kind = "objective", questID = 9002, questObjectiveIndex = 1,
+        objectiveText = "Bandanas: 2/8", objectiveCurrent = 2,
+        objectiveRequired = 8, routeKey = "quest-objective:9002:1" },
+      -- Found by the earlier goal search; never part of the draft.
+      { kind = "availableQuest", questID = 9003, routeKey = "quest-accept:9003" },
+      goalSearch = goalSearch,
+    }
+    local draft = {
+      { kind = "objective", questID = 9002, questObjectiveIndex = 1,
+        objectiveText = "Bandanas: 2/8", objectiveCurrent = 2,
+        objectiveRequired = 8, routeKey = "quest-objective:9002:1" },
+      { kind = "objective", questID = 9001, questObjectiveIndex = 1,
+        objectiveText = "Kill Captain Stillwater", objectiveCurrent = 0,
+        objectiveRequired = 1, routeKey = "quest-objective:9001:1" },
+      routeBuildGoalUnverified = true,
+    }
+    local draftKeys = { ["quest-objective:9001:1"] = true, ["quest-objective:9002:1"] = true }
+
+    -- Killing the captain during the search completes 9001 on the draft.
+    local edited, _, applied = ToDo.RouteActionConfirmation.ApplyToRoute(
+      draft, 2, {
+        status = "confirmed",
+        expected = { type = "completeQuestObjective", questID = 9001 },
+      }, {})
+    Harness.assertTrue(applied)
+    edited[1].objectiveCurrent = 3
+    edited[1].objectiveText = "Bandanas: 3/8"
+
+    local restored, activeIndex = ToDo.RouteBuildLifecycle.ReconcileGoalRoute(
+      previous, 2, edited, draftKeys, key)
+    Harness.assertNotNil(restored, "the previous goal route replaces the draft")
+    Harness.assertEqual(goalSearch, restored.goalSearch)
+    Harness.assertEqual(2, #restored)
+    Harness.assertEqual("quest-objective:9002:1", restored[1].routeKey)
+    Harness.assertEqual(3, restored[1].objectiveCurrent)
+    Harness.assertEqual("Bandanas: 3/8", restored[1].objectiveText)
+    Harness.assertEqual("quest-accept:9003", restored[2].routeKey,
+      "goal-search tasks outside the draft are kept")
+    Harness.assertEqual(1, activeIndex)
+
+    edited.routeBuildGoalUnverified = nil
+    Harness.assertEqual(nil, ToDo.RouteBuildLifecycle.ReconcileGoalRoute(
+      previous, 2, edited, draftKeys, key), "a goal route on screen is kept as is")
+  end)
+
   Harness.test("refreshes during a build are coalesced and survive until finish", function()
     local lifecycle = ToDo.RouteBuildLifecycle.New()
     local buildGeneration = lifecycle:BeginBuild(true)

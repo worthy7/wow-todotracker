@@ -421,6 +421,7 @@ ToDo.QuestRoute.ReadQuestLogRows = function(game)
   local getInfo = type(questLog) == "table" and questLog.GetInfo
   local getCount = type(questLog) == "table" and questLog.GetNumQuestLogEntries
   local isComplete = type(questLog) == "table" and questLog.IsComplete
+  local isFailed = type(questLog) == "table" and questLog.IsFailed
   if type(getInfo) == "function" and type(getCount) == "function" then
     local countOK, entryCount = pcall(getCount)
     if not countOK or type(entryCount) ~= "number" or entryCount < 0 then
@@ -445,11 +446,14 @@ ToDo.QuestRoute.ReadQuestLogRows = function(game)
             return nil, nil, "WoW did not provide completion state for quest #"
               .. tostring(questID) .. "."
           end
+          local failedOK, failed = false, nil
+          if type(isFailed) == "function" then failedOK, failed = pcall(isFailed, questID) end
           rows[#rows + 1] = {
             id = questID,
             title = info.title,
             level = tonumber(info.level),
             complete = complete,
+            failed = failedOK and failed == true or nil,
           }
         end
       end
@@ -489,6 +493,39 @@ ToDo.QuestRoute.ReadQuestLogRows = function(game)
     return rows, { available = true, ready = true, count = #rows }
   end
   return nil, nil, "WoW quest-log APIs are unavailable."
+end
+
+-- Seconds left on each running quest timer, keyed by quest ID. The Forever
+-- client's C_QuestLog.GetQuestTimers rows carry questID and questTimer.
+ToDo.QuestRoute.ReadQuestTimers = function(game)
+  local questLog = type(game) == "table" and game.C_QuestLog
+  local getTimers = type(questLog) == "table" and questLog.GetQuestTimers
+  local timers = {}
+  if type(getTimers) ~= "function" then return timers end
+  local ok, rows = pcall(getTimers)
+  for _, row in ipairs(ok and type(rows) == "table" and rows or {}) do
+    local questID = type(row) == "table" and tonumber(row.questID)
+    local seconds = type(row) == "table" and tonumber(row.questTimer)
+    if questID and questID > 0 and Number(seconds) and seconds > 0 then
+      timers[questID] = seconds
+    end
+  end
+  return timers
+end
+
+ToDo.QuestRoute.FailedQuestAbandons = function(game)
+  local abandons = {}
+  local rows = ToDo.QuestRoute.ReadQuestLogRows(game)
+  for _, row in ipairs(type(rows) == "table" and rows or {}) do
+    if row.failed == true then
+      abandons[#abandons + 1] = {
+        questID = row.id,
+        title = row.title or ("Quest #" .. row.id),
+        reason = "Quest failed (its timer ran out). Abandon it; it can be picked up again.",
+      }
+    end
+  end
+  return abandons
 end
 
 local function SelectedQuestIDs(includeDisabledSources, pvpOnly)
@@ -613,7 +650,7 @@ function ToDo.RouteProgress.FormatGoalSearchStatus(
   local phaseMessage = partial and "Improving the partial route"
     or hasIncumbent
     and "Improving the verified goal route"
-    or "Searching for first goal-complete solution"
+    or "Searching for first goal-complete solution (list shows the nearest-first draft)"
   return string.format(
     "%s... (%d states explored; branch %d/%d tasks; %d memoized; %s)",
     phaseMessage, tonumber(expanded) or 0,
@@ -708,6 +745,7 @@ function ToDo.RouteProgress.SetTravelModel(completed, total)
   ToDo.RouteProgress.travelModelActive = Number(total) and total > 0 or false
   ToDo.RouteProgress.travelModelCompleted = completed
   ToDo.RouteProgress.travelModelTotal = total
+  ToDo.RouteProgress.SetStageProgress("travel", completed, total)
   ToDo.RouteProgress.Render()
 end
 
@@ -722,6 +760,7 @@ function ToDo.RouteProgress.SetOrdering(completed, total)
   ToDo.RouteProgress.orderingActive = Number(total) and total > 0 or false
   ToDo.RouteProgress.orderingCompleted = completed
   ToDo.RouteProgress.orderingTotal = total
+  ToDo.RouteProgress.SetStageProgress("order", completed, total)
   ToDo.RouteProgress.Render()
 end
 
@@ -729,6 +768,10 @@ function ToDo.RouteProgress.ClearOrdering()
   ToDo.RouteProgress.orderingActive = false
   ToDo.RouteProgress.orderingCompleted = nil
   ToDo.RouteProgress.orderingTotal = nil
+  local stage = ToDo.RouteProgress.RunningStage and ToDo.RouteProgress.RunningStage("order")
+  if stage then
+    ToDo.RouteProgress.SetStageProgress("order", 1, 1, "refining the order")
+  end
   ToDo.RouteProgress.Render()
 end
 
@@ -746,6 +789,12 @@ function ToDo.RouteProgress.SetGoalSearch(metrics)
     tonumber(metrics.rootBranchesCompleted) or 0
   ToDo.RouteProgress.goalSearchRootBranchCount =
     tonumber(metrics.rootBranchCount) or 0
+  ToDo.RouteProgress.SetStageProgress("search", nil, nil, string.format(
+    "goals %d/%d · depth %d · %d states · %d pruned",
+    ToDo.RouteProgress.goalSearchCompletedGoals, ToDo.RouteProgress.goalSearchGoalCount,
+    ToDo.RouteProgress.goalSearchDepth, ToDo.RouteProgress.goalSearchExpandedStates,
+    (tonumber(metrics.memoizedStatePrunes) or 0) + (tonumber(metrics.lowerBoundPrunes) or 0)
+      + (tonumber(metrics.incumbentBranchPrunes) or 0)))
   ToDo.RouteProgress.Render()
 end
 
@@ -759,6 +808,118 @@ function ToDo.RouteProgress.ClearGoalSearch()
   ToDo.RouteProgress.goalSearchRootBranchesCompleted = nil
   ToDo.RouteProgress.goalSearchRootBranchCount = nil
   ToDo.RouteProgress.Render()
+end
+
+-- Build stages shown in the route list until the first search result
+-- replaces the draft route. Starting a stage finishes every earlier one.
+local BUILD_STAGES = {
+  { id = "collect", label = "Collecting tasks" },
+  { id = "travel", label = "Travel-time model" },
+  { id = "order", label = "Initial route order (nearest-first draft)" },
+  { id = "search", label = "First goal-complete solution" },
+}
+
+local function UpdateBuildStageRows()
+  if windows.frame and type(windows.frame.UpdateBuildStages) == "function" then
+    windows.frame.UpdateBuildStages()
+  end
+end
+
+local function FindBuildStage(id)
+  for index, stage in ipairs(ToDo.RouteProgress.stages or {}) do
+    if stage.id == id then return stage, index end
+  end
+end
+
+function ToDo.RouteProgress.RunningStage(id)
+  local stage = FindBuildStage(id)
+  if stage and stage.startedAt and not stage.finishedAt then return stage end
+end
+
+function ToDo.RouteProgress.BeginStages(visible)
+  local stages = {}
+  for _, definition in ipairs(BUILD_STAGES) do
+    stages[#stages + 1] = { id = definition.id, label = definition.label }
+  end
+  ToDo.RouteProgress.stages = stages
+  ToDo.RouteProgress.stagesVisible = visible == true
+  ToDo.RouteProgress.StartStage("collect")
+end
+
+-- Called once the build commits to a new route; drops the search stage when
+-- no goal search will run.
+function ToDo.RouteProgress.ShowStages(includeSearch)
+  local stages = ToDo.RouteProgress.stages
+  if not stages then return end
+  if not includeSearch then
+    local _, index = FindBuildStage("search")
+    if index then table.remove(stages, index) end
+  end
+  ToDo.RouteProgress.stagesVisible = true
+end
+
+function ToDo.RouteProgress.StartStage(id)
+  local stage, index = FindBuildStage(id)
+  if not stage or stage.startedAt then return end
+  local now = ToDo.Ports.NowMilliseconds()
+  for earlier = 1, index - 1 do
+    local previous = ToDo.RouteProgress.stages[earlier]
+    if not previous.finishedAt then
+      previous.finishedAt = now
+      previous.skipped = previous.startedAt == nil
+    end
+  end
+  stage.startedAt = now
+  UpdateBuildStageRows()
+end
+
+function ToDo.RouteProgress.SetStageProgress(id, completed, total, detail)
+  local stage = FindBuildStage(id)
+  if not stage then return end
+  ToDo.RouteProgress.StartStage(id)
+  if Number(total) and total > 0 then
+    stage.fraction = math.max(0, math.min(1, (Number(completed) and completed or 0) / total))
+  end
+  if detail ~= nil then stage.detail = detail end
+  UpdateBuildStageRows()
+end
+
+-- Ends stage tracking and hides the rows.
+function ToDo.RouteProgress.FinishStages()
+  ToDo.RouteProgress.stages = nil
+  ToDo.RouteProgress.stagesVisible = false
+end
+
+local function FormatStageSeconds(milliseconds)
+  local seconds = math.max(0, milliseconds / 1000)
+  if seconds < 60 then return string.format("%.1f s", seconds) end
+  return string.format("%dm %02ds", math.floor(seconds / 60), math.floor(seconds % 60))
+end
+
+-- Rows for display, or nil when no stage list should be shown.
+function ToDo.RouteProgress.StageRows()
+  local stages = ToDo.RouteProgress.stages
+  if not (stages and ToDo.RouteProgress.stagesVisible) then return nil end
+  local now = ToDo.Ports.NowMilliseconds()
+  local rows = {}
+  for _, stage in ipairs(stages) do
+    local row = { id = stage.id, label = stage.label, detail = stage.detail }
+    if stage.finishedAt then
+      row.done = true
+      row.status = stage.skipped and "skipped" or "done"
+      if not stage.skipped then
+        row.time = FormatStageSeconds(stage.finishedAt - stage.startedAt)
+      end
+    elseif stage.startedAt then
+      row.status = stage.fraction and string.format("%d%%", math.floor(stage.fraction * 100))
+        or "running"
+      row.time = FormatStageSeconds(now - stage.startedAt)
+    else
+      row.status = "waiting"
+    end
+    rows[#rows + 1] = row
+  end
+  return rows
 end
 
 -- An event handler can update the route several times (one per confirmed
@@ -848,8 +1009,16 @@ local function YieldRouteBuild(message)
     end
     return
   end
-  if windows.frame then windows.frame.routeBuildProgressStatus = message end
-  SetStatus(message)
+  if message then
+    if windows.frame then windows.frame.routeBuildProgressStatus = message end
+    SetStatus(message)
+  end
+  local now = ToDo.Ports.NowMilliseconds()
+  if ToDo.RouteProgress.stagesVisible
+    and now - (ToDo.RouteProgress.stageRowsUpdatedAt or 0) >= 100 then
+    ToDo.RouteProgress.stageRowsUpdatedAt = now
+    UpdateBuildStageRows()
+  end
   if windows.frame and (windows.frame.routeBuildCancelRequested
     or windows.frame.goalSearchRestartTrigger) then
     error(ToDo._routeBuildCancelledToken, 0)
@@ -3707,6 +3876,13 @@ ToDo.RouteOrdering.TaskLabels = function(step, location)
     and questLevel == math.floor(questLevel) then
     questTitle = "Level " .. tostring(questLevel) .. " · " .. questTitle
   end
+  local timedExpiresAt = tonumber(step.timedQuestExpiresAt)
+  if timedExpiresAt then
+    local secondsLeft = math.max(0,
+      math.floor((timedExpiresAt - ToDo.Ports.NowMilliseconds()) / 1000))
+    questTitle = string.format("TIMED ~%d:%02d left · %s",
+      math.floor(secondsLeft / 60), secondsLeft % 60, questTitle)
+  end
 
   local taskText
   if step.kind == "availableQuest" then
@@ -3746,12 +3922,12 @@ ToDo.RouteOrdering.FormatRouteHeader = function(route, displayStepCount)
     if route.routeBuildPhase == "improvingPartial" then
       heading = heading .. " - IMPROVING PARTIAL ROUTE (GOAL NOT REACHED)"
     elseif route.routeBuildPhase == "firstSolution" then
-      heading = heading .. " - SEARCHING FOR GOAL-COMPLETE ROUTE"
+      heading = heading .. " - NEAREST-FIRST DRAFT (SEARCHING FOR GOAL ROUTE)"
     elseif route.routeBuildPhase == "improving" then
       heading = heading .. " - FINDING A BETTER SOLUTION"
     else
       heading = heading .. (route.routeBuildGoalUnverified
-        and " - ORDERING PREVIEW (GOAL NOT VERIFIED)"
+        and " - NEAREST-FIRST DRAFT (GOALS NOT CHECKED)"
         or " - ROUTE ORDERING")
     end
   else
@@ -3816,6 +3992,13 @@ end
 ToDo.RouteOrdering.SearchOutcome = function(route, building)
   route = type(route) == "table" and route or {}
   if building then
+    if #route > 0 and route.routeBuildGoalUnverified then
+      return {
+        label = "Draft · nearest-first order, goals not checked",
+        tone = "warn",
+        detail = "This list is the quick nearest-first draft. The goal search is still looking for its first route that reaches the selected goals.",
+      }
+    end
     return {
       label = #route > 0 and "Searching · showing best so far" or "Searching",
       tone = "info",
@@ -5279,6 +5462,27 @@ function ToDo.RouteActionIntegration.RefreshRouteEstimates()
       step.estimatedTotalSeconds = nil
     end
   end
+end
+
+-- A running quest timer cannot wait for the planned order, so that quest's
+-- steps (and the steps they need) go first. Returns true when the order changed.
+function ToDo.RouteActionIntegration.PinTimedQuestSteps()
+  local timers = ToDo.QuestRoute.ReadQuestTimers(ToDo.Ports.Get("wow"))
+  local now = ToDo.Ports.NowMilliseconds()
+  local pinnedSteps, changed =
+    ToDo.RouteActionConfirmation.PinQuestSteps(routeSteps, timers)
+  for _, step in ipairs(type(pinnedSteps) == "table" and pinnedSteps or {}) do
+    local seconds = timers[tonumber(step.questID)]
+    step.timedQuestExpiresAt = seconds and now + seconds * 1000 or nil
+  end
+  if not changed then return false end
+  routeSteps = pinnedSteps
+  activeStepIndex = nil
+  for index, step in ipairs(routeSteps) do
+    if step.objectiveSatisfied ~= true then activeStepIndex = index break end
+  end
+  ToDo.RouteActionIntegration.RefreshRouteEstimates()
+  return true
 end
 
 -- Takes tasks out of the current route in place: dependent steps go with them,
@@ -6912,6 +7116,27 @@ function ToDo.GoalQuestDiscovery.Configure(api, routeStops, goalState, goalPlan,
     })
 end
 
+local function RouteProgressKey(step)
+  if type(step) ~= "table" then return nil end
+  if type(step.routeKey) == "string" then return step.routeKey end
+  return ToDo.RouteEventTraceState.RouteItemKey(step)
+end
+
+local CopyRouteProgress = ToDo.RouteBuildLifecycle.CopyRouteProgress
+
+-- Tasks in the first draft a build shows. If the build is cancelled, the
+-- draft keys that events removed are also removed from the restored goal route.
+local function RememberDraftRouteKeys(steps)
+  local frame = windows.frame
+  if not frame or frame.routeBuildDraftKeys then return end
+  local keys = {}
+  for _, step in ipairs(steps) do
+    local key = RouteProgressKey(step)
+    if key then keys[key] = true end
+  end
+  frame.routeBuildDraftKeys = keys
+end
+
 local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, headless, trigger,
     capturePlannerInputs, preparedPlannerInputs)
   local previousRouteSteps = routeSteps
@@ -7720,6 +7945,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
 
   mapWiseRouteGeneration = mapWiseRouteGeneration + 1
   if not headless then
+    ToDo.RouteProgress.ShowStages(goalSearchEnabled)
     if windows.frame then windows.frame:Render() end
     YieldRouteBuild(mappingPreflightMessage)
   end
@@ -7731,11 +7957,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   end
   YieldRouteBuild(string.format("Optimizing order for %d route stops...", #stops))
   local usedTwoOpt, orderingError, routeWalkingTime, localTravelPath
-  local function routeProgressKey(step)
-    if type(step) ~= "table" then return nil end
-    if type(step.routeKey) == "string" then return step.routeKey end
-    return ToDo.RouteEventTraceState.RouteItemKey(step)
-  end
+  local routeProgressKey = RouteProgressKey
   local function preserveRouteProgress(candidate, selectFirst)
     local currentByKey = {}
     for _, step in ipairs(routeSteps or {}) do
@@ -7743,21 +7965,10 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       if key then currentByKey[key] = step end
     end
     local previousActiveKey = routeProgressKey(routeSteps[activeStepIndex])
-    local progressFields = {
-      "objectiveCurrent",
-      "objectiveRequired",
-      "objectiveText",
-      "objectiveSatisfied",
-    }
     local nextActiveIndex
     for index, step in ipairs(candidate) do
       local key = routeProgressKey(step)
-      local liveStep = key and currentByKey[key]
-      if liveStep then
-        for _, field in ipairs(progressFields) do
-          if liveStep[field] ~= nil then step[field] = liveStep[field] end
-        end
-      end
+      CopyRouteProgress(step, key and currentByKey[key])
       if previousActiveKey and key == previousActiveKey then
         nextActiveIndex = index
       end
@@ -7776,6 +7987,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     routeSteps.routeBuildGoalUnverified = goalSearchEnabled
     routeSteps.routeBuildPhase = goalSearchEnabled
       and "orderingPreview" or "ordering"
+    if goalSearchEnabled then RememberDraftRouteKeys(routeSteps) end
     local estimatedSeconds = Number(candidate.estimatedTotalSeconds)
       and candidate.estimatedTotalSeconds or candidate.estimatedTravelSeconds
     local estimateText = Number(estimatedSeconds)
@@ -7786,7 +7998,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         "FIRST-SOLUTION PREPARATION (GOAL NOT VERIFIED): initial route for %d tasks%s; route ordering continues.",
         #candidate, estimateText))
       status = string.format(
-        "Preparing initial route for goal validation (%d tasks).",
+        "Draft nearest-first route shown (%d tasks); goals not checked yet.",
         #routeSteps)
     else
       RouteBuildLog("Route incumbent", string.format(
@@ -7825,7 +8037,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       routeSteps.routeBuildProvisional = true
       routeSteps.routeBuildGoalUnverified = true
       routeSteps.routeBuildPhase = "orderingPreview"
+      RememberDraftRouteKeys(routeSteps)
     end
+    if not headless then ToDo.RouteActionIntegration.PinTimedQuestSteps() end
   else
     routeSteps = nil
   end
@@ -7863,11 +8077,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       routeSteps.goalSearchSnapshotChanged = true
       goalRoutePublished = true
     end
-    local function routeProgressKey(step)
-      if type(step) ~= "table" then return nil end
-      if type(step.routeKey) == "string" then return step.routeKey end
-      return ToDo.RouteEventTraceState.RouteItemKey(step)
-    end
     -- Publishing clones and re-renders the whole route, so improvements found
     -- mid-search are shown at most once per interval. The first route, the
     -- first goal-complete route and the final route are shown immediately.
@@ -7876,6 +8085,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     local function publishGoalCandidate(candidate, searchInfo, final)
       pendingGoalCandidate = nil
       if headless or windows.frame.goalSearchSnapshotChanged then return end
+      ToDo.RouteProgress.FinishStages()
       goalPublishedAt = ToDo.Ports.NowMilliseconds()
       local isPartial = searchInfo and searchInfo.partial == true
       goalPublishedPartial = isPartial
@@ -7900,12 +8110,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       for key, value in pairs(candidateCopy) do
         if type(key) ~= "number" then refreshed[key] = value end
       end
-      local progressFields = {
-        "objectiveCurrent",
-        "objectiveRequired",
-        "objectiveText",
-        "objectiveSatisfied",
-      }
       for _, step in ipairs(candidateCopy) do
         local key = routeProgressKey(step)
         local liveStep = key and currentByKey[key]
@@ -7913,11 +8117,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           completedSearchRouteKeys[key] = true
         end
         if not (key and completedSearchRouteKeys[key]) then
-          if liveStep then
-            for _, field in ipairs(progressFields) do
-              if liveStep[field] ~= nil then step[field] = liveStep[field] end
-            end
-          end
+          CopyRouteProgress(step, liveStep)
           refreshed[#refreshed + 1] = step
         end
       end
@@ -7948,6 +8148,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         end
       end
       if not activeStepIndex and #routeSteps > 0 then activeStepIndex = 1 end
+      ToDo.RouteActionIntegration.PinTimedQuestSteps()
       local recoveryState = RememberRouteForBuildRecovery()
         and windows.frame.routeBuildLastVisibleRouteState
       ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
@@ -8135,7 +8336,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           return "stale"
         end
         SetStatus(
-          "Your progress changed before the new route was ready. The current route was kept; build again to update it.")
+          "Your progress changed before the new route was ready. The current route was kept and will be updated shortly.")
         return "stale"
       end
       if windows.frame.goalSearchUserCancelled then
@@ -8220,6 +8421,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   elseif goalSearchEnabled then
     routeSteps.goalSearch = goalSearchInfo or routeSteps.goalSearch
   end
+  if not headless then ToDo.RouteActionIntegration.PinTimedQuestSteps() end
   routeSteps.routePlanningInputSignature = routePlanningInputSignature
   local readQuestLogCount = ToDo.RouteEventPolicy
     and ToDo.RouteEventPolicy.ReadQuestLogEntryCount
@@ -8228,6 +8430,11 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   local maxQuestLog = ToDo.ActionState.MAX_QUEST_LOG_SIZE
   local overflowIndex, peakQuestCount = ToDo.ActionState.QuestLogOverflow(
     questLogCount, routeSteps)
+  -- A failed quest has no route steps left; it only needs abandoning.
+  local abandons = ToDo.QuestRoute.FailedQuestAbandons(ToDo.Ports.Get("wow"))
+  local abandonedQuestIDs = {}
+  for _, abandon in ipairs(abandons) do abandonedQuestIDs[abandon.questID] = true end
+  if #abandons > 0 then routeSteps.recommendedAbandons = abandons end
   if overflowIndex or (tonumber(questLogCount) or 0) >= maxQuestLog then
     local lib = ToDo.Ports.Get("questieDB")
     local function questField(questID, field)
@@ -8244,14 +8451,15 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         return type(relation) == "table"
           and { npcs = relation[1], objects = relation[2], items = relation[3] } or nil
       end)
-    local abandons = {}
     for _, candidate in ipairs(candidates) do
-      abandons[#abandons + 1] = {
-        questID = candidate.questID,
-        title = candidate.title or questField(candidate.questID, "name")
-          or ("Quest #" .. candidate.questID),
-        reason = candidate.reason,
-      }
+      if not abandonedQuestIDs[candidate.questID] then
+        abandons[#abandons + 1] = {
+          questID = candidate.questID,
+          title = candidate.title or questField(candidate.questID, "name")
+            or ("Quest #" .. candidate.questID),
+          reason = candidate.reason,
+        }
+      end
     end
     routeSteps.recommendedAbandons = abandons
     local advice = #abandons > 0 and " See Recommended Abandons." or ""
@@ -8813,7 +9021,10 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
     InvalidateSourceTaskCounts()
   end
   windows.frame.buildingRoute = true
+  ToDo.RouteProgress.BeginStages(forceRebuild == true
+    or type(routeSteps) ~= "table" or #routeSteps == 0)
   windows.frame.routeBuildLastVisibleRouteState = nil
+  windows.frame.routeBuildDraftKeys = nil
   windows.frame.routeBuildStateUpdatedDuringBuild = false
   RememberRouteForBuildRecovery()
   windows.frame.goalSearchHasIncumbent = false
@@ -8903,15 +9114,18 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
         routeSteps, routeTravelTime, db and db.hearthstoneDestination)
     end
     local restoredVisibleRoute = false
-    if success and routeBuildLifecycle:ShouldRestoreReconciledRoute(
-        result, routeStateUpdatedDuringBuild, lastVisibleRouteState) then
+    local function restoreVisibleRouteState(state)
+      local goalRoute, goalActiveIndex = ToDo.RouteBuildLifecycle.ReconcileGoalRoute(
+        ToDo.RouteSourceCache.CloneRoute(previousRouteState.routeSteps),
+        previousRouteState.activeStepIndex, state.routeSteps,
+        windows.frame.routeBuildDraftKeys, RouteProgressKey)
       local staleSearch = routeSteps.goalSearch
-        or lastVisibleRouteState.routeSteps.goalSearch
-      routeSteps = ToDo.RouteSourceCache.Clone(lastVisibleRouteState.routeSteps)
-      activeStepIndex = lastVisibleRouteState.activeStepIndex
-      routeTravelTime = lastVisibleRouteState.routeTravelTime
-      unmappedGroups = ToDo.RouteSourceCache.Clone(
-        lastVisibleRouteState.unmappedGroups or {})
+        or goalRoute and goalRoute.goalSearch
+        or state.routeSteps.goalSearch
+      routeSteps = goalRoute or ToDo.RouteSourceCache.Clone(state.routeSteps)
+      activeStepIndex = goalRoute and goalActiveIndex or state.activeStepIndex
+      routeTravelTime = state.routeTravelTime
+      unmappedGroups = ToDo.RouteSourceCache.Clone(state.unmappedGroups or {})
       routeSteps.routeBuildProvisional = nil
       routeSteps.routeBuildPhase = nil
       routeSteps.routeBuildGoalUnverified = nil
@@ -8926,36 +9140,21 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
       ToDo.RouteOrdering.TravelLegCache = nil
       ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
         routeSteps, routeTravelTime, db and db.hearthstoneDestination)
+    end
+    if success and routeBuildLifecycle:ShouldRestoreReconciledRoute(
+        result, routeStateUpdatedDuringBuild, lastVisibleRouteState) then
+      restoreVisibleRouteState(lastVisibleRouteState)
       restoredVisibleRoute = #routeSteps > 0
     elseif success and type(lastVisibleRouteState) == "table"
       and routeBuildLifecycle:ShouldRestoreVisibleRoute(
         result, routeSteps, lastVisibleRouteState.routeSteps) then
-      local staleSearch = routeSteps.goalSearch
-        or lastVisibleRouteState.routeSteps.goalSearch
-      routeSteps = ToDo.RouteSourceCache.Clone(lastVisibleRouteState.routeSteps)
-      activeStepIndex = lastVisibleRouteState.activeStepIndex
-      routeTravelTime = lastVisibleRouteState.routeTravelTime
-      unmappedGroups = ToDo.RouteSourceCache.Clone(
-        lastVisibleRouteState.unmappedGroups or {})
-      routeSteps.routeBuildProvisional = nil
-      routeSteps.routeBuildPhase = nil
-      routeSteps.routeBuildGoalUnverified = nil
-      routeSteps.goalSearchSnapshotChanged = true
-      if type(staleSearch) == "table" then
-        routeSteps.goalSearch = ToDo.RouteSourceCache.Clone(staleSearch)
-        routeSteps.goalSearch.status = "stale"
-        routeSteps.goalSearch.exact = false
-        routeSteps.goalSearch.snapshotChanged = true
-      end
-      ToDo.RouteOrdering.TravelPath = nil
-      ToDo.RouteOrdering.TravelLegCache = nil
-      ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
-        routeSteps, routeTravelTime, db and db.hearthstoneDestination)
+      restoreVisibleRouteState(lastVisibleRouteState)
       restoredVisibleRoute = true
     end
     ToDo.RouteProgress.ClearOrdering()
     ToDo.RouteProgress.ClearTravelModel()
     ToDo.RouteProgress.ClearGoalSearch()
+    ToDo.RouteProgress.FinishStages()
     ToDo.RouteSourceCache.Finish(sourceRefreshes,
       success and result ~= "failed" and result ~= "cleared"
         and result ~= "cancelled" and result ~= "stale")
@@ -8982,6 +9181,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
     windows.frame.routeBuildInvalidatedBySettings = false
     windows.frame.routeBuildInvalidationStatus = nil
     windows.frame.routeBuildLastVisibleRouteState = nil
+    windows.frame.routeBuildDraftKeys = nil
     windows.frame.routeBuildStateUpdatedDuringBuild = false
     if windows.settingsFrame and windows.settingsFrame.routeButton then
       windows.settingsFrame.routeButton:Enable()
@@ -9148,7 +9348,10 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
       end
       if not ToDo.Ports.After(0, restart) then restart() end
     elseif result == "stale" and routeRefreshCoordinator then
+      -- Evaluate the changed character once the events settle; a refresh
+      -- queued behind this build is folded into this one.
       routeRefreshCoordinator:CancelPendingRefresh("Goal search state changed")
+      routeRefreshCoordinator:Schedule(false, "Progress changed during route search")
     elseif routeRefreshCoordinator then
       routeRefreshCoordinator:AfterBuild()
     end

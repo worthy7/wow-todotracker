@@ -72,6 +72,55 @@ function State:ShouldRestoreReconciledRoute(result, stateChanged, routeState)
     and type(routeState) == "table"
 end
 
+Lifecycle.ROUTE_PROGRESS_FIELDS = {
+  "objectiveCurrent",
+  "objectiveRequired",
+  "objectiveText",
+  "objectiveSatisfied",
+}
+
+function Lifecycle.CopyRouteProgress(step, liveStep)
+  if type(liveStep) ~= "table" then return end
+  for _, field in ipairs(Lifecycle.ROUTE_PROGRESS_FIELDS) do
+    if liveStep[field] ~= nil then step[field] = liveStep[field] end
+  end
+end
+
+-- A cancelled build may have been showing its nearest-first draft, which events
+-- then edited in place. Returns the previous goal route without the draft tasks
+-- those events removed or completed, carrying the draft's live progress, or nil
+-- when the visible route is not such a draft. previousRoute is modified.
+function Lifecycle.ReconcileGoalRoute(previousRoute, previousActiveIndex,
+    visibleRoute, draftKeys, routeKey)
+  if type(draftKeys) ~= "table" or type(visibleRoute) ~= "table"
+    or visibleRoute.routeBuildGoalUnverified ~= true
+    or type(previousRoute) ~= "table" or #previousRoute == 0
+    or type(previousRoute.goalSearch) ~= "table" then
+    return nil
+  end
+  local liveByKey = {}
+  for _, step in ipairs(visibleRoute) do
+    local key = routeKey(step)
+    if key then liveByKey[key] = step end
+  end
+  local activeKey = routeKey(previousRoute[previousActiveIndex])
+  local route, activeIndex = {}, nil
+  for key, value in pairs(previousRoute) do
+    if type(key) ~= "number" then route[key] = value end
+  end
+  for _, step in ipairs(previousRoute) do
+    local key = routeKey(step)
+    local liveStep = key and liveByKey[key]
+    local removed = key and draftKeys[key] and not liveStep
+    if not removed and not (liveStep and liveStep.objectiveSatisfied == true) then
+      Lifecycle.CopyRouteProgress(step, liveStep)
+      route[#route + 1] = step
+      if key and key == activeKey then activeIndex = #route end
+    end
+  end
+  return route, activeIndex or (#route > 0 and 1 or nil)
+end
+
 function State:QueueRefresh(forceRebuild, trigger)
   local pending = self.pendingRefresh
   if not pending then

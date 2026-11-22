@@ -124,6 +124,15 @@ measurement; `--continent`, `--cell`, `--radius`, `--neighbors`, and `--out`
 adjust the build). `--reuse` recomputes only the detour ratios from the
 measured edges already in the output file (about 20 seconds).
 
+Until the first goal-complete solution is published, the route list shows the
+build stages as rows: collecting tasks, the travel-time model, the initial
+nearest-first order, and (when goals are enabled) the goal search. Each row
+shows its percentage (live goal, depth, state, and prune counts for the
+search), then a check and the time it took. A nearest-first draft list
+may be shown below them, and the header and outcome label mark it as a draft
+whose goals are not checked yet. Travel-model lookups made after the hub
+matrix pass no status text, so they do not overwrite the current phase status.
+
 The TomTom arrow, Blizzard waypoint, and optional MapWise route all target
 the place to walk to now: the boarding flight master, boat or zeppelin dock,
 or tram station when the planned travel to the task starts with transport
@@ -192,6 +201,11 @@ build is running, it keeps the stripped route visible and its search restarts
 without the quest, so the result never depends on it. Abandoned
 quests and other out-of-order changes are removed from the route the same way.
 Use **View blacklist** on the Quests tab to remove an entry.
+
+Timed quests (escorts, timed deliveries) are pinned to the top of the route
+while their timer runs, with a `TIMED ~M:SS left` prefix. If the timer runs
+out, the failed quest leaves the route and appears in Recommended Abandons so
+it can be abandoned and picked up again.
 
 ### System boundaries
 

@@ -583,6 +583,48 @@ function Confirmation.RemoveRouteTasks(steps, shouldRemove)
   return nextSteps, removedSteps, gaps
 end
 
+-- Moves the steps of the given quests, plus the steps they require, to the
+-- front of the route. Relative order is kept on both sides, so a valid order
+-- stays valid. Returns the steps and whether the order changed.
+function Confirmation.PinQuestSteps(steps, questIDs)
+  if type(steps) ~= "table" or type(questIDs) ~= "table" or next(questIDs) == nil then
+    return steps, false
+  end
+  local indexByKey = {}
+  for index, step in ipairs(steps) do
+    if type(step.routeKey) == "string" and not indexByKey[step.routeKey] then
+      indexByKey[step.routeKey] = index
+    end
+  end
+  local pinned = {}
+  local function pin(index)
+    if pinned[index] then return end
+    pinned[index] = true
+    local required = steps[index].requiredStopKeys
+    for _, key in ipairs(type(required) == "table" and required or {}) do
+      if indexByKey[key] then pin(indexByKey[key]) end
+    end
+  end
+  for index, step in ipairs(steps) do
+    if questIDs[tonumber(step.questID)] then pin(index) end
+  end
+  local front, back, changed = {}, {}, false
+  for index, step in ipairs(steps) do
+    if pinned[index] then
+      front[#front + 1] = step
+      changed = changed or #back > 0
+    else
+      back[#back + 1] = step
+    end
+  end
+  if not changed then return steps, false end
+  for key, value in pairs(steps) do
+    if type(key) ~= "number" then front[key] = value end
+  end
+  for _, step in ipairs(back) do front[#front + 1] = step end
+  return front, true
+end
+
 function Confirmation.ApplyBookPickup(steps, itemID)
   itemID = tonumber(itemID)
   if type(steps) ~= "table" or not itemID or itemID <= 0

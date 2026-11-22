@@ -388,6 +388,71 @@ return function(Harness, fixtures, loadAddonChunk)
       "unchanged legs come from the cache: " .. pathSearches .. " path searches")
   end)
 
+  Harness.test("route build stages list percent, then a check and duration per stage", function()
+    local game = fixtures.FakeWoWClient.new()
+    local widgets = installFakeUI(game)
+    local captured
+    local namespace = setmetatable({}, {
+      __newindex = function(target, key, value)
+        if key == "AttachPlannerWindows" then
+          local attach = value
+          value = function(windows, read, actions)
+            captured = { windows = windows, read = read }
+            return attach(windows, read, actions)
+          end
+        end
+        rawset(target, key, value)
+      end,
+    })
+    local planner = loadPlanner(game, namespace)
+    planner.RouteAnalysis.InitializeSavedVariables({})
+    local clock = 0
+    planner.Ports.NowMilliseconds = function() return clock end
+    captured.windows.CreateWindow()
+    local frame = captured.windows.frame
+    frame:Show()
+    local progress = planner.RouteProgress
+    local function stageRows()
+      local found = {}
+      for _, widget in ipairs(widgets) do
+        if widget.shown and widget.check and widget.label then found[#found + 1] = widget end
+      end
+      return found
+    end
+
+    frame.buildingRoute = true
+    progress.BeginStages(true)
+    frame:Render()
+    local rows = stageRows()
+    Harness.assertEqual(4, #rows, "every build stage has a row before the first solution")
+    Harness.assertEqual("running", rows[1].status.text)
+    Harness.assertEqual("-", rows[2].status.text, "later stages wait")
+
+    clock = 1500
+    progress.SetTravelModel(50, 100)
+    Harness.assertTrue(rows[1].check.shown, "a finished stage shows a check")
+    Harness.assertEqual("1.5 s", rows[1].time.text)
+    Harness.assertEqual("50%", rows[2].status.text, "progress updates without a render")
+
+    clock = 4000
+    progress.SetOrdering(10, 40)
+    Harness.assertEqual("2.5 s", rows[2].time.text)
+    Harness.assertEqual("25%", rows[3].status.text)
+
+    clock = 70000
+    progress.SetGoalSearch({ completedGoals = 1, goalCount = 3, currentBranchDepth = 12,
+      expandedStates = 500, lowerBoundPrunes = 7 })
+    Harness.assertEqual("1m 06s", rows[3].time.text)
+    Harness.assertEqual("running", rows[4].status.text)
+    Harness.assertStringContains(rows[4].label.text,
+      "goals 1/3 · depth 12 · 500 states · 7 pruned")
+
+    progress.FinishStages()
+    frame:Render()
+    Harness.assertEqual(0, #stageRows(), "the first solution replaces the stage rows")
+    frame.buildingRoute = false
+  end)
+
   Harness.test("quest blacklist removes planned tasks in place without a rebuild", function()
     loadAddonChunk("RouteActionConfirmation.lua", ToDo)
     local settings = ToDo.RouteAnalysis.InitializeSavedVariables({})
@@ -702,6 +767,53 @@ return function(Harness, fixtures, loadAddonChunk)
       "an entrance only removed objectives needed is removed too")
   end)
 
+  Harness.test("a running quest timer pins that quest's steps and prerequisites first", function()
+    local library = {}
+    loadAddonChunk("RouteActionConfirmation.lua", library)
+    local steps = {
+      { name = "a", questID = 1 },
+      { name = "entry", kind = "dungeonEntry", routeKey = "entry-rfc" },
+      { name = "b", questID = 2 },
+      { name = "timed-objective", questID = 3364, routeKey = "objective:3364",
+        requiredStopKeys = { "entry-rfc" } },
+      { name = "c", questID = 4 },
+      { name = "timed-turnin", questID = 3364, requiredStopKeys = { "objective:3364" } },
+    }
+    steps.recommendedAbandons = {}
+    local pinned, changed = library.RouteActionConfirmation.PinQuestSteps(steps,
+      { [3364] = 120 })
+    Harness.assertTrue(changed)
+    local names = {}
+    for _, step in ipairs(pinned) do names[#names + 1] = step.name end
+    Harness.assertEqual("entry,timed-objective,timed-turnin,a,b,c", table.concat(names, ","))
+    Harness.assertEqual(steps.recommendedAbandons, pinned.recommendedAbandons)
+
+    local same, unchanged = library.RouteActionConfirmation.PinQuestSteps(pinned,
+      { [3364] = 100 })
+    Harness.assertEqual(pinned, same)
+    Harness.assertFalse(unchanged)
+  end)
+
+  Harness.test("a failed timed quest leaves the route and is recommended for abandoning", function()
+    local game = fixtures.FakeWoWClient.new({ quests = { [3364] = true, [5] = true } })
+    game.failedQuests[3364] = true
+    local abandons = ToDo.QuestRoute.FailedQuestAbandons(game)
+    Harness.assertEqual(1, #abandons)
+    Harness.assertEqual(3364, abandons[1].questID)
+    Harness.assertStringContains(abandons[1].reason, "failed")
+
+    local rows = ToDo.QuestRoute.ReadQuestLogRows(game)
+    local objectives, turnIns, stats = ToDo.QuestSelection.Select(rows,
+      { includeDisabledSources = true })
+    local selected = table.concat(objectives, ",") .. "|" .. table.concat(turnIns, ",")
+    Harness.assertFalse(selected:find("3364") ~= nil, "a failed quest yields no route tasks")
+    Harness.assertTrue(selected:find("5") ~= nil)
+    Harness.assertEqual(1, stats.failedQuests)
+
+    game.questTimers[5] = 90
+    Harness.assertEqual(90, ToDo.QuestRoute.ReadQuestTimers(game)[5])
+  end)
+
   Harness.test("route stop location is re-picked for its new neighbours", function()
     local library = {}
     loadAddonChunk("ActionState.lua", library)
@@ -737,6 +849,36 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(objective, route[2])
     Harness.assertEqual(far, route[2].point)
     Harness.assertEqual(32, route.estimatedTravelSeconds)
+  end)
+
+  Harness.test("route ordering reports its progress only after the travel model is built", function()
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local events, clock = {}, 0
+    local stops = {
+      { kind = "availableQuest", routeKey = "a", points = { { c = 0, x = 10, y = 0 } } },
+      { kind = "availableQuest", routeKey = "b", points = { { c = 0, x = 20, y = 0 } } },
+    }
+    local ordering = coroutine.create(function()
+      return library.RouteOptimizer.OrderStops(stops, { c = 0, x = 0, y = 0 }, {
+        buildTravelModel = function()
+          events[#events + 1] = "travel model"
+          return function(from, to) return math.abs(from.x - to.x) end
+        end,
+        nowMilliseconds = function() clock = clock + 10; return clock end,
+        reportProgress = function() end,
+        setOrderingProgress = function()
+          if events[#events] ~= "ordering" then events[#events + 1] = "ordering" end
+        end,
+      })
+    end)
+    local resumed, route, _, _, reason = coroutine.resume(ordering)
+    Harness.assertTrue(resumed, route)
+    Harness.assertNotNil(route, reason)
+    Harness.assertEqual("travel model", events[1])
+    Harness.assertEqual("ordering", events[2])
   end)
 
   Harness.test("route ordering keeps prerequisites satisfied only by later-discovered tasks", function()
@@ -3100,6 +3242,7 @@ return function(Harness, fixtures, loadAddonChunk)
 
   Harness.test("travel-time model built in a build coroutine does not yield from event handlers", function()
     local clock = 0
+    local recordYields = function() end
     local options = {
       mapWiseData = {
         nodes = {
@@ -3114,7 +3257,7 @@ return function(Harness, fixtures, loadAddonChunk)
       flightPathProfile = { knownFlightPaths = { [101] = true, [102] = true } },
       nowMilliseconds = function() clock = clock + 10; return clock end,
       eventNowMilliseconds = function() return clock end,
-      yield = function() coroutine.yield() end,
+      yield = function(message) recordYields(message); coroutine.yield() end,
     }
     local builder = coroutine.create(function() return ToDo.TravelTimeModel.Build(options) end)
     local model, modelError
@@ -3130,6 +3273,20 @@ return function(Harness, fixtures, loadAddonChunk)
       local seconds = model.travelTime({ c = 0, x = index, y = 3 },
         { c = 0, x = 700 - index, y = 5 })
       Harness.assertTrue(seconds > 0)
+    end
+
+    -- Lookups during the later goal search keep that phase's status text.
+    local messages = {}
+    recordYields = function(message) messages[#messages + 1] = message or false end
+    local search = coroutine.create(function()
+      for index = 1, 400 do
+        model.travelTime({ c = 0, x = index, y = 7 }, { c = 0, x = 690 - index, y = 9 })
+      end
+    end)
+    repeat Harness.assertTrue(coroutine.resume(search)) until coroutine.status(search) == "dead"
+    Harness.assertTrue(#messages > 0, "lookups yield to the client")
+    for _, message in ipairs(messages) do
+      Harness.assertEqual(false, message, "a lookup yield replaced the status text")
     end
   end)
 
@@ -3989,7 +4146,7 @@ return function(Harness, fixtures, loadAddonChunk)
       routeBuildGoalUnverified = true,
     }, 3)
     Harness.assertEqual(
-      "ROUTE TASKS (3) - SEARCHING FOR GOAL-COMPLETE ROUTE", heading)
+      "ROUTE TASKS (3) - NEAREST-FIRST DRAFT (SEARCHING FOR GOAL ROUTE)", heading)
 
     heading = routeOrdering.FormatRouteHeader({
       routeBuildProvisional = true,
@@ -3997,7 +4154,7 @@ return function(Harness, fixtures, loadAddonChunk)
       routeBuildGoalUnverified = true,
     }, 3)
     Harness.assertEqual(
-      "ROUTE TASKS (3) - ORDERING PREVIEW (GOAL NOT VERIFIED)", heading)
+      "ROUTE TASKS (3) - NEAREST-FIRST DRAFT (GOALS NOT CHECKED)", heading)
 
     heading = routeOrdering.FormatRouteHeader({
       routeBuildProvisional = true,
@@ -4042,6 +4199,8 @@ return function(Harness, fixtures, loadAddonChunk)
     end
     Harness.assertNil(routeOrdering.SearchOutcome({}, false))
     Harness.assertEqual("Searching · showing best so far", outcome(nil, true).label)
+    Harness.assertEqual("Draft · nearest-first order, goals not checked",
+      outcome(nil, true, { {}, routeBuildGoalUnverified = true }).label)
     Harness.assertEqual("Travel-time order · no goal search", outcome(nil).label)
     local optimal = outcome({ status = "optimalWithinCandidates", exact = true,
       candidateCount = 12, expandedStates = 340 })

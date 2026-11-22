@@ -250,7 +250,21 @@ function FakeWoWClient.new(options)
     IsComplete = function(questID)
       return client.actionState.questReadyToTurnIn[tonumber(questID)] == true
     end,
+    IsFailed = function(questID)
+      return client.failedQuests[tonumber(questID)] == true
+    end,
+    GetQuestTimers = function()
+      local timers = {}
+      for questID, seconds in pairs(client.questTimers) do
+        timers[#timers + 1] = { questID = questID, questTimer = seconds }
+      end
+      table.sort(timers, function(a, b) return a.questID < b.questID end)
+      return timers
+    end,
   }
+  -- Live-only quest-log state: questID -> seconds left / true when failed.
+  client.questTimers = {}
+  client.failedQuests = {}
 
   local taxiMaps = {}
   for mapID, mapData in pairs(options.taxiMaps or {}) do

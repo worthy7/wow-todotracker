@@ -20,7 +20,12 @@ until tasks are explicitly reloaded and the route is rebuilt. Unexpected
 quests or tasks are surfaced with a warning and stale-plan reason. Route-input
 changes and contradicted planned actions can also mark the plan stale.
 Confirmed quest-state changes cancel an active route optimization before
-reconciliation. Turn-in handling advances the local projected state but does
+reconciliation. A cancelled build keeps the route that was shown before it.
+If the build was still showing its nearest-first draft, the previous goal
+route is shown instead. Tasks the events removed from the draft are dropped
+from it, objective progress is copied across, and it is marked outdated. One
+debounced rebuild with the new state is then scheduled; it obeys the Auto
+setting. Turn-in handling advances the local projected state but does
 not scan all quests for newly available follow-ups; those appear after an
 explicit task reload.
 
@@ -125,6 +130,24 @@ source evaluation.
 - **Reorder:** No. Matching Target Goals tasks and the tracker are updated
   immediately, then the route is marked stale until the user reloads tasks and
   rebuilds it.
+
+### A timed quest's timer runs or expires
+
+- **Detect:** `C_QuestLog.GetQuestTimers()` rows (`questID`, `questTimer`
+  seconds) are read whenever a route is published. Expiry is detected by
+  `C_QuestLog.IsFailed(questID)`, which is part of the `QUEST_LOG_UPDATE`
+  snapshot signature and diff.
+- **Route:** while a timer runs, that quest's steps and the steps they require
+  are moved to the front of the published route (relative order otherwise
+  kept) and labelled `TIMED ~M:SS left`. This is a post-process; the goal
+  search does not score it. A failed quest is excluded from quest selection,
+  so its steps leave the route, and it is listed first in Recommended
+  Abandons.
+- **Observed (WoW Forever):** `C_QuestLog.GetQuestTimers` returns the rows
+  above (quest 3364 showed 299 s); legacy `GetQuestTimers` and
+  `GetNumQuestLogEntries` are absent; `C_QuestLog.IsFailed` exists.
+- **Unverified:** that `IsFailed` returns true after the timer expires, and
+  that expiry fires `QUEST_LOG_UPDATE`.
 
 ### A quest is abandoned or removed
 

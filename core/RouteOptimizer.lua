@@ -494,11 +494,6 @@ function Optimizer.OrderStops(stops, current, options)
     report(optimizerProgressMessage)
     optimizerSliceStartedAt = now()
   end
-  if optimizerProgressActive then
-    setOrderingProgress(0, optimizerProgressTotal)
-    report(optimizerProgressMessage)
-    optimizerSliceStartedAt = now()
-  end
   local hubMatrixMs, travelTimeQueryMs, travelTimeQueryCount = nil, 0, 0
   local greedyMs, improveMs, routeCostMs, hearthstoneMs = 0, 0, 0, 0
   local greedyStartedAt
@@ -556,6 +551,12 @@ function Optimizer.OrderStops(stops, current, options)
     end
   end
 
+  -- Ordering progress starts after the travel model, which reports its own.
+  if optimizerProgressActive then
+    setOrderingProgress(0, optimizerProgressTotal)
+    report(optimizerProgressMessage)
+    optimizerSliceStartedAt = now()
+  end
   greedyStartedAt = timingEnabled and timingNow()
   local origin = current
   local remaining, ordered, orderedRouteKeys = {}, {}, {}

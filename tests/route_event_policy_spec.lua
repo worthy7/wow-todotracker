@@ -146,6 +146,17 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertTrue(changed)
     Harness.assertTrue(diff.changedQuestIDs[101])
     Harness.assertTrue(diff.quests[101].current.complete)
+
+    local failed = {}
+    function questLog.IsFailed(questID) return failed[questID] == true end
+    tracker:Observe(api)
+    failed[101] = true
+    changed, diff = tracker:Observe(api)
+    Harness.assertTrue(changed, "a timed quest failing is a quest-log change")
+    Harness.assertTrue(diff.changedQuestIDs[101])
+    local refresh = policy.SourcesToRefresh("QUEST_LOG_UPDATE", {}, diff, true)
+    Harness.assertTrue(refresh.questObjectives,
+      "a failed quest refreshes quest sources so its steps leave the route")
   end)
 
   Harness.test("an early quest-accepted event does not consume the confirming log update", function()

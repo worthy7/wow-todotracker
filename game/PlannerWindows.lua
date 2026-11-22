@@ -40,6 +40,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local rows = {}
   local routeGapRows = {}
   local routeStartGapRow
+  local buildStageRows = {}
   local routeTravelRows = {}
   local routeZoneRows = {}
   local routeSourceOptionRows = {}
@@ -51,6 +52,58 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function SetColor(region, color)
     region:SetTextColor(color[1], color[2], color[3])
+  end
+
+  local BUILD_STAGE_ROW_HEIGHT = 20
+  local STAGE_DONE_COLOR = { 0.45, 0.85, 0.45 }
+
+  local function NewBuildStageRow(parent)
+    local row = CreateFrame("Frame", nil, parent)
+    row:SetHeight(BUILD_STAGE_ROW_HEIGHT)
+    row.check = row:CreateTexture(nil, "ARTWORK")
+    row.check:SetSize(14, 14)
+    row.check:SetPoint("LEFT", row, "LEFT", 22, 0)
+    row.check:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
+    row.status = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.status:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.status:SetWidth(50)
+    row.status:SetJustifyH("CENTER")
+    row.time = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.time:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    row.time:SetJustifyH("RIGHT")
+    SetColor(row.time, MUTED)
+    row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.label:SetPoint("LEFT", row, "LEFT", 60, 0)
+    row.label:SetPoint("RIGHT", row.time, "LEFT", -8, 0)
+    row.label:SetJustifyH("LEFT")
+    row.label:SetWordWrap(false)
+    return row
+  end
+
+  local function BindBuildStageRow(row, stage)
+    if stage.done and stage.status == "done" then
+      row.check:Show()
+      row.status:SetText("")
+    else
+      row.check:Hide()
+      row.status:SetText(stage.status == "waiting" and "-" or stage.status)
+      SetColor(row.status, stage.done and MUTED or ACCENT)
+    end
+    row.label:SetText(stage.detail and (stage.label .. " · " .. stage.detail) or stage.label)
+    SetColor(row.label, stage.done and STAGE_DONE_COLOR or stage.status == "waiting" and MUTED or TEXT)
+    row.time:SetText(stage.time or "")
+  end
+
+  -- Progress updates only rebind the stage texts; Render owns their layout.
+  local function UpdateBuildStages()
+    if not windows.frame or not windows.frame:IsShown() then return end
+    local stages = ToDo.RouteProgress.StageRows()
+    if not stages then return end
+    for index, stage in ipairs(stages) do
+      local row = buildStageRows[index]
+      if not row or not row:IsShown() then return end
+      BindBuildStageRow(row, stage)
+    end
   end
 
   local function AppendVisibleTaskDetails(lines, details)
@@ -1170,12 +1223,29 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     local y = 0
+    local buildStages = windows.frame.buildingRoute and ToDo.RouteProgress.StageRows() or nil
+    for index, stage in ipairs(buildStages or {}) do
+      local row = buildStageRows[index]
+      if not row then
+        row = NewBuildStageRow(windows.frame.content)
+        buildStageRows[index] = row
+      end
+      row:ClearAllPoints()
+      row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+      row:SetSize(width, BUILD_STAGE_ROW_HEIGHT)
+      BindBuildStageRow(row, stage)
+      row:Show()
+      y = y + BUILD_STAGE_ROW_HEIGHT + 2
+    end
+    for index = #(buildStages or {}) + 1, #buildStageRows do buildStageRows[index]:Hide() end
+    if buildStages then y = y + 8 end
+    local showEmptyTasks = not buildStages and visibleRouteTaskCount == 0 and unmappedCount == 0
     windows.frame.emptyTasks:ClearAllPoints()
     windows.frame.emptyTasks:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -10)
     windows.frame.emptyTasks:SetPoint("RIGHT", windows.frame.content, "RIGHT", -8, 0)
     windows.frame.emptyTasks:SetHeight(36)
-    windows.frame.emptyTasks:SetShown(visibleRouteTaskCount == 0 and unmappedCount == 0)
-    if visibleRouteTaskCount == 0 and unmappedCount == 0 then
+    windows.frame.emptyTasks:SetShown(showEmptyTasks)
+    if showEmptyTasks then
       windows.frame.emptyTasks:SetText(windows.frame.buildingRoute
         and "Building the route. Progress appears below."
         or (#routeSteps > 0 and "All route tasks are complete."
@@ -1667,6 +1737,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     windows.frame.Render = Render
     windows.frame.UpdateItemProgress = UpdateItemProgress
+    windows.frame.UpdateBuildStages = UpdateBuildStages
     windows.frame:SetScript("OnSizeChanged", Render)
     windows.frame:SetScript("OnUpdate", function(self, elapsed)
       local routeSteps = read.Route()

@@ -55,10 +55,16 @@ local function captureQuestLogRecord(questLog, questID, info)
     end
     if type(complete) == "boolean" then isComplete = complete end
   end
+  local failed = false
+  if type(questLog.IsFailed) == "function" then
+    local failedOK, value = pcall(questLog.IsFailed, questID)
+    failed = failedOK and value == true
+  end
 
   local state, objectiveSnapshot = {}, {}
   appendSignatureValue(state, questID)
   appendSignatureValue(state, isComplete)
+  appendSignatureValue(state, failed)
   appendSignatureValue(state, #objectives)
   for objectiveIndex, objective in ipairs(objectives) do
     if type(objective) ~= "table" then
@@ -83,6 +89,7 @@ local function captureQuestLogRecord(questLog, questID, info)
   return {
     questID = questID,
     complete = isComplete == true,
+    failed = failed,
     objectives = objectiveSnapshot,
   }, table.concat(state)
 end
@@ -249,7 +256,7 @@ local function diffQuestSnapshots(previous, current)
       diff.changedQuestIDs[questID] = true
       diff.quests[questID] = { previous = before, current = nil }
     else
-      if before.complete ~= after.complete then
+      if before.complete ~= after.complete or before.failed ~= after.failed then
         diff.changedQuestIDs[questID] = true
         diff.quests[questID] = { previous = before, current = after }
       end
@@ -488,7 +495,8 @@ questDiffAffectsRouteTasks = function(questDiff)
   for _, change in pairs(questDiff.quests) do
     local previous, current = change.previous, change.current
     if type(previous) ~= "table" or type(current) ~= "table"
-      or previous.complete ~= current.complete then
+      or previous.complete ~= current.complete
+      or previous.failed ~= current.failed then
       return true
     end
   end

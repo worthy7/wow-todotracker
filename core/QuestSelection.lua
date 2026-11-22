@@ -24,10 +24,14 @@ function Selection.Select(rows, options)
     pvpUnclassified = 0,
     excludedBookQuests = 0,
     unclassifiedBookQuests = 0,
+    failedQuests = 0,
   }
 
   for _, quest in ipairs(rows) do
-    if type(quest) == "table" and type(quest.id) == "number"
+    if type(quest) == "table" and quest.failed == true then
+      -- A failed quest cannot be progressed or handed in; it is an abandon.
+      stats.failedQuests = stats.failedQuests + 1
+    elseif type(quest) == "table" and type(quest.id) == "number"
       and (quest.complete == false or quest.complete == true)
       and not (type(options.questBlacklist) == "table"
         and (options.questBlacklist[quest.id] ~= nil
