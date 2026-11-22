@@ -157,6 +157,40 @@ return function(Harness)
       Harness.assertTrue(choices > 0)
     end)
 
+    Harness.test("depth-limited all-task build publishes a usable partial route", function()
+      local function build(taskGrouping)
+        return runtime:build_plan(service.LoadNamedStates().lvl1human, {
+          captureSearchTree = true,
+          maxExpansions = 100,
+          settings = {
+            planTarget = { mode = "allTasks" },
+            constraints = { planningHorizonLevels = 2 },
+            taskGrouping = taskGrouping,
+          },
+        })
+      end
+      local snapshot = build("off")
+      Harness.assertEqual("rebuilt", snapshot.status, snapshot.message)
+      Harness.assertEqual(50, #snapshot.route)
+      Harness.assertEqual("partial", snapshot.summary.goalSearch.status)
+      Harness.assertTrue(snapshot.summary.goalSearch.partial)
+      Harness.assertFalse(snapshot.summary.goalSearch.exact)
+      Harness.assertEqual("maxExpansions", snapshot.summary.goalSearch.terminationReason)
+      Harness.assertStringContains(snapshot.message, "partial route")
+      Harness.assertStringContains(snapshot.message, "rebuild")
+      Harness.assertNotNil(snapshot.route[1].routeKey)
+      Harness.assertEqual(51, #snapshot.stateSnapshots)
+
+      -- Default Fast grouping fits every selected task within the 50-action
+      -- depth by planning hub and area stops as single actions.
+      local grouped = build(nil)
+      Harness.assertEqual("rebuilt", grouped.status, grouped.message)
+      Harness.assertEqual("replace", grouped.summary.goalSearch.taskGrouping)
+      Harness.assertTrue(grouped.summary.goalSearch.partial ~= true)
+      Harness.assertTrue(#grouped.route > 50, tostring(#grouped.route))
+      Harness.assertEqual(#grouped.route + 1, #grouped.stateSnapshots)
+    end)
+
     Harness.test("Lua source filters exclude mob-drop starters from planner candidates", function()
       local state = service.LoadNamedStates().lvl1human
       local function candidateFor(preview, questID)
@@ -241,6 +275,37 @@ return function(Harness)
         if candidate.routeKey == "quest-turnin:5805" then turnIn = candidate end
       end
       Harness.assertNotNil(turnIn, "a logged quest does not depend on a mapped starter")
+    end)
+
+    Harness.test("quest blacklist excludes pickup and active quest route tasks", function()
+      local state = service.LoadNamedStates().lvl1human
+      local options = { settings = {
+        availableQuestBlacklist = { ["33"] = "Wolves Across the Border" },
+      } }
+      local function hasCandidate(preview, routeKey)
+        for _, candidate in ipairs(preview.candidates or {}) do
+          if candidate.routeKey == routeKey then return true end
+        end
+        return false
+      end
+      local pickup = "quest-accept:33"
+      local objective = "quest-objective:33:goal:1:1"
+      local turnIn = "quest-turnin:33"
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(state), pickup))
+      Harness.assertFalse(hasCandidate(runtime:get_candidates(state, options), pickup))
+
+      local accepted = runtime:apply_candidate(state, pickup, false)
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(accepted.stateExport), objective))
+      local filtered = runtime:get_candidates(accepted.stateExport, options)
+      Harness.assertFalse(hasCandidate(filtered, objective))
+      Harness.assertNotNil(filtered.stateSnapshot.state.quests[33],
+        "blacklisting must not abandon the accepted quest")
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(accepted.stateExport), objective),
+        "removing the blacklist restores the active objective")
+
+      local completed = runtime:apply_candidate(accepted.stateExport, objective, false)
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(completed.stateExport), turnIn))
+      Harness.assertFalse(hasCandidate(runtime:get_candidates(completed.stateExport, options), turnIn))
     end)
 
     Harness.test("Lua candidate previews remain reusable across actions and explicit undo", function()

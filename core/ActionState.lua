@@ -178,7 +178,9 @@ function ActionState.Reduce(current, action)
       error("quest " .. tostring(questID) .. " is already active or complete", 2)
     end
     local activeQuestCount = countActiveQuests(nextState.activeQuests)
-    if activeQuestCount >= ActionState.MAX_QUEST_LOG_SIZE then
+    -- Planner simulation may exceed the client cap; routes warn the player instead.
+    if action.ignoreQuestLogCapacity ~= true
+      and activeQuestCount >= ActionState.MAX_QUEST_LOG_SIZE then
       error(string.format("quest log is full (%d/%d)",
         activeQuestCount, ActionState.MAX_QUEST_LOG_SIZE), 2)
     end
@@ -565,6 +567,25 @@ function ActionState.Reduce(current, action)
 end
 
 ActionState.Apply = ActionState.Reduce
+
+-- Returns the first route index whose pickup exceeds the quest log and the
+-- route's peak quest count, starting from the current log occupancy.
+function ActionState.QuestLogOverflow(initialCount, stops)
+  local count = tonumber(initialCount) or 0
+  local peak, firstIndex = count, nil
+  for index, stop in ipairs(stops or {}) do
+    if stop.kind == "availableQuest" then
+      count = count + 1
+      if count > ActionState.MAX_QUEST_LOG_SIZE and not firstIndex then
+        firstIndex = index
+      end
+      peak = math.max(peak, count)
+    elseif stop.kind == "turnin" then
+      count = math.max(0, count - 1)
+    end
+  end
+  return firstIndex, peak
+end
 
 function ActionState.Emit(events, eventBus)
   if eventBus == nil then return end

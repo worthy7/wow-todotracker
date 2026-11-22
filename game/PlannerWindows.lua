@@ -150,53 +150,53 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function CanIgnoreTask(step)
     if type(step) ~= "table" then return false end
-    local itemID = step.kind == "availableQuest" and tonumber(step.questID)
+    local questTask = step.kind == "availableQuest" or step.kind == "objective"
+      or step.kind == "turnin" or step.kind == "bookPickup"
+      or step.kind == "bookTurnIn"
+    local itemID = questTask and tonumber(step.questID or step.bookQuestID)
       or step.kind == "classSkill" and tonumber(step.spellID)
     return Number(itemID) and itemID > 0 and itemID == math.floor(itemID)
   end
 
-  local function IgnoreTask(step)
-    local db = read.Settings()
-    if not db then return end
-    if not CanIgnoreTask(step) then
-      SetStatus("This task cannot be ignored.")
+  local function IgnoreTask(step, report)
+    if not read.Settings() then
+      report("Planner settings are unavailable.")
       return
     end
-    local blacklist, itemID, title, source
-    if step.kind == "availableQuest" then
-      itemID = tonumber(step.questID)
-      blacklist = "availableQuestBlacklist"
-      source = "Available quest"
-      title = step.questTitle
-    else
-      itemID = tonumber(step.spellID)
-      blacklist = "classSkillBlacklist"
-      source = "Class skill"
-      title = step.questTitle
+    if not CanIgnoreTask(step) then
+      report("This task cannot be ignored.")
+      return
     end
-    title = type(title) == "string" and title ~= "" and title
-      or (source .. " #" .. tostring(itemID))
-    db[blacklist] = type(db[blacklist]) == "table" and db[blacklist] or {}
-    db[blacklist][itemID] = title
-    BuildRoute(false, nil, source .. " ignored")
+    local added, reason
+    if step.kind ~= "classSkill" then
+      added, reason = ToDo.AvailableQuest.AddBlacklist(
+        step.questID or step.bookQuestID, step.questTitle or step.bookName)
+    else
+      added, reason = ToDo.AvailableQuest.AddClassSkillBlacklist(
+        step.spellID, step.questTitle)
+    end
+    report(added and ((step.kind == "classSkill" and "Class skill" or "Quest")
+      .. " blacklisted and removed from the route.") or tostring(reason))
   end
 
-  local function OpenTaskContextMenu(step)
-    if not CanIgnoreTask(step) then return end
-    if type(EasyMenu) ~= "function" then
-      SetStatus("The task context menu is unavailable.")
-      return
+  ToDo.TaskContextMenu = ToDo.TaskContextMenu or {}
+  ToDo.TaskContextMenu.Open = function(owner, step, report)
+    report = type(report) == "function" and report or SetStatus
+    if not CanIgnoreTask(step) then
+      report("This task cannot be blacklisted.")
+      return false
     end
-    if not windows.taskContextMenu then
-      windows.taskContextMenu = CreateFrame("Frame", nil, UIParent, "UIDropDownMenuTemplate")
+    if type(MenuUtil) ~= "table" or type(MenuUtil.CreateContextMenu) ~= "function" then
+      report("The task context menu is unavailable.")
+      return false
     end
-    EasyMenu({
-      {
-        text = "Ignore",
-        notCheckable = true,
-        func = function() IgnoreTask(step) end,
-      },
-    }, windows.taskContextMenu, "cursor", 0, 0, "MENU")
+    MenuUtil.CreateContextMenu(owner, function(_, root)
+      root:CreateButton(step.kind == "classSkill"
+        and "Blacklist class skill" or "Blacklist quest", function()
+          IgnoreTask(step, report)
+        end)
+    end)
+    return true
   end
 
   local function FocusTaskRow(row)
@@ -289,7 +289,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row:SetHeight(58)
     row:SetScript("OnMouseUp", function(self, button)
       if button == "RightButton" then
-        OpenTaskContextMenu(self.step)
+        ToDo.TaskContextMenu.Open(self, self.step)
       elseif button == "LeftButton" then
         FocusTaskRow(self)
       end
@@ -337,7 +337,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.questButton:SetScript("OnClick", function(self, button)
       local step = self:GetParent().step
       if button == "RightButton" then
-        OpenTaskContextMenu(step)
+        ToDo.TaskContextMenu.Open(self, step)
         return
       end
       local questID = ToDo.QuestOpening.QuestIDForStep(step)
@@ -505,51 +505,24 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.autoLoadCatalogsToggle:Enable()
 
     local sourceWidth = math.max(160, windows.settingsFrame:GetWidth() - 52)
-    local refinementSettings = ToDo.WalkRouteRefinement.NormalizeSettings(
-      db and db.experimentalWalkRefinement)
-    windows.settingsFrame.walkRefinementHeading:ClearAllPoints()
-    windows.settingsFrame.walkRefinementHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -164)
-    windows.settingsFrame.walkRefinementHeading:SetText("EXPERIMENTAL MAPWISE OPTIMIZER")
-    windows.settingsFrame.walkRefinementToggle:ClearAllPoints()
-    windows.settingsFrame.walkRefinementToggle:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -182)
-    windows.settingsFrame.walkRefinementToggle.label:ClearAllPoints()
-    windows.settingsFrame.walkRefinementToggle.label:SetPoint(
-      "LEFT", windows.settingsFrame.walkRefinementToggle, "RIGHT", 1, 0)
-    windows.settingsFrame.walkRefinementToggle:SetChecked(refinementSettings.enabled == true)
-    windows.settingsFrame.walkRefinementToggle:Enable()
-    windows.settingsFrame.walkRefinementDescription:ClearAllPoints()
-    windows.settingsFrame.walkRefinementDescription:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 17, -207)
-    windows.settingsFrame.walkRefinementDescription:SetWidth(sourceWidth - 10)
-    windows.settingsFrame.walkRefinementDescription:SetHeight(38)
-    for index, key in ipairs({ "minDistance", "maxDistance", "clusterRadius" }) do
-      local input = windows.settingsFrame.walkRefinementInputs[key]
-      local y = -250 - (index - 1) * 23
-      input.label:ClearAllPoints()
-      input.label:SetPoint("LEFT", windows.settingsFrame, "TOPLEFT", 17, y - 9)
-      input:SetPoint("RIGHT", windows.settingsFrame, "TOPRIGHT", -17, y - 1)
-      if not input:HasFocus() then input:SetText(tostring(refinementSettings[key])) end
-      input:Enable()
-    end
-
     windows.settingsFrame.fakeWoWStateHeading:ClearAllPoints()
-    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -326)
+    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -164)
     windows.settingsFrame.fakeWoWStateHeading:SetText("FAKEWOW TEST STATE")
     windows.settingsFrame.fakeWoWStateDescription:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateDescription:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -346)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -184)
     windows.settingsFrame.fakeWoWStateDescription:SetWidth(sourceWidth)
     windows.settingsFrame.fakeWoWStateDescription:SetHeight(54)
     windows.settingsFrame.fakeWoWStateDescription:SetText(
       "Exports character state and XP, not planner settings, so the same start can be tested with different settings. Character name, realm, and GUID are excluded. Copy to offline/states.json or paste into the web simulator (lua offline\\fakewow_web.lua).")
     windows.settingsFrame.fakeWoWStateButton:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateButton:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -405)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -243)
     windows.settingsFrame.fakeWoWStateButton:SetSize(sourceWidth, 24)
     windows.settingsFrame.fakeWoWStateButton:Enable()
     windows.settingsFrame.fakeWoWStateEditBox:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateEditBox:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -434)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -272)
     windows.settingsFrame.fakeWoWStateEditBox:SetSize(sourceWidth, 104)
 
     windows.settingsFrame.sourceHeading:Hide()
@@ -777,21 +750,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           or "Build a route to see its tasks here."))
       y = 42
     end
-    local hasDeferredTasks = false
-    for _, group in ipairs(visibleUnmappedGroups) do
-      if group.title == "Quest log capacity" then
-        hasDeferredTasks = true
-        break
-      end
-    end
     if visibleUnmappedCount > 0 then
       windows.frame.unmappedHeader:ClearAllPoints()
       windows.frame.unmappedHeader:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
       windows.frame.unmappedHeader:SetSize(width, 24)
-      windows.frame.unmappedHeader.label:SetText(string.format("%s %s (%d)",
-        unmappedExpanded and "[-]" or "[+]",
-        hasDeferredTasks and "TASKS NOT IN ROUTE" or "UNMAPPED TASKS",
-        visibleUnmappedCount))
+      windows.frame.unmappedHeader.label:SetText(string.format("%s UNMAPPED TASKS (%d)",
+        unmappedExpanded and "[-]" or "[+]", visibleUnmappedCount))
       windows.frame.unmappedHeader:Show()
       y = y + 28
       if unmappedExpanded then
@@ -1482,7 +1446,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local routeDisplayOptions = {
       { id = "blizzardWaypoint", label = "Blizzard", help = "Set the Blizzard user waypoint and supertrack it immediately. MapWise may manage this same waypoint while its route is active.", x = 12, width = 105 },
       { id = "mapWiseRoute", label = "MapWise", help = "Calculate and display this task's route in MapWise. ToDo Tracker clears only the MapWise route it created.", x = 132, width = 105 },
-      { id = "tomTomArrow", label = "TomTom", help = "Show a temporary TomTom waypoint for the current task; it is removed when this option is turned off or the route changes.", x = 252, width = 110 },
+      { id = "tomTomArrow", label = "TomTom", help = "Show a temporary TomTom waypoint for the current task, stepping through walking turns around terrain; it is removed when this option is turned off or the route changes.", x = 252, width = 110 },
     }
     for _, option in ipairs(routeDisplayOptions) do
       local displayID, displayLabel, displayHelp = option.id, option.label, option.help
@@ -1740,72 +1704,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     SetColor(windows.settingsFrame.classSkillBlacklistEmpty, MUTED)
     windows.settingsFrame.classSkillBlacklistRows = {}
 
-    windows.settingsFrame.walkRefinementHeading =
-      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    SetColor(windows.settingsFrame.walkRefinementHeading, ACCENT)
-    windows.settingsFrame.walkRefinementToggle =
-      CreateFrame("CheckButton", nil, windows.settingsFrame, "UICheckButtonTemplate")
-    windows.settingsFrame.walkRefinementToggle:SetSize(22, 22)
-    windows.settingsFrame.walkRefinementToggle.settingKey = "enabled"
-    windows.settingsFrame.walkRefinementToggle.label =
-      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.settingsFrame.walkRefinementToggle.label:SetText("Refine estimates with MapWise walking paths")
-    SetColor(windows.settingsFrame.walkRefinementToggle.label, TEXT)
-    if windows.settingsFrame.walkRefinementToggle.SetHitRectInsets then
-      windows.settingsFrame.walkRefinementToggle:SetHitRectInsets(0, -300, 0, 0)
-    end
-    windows.settingsFrame.walkRefinementToggle:SetScript("OnClick", function(self)
-      ToDo.WalkRouteRefinement.ApplySettings(self)
-    end)
-    windows.settingsFrame.walkRefinementToggle:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine("Experimental MapWise walking refinement", 1, 1, 1)
-      GameTooltip:AddLine("Uses isolated, walking-only MapWise calculations to refine optimizer edge costs. It does not update MapWise's displayed route or navigation.",
-        0.75, 0.8, 0.82, true)
-      GameTooltip:Show()
-    end)
-    windows.settingsFrame.walkRefinementToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.settingsFrame.walkRefinementDescription =
-      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.settingsFrame.walkRefinementDescription:SetJustifyH("LEFT")
-    windows.settingsFrame.walkRefinementDescription:SetWordWrap(true)
-    windows.settingsFrame.walkRefinementDescription:SetText(
-      "Uses MapWise walking paths to refine eligible optimizer edge times in the background. Results are cached for later route builds and do not change MapWise's displayed route.")
-    SetColor(windows.settingsFrame.walkRefinementDescription, MUTED)
-    windows.settingsFrame.walkRefinementInputs = {}
-    for _, setting in ipairs({
-      { key = "minDistance", label = "Minimum edge distance (yd)", tooltip = "Skip edges shorter than this direct distance in yards." },
-      { key = "maxDistance", label = "Maximum edge distance (yd)", tooltip = "Skip edges longer than this direct distance in yards." },
-      { key = "clusterRadius", label = "Cluster radius (yd)", tooltip = "Group nearby task points within this radius and query between representative points." },
-    }) do
-      local key, label, tooltip = setting.key, setting.label, setting.tooltip
-      local input = CreateFrame("EditBox", nil, windows.settingsFrame, "InputBoxTemplate")
-      input:SetSize(52, 18)
-      input:SetAutoFocus(false)
-      input:SetNumeric(true)
-      input:SetMaxLetters(5)
-      input.settingKey = key
-      input.label = windows.settingsFrame:CreateFontString(nil, "OVERLAY",
-        "GameFontHighlightSmall")
-      input.label:SetText(label)
-      SetColor(input.label, TEXT)
-      input:SetScript("OnEnterPressed", ToDo.WalkRouteRefinement.ApplySettings)
-      input:SetScript("OnEditFocusLost", ToDo.WalkRouteRefinement.ApplySettings)
-      input:SetScript("OnEscapePressed", function(edit)
-        local db = read.Settings()
-        edit:SetText(tostring(db.experimentalWalkRefinement[edit.settingKey]))
-        edit:ClearFocus()
-      end)
-      input:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine(label, 1, 1, 1)
-        GameTooltip:AddLine(tooltip, 0.75, 0.8, 0.82, true)
-        GameTooltip:Show()
-      end)
-      input:SetScript("OnLeave", function() GameTooltip:Hide() end)
-      windows.settingsFrame.walkRefinementInputs[key] = input
-    end
-
     windows.settingsFrame.routeButton = CreateFrame("Button", nil, windows.settingsFrame, "UIPanelButtonTemplate")
     windows.settingsFrame.routeButton:SetSize(160, 28)
     windows.settingsFrame.routeButton:SetText("Build route")
@@ -1885,9 +1783,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     elseif ToDo.RouteProgress.travelModelActive then
       ToDo.RouteProgress.SetTravelModel(
         ToDo.RouteProgress.travelModelCompleted, ToDo.RouteProgress.travelModelTotal)
-    elseif ToDo.RouteProgress.active then
-      ToDo.RouteProgress.SetRefinement(
-        ToDo.RouteProgress.completed, ToDo.RouteProgress.total)
     end
 
     windows.settingsFrame.Render = RenderSettings

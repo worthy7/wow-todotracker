@@ -29,7 +29,10 @@ function Selection.Select(rows, options)
 
   for _, quest in ipairs(rows) do
     if type(quest) == "table" and type(quest.id) == "number"
-      and (quest.complete == false or quest.complete == true) then
+      and (quest.complete == false or quest.complete == true)
+      and not (type(options.questBlacklist) == "table"
+        and (options.questBlacklist[quest.id] ~= nil
+          or options.questBlacklist[tostring(quest.id)] ~= nil)) then
       local isPvP
       if type(options.pvpStatus) == "function" then
         isPvP = options.pvpStatus(quest.id)

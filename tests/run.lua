@@ -8,6 +8,7 @@ local PORT_NAMES = {
   "questieDB",
   "mapwise",
   "oneForAll",
+  "polestar",
 }
 
 local function resolveAddonPath(fileName)
@@ -934,16 +935,6 @@ local availableQuestSpecs = buildAvailableQuestSpecs(
 )
 for _, spec in ipairs(availableQuestSpecs) do
   Harness.test("AvailableQuests: " .. spec.name, spec.callback)
-end
-
-local buildWalkRefinementSpecs = dofile(TESTS_DIR .. "\\walk_refinement_spec.lua")
-local walkRefinementSpecs = buildWalkRefinementSpecs(
-  Harness,
-  fixtures,
-  loadAddonChunk
-)
-for _, spec in ipairs(walkRefinementSpecs) do
-  Harness.test("WalkRouteRefinement: " .. spec.name, spec.callback)
 end
 
 local buildObjectiveProgressSpecs = dofile(TESTS_DIR .. "\\objective_progress_spec.lua")

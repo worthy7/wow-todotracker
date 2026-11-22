@@ -48,7 +48,7 @@ return function(Harness, loadAddonChunk)
     Harness.assertTrue(diagnostics.ShouldTraceEvent("UNIT_SPELLCAST_SUCCEEDED", true))
     Harness.assertTrue(diagnostics.ShouldTraceEvent("PLAYER_REGEN_ENABLED", false))
     Harness.assertEqual(
-      "Combat ended; resuming any queued route build or refinement",
+      "Combat ended; resuming any queued route build",
       diagnostics.DescribeAction("PLAYER_REGEN_ENABLED"))
     Harness.assertFalse(diagnostics.ShouldTraceEvent("ITEM_PUSH", false))
     Harness.assertFalse(diagnostics.ShouldTraceEvent("ITEM_PUSH", nil))

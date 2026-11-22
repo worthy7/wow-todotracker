@@ -30,6 +30,16 @@ optimization: changed flight-master data is saved and reported as requiring an
 explicit task reload. The action entries below describe which task sources or
 route inputs are relevant if an evaluation occurs.
 
+Adding a quest blacklist entry queues the active-quest, PvP, and available-quest
+sources for refresh. It also removes the quest's tasks, and any tasks that
+depend on them, from the current route and the Target Goals snapshot. Only the
+location choices next to each gap are updated, followed by fresh travel
+estimates. No build or reorder runs. While a build or input reload is running,
+the change marks the planner inputs stale instead. Removing a blacklist entry
+marks the inputs stale, because the quest must be planned again. Blacklisting
+does not change the quest log, and later quest events do not add blacklisted
+tasks.
+
 ## What “recollect” and “reorder” mean
 
 - **Evaluate** means debounce event signals, rerun affected task sources, and
@@ -40,7 +50,7 @@ route inputs are relevant if an evaluation occurs.
 - **Recollect** means rerun an affected task source during that evaluation.
 - **Reorder** means run the route optimizer. A changed task count, task kind,
   selected route point, player origin, hearthstone destination, route objective,
-  XP projection state, or walking-refinement settings requires it. A
+  or XP projection state requires it. A
   progress-only change does not. Matching task and planning-state snapshots
   keep the current order.
 - A confirmed in-place route action can update the active route without a
@@ -88,12 +98,17 @@ source evaluation.
   routeable future objectives and hand-in. Those stages are gated until the
   pickup is confirmed. Optional quest filtering selects the pickup as a chain:
   if it is retained, all of its planned stages are retained; if it is omitted,
-  its future stages are omitted too. A pickup deferred by quest-log capacity
-  defers its projected stages with it.
+  its future stages are omitted too. Planning ignores the 25-quest log limit;
+  when the route would exceed it, the build status names the first step where
+  quests must be abandoned or turned in first.
 - On confirmed acceptance, projected stages are matched to the live objective
   tasks by stable route keys and activated in their existing positions. The
   optimizer is skipped when the projected and live task sets reconcile
-  exactly; a mismatch falls back to the conservative route reorder.
+  exactly; a mismatch falls back to the conservative route reorder. If the live
+  quest is already complete on acceptance (objective items collected in
+  advance), its objective stages are dropped and the hand-in is activated in
+  place. Clicking a future hand-in also activates it when the quest log reports
+  the quest complete.
 - **Recollect:** No broad source recollection. The event updates quest tasks
   from projected stages or a targeted collection of this quest only.
 - **Reorder:** No. Matching Target Goals tasks and the tracker are updated
@@ -108,10 +123,11 @@ source evaluation.
 - **Source state:** `questObjectives`, `pvpQuests`, `availableQuests`, `books`.
 - **Tasks that may differ:** stops belonging to the removed quest, quests whose
   prerequisites changed, and book tasks.
-- **Recollect:** No automatic source scan. The snapshot reports the removal;
-  reload tasks to refresh dependent quest and book tasks.
-- **Reorder:** No automatic ordering. The route remains stale until tasks are
-  reloaded and the user rebuilds it.
+- **Recollect:** No automatic source scan. Reload tasks to refresh dependent
+  quest and book tasks.
+- **Reorder:** No. The removed quest's steps, and any steps that depend on
+  them, are removed from the route and Target Goals in place. Only the
+  location choices next to the gap are updated.
 
 ### A quest is turned in
 

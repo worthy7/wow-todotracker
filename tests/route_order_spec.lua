@@ -12,7 +12,6 @@ return function(Harness, fixtures, loadAddonChunk)
       "QuestXPProjection.lua",
       "QuestieSources.lua",
       "BookSources.lua",
-      "WalkRouteRefinement.lua",
     }) do
       loadAddonChunk(fileName, namespace)
     end
@@ -29,6 +28,95 @@ return function(Harness, fixtures, loadAddonChunk)
   local function load(fileName)
     return loadAddonChunk(fileName, ToDo)
   end
+
+  Harness.test("quest task context menu blacklists an objective using the client menu API", function()
+    local game = fixtures.FakeWoWClient.new()
+    local namespace = { Ports = ToDo.Ports, AvailableQuest = {} }
+    local oldGame = ToDo.Ports.Get("wow")
+    ToDo.Ports.Set("wow", game)
+    local selected, title, action, rebuilds, status = nil, nil, nil, 0, nil
+    game.MenuUtil = {
+      CreateContextMenu = function(owner, generator)
+        generator(owner, {
+          CreateButton = function(_, text, callback)
+            title, action = text, callback
+          end,
+        })
+      end,
+    }
+    namespace.AvailableQuest.AddBlacklist = function(id, name)
+      selected = { id = id, name = name }
+      return true
+    end
+    loadAddonChunk("PlannerWindows.lua", namespace)
+    namespace.AttachPlannerWindows({}, { Settings = function() return {} end }, {
+      Number = function(value) return type(value) == "number" end,
+      BuildRoute = function() rebuilds = rebuilds + 1 end,
+      SetStatus = function(message) status = message end,
+    })
+    local step = { kind = "objective", questID = 123, questTitle = "Ignored quest" }
+    local ok, failure = pcall(function()
+      Harness.assertTrue(namespace.TaskContextMenu.Open({}, step))
+      Harness.assertEqual("Blacklist quest", title)
+      action()
+      Harness.assertEqual(123, selected.id)
+      Harness.assertEqual("Ignored quest", selected.name)
+      Harness.assertEqual(0, rebuilds, "blacklisting removes the task without a rebuild")
+      Harness.assertStringContains(status, "removed from the route")
+    end)
+    ToDo.Ports.Set("wow", oldGame)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("quest blacklist removes planned tasks in place without a rebuild", function()
+    loadAddonChunk("RouteActionConfirmation.lua", ToDo)
+    local settings = ToDo.RouteAnalysis.InitializeSavedVariables({})
+    local inputs = ToDo.RoutePlannerInputSnapshot
+    inputs.Set({ tasks = {
+      { kind = "availableQuest", questID = 123, routeKey = "accept-123" },
+      { kind = "objective", questID = 123, plannedForAvailableQuestID = 123 },
+      { kind = "objective", questID = 777, requiredStopKeys = { "accept-123" } },
+      { kind = "objective", questID = 456 },
+    } }, false)
+    ToDo.RouteSourceCache.pending = {}
+    local originalBuild = ToDo.RouteAnalysis.BuildRoute
+    local rebuilds = 0
+    ToDo.RouteAnalysis.BuildRoute = function() rebuilds = rebuilds + 1 end
+
+    local ok, failure = pcall(function()
+      local added, reason = ToDo.AvailableQuest.AddBlacklist(123, "Ignored quest")
+      Harness.assertTrue(added, reason)
+      Harness.assertEqual("Ignored quest", settings.availableQuestBlacklist[123])
+      Harness.assertTrue(ToDo.AvailableQuest.IsBlacklisted(123))
+      Harness.assertEqual(0, rebuilds)
+      Harness.assertNil(inputs.staleReason,
+        "in-place removal keeps the remaining planner inputs current")
+      local remaining = inputs.Get().tasks
+      Harness.assertEqual(1, #remaining,
+        "the quest and tasks gated on its pickup leave the plan")
+      Harness.assertEqual(456, remaining[1].questID)
+      Harness.assertTrue(ToDo.RouteSourceCache.pending.questObjectives)
+      Harness.assertTrue(ToDo.RouteSourceCache.pending.pvpQuests)
+      Harness.assertTrue(ToDo.RouteSourceCache.pending.availableQuests)
+      local handled, _, summary = ToDo.RouteActionIntegration.ReconcileQuest(
+        "QUEST_ACCEPTED", 123, {
+          addedQuestIDs = { [123] = true }, objectives = {}, quests = {},
+        })
+      Harness.assertFalse(handled)
+      Harness.assertEqual(0, #summary.tasks)
+
+      Harness.assertTrue(ToDo.AvailableQuest.RemoveBlacklist(123))
+      Harness.assertFalse(ToDo.AvailableQuest.IsBlacklisted(123))
+      Harness.assertNil(settings.availableQuestBlacklist[123])
+      Harness.assertStringContains(inputs.staleReason, "blacklist",
+        "a restored quest needs planning again")
+    end)
+    ToDo.RouteAnalysis.BuildRoute = originalBuild
+    Harness.assertTrue(ok, tostring(failure))
+    inputs.Invalidate("test cleanup")
+    ToDo.RouteSourceCache.pending = {}
+    ToDo.RouteStaleness.Clear()
+  end)
 
   Harness.test("shared route inputs keep enabled tasks and report missing source data", function()
     local library = {}
@@ -201,6 +289,48 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(0, #filteredPickups.stops)
   end)
 
+  Harness.test("removing route tasks keeps order and reports the gaps to remap", function()
+    local library = {}
+    loadAddonChunk("RouteActionConfirmation.lua", library)
+    local steps = {
+      { name = "a" },
+      { name = "pickup", questID = 9, routeKey = "pickup-9" },
+      { name = "gated", requiredStopKeys = { "pickup-9" }, routeKey = "gated" },
+      { name = "b" },
+      { name = "after-gated", requiredStopKeys = { "gated" } },
+      { name = "c" },
+      { name = "d", questID = 9 },
+    }
+    local nextSteps, removed, gaps = library.RouteActionConfirmation.RemoveRouteTasks(
+      steps, function(step) return step.questID == 9 end)
+    local names = {}
+    for _, step in ipairs(nextSteps) do names[#names + 1] = step.name end
+    Harness.assertEqual("a,b,c", table.concat(names, ","))
+    Harness.assertEqual(4, #removed)
+    Harness.assertEqual(2, #gaps, "a trailing removal has no following leg")
+    Harness.assertEqual(2, gaps[1])
+    Harness.assertEqual(3, gaps[2])
+    local unchanged, none = library.RouteActionConfirmation.RemoveRouteTasks(
+      steps, function() return false end)
+    Harness.assertEqual(steps, unchanged)
+    Harness.assertEqual(0, #none)
+  end)
+
+  Harness.test("route stop location is re-picked for its new neighbours", function()
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local west, east = { c = 0, x = 0, y = 0 }, { c = 0, x = 100, y = 0 }
+    local stop = { kind = "objective", points = { west, east }, point = west }
+    local travel = function(from, to) return math.abs(from.x - to.x) end
+    Harness.assertTrue(library.RouteOptimizer.ReselectStopPoint(
+      stop, { x = 90 }, { x = 110 }, travel))
+    Harness.assertEqual(east, stop.point)
+    Harness.assertFalse(library.RouteOptimizer.ReselectStopPoint(
+      stop, { x = 95 }, nil, travel), "an unchanged best point is not reported")
+  end)
+
   Harness.test("shared route optimizer orders quest prerequisites without a client", function()
     local library = {}
     loadAddonChunk("ActionState.lua", library)
@@ -214,7 +344,6 @@ return function(Harness, fixtures, loadAddonChunk)
     local objective = { kind = "objective", requiredStopKeys = { "accept" },
       points = { near, far } }
     local route, _, _, reason = library.RouteOptimizer.OrderStops({ objective, accept }, start, {
-      questLogCount = 0,
       travelTime = function(from, to) return math.abs(from.x - to.x) end,
     })
     Harness.assertNotNil(route, reason)
@@ -312,9 +441,8 @@ return function(Harness, fixtures, loadAddonChunk)
     return
   end
 
-  Harness.test("travel model progress restores background refinement progress", function()
+  Harness.test("travel model progress resumes after ordering progress clears", function()
     local progress = ToDo.RouteProgress
-    progress.SetRefinement(3, 10)
     progress.SetTravelModel(4, 20)
     Harness.assertTrue(progress.travelModelActive)
     Harness.assertEqual(4, progress.travelModelCompleted)
@@ -330,10 +458,6 @@ return function(Harness, fixtures, loadAddonChunk)
 
     progress.ClearTravelModel()
     Harness.assertFalse(progress.travelModelActive)
-    Harness.assertTrue(progress.active)
-    Harness.assertEqual(3, progress.completed)
-    Harness.assertEqual(10, progress.total)
-    progress.ClearRefinement()
   end)
 
   Harness.test("goal search progress clears after reporting exact state counts", function()
@@ -374,6 +498,14 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(
       "Improving the verified goal route... (17 states explored; branch 2/5 tasks; 8 memoized; current best 12.0 min)",
       status)
+    local partialStatus = ToDo.RouteProgress.FormatGoalSearchStatus(17, {
+      currentBranchDepth = 2,
+      currentBranchTaskCount = 5,
+      memoizedStates = 8,
+    }, true, 720, true)
+    Harness.assertEqual(
+      "Improving the partial route... (17 states explored; branch 2/5 tasks; 8 memoized; current best 12.0 min)",
+      partialStatus)
   end)
 
   Harness.test("route task labels separate quest information from task details", function()
@@ -503,7 +635,7 @@ return function(Harness, fixtures, loadAddonChunk)
     local library = {}
     for _, file in ipairs({
       "RouteConstraints.lua", "PlanTarget.lua", "QuestObjectiveRules.lua",
-      "WalkRouteRefinement.lua", "RouteSettings.lua",
+      "RouteSettings.lua",
     }) do
       loadAddonChunk(file, library)
     end
@@ -1024,12 +1156,6 @@ return function(Harness, fixtures, loadAddonChunk)
       origin = { c = 0, x = 1, y = 2 },
       routeObjective = "travelTime",
       hearthstoneDestination = { c = 0, x = 3, y = 4 },
-      walkRefinement = {
-        enabled = false,
-        minDistance = 200,
-        maxDistance = 2000,
-        clusterRadius = 250,
-      },
     }
     local previousSignature = signature(inputs)
     local previous = {
@@ -1053,7 +1179,6 @@ return function(Harness, fixtures, loadAddonChunk)
       origin = { c = 0, x = 2, y = 2 },
       routeObjective = inputs.routeObjective,
       hearthstoneDestination = inputs.hearthstoneDestination,
-      walkRefinement = inputs.walkRefinement,
     }
     local originChanged, originReason = decision(previous, {
       { kind = "objective", questID = 101, point = { c = 0, x = 10, y = 20 } },
@@ -1061,31 +1186,16 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("rebuild", originChanged)
     Harness.assertEqual("route planning inputs changed", originReason)
 
-    local refinedInputs = {
-      origin = inputs.origin,
-      routeObjective = inputs.routeObjective,
-      hearthstoneDestination = inputs.hearthstoneDestination,
-      walkRefinement = {
-        enabled = true,
-        minDistance = 200,
-        maxDistance = 2000,
-        clusterRadius = 250,
-      },
-    }
-    Harness.assertFalse(signature(inputs) == signature(refinedInputs))
-
     local xpInputs = {
       origin = inputs.origin,
       routeObjective = "xpPerTravelTime",
       hearthstoneDestination = inputs.hearthstoneDestination,
-      walkRefinement = inputs.walkRefinement,
       xpState = { level = 20, xp = 100, maxLevel = 60 },
     }
     local xpChanged = {
       origin = inputs.origin,
       routeObjective = "xpPerTravelTime",
       hearthstoneDestination = inputs.hearthstoneDestination,
-      walkRefinement = inputs.walkRefinement,
       xpState = { level = 20, xp = 101, maxLevel = 60 },
     }
     Harness.assertFalse(signature(xpInputs) == signature(xpChanged))
@@ -1111,8 +1221,7 @@ return function(Harness, fixtures, loadAddonChunk)
     }
   end
 
-  local function baseTravelTime(from, to, walkingOverride)
-    if walkingOverride then return walkingOverride(from, to) end
+  local function baseTravelTime(from, to)
     if from == origin and to == first then return 1 end
     if from == origin and to == second then return 10 end
     return 5
@@ -2174,7 +2283,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("First objective", route[1].questTitle)
     Harness.assertEqual("Second objective", route[2].questTitle)
 
-    local refinedWalkingCost = function(from, to)
+    local reversedCost = function(from, to)
       if from == origin and to == first then return 20 end
       if from == origin and to == second then return 2 end
       return 5
@@ -2183,8 +2292,8 @@ return function(Harness, fixtures, loadAddonChunk)
       makeStops(),
       origin,
       planner,
-      baseTravelTime,
-      refinedWalkingCost,
+      reversedCost,
+      nil,
       true,
       true
     )
@@ -2296,35 +2405,6 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("objective two", route[2].point.name)
     Harness.assertTrue(route[3].futureTurnIn)
     Harness.assertEqual("hand-in", route[3].point.name)
-  end)
-
-  Harness.test("quest capacity is released only after a future hand-in's prerequisites", function()
-    local origin = { c = 0, x = 0, y = 0, name = "origin" }
-    local objective = { c = 0, x = 10, y = 0, name = "objective" }
-    local handIn = { c = 0, x = 20, y = 0, name = "hand-in" }
-    local available = { c = 0, x = 1, y = 0, name = "available quest" }
-    local route, _, _, failure = routeOrdering.OrderStops({
-      { kind = "availableQuest", points = { available } },
-      {
-        kind = "objective",
-        routeKey = "quest-objective:7002:1:1",
-        points = { objective },
-      },
-      {
-        kind = "turnin",
-        questID = 7002,
-        futureTurnIn = true,
-        requiredStopKeys = { "quest-objective:7002:1:1" },
-        points = { handIn },
-      },
-    }, origin, planner, function(from, to)
-      return math.abs(from.x - to.x)
-    end, nil, true, true, ToDo.ActionState.MAX_QUEST_LOG_SIZE)
-
-    Harness.assertNotNil(route, failure)
-    Harness.assertEqual("objective", route[1].kind)
-    Harness.assertEqual("turnin", route[2].kind)
-    Harness.assertEqual("availableQuest", route[3].kind)
   end)
 
   Harness.test("unmapped dungeon objectives display immediately after their entry", function()
@@ -2865,138 +2945,28 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("bookPickup", route[2].kind)
   end)
 
-  Harness.test("quest pickups respect log capacity and route turn-ins first", function()
+  Harness.test("a full quest log keeps pickups in the route and reports the overflow", function()
     local activeQuests = {}
     for questID = 1, 40 do activeQuests[questID] = true end
-    local fullClient = fixtures.FakeWoWClient.new({ quests = activeQuests })
-    ToDo.Ports.Set("wow", fullClient)
-    local pickup = { c = 0, x = 1, y = 0, name = "quest pickup" }
-    local turnIn = { c = 0, x = 10, y = 0, name = "quest turn-in" }
-    local route, _, _, failure, _, _, deferred = routeOrdering.OrderStops({
-      { kind = "availableQuest", questID = 41, questTitle = "New quest", points = { pickup } },
-      { kind = "turnin", questID = 1, questTitle = "Completed quest", points = { turnIn } },
-    }, origin, planner, function(from, to)
-      return math.abs(from.x - to.x)
-    end, nil, true, true)
-
-    Harness.assertNotNil(route, failure)
-    Harness.assertEqual("turnin", route[1].kind)
-    Harness.assertEqual("availableQuest", route[2].kind)
-    Harness.assertEqual(0, #deferred)
-    fullClient:TurnInQuest(1)
-    fullClient:AcceptQuest(41)
-    Harness.assertEqual(40, ToDo.RouteEventPolicy.ReadQuestLogEntryCount(fullClient))
-  end)
-
-  Harness.test("multiple pickups are deferred until enough turn-ins free slots", function()
-    local activeQuests = {}
-    for questID = 1, 40 do activeQuests[questID] = true end
-    local fullClient = fixtures.FakeWoWClient.new({ quests = activeQuests })
-    ToDo.Ports.Set("wow", fullClient)
-    local stops = {
+    ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({ quests = activeQuests }))
+    local route, _, _, failure = routeOrdering.OrderStops({
       { kind = "availableQuest", questID = 41, questTitle = "Pickup one",
         points = { { c = 0, x = 1, y = 0 } } },
       { kind = "availableQuest", questID = 42, questTitle = "Pickup two",
         points = { { c = 0, x = 2, y = 0 } } },
-      { kind = "availableQuest", questID = 43, questTitle = "Pickup three",
-        points = { { c = 0, x = 3, y = 0 } } },
       { kind = "turnin", questID = 1, questTitle = "Turn-in one",
         points = { { c = 0, x = 10, y = 0 } } },
-      { kind = "turnin", questID = 2, questTitle = "Turn-in two",
-        points = { { c = 0, x = 20, y = 0 } } },
-    }
-    local route, _, _, failure, _, _, deferred = routeOrdering.OrderStops(
-      stops, origin, planner, function(from, to)
-        return math.abs(from.x - to.x)
-      end, nil, true, true)
-
-    Harness.assertNotNil(route, failure)
-    Harness.assertEqual(4, #route)
-    Harness.assertEqual(1, #deferred)
-    Harness.assertEqual("availableQuest", deferred[1].kind)
-    local projectedCount, pickupCount, turnInCount = 40, 0, 0
-    for _, stop in ipairs(route) do
-      if stop.kind == "availableQuest" then
-        Harness.assertTrue(projectedCount < 40,
-          "the route must not accept a quest into a full log")
-        projectedCount = projectedCount + 1
-        pickupCount = pickupCount + 1
-      elseif stop.kind == "turnin" then
-        projectedCount = math.max(0, projectedCount - 1)
-        turnInCount = turnInCount + 1
-      end
-    end
-    Harness.assertEqual(2, pickupCount)
-    Harness.assertEqual(2, turnInCount)
-  end)
-
-  Harness.test("a full quest log defers pickups when no turn-in is available", function()
-    local activeQuests = {}
-    for questID = 1, 40 do activeQuests[questID] = true end
-    ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({ quests = activeQuests }))
-    local route, _, _, failure, _, _, deferred = routeOrdering.OrderStops({
-      { kind = "availableQuest", questID = 41, questTitle = "Blocked quest",
-        points = { { c = 0, x = 10, y = 0 } } },
     }, origin, planner, function(from, to)
       return math.abs(from.x - to.x)
     end, nil, true, true)
 
     Harness.assertNotNil(route, failure)
-    Harness.assertEqual(0, #route)
-    Harness.assertEqual(1, #deferred)
-    Harness.assertEqual("Blocked quest", deferred[1].questTitle)
-  end)
-
-  Harness.test("a deferred pickup also defers its projected quest stages", function()
-    local activeQuests = {}
-    for questID = 1, 40 do activeQuests[questID] = true end
-    ToDo.Ports.Set("wow", fixtures.FakeWoWClient.new({ quests = activeQuests }))
-    local route, _, _, failure, _, _, deferred = routeOrdering.OrderStops({
-      {
-        kind = "availableQuest",
-        questID = 41,
-        questTitle = "Blocked quest",
-        routeKey = "quest-accept:41",
-        points = { { c = 0, x = 10, y = 0 } },
-      },
-      {
-        kind = "objective",
-        questID = 41,
-        futureUntilAccepted = true,
-        futureQuestStage = true,
-        plannedForAvailableQuestID = 41,
-        routeKey = "quest-objective:41:goal:1:1",
-        requiredStopKeys = { "quest-accept:41" },
-        points = { { c = 0, x = 20, y = 0 } },
-      },
-      {
-        kind = "turnin",
-        questID = 41,
-        futureUntilAccepted = true,
-        futureQuestStage = true,
-        plannedForAvailableQuestID = 41,
-        futureTurnIn = true,
-        routeKey = "quest-turnin:41",
-        requiredStopKeys = {
-          "quest-objective:41:goal:1:1",
-          "quest-accept:41",
-        },
-        points = { { c = 0, x = 30, y = 0 } },
-      },
-      {
-        kind = "objective",
-        questID = 99,
-        points = { { c = 0, x = 40, y = 0 } },
-      },
-    }, origin, planner, function(from, to)
-      return math.abs(from.x - to.x)
-    end, nil, true, true)
-
-    Harness.assertNotNil(route, failure)
-    Harness.assertEqual(1, #route)
-    Harness.assertEqual(99, route[1].questID)
-    Harness.assertEqual(1, #deferred)
-    Harness.assertEqual(41, deferred[1].questID)
+    Harness.assertEqual(3, #route)
+    Harness.assertEqual("Pickup one", route[1].questTitle)
+    local overflowIndex, peak = ToDo.ActionState.QuestLogOverflow(
+      ToDo.RouteEventPolicy.ReadQuestLogEntryCount(ToDo.Ports.Get("wow")), route)
+    Harness.assertEqual(1, overflowIndex)
+    Harness.assertEqual(42, peak)
   end)
 
   Harness.test("a planned book hand-in follows its pickup task", function()
@@ -3296,6 +3266,13 @@ return function(Harness, fixtures, loadAddonChunk)
 
     heading = routeOrdering.FormatRouteHeader({
       routeBuildProvisional = true,
+      routeBuildPhase = "improvingPartial",
+    }, 3)
+    Harness.assertEqual(
+      "ROUTE TASKS (3) - IMPROVING PARTIAL ROUTE (GOAL NOT REACHED)", heading)
+
+    heading = routeOrdering.FormatRouteHeader({
+      routeBuildProvisional = true,
       routeBuildPhase = "firstSolution",
       routeBuildGoalUnverified = true,
     }, 3)
@@ -3334,6 +3311,17 @@ return function(Harness, fixtures, loadAddonChunk)
       {},
     }, 1)
     Harness.assertEqual("ROUTE TASKS (1) - BEST ROUTE (NOT PROVEN OPTIMAL)", heading)
+
+    heading = routeOrdering.FormatRouteHeader({
+      goalSearch = { status = "partial", exact = false },
+      {},
+    }, 1)
+    Harness.assertEqual("ROUTE TASKS (1) - PARTIAL ROUTE (GOAL NOT REACHED)", heading)
+    heading = routeOrdering.FormatRouteHeader({
+      goalSearch = { status = "stale", partial = true },
+      {},
+    }, 1)
+    Harness.assertEqual("ROUTE TASKS (1) - PARTIAL ROUTE (GOAL NOT REACHED)", heading)
 
     local unavailableXP
     heading, unavailableXP = routeOrdering.FormatRouteHeader({

@@ -40,6 +40,8 @@ function TravelTimeModel.Build(options)
     or type(geometry.WalkTime) ~= "function" then
     return nil, "ToDo Tracker's local travel-time functions are unavailable."
   end
+  local walkingDistance = type(geometry.WalkingDistance) == "function"
+    and geometry.WalkingDistance or geometry.Distance
 
   local data = options.mapWiseData
   if type(data) ~= "table" then
@@ -299,7 +301,7 @@ function TravelTimeModel.Build(options)
     end
 
     local seconds
-    local distance = geometry.Distance(a, b)
+    local distance = walkingDistance(a, b)
     if Number(distance) and distance >= 0 then
       if distance < 0.01 then
         seconds = 0
@@ -349,7 +351,7 @@ function TravelTimeModel.Build(options)
   end
   local cachedNetwork = networkKey and networkCache.key == networkKey
     and networkCache.data == data
-    and networkCache.distance == geometry.Distance
+    and networkCache.distance == walkingDistance
     and networkCache.walkTime == geometry.WalkTime and networkCache
   local hubDistances, hubNext, hubTransit
   if cachedNetwork then
@@ -408,7 +410,7 @@ function TravelTimeModel.Build(options)
     if networkKey then
       networkCache.key = networkKey
       networkCache.data = data
-      networkCache.distance = geometry.Distance
+      networkCache.distance = walkingDistance
       networkCache.walkTime = geometry.WalkTime
       networkCache.distances = hubDistances
       networkCache.next = hubNext
@@ -434,7 +436,7 @@ function TravelTimeModel.Build(options)
     end
   end
 
-  local accessCache, profileCache, routeCostCache, routeCostCacheByWalkingOverride = {}, {}, {}, {}
+  local accessCache, profileCache, routeCostCache = {}, {}, {}
   local function AccessCosts(point)
     local cached = accessCache[point]
     if cached then return cached end
@@ -639,21 +641,12 @@ function TravelTimeModel.Build(options)
     if bestPoint then return bestPoint, bestSeconds end
     return points[1], UNREACHABLE_TRAVEL_TIME
   end
-  local function TravelTime(a, b, walkingOverride)
+  local function TravelTime(a, b)
     if a == b then return 0 end
-    local activeRouteCostCache = routeCostCache
-    if walkingOverride then
-      activeRouteCostCache = routeCostCacheByWalkingOverride[walkingOverride]
-      if not activeRouteCostCache then
-        activeRouteCostCache = {}
-        routeCostCacheByWalkingOverride[walkingOverride] = activeRouteCostCache
-      end
-    end
-    local row = activeRouteCostCache[a]
+    local row = routeCostCache[a]
     if row and row[b] ~= nil then return row[b] end
 
-    local best = walkingOverride and walkingOverride(a, b) or WalkTimeBetween(a, b)
-    if not Number(best) then best = WalkTimeBetween(a, b) end
+    local best = WalkTimeBetween(a, b)
     local profile, access = TravelProfile(a), AccessCosts(b)
     for hub = 1, #hubs do
       local toHub, fromHub = profile[hub], access[hub]
@@ -665,7 +658,7 @@ function TravelTimeModel.Build(options)
     end
     best = best or UNREACHABLE_TRAVEL_TIME
     row = row or {}
-    activeRouteCostCache[a] = row
+    routeCostCache[a] = row
     row[b] = best
     return best
   end

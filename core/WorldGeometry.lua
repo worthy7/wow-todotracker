@@ -24,6 +24,16 @@ function Geometry.Distance(first, second)
   return distanceSquared and math.sqrt(distanceSquared)
 end
 
+-- Terrain-aware walking yards from the precomputed walking network.
+function Geometry.WalkingDistance(first, second)
+  if not validPoint(first) or not validPoint(second) then return nil end
+  local network = ToDo.WalkNetwork
+  if type(network) == "table" and type(network.Yards) == "function" then
+    return network.Yards(first, second)
+  end
+  return Geometry.Distance(first, second)
+end
+
 function Geometry.WalkTime(distance, movement)
   if not number(distance) or distance < 0 or type(movement) ~= "table" then return nil end
   local best, bestName = math.huge, "Walk"

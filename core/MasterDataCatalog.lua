@@ -458,15 +458,18 @@ function Catalog.GetQuestTaskData(questID)
     return nil, "QuestieDB task data is unavailable."
   end
 
+  local polestarReady = type(ToDo.PolestarSources) == "table"
+    and ToDo.PolestarSources.IsReady() or false
   local cache
   for _, candidate in ipairs(questTaskProviders) do
-    if candidate.questie == questie and candidate.lib == lib then
+    if candidate.questie == questie and candidate.lib == lib
+      and candidate.polestar == polestarReady then
       cache = candidate
       break
     end
   end
   if not cache then
-    cache = { questie = questie, lib = lib, quests = {} }
+    cache = { questie = questie, lib = lib, polestar = polestarReady, quests = {} }
     questTaskProviders[#questTaskProviders + 1] = cache
   end
   local cached = cache.quests[questID]
@@ -482,6 +485,10 @@ function Catalog.GetQuestTaskData(questID)
   end
   if type(plan) ~= "table" then
     return nil, reason or "QuestieDB returned no quest task data."
+  end
+  if polestarReady then
+    local enriched, enrichError = pcall(ToDo.PolestarSources.EnrichQuestPlan, plan, questID)
+    if not enriched then plan.polestarError = tostring(enrichError) end
   end
 
   local objectiveData, objectiveError = Catalog.GetQuestObjectiveData(questID)

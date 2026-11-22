@@ -17,7 +17,6 @@ return function(Harness, fixtures, loadAddonChunk)
     load("RouteRefreshCoordinator.lua")
     load("QuestieSources.lua")
     load("BookSources.lua")
-    load("WalkRouteRefinement.lua")
 
     local player = fixtures.FakeWoWClient.new({
       level = 20,

@@ -1,6 +1,96 @@
 return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
   return {
     {
+      name = "Quest 95124 routes Lamora's Loot near the other objective",
+      callback = function()
+        -- Polestar locates this loot; disable it to cover the sibling fallback.
+        local polestar = ToDo.Ports.Get("polestar")
+        ToDo.Ports.Set("polestar", {})
+        local ok, failure = pcall(function()
+        local plan, err = ToDo.MasterDataCatalog.GetQuestTaskData(95124)
+        Harness.assertNotNil(plan, err)
+        Harness.assertEqual("Admiral Lamora", plan.title)
+        Harness.assertTrue(#plan.goals[1].points > 0)
+        Harness.assertEqual("Lamora's Loot", plan.goals[2].label)
+        Harness.assertEqual(0, #plan.goals[2].points)
+        local fixture = ToDo.RealQuestFixture
+        local oldTitle = fixture.questTitles[95124]
+        local oldObjectives = fixture.objectivesByQuest[95124]
+        fixture.questTitles[95124] = plan.title
+        fixture.objectivesByQuest[95124] = {
+          { text = "Admiral Lamora slain", type = "monster",
+            numFulfilled = 0, numRequired = 1, finished = false },
+          { text = "Lamora's Loot", type = "item",
+            numFulfilled = 0, numRequired = 1, finished = false },
+        }
+        fixture.questIDs[#fixture.questIDs + 1] = 95124
+        local ok, stops, missing, collectionError, unmapped = pcall(
+          ToDo.QuestObjectiveProgress.CollectStops,
+          mapwise, { 95124 }, {}, function() end)
+        table.remove(fixture.questIDs)
+        fixture.questTitles[95124] = oldTitle
+        fixture.objectivesByQuest[95124] = oldObjectives
+        Harness.assertTrue(ok, stops)
+        Harness.assertNil(collectionError)
+        Harness.assertEqual(0, missing)
+        Harness.assertEqual(0, #unmapped)
+        local boss, loot
+        for _, stop in ipairs(stops) do
+          if stop.kind == "objective" and stop.questObjectiveIndex == 1 then boss = stop end
+          if stop.kind == "objective" and stop.questObjectiveIndex == 2 then loot = stop end
+        end
+        Harness.assertNotNil(boss)
+        Harness.assertNotNil(loot)
+        Harness.assertTrue(loot.assumedSiblingObjective)
+        Harness.assertEqual(boss.points[1].c, loot.points[1].c)
+        Harness.assertEqual(boss.points[1].x, loot.points[1].x)
+        Harness.assertEqual(boss.points[1].y, loot.points[1].y)
+        Harness.assertNil(loot.points[1].targetName)
+        Harness.assertStringContains(table.concat(loot.details, " "), "another objective")
+        local ordered, _, _, orderError = ToDo.RouteOrdering.OrderStops(
+          stops, boss.points[1], mapwise.RoutePlanner, function() return 1 end,
+          nil, true, true)
+        Harness.assertNotNil(ordered, orderError)
+        local routedLoot
+        for _, stop in ipairs(ordered) do
+          if stop.kind == "objective" and stop.questObjectiveIndex == 2 then
+            routedLoot = stop
+          end
+        end
+        Harness.assertNotNil(routedLoot)
+        Harness.assertNotNil(routedLoot.point)
+        Harness.assertStringContains(
+          ToDo.RouteAnalysis.DescribeTaskLocation(routedLoot, routedLoot.point),
+          "Approximate area")
+
+        local future, futureMissing, futureError = ToDo.QuestObjectiveProgress.CollectStops(
+          mapwise, {}, {}, function() end, { futureQuestIDs = { 95124 } })
+        Harness.assertNotNil(future, futureError)
+        Harness.assertEqual(0, futureMissing)
+        local futureLoot, futureTurnIn
+        for _, stop in ipairs(future) do
+          if stop.kind == "objective" and stop.questObjectiveIndex == 2 then
+            futureLoot = stop
+          elseif stop.kind == "turnin" then
+            futureTurnIn = stop
+          end
+        end
+        Harness.assertNotNil(futureLoot)
+        Harness.assertTrue(futureLoot.assumedSiblingObjective)
+        Harness.assertTrue(futureLoot.futureUntilAccepted)
+        Harness.assertEqual("quest-accept:95124", futureLoot.requiredStopKeys[1])
+        Harness.assertNotNil(futureTurnIn)
+        local requiresLoot = false
+        for _, key in ipairs(futureTurnIn.requiredStopKeys or {}) do
+          if key == futureLoot.routeKey then requiresLoot = true end
+        end
+        Harness.assertTrue(requiresLoot)
+        end)
+        ToDo.Ports.Set("polestar", polestar)
+        if not ok then error(failure, 0) end
+      end,
+    },
+    {
       name = "Quest 95326 item objective supplies the Questie target macro",
       callback = function()
         local plan, planError = ToDo.QuestieSources.QuestTaskPlan(95326)
@@ -655,24 +745,39 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertEqual(0, #unmapped,
           "quest 2398 should not return as an unmapped turn-in")
         Harness.assertEqual(0, missing)
-        Harness.assertEqual(1, #stops)
-        Harness.assertEqual("turnin", stops[1].kind)
-        Harness.assertEqual(2398, stops[1].questID)
-        Harness.assertEqual("Baelog", stops[1].targetName)
-        Harness.assertEqual(#dungeonData[4], #stops[1].points)
+        Harness.assertEqual(2, #stops)
+        local entryStop, handIn
+        for _, stop in ipairs(stops) do
+          if stop.kind == "dungeonEntry" then entryStop = stop
+          elseif stop.kind == "turnin" then handIn = stop end
+        end
+        Harness.assertNotNil(entryStop, "the in-dungeon hand-in gets an entry step")
+        Harness.assertNotNil(handIn)
+        Harness.assertEqual("Enter Uldaman", entryStop.objectiveText)
+        Harness.assertEqual("dungeon-entry:questie:1337", entryStop.routeKey)
+        Harness.assertEqual(entryStop.routeKey, handIn.requiredStopKeys[1],
+          "the hand-in follows entering Uldaman")
+        Harness.assertEqual(2398, handIn.questID)
+        Harness.assertEqual("Baelog", handIn.targetName)
+        Harness.assertEqual(#dungeonData[4], #handIn.points)
         Harness.assertEqual(
           "Questie's finisher is inside a dungeon; routing to its known entrance.",
-          stops[1].details[1])
+          handIn.details[1])
         Harness.assertEqual(
           "QuestieDB XP reward: 315 base XP at quest level 40.",
-          stops[1].details[2])
+          handIn.details[2])
         local xpReward, xpQuestLevel = ToDo.QuestieSources.QuestXPReward(2398)
         Harness.assertEqual(315, xpReward)
         Harness.assertEqual(40, xpQuestLevel)
         for index, entrance in ipairs(dungeonData[4]) do
-          Harness.assertEqual(entrance[2] / 100, stops[1].points[index].mx)
-          Harness.assertEqual(entrance[3] / 100, stops[1].points[index].my)
+          Harness.assertEqual(entrance[2] / 100, handIn.points[index].mx)
+          Harness.assertEqual(entrance[3] / 100, handIn.points[index].my)
+          Harness.assertEqual(entrance[2] / 100, entryStop.routeCandidates[index].mx)
         end
+
+        local seconds = ToDo.QuestXPProjection.EstimateTaskSeconds(stops)
+        Harness.assertTrue(type(seconds) == "number" and seconds >= 20 * 60,
+          "the dungeon visit is not treated as free")
       end,
     },
     {

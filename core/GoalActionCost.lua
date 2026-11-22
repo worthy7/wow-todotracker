@@ -72,6 +72,12 @@ function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
     end
     destination = resolvedPoint
   end
+  local projection = ToDo.QuestXPProjection
+  local isInstant = stop.objectiveTaskType == "collect"
+    and type(projection) == "table"
+    and type(projection.IsInstantItemSource) == "function"
+    and projection.IsInstantItemSource or nil
+  if isInstant and isInstant(destination) then taskEstimate = 0 end
 
   local travelSeconds = 0
   if stop.noLocation ~= true then
@@ -88,6 +94,20 @@ function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
       return nil, travelError, taskEstimate, destination
     end
     travelSeconds = estimate
+    -- Candidate selection is travel-only, so a nearby farm can hide a
+    -- slightly farther Auction House whose purchase takes no activity time.
+    if isInstant and taskEstimate > 0 and not hasWorldPoint(stop.point) then
+      for _, candidate in ipairs(stop.points or {}) do
+        if candidate ~= destination and isInstant(candidate)
+          and hasWorldPoint(candidate) then
+          local candidateTravel = estimateTravel(travelTime, fromPoint,
+            candidate, stop.questTitle or stop.kind, options)
+          if candidateTravel and candidateTravel < travelSeconds + taskEstimate then
+            destination, travelSeconds, taskEstimate = candidate, candidateTravel, 0
+          end
+        end
+      end
+    end
   end
 
   local travelChoices = {

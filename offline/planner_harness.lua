@@ -512,6 +512,7 @@ local function initializeMasterData()
   mapwise.db.routeCharacters.routeCLI = { known = mapwiseRouteKnown, quotes = {} }
   mapwise.Locale:Initialize(mapwise.db)
   ToDo.Ports.Set("mapwise", mapwise)
+  ToDo.Ports.Set("polestar", dofile(ADDON_DIR .. "\\offline\\polestar_questdb.lua")(ADDON_DIR))
   local mapwiseReady, mapwiseError = mapwise.Provider:InitializeCatalogue()
   if not mapwiseReady then
     error(mapwiseError or "MapWise could not initialize its QuestieDB catalogue.", 0)
@@ -1327,6 +1328,11 @@ local function candidatePreviewSnapshot(prefix)
     cachedCandidatePreview = { stateExport = stateExport, preview = preview }
   end
   return preview
+end
+
+function runtime.Addon()
+  requireSeeded()
+  return ToDo
 end
 
 function runtime.GetCandidatePreview(prefix)

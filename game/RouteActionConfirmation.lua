@@ -306,6 +306,8 @@ local function ApplyAcceptedQuestToRoute(steps, index, result, replacements)
     end
   end
 
+  local questComplete = type(result.actual) == "table"
+    and result.actual.questComplete == true
   local hasPlannedStages, allStagesMatched, allReplacementsMatched = false, true, true
   local nextSteps = {}
   for key, value in pairs(steps) do
@@ -317,22 +319,19 @@ local function ApplyAcceptedQuestToRoute(steps, index, result, replacements)
       hasPlannedStages = true
       local replacement = type(step.routeKey) == "string"
         and replacementsByKey[step.routeKey]
-      if replacement then
+      if replacement then usedReplacementKeys[step.routeKey] = true
+      else allStagesMatched = false end
+      if not (questComplete and (replacement or step).kind == "objective") then
         local activated = {}
-        for key, value in pairs(replacement) do activated[key] = value end
+        for key, value in pairs(replacement or step) do activated[key] = value end
         activated.futureUntilAccepted = nil
         activated.futureQuestStage = nil
         activated.plannedForAvailableQuestID = nil
+        if questComplete and activated.kind == "turnin" then
+          activated.futureTurnIn = nil
+          activated.requiredStopKeys = nil
+        end
         nextSteps[#nextSteps + 1] = activated
-        usedReplacementKeys[step.routeKey] = true
-      else
-        local activated = {}
-        for key, value in pairs(step) do activated[key] = value end
-        activated.futureUntilAccepted = nil
-        activated.futureQuestStage = nil
-        activated.plannedForAvailableQuestID = nil
-        nextSteps[#nextSteps + 1] = activated
-        allStagesMatched = false
       end
     elseif stepIndex ~= index then
       nextSteps[#nextSteps + 1] = step
@@ -521,6 +520,52 @@ function Confirmation.ApplyClassSkillProgress(steps, knownSpells)
     updated[index] = replacement
   end
   return updated, changedCount, newlySatisfied
+end
+
+-- Removes matching steps plus steps that require a removed step's route key,
+-- keeping the remaining order. Gaps are the new indices of the first step after
+-- each removed run, so callers can remap only the legs around a removal.
+function Confirmation.RemoveRouteTasks(steps, shouldRemove)
+  if type(steps) ~= "table" or type(shouldRemove) ~= "function" then
+    return steps, {}, {}
+  end
+  local removed, removedKeys = {}, {}
+  local changed = true
+  while changed do
+    changed = false
+    for index, step in ipairs(steps) do
+      if not removed[index] then
+        local drop = shouldRemove(step) == true
+        for _, key in ipairs(not drop and type(step.requiredStopKeys) == "table"
+            and step.requiredStopKeys or {}) do
+          if removedKeys[key] then drop = true break end
+        end
+        if drop then
+          removed[index] = true
+          if type(step.routeKey) == "string" then removedKeys[step.routeKey] = true end
+          changed = true
+        end
+      end
+    end
+  end
+
+  local nextSteps, removedSteps, gaps = {}, {}, {}
+  for key, value in pairs(steps) do
+    if type(key) ~= "number" then nextSteps[key] = value end
+  end
+  local inGap = false
+  for index, step in ipairs(steps) do
+    if removed[index] then
+      removedSteps[#removedSteps + 1] = { index = index, step = step }
+      inGap = true
+    else
+      nextSteps[#nextSteps + 1] = step
+      if inGap then gaps[#gaps + 1] = #nextSteps end
+      inGap = false
+    end
+  end
+  if #removedSteps == 0 then return steps, {}, {} end
+  return nextSteps, removedSteps, gaps
 end
 
 function Confirmation.ApplyBookPickup(steps, itemID)
@@ -877,7 +922,13 @@ function Confirmation.ObserveQuest(step, eventName, eventQuestID, diff, snapshot
       return {
         status = "confirmed",
         expected = expected,
-        actual = { questID = questID, active = true },
+        actual = {
+          questID = questID,
+          active = true,
+          -- Precollected items can complete a quest the moment it is accepted.
+          questComplete = type(actualQuest) == "table"
+            and actualQuest.complete == true or nil,
+        },
       }
     end
     if changed then

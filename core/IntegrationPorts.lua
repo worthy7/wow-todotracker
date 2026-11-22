@@ -11,6 +11,7 @@ local validNames = {
   questieDB = true,
   mapwise = true,
   oneForAll = true,
+  polestar = true,
 }
 
 local liveWoWClient = ToDo.WoWClient.CreateLive()
@@ -125,6 +126,9 @@ local function liveEndpoint(name)
   end
   if name == "mapwise" then return _G.MapWiseAPI end
   if name == "oneForAll" then return _G.OneForAll end
+  if name == "polestar" then
+    return type(_G.Polestar) == "table" and _G.Polestar.QuestDB or nil
+  end
 end
 
 function Ports.Get(name)

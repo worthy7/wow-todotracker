@@ -29,7 +29,6 @@ function Coordinator.New(options)
     isBuilding = options.isBuilding,
     build = options.build,
     after = options.after,
-    beforeSchedule = options.beforeSchedule,
     nowMilliseconds = options.nowMilliseconds,
     log = options.log,
     delay = tonumber(options.delay) or 0,
@@ -41,7 +40,6 @@ end
 
 function Instance:Schedule(forceRebuild, trigger)
   trigger = type(trigger) == "string" and trigger ~= "" and trigger or "Automatic refresh"
-  if type(self.beforeSchedule) == "function" then self.beforeSchedule(trigger) end
   local generation = self.lifecycle:ScheduleRefresh()
   if self.isBuilding() then
     self.scheduledGeneration = nil

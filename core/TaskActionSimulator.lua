@@ -147,6 +147,7 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       questID = questID,
       quest = task.quest,
       objectives = objectives,
+      ignoreQuestLogCapacity = options.ignoreQuestLogCapacity == true,
     })
     if not ok then return nil, nil, reason end
   elseif task.kind == "objective" and questID then

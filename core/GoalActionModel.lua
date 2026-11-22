@@ -96,6 +96,7 @@ function GoalActionModel.ApplyStop(state, stop, xpState, catalog, suppressStopMu
     ToDo.TaskActionSimulator.Apply(state, stop, catalog, {
       xpReward = xpReward,
       strictAvailability = true,
+      ignoreQuestLogCapacity = true,
       copyOnWrite = simulationOptions.copyOnWrite == true,
       captureActions = simulationOptions.captureActions ~= false,
     }, actionTrace)

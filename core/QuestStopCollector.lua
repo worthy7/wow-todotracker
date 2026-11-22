@@ -463,6 +463,51 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     if questID then unmappedObjectivesByQuest[questID] = true end
   end
   local dungeonEntriesByKey = {}
+  -- Adds (once per dungeon) the entry stop for a quest whose work is inside a
+  -- dungeon. OneForAll's quest mapping wins; QuestieDB entrance points from an
+  -- in-dungeon NPC/object are the fallback.
+  local function EnsureDungeonEntry(questID, questTitle, questieEntrancePoints)
+    local entry = {}
+    if sources.dungeonEntrancePoints then
+      entry.points, entry.reason, entry.detail = sources.dungeonEntrancePoints(questID)
+    end
+    if type(entry.points) == "table" and #entry.points > 0 then
+      local entrance = entry.points[1]
+      entry.name = entrance.dungeonName or entrance.name or entrance.n
+      entry.key = entrance.dungeonKey
+    else
+      entry.points = {}
+      for _, point in ipairs(questieEntrancePoints or {}) do
+        if point.questieDungeonEntrance == true and point.questieDungeonID ~= nil then
+          entry.points[#entry.points + 1] = point
+        end
+      end
+      if #entry.points == 0 then return entry end
+      entry.name = entry.points[1].questieDungeonName
+      entry.key = "questie:" .. tostring(entry.points[1].questieDungeonID)
+      entry.detail = "QuestieDB places this quest's NPC inside "
+        .. tostring(entry.name or "a dungeon") .. "; routing to its entrance."
+    end
+    entry.routeKey = "dungeon-entry:" .. tostring(entry.key or entry.name or questID)
+    if not dungeonEntriesByKey[entry.routeKey] then
+      stops[#stops + 1] = {
+        kind = "dungeonEntry",
+        sourceKind = "dungeonEntry",
+        routeKey = entry.routeKey,
+        dungeonKey = entry.key,
+        prerequisiteOnly = true,
+        questID = questID,
+        questTitle = questTitle,
+        dungeonName = entry.name,
+        objectiveText = "Enter " .. tostring(entry.name or "the dungeon"),
+        details = { entry.detail },
+        routeCandidates = entry.points,
+        points = cluster(entry.points),
+      }
+      dungeonEntriesByKey[entry.routeKey] = true
+    end
+    return entry
+  end
   local totalQuests = #objectiveWork + #turnInIDs
   for questIndex, work in ipairs(objectiveWork) do
     local questID, futureQuest = work.questID, work.future == true
@@ -545,34 +590,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         end
       end
       if clientFallbackObjectiveCount > 0 then
-        if sources.dungeonEntrancePoints then
-          dungeonEntry.points, dungeonEntry.reason, dungeonEntry.detail =
-            sources.dungeonEntrancePoints(questID)
-        end
-        if type(dungeonEntry.points) == "table" and #dungeonEntry.points > 0 then
-          local entrance = dungeonEntry.points[1]
-          dungeonEntry.name = entrance.dungeonName or entrance.name or entrance.n
-          dungeonEntry.key = entrance.dungeonKey
-          dungeonEntry.routeKey = "dungeon-entry:"
-            .. tostring(entrance.dungeonKey or dungeonEntry.name or questID)
-          if not dungeonEntriesByKey[dungeonEntry.routeKey] then
-            stops[#stops + 1] = {
-              kind = "dungeonEntry",
-              sourceKind = "dungeonEntry",
-              routeKey = dungeonEntry.routeKey,
-              dungeonKey = dungeonEntry.key,
-              prerequisiteOnly = true,
-              questID = questID,
-              questTitle = questTitle,
-              dungeonName = dungeonEntry.name,
-              objectiveText = "Enter " .. tostring(dungeonEntry.name or "the dungeon"),
-              details = { dungeonEntry.detail },
-              routeCandidates = dungeonEntry.points,
-              points = cluster(dungeonEntry.points),
-            }
-            dungeonEntriesByKey[dungeonEntry.routeKey] = true
-          end
-        end
+        dungeonEntry = EnsureDungeonEntry(questID, questTitle)
       end
       for goalIndex, goal in ipairs(goals) do
         local objectiveIndex = matches[goalIndex]
@@ -678,6 +696,9 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             local point = sources.candidatePoint(candidate, label)
             if point then catalogPoints[#catalogPoints + 1] = point end
           end
+          if #catalogPoints > 0 and type(goal.locationDetail) == "string" then
+            objectiveDetails[#objectiveDetails + 1] = goal.locationDetail
+          end
           local trackerPoints, trackerReason = {}, nil
           if sources.trackerPoints then
             trackerPoints, trackerReason = sources.trackerPoints(
@@ -752,6 +773,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               childRewardObjectiveStops(questID, tonumber(goal.id),
                 questTitle, fallbackOption, progress)
           end
+          local assumedQuestHandIn
           if not childPageHandled and #points == 0 and not dungeonEntry.routeKey then
             local turnInRecords = type(plan) == "table"
               and type(plan.turnIns) == "table" and plan.turnIns or {}
@@ -767,6 +789,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               end
             end
             if #points > 0 then
+              assumedQuestHandIn = true
               objectiveDetails[#objectiveDetails + 1] =
                 "Objective location unavailable; assuming the quest hand-in location."
             else
@@ -817,6 +840,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               routeCandidates = points,
               points = cluster(points),
               objectiveRouteIdentity = "goal:" .. tostring(goalIndex),
+              assumedQuestHandIn = assumedQuestHandIn,
             }
             applyTaskMetadata(objectiveStop, goal,
               type(questieObjectiveData) == "table"
@@ -900,16 +924,25 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               reason = reason .. " This objective is inside " .. tostring(dungeonEntry.name)
                 .. ". Use the dungeon-entry task to enter, but no in-dungeon coordinates are available."
             end
+            local task = {
+              kind = "objective",
+              questID = questID,
+              questTitle = questTitle,
+              questObjectiveIndex = tonumber(objective.index) or objectiveIndex,
+              objectiveCurrent = tonumber(objective.numFulfilled) or 0,
+              objectiveRequired = tonumber(objective.numRequired),
+              objectiveText = label,
+              progressText = progressText,
+              afterRouteKey = dungeonEntry.routeKey,
+              objectiveRouteIdentity = "goal:" .. tostring(goalIndex),
+            }
+            applyTaskMetadata(task, goal,
+              type(questieObjectiveData) == "table"
+                and questieObjectiveData[tonumber(objective.index) or objectiveIndex],
+              objective)
             AddUnmapped(unmapped, "Quest objectives",
               string.format("%s — %s", questTitle, label),
-              reason, {
-                kind = "objective",
-                questID = questID,
-                questTitle = questTitle,
-                objectiveText = label,
-                progressText = progressText,
-                afterRouteKey = dungeonEntry.routeKey,
-              })
+              reason, task)
           end
         end
       end
@@ -1064,17 +1097,118 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               reason = reason .. " This objective is inside " .. tostring(dungeonEntry.name)
                 .. ". Use the dungeon-entry task to enter, but no in-dungeon coordinates are available."
             end
+            local task = {
+              kind = "objective",
+              questID = questID,
+              questTitle = questTitle,
+              questObjectiveIndex = tonumber(objective.index) or objectiveIndex,
+              objectiveCurrent = tonumber(objective.numFulfilled) or 0,
+              objectiveRequired = tonumber(objective.numRequired),
+              objectiveText = label,
+              progressText = progressText,
+              afterRouteKey = dungeonEntry.routeKey,
+            }
+            applyTaskMetadata(task, nil,
+              type(questieObjectiveData) == "table"
+                and questieObjectiveData[tonumber(objective.index) or objectiveIndex],
+              objective, goals, matches, objectiveIndex)
             AddUnmapped(unmapped, "Quest objectives",
-              string.format("%s — %s", questTitle, label), reason, {
-                kind = "objective",
-                questID = questID,
-                questTitle = questTitle,
-                objectiveText = label,
-                progressText = progressText,
-                afterRouteKey = dungeonEntry.routeKey,
-              })
+              string.format("%s — %s", questTitle, label), reason, task)
           end
         end
+      end
+      local siblingLocations = {}
+      local needsSibling = #unmapped >= firstQuestUnmappedIndex
+      for stopIndex = firstQuestStopIndex, #stops do
+        local stop = stops[stopIndex]
+        if stop.kind == "objective" and tonumber(stop.questID) == questID
+          and (stop.assumedQuestHandIn or stop.noLocation) then
+          needsSibling = true
+        end
+        if stop.kind == "objective" and tonumber(stop.questID) == questID
+          and stop.questObjectiveIndex and not stop.assumedQuestHandIn
+          and not stop.noLocation and type(stop.points) == "table" then
+          siblingLocations[#siblingLocations + 1] = {
+            index = stop.questObjectiveIndex,
+            points = stop.routeCandidates or stop.points,
+          }
+        end
+      end
+      for goalIndex, goal in ipairs(goals) do
+        local objectiveIndex = matches[goalIndex] or tonumber(goal.objectiveIndex)
+        local objective = objectiveIndex and objectives[objectiveIndex]
+        if needsSibling and objectiveIndex
+          and (not objective or QuestObjectiveRules.IsComplete(objective)) then
+          local points = {}
+          for _, candidate in ipairs(type(goal.points) == "table" and goal.points or {}) do
+            local point = sources.candidatePoint(candidate, goal.label)
+            if point then points[#points + 1] = point end
+          end
+          if goal.kind == "item" and sources.itemSources and sources.itemCandidates then
+            local itemSources = sources.itemSources(
+              goal.id, progress, fallbackOption.categories,
+              sources.pvpQuestStatus(questID) == true)
+            points = sources.itemCandidates(itemSources, fallbackOption.categories, points)
+          end
+          local extra = type(plan.extraObjectiveLocationsByIndex) == "table"
+            and plan.extraObjectiveLocationsByIndex[
+              objective and tonumber(objective.index) or objectiveIndex]
+          for _, point in ipairs(type(extra) == "table" and extra.points or {}) do
+            points[#points + 1] = point
+          end
+          if objective then
+            for _, point in ipairs(clientObjectivePoints(snapshot, objective.key, false)) do
+              points[#points + 1] = point
+            end
+          end
+          siblingLocations[#siblingLocations + 1] = {
+            index = objective and tonumber(objective.index) or objectiveIndex, points = points,
+          }
+        end
+      end
+      local function assumeSiblingLocation(stop)
+        local points = QuestObjectiveRules.SiblingObjectivePoints(
+          siblingLocations, stop.questObjectiveIndex)
+        if #points == 0 then return false end
+        stop.routeCandidates = points
+        stop.points = cluster(points)
+        stop.assumedQuestHandIn = nil
+        stop.assumedSiblingObjective = true
+        stop.noLocation = nil
+        stop.details = stop.details or {}
+        for index = #stop.details, 1, -1 do
+          if stop.details[index] == "Objective location unavailable; assuming the quest hand-in location." then
+            table.remove(stop.details, index)
+          end
+        end
+        stop.details[#stop.details + 1] =
+          "Objective location unavailable; assuming it is near another objective of this quest."
+        return true
+      end
+      for stopIndex = firstQuestStopIndex, #stops do
+        local stop = stops[stopIndex]
+        if stop.kind == "objective" and tonumber(stop.questID) == questID
+          and stop.questObjectiveIndex and (stop.assumedQuestHandIn or stop.noLocation) then
+          assumeSiblingLocation(stop)
+        end
+      end
+      for index = #unmapped, firstQuestUnmappedIndex, -1 do
+        local row, task = unmapped[index], unmapped[index].task
+        if type(task) == "table" and task.kind == "objective"
+          and tonumber(task.questID) == questID and task.questObjectiveIndex
+          and assumeSiblingLocation(task) then
+          if task.afterRouteKey then
+            task.requiredStopKeys = { task.afterRouteKey }
+            task.afterRouteKey = nil
+          end
+          AddObjectiveStop(task)
+          addedForQuest = addedForQuest + 1
+          missing = missing - 1
+          table.remove(unmapped, index)
+        end
+      end
+      if #unmapped < firstQuestUnmappedIndex then
+        unmappedObjectivesByQuest[questID] = nil
       end
     else
       MarkUnmappedObjective(questID)
@@ -1137,10 +1271,12 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     local usedDungeonEntrance = type(turnInPlan) == "table"
       and turnInPlan.turnInUsesDungeonEntrance == true
     local targetName
+    local turnInSource = "QuestieDB"
     if futureTurnIn or type(snapshot) == "table"
       and snapshot.onQuest == true and snapshot.complete == true then
       for _, record in ipairs(turnInRecords) do
         local recordName = type(record.name) == "string" and record.name or nil
+        if type(record.locationSource) == "string" then turnInSource = record.locationSource end
         for _, candidate in ipairs(record.positions or record.points or {}) do
           local point = sources.candidatePoint(candidate, recordName or "Quest hand-in")
           if point then
@@ -1180,13 +1316,25 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       and "Questie's finisher is inside a dungeon; routing to its known entrance."
       or assumedStarterHandIn
         and "QuestieDB has no hand-in location; assuming the quest starter is also the hand-in location."
-      or "Using QuestieDB quest hand-in locations.") or nil
+      or "Using " .. turnInSource .. " quest hand-in locations.") or nil
     local questXPBase, questXPLevel, _, questXPSource =
       sources.questXPReward(questID)
     local objectiveRouteKeys = objectiveRouteKeysByQuest[questID] or {}
     local futurePrerequisiteMissing = futureTurnIn
       and (unmappedObjectivesByQuest[questID]
         or (#objectiveRouteKeys == 0 and not satisfiedFutureObjectivesByQuest[questID]))
+    local handInDungeonEntry = #points > 0 and usedDungeonEntrance
+      and not futurePrerequisiteMissing
+      and EnsureDungeonEntry(questID, turnInTitle, points) or {}
+    local requiredStopKeys = futureTurnIn and objectiveRouteKeys or nil
+    if handInDungeonEntry.routeKey then
+      requiredStopKeys = { handInDungeonEntry.routeKey }
+      for _, key in ipairs(futureTurnIn and objectiveRouteKeys or {}) do
+        if key ~= handInDungeonEntry.routeKey then
+          requiredStopKeys[#requiredStopKeys + 1] = key
+        end
+      end
+    end
     if #points > 0 and not futurePrerequisiteMissing then
       local turnInStop = {
         kind = "turnin",
@@ -1198,7 +1346,9 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         futureQuestStage = turnIn.futureUntilAccepted or nil,
         plannedForAvailableQuestID = turnIn.futureUntilAccepted and questID or nil,
         routeKey = "quest-turnin:" .. tostring(questID),
-        requiredStopKeys = futureTurnIn and objectiveRouteKeys or nil,
+        requiredStopKeys = requiredStopKeys,
+        requiredDungeonKey = handInDungeonEntry.key or handInDungeonEntry.routeKey,
+        requiredZoneName = handInDungeonEntry.name,
         targetName = targetName,
         questXPBase = questXPBase,
         questXPLevel = questXPLevel,

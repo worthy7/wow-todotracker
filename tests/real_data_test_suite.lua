@@ -57,6 +57,8 @@ loadChunk(ADDON_DIR .. "\\core\\TaskGoalCatalog.lua", "ToDoTracker", ToDo,
 loadChunk(ADDON_DIR .. "\\core\\TaskGoalReconciler.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\QuestieSources.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\PolestarSources.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+local polestarQuestDB = dofile(ADDON_DIR .. "\\offline\\polestar_questdb.lua")(ADDON_DIR)
 
 local questIDs = { 1382, 95534, 2398, 1022, 338, 577, 95789 }
 local objectiveQuestIDs = { 1382, 95534, 1022, 338, 577, 95789 }
@@ -167,6 +169,7 @@ for line in dbToc:lines() do
 end
 dbToc:close()
 ToDo.Ports.Set("questieDB", libQuestieDB)
+ToDo.Ports.Set("polestar", polestarQuestDB)
 questTitles[1022] = libQuestieDB.Quest.Get(1022, "name")
 assert(type(questTitles[1022]) == "string" and questTitles[1022] ~= "",
   "QuestieDB quest 1022 has a title")
@@ -324,7 +327,8 @@ for _, fileName in ipairs({
   "game\\RouteRefreshCoordinator.lua",
   "core\\FakeWoWState.lua",
   "core\\BookSources.lua",
-  "core\\WalkRouteRefinement.lua",
+  "core\\WalkNetworkData.lua",
+  "core\\WalkNetwork.lua",
   "core\\TravelTimeModel.lua",
   "core\\RouteOptimizer.lua",
   "core\\RouteConstraints.lua",
@@ -588,6 +592,55 @@ Harness.test("Real flight data: taxi capture unlocks a newly available flight ro
   ToDo.TaskExplorer = previousTaskExplorer
   Harness.assertTrue(ok, tostring(testError))
 end)
+Harness.test("Real quest data: walking estimates follow the terrain network", function()
+  local WalkNetwork, Geometry = ToDo.WalkNetwork, ToDo.WorldGeometry
+  -- Harold Riggs (Wetlands) to Bink (Ironforge): 875 yd apart, but the walk
+  -- detours through Dun Algaz and Dun Morogh (MapWise measures ~8,500 yd).
+  local riggs = { c = 0, x = -3762.8, y = -723.7 }
+  local bink = { c = 0, x = -4613.0, y = -929.0 }
+  local straight = Geometry.Distance(riggs, bink)
+  local yards, source = WalkNetwork.Yards(riggs, bink)
+  Harness.assertEqual("network", source)
+  Harness.assertTrue(yards > straight * 6 and yards < straight * 16,
+    "the walking network prices the mountain detour: " .. tostring(yards))
+  Harness.assertEqual(yards, Geometry.WalkingDistance(riggs, bink))
+
+  local nearby = { c = 0, x = -3700, y = -700 }
+  local nearYards = WalkNetwork.Yards(riggs, nearby)
+  Harness.assertTrue(nearYards >= Geometry.Distance(riggs, nearby),
+    "walking is never shorter than the straight line")
+
+  local open = { c = 0, x = 90000, y = 90000 }
+  local openYards, openSource = WalkNetwork.Yards(open, { c = 0, x = 90500, y = 90000 })
+  Harness.assertEqual("estimate", openSource)
+  Harness.assertEqual(500 * WalkNetwork.DETOUR_FACTOR, openYards)
+  Harness.assertNil(WalkNetwork.Yards(riggs, { c = 1, x = riggs.x, y = riggs.y }))
+end)
+
+Harness.test("Real quest data: walking turns lead around the mountains", function()
+  local WalkNetwork, Geometry = ToDo.WalkNetwork, ToDo.WorldGeometry
+  local riggs = { c = 0, x = -3762.8, y = -723.7 }
+  local bink = { c = 0, x = -4613.0, y = -929.0 }
+  local turns = WalkNetwork.Path(riggs, bink)
+  Harness.assertTrue(type(turns) == "table" and #turns >= 3,
+    "the Wetlands-to-Ironforge walk turns through Dun Algaz")
+  local length, previous = 0, riggs
+  for _, turn in ipairs(turns) do
+    Harness.assertEqual(0, turn.c)
+    length = length + Geometry.Distance(previous, turn)
+    previous = turn
+  end
+  length = length + Geometry.Distance(previous, bink)
+  local straight, yards = Geometry.Distance(riggs, bink), WalkNetwork.Yards(riggs, bink)
+  Harness.assertTrue(length > straight * 4, "the turns avoid the direct mountain line: " .. length)
+  Harness.assertTrue(length > yards * 0.5 and length < yards * 1.5,
+    "the turn polyline matches the walking estimate: " .. length .. " vs " .. yards)
+
+  Harness.assertEqual(0, #WalkNetwork.Path(riggs, { c = 0, x = -3700, y = -700 }))
+  Harness.assertNil(WalkNetwork.Path(riggs, { c = 1, x = riggs.x, y = riggs.y }))
+  Harness.assertNil(WalkNetwork.Path(riggs, { c = 0, x = 90000, y = 90000 }))
+end)
+
 Harness.test("Real quest data: Quest 1175 uses objective-text kill counts for XP", function()
   local ports = ToDo.Ports
   local previous = {
@@ -633,6 +686,41 @@ Harness.test("Real quest data: Quest 1175 uses objective-text kill counts for XP
 
   for name, endpoint in pairs(previous) do ports.Set(name, endpoint) end
   if not ok then error(testError, 0) end
+end)
+
+Harness.test("Real quest data: quest-only drops are not bought or precollected", function()
+  local Sources = ToDo.QuestieSources
+  -- Quest 719's Ryedol's Lucky Pick (4616) only drops while the quest is
+  -- active; QuestieDB marks it MULTI_DROP. Shadow Hunter Knife (5040) is a
+  -- dropped quest weapon without that flag.
+  for _, itemID in ipairs({ 4616, 5040 }) do
+    local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
+    Harness.assertEqual(0, #sources.auctionHousePoints)
+    Harness.assertFalse(sources.precollectable)
+    Harness.assertStringContains(table.concat(sources.fallbackDetails.auctionHouse, " "),
+      "non-auctionable")
+  end
+  -- Vendor-sold MULTI_DROP Southshore Stout (3703) and crafted Copper Axe (2845)
+  -- can still be gathered before the quest.
+  Harness.assertTrue(Sources.ItemObjectiveSources(wow, 3703, nil, {}).precollectable)
+  Harness.assertTrue(Sources.ItemObjectiveSources(wow, 2845, nil, {}).precollectable)
+  -- Object-only loot QuestieDB lists as consumables: quest 2438's Emerald
+  -- Dreamcatcher (8048), Kodo Bone (13703), and misc Bloodcap (22434). WoW
+  -- Forever reports all three quest-bound (bind type 4).
+  for _, itemID in ipairs({ 8048, 13703, 22434 }) do
+    local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
+    Harness.assertEqual(0, #sources.auctionHousePoints, tostring(itemID))
+    Harness.assertFalse(sources.precollectable, tostring(itemID))
+  end
+  -- Object-only library books (203754) are BoP: picked up, never bought.
+  local book = Sources.ItemObjectiveSources(wow, 203754, nil, { "auctionHouse" })
+  Harness.assertEqual(0, #book.auctionHousePoints)
+  Harness.assertTrue(book.precollectable)
+  -- Object-only trade goods stay buyable: Blue Pearl (4611), Linen Cloth (2589).
+  for _, itemID in ipairs({ 4611, 2589 }) do
+    local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
+    Harness.assertTrue(#sources.auctionHousePoints > 0, tostring(itemID))
+  end
 end)
 
 Harness.test("Real quest data: item source preferences keep only the nearest allowed source", function()
@@ -831,5 +919,76 @@ Harness.test("Real quest data: accepting quest 94316 resolves only its item obje
   ToDo.RouteStaleness.Clear()
   if previousRouteStaleReason then ToDo.RouteStaleness.Mark(previousRouteStaleReason) end
   if not ok then error(testError, 0) end
+end)
+
+local polestarTest = polestarQuestDB and Harness.test or function(name)
+  Harness.skip(name, "Polestar and Polestar_QuestDB are not installed beside ToDoTracker")
+end
+polestarTest("Real quest data: Polestar fills objectives QuestieDB lacks", function()
+  Harness.assertTrue(ToDo.PolestarSources.IsReady(), "Polestar_QuestDB loads beside ToDoTracker")
+  local cases = {
+    { questID = 96085, title = "Upstream Contamination", target = "Krek the Noxious",
+      x = 0.593, y = 0.294, rows = {
+        { text = "Krek the Noxious slain: 0/1", type = "monster", numRequired = 1 },
+      } },
+    -- QuestieDB names the apple object as the drop source but has no spawns for it.
+    { questID = 95561, title = "Apple of My Eye", objective = "Fresh Apple",
+      x = 0.651, y = 0.827, rows = {
+        { text = "Fresh Apple: 0/6", type = "item", numRequired = 6 },
+      } },
+    -- QuestieDB has the Admiral but not the loot; the loot comes from Polestar.
+    { questID = 95124, title = "Admiral Lamora", objective = "Lamora's Loot",
+      x = 0.905, y = 0.294, rows = {
+        { text = "Admiral Lamora slain: 0/1", type = "monster", numRequired = 1 },
+        { text = "Lamora's Loot: 0/1", type = "item", numRequired = 1 },
+      } },
+  }
+  for _, case in ipairs(cases) do
+    local questID = case.questID
+    local previousTitle, previousRows = questTitles[questID], objectivesByQuest[questID]
+    questTitles[questID] = case.title
+    objectivesByQuest[questID] = {}
+    for index, row in ipairs(case.rows) do
+      objectivesByQuest[questID][index] = {
+        text = row.text, type = row.type, numFulfilled = 0,
+        numRequired = row.numRequired, finished = false,
+      }
+    end
+    table.insert(questIDs, questID)
+    local ok, stops, _, collectError, unmapped = pcall(ToDo.QuestObjectiveProgress.CollectStops,
+      mapwise, { questID }, {}, function() end)
+    table.remove(questIDs)
+    questTitles[questID], objectivesByQuest[questID] = previousTitle, previousRows
+    if not ok then error(stops, 0) end
+    Harness.assertNil(collectError)
+
+    local polestarStop
+    for _, stop in ipairs(stops or {}) do
+      local point = stop.kind == "objective" and stop.routeCandidates and stop.routeCandidates[1]
+      if point and point.locationSource == "Polestar" then polestarStop = stop end
+    end
+    Harness.assertNotNil(polestarStop, "quest " .. questID .. " has a Polestar-located objective")
+    for _, row in ipairs(unmapped or {}) do
+      Harness.assertTrue(type(row.task) ~= "table" or row.task.kind ~= "objective",
+        "quest " .. questID .. " has no unmapped objective: " .. tostring(row.reason))
+    end
+    local nearest
+    for _, point in ipairs(polestarStop.routeCandidates) do
+      local distance = math.abs(point.mx - case.x) + math.abs(point.my - case.y)
+      nearest = math.min(nearest or distance, distance)
+    end
+    Harness.assertTrue(nearest < 0.002, "quest " .. questID .. " points at Polestar's spawn")
+    if case.objective then
+      Harness.assertTrue(polestarStop.objectiveText:find(case.objective, 1, true) ~= nil)
+    end
+    if case.target then
+      local step = setmetatable({ point = polestarStop.routeCandidates[1] },
+        { __index = polestarStop })
+      local macro = ToDo.Targeting.MacroText(ToDo.Targeting.NamesForStep(step))
+      Harness.assertTrue(type(macro) == "string"
+        and macro:find("/targetexact " .. case.target, 1, true) ~= nil,
+        "the target macro targets " .. case.target)
+    end
+  end
 end)
 end

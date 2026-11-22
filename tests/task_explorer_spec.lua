@@ -427,7 +427,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(2, rows[2].pointCount)
     Harness.assertEqual(101, rows[2].point.mapID)
     Harness.assertEqual("Objective", rows[3].section)
-    Harness.assertNil(rows[3].point, "unmapped objectives remain visible")
+    Harness.assertEqual(101, rows[3].point.mapID)
+    Harness.assertStringContains(rows[3].label, "approximate")
     Harness.assertTrue(rows[3].showMapButton,
       "every objective row has a Map action, including unresolved objectives")
     Harness.assertEqual("End", rows[4].section)
@@ -508,9 +509,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(5, #rows)
     Harness.assertEqual(101, rows[2].point.mapID, "tracker objective coordinates")
     Harness.assertEqual(102, rows[3].point.mapID, "extra-objective fallback coordinates")
-    Harness.assertNil(rows[4].point, "unresolved objective stays clickable")
+    Harness.assertEqual(101, rows[4].point.mapID)
+    Harness.assertStringContains(rows[4].label, "approximate")
     Harness.assertTrue(rows[4].showMapButton)
-    Harness.assertStringContains(rows[4].mapReason, "no coordinates")
+    Harness.assertNil(rows[4].mapReason)
   end)
 
   Harness.test("Task Explorer omits the objective row when a quest has no objectives", function()
@@ -595,7 +597,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
       "BookSources.lua",
-      "WalkRouteRefinement.lua",
       "RouteActionConfirmation.lua",
     }) do
       loadAddonChunk(fileName, projectionToDo)
@@ -669,7 +670,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
       "BookSources.lua",
-      "WalkRouteRefinement.lua",
       "RouteActionConfirmation.lua",
     }) do
       loadAddonChunk(fileName, flightToDo)
@@ -802,7 +802,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
       "BookSources.lua",
-      "WalkRouteRefinement.lua",
     }) do
       loadAddonChunk(fileName, flightToDo)
     end
@@ -1168,6 +1167,27 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end
     end
     Harness.assertTrue(preparedTaskWasRendered, "planner-ready task is shown in Task Explorer")
+    local clickedTask
+    local previousMenu = flightToDo.TaskContextMenu
+    flightToDo.TaskContextMenu = {
+      Open = function(owner, task, report)
+        clickedTask = task
+        Harness.assertEqual("function", type(report),
+          "Target Goals reports blacklist results in its own window")
+      end,
+    }
+    local taskRow
+    for _, created in ipairs(createdFrames) do
+      if type(created.plannerTask) == "table"
+        and created.plannerTask.routeKey == "quest-objective:9001:1" then
+        taskRow = created
+        break
+      end
+    end
+    Harness.assertNotNil(taskRow, "prepared quest has a clickable task row")
+    taskRow.scripts.OnMouseUp(taskRow, "RightButton")
+    Harness.assertEqual(9001, clickedTask.questID)
+    flightToDo.TaskContextMenu = previousMenu
     local shownValues = {}
     for _, created in ipairs(createdFrames) do
       if type(created.text) == "string" then shownValues[created.text] = true end
@@ -1350,7 +1370,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
       "BookSources.lua",
-      "WalkRouteRefinement.lua",
     }) do
       loadAddonChunk(fileName, captureToDo)
     end

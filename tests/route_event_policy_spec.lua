@@ -530,6 +530,46 @@ return function(Harness, loadAddonChunk, fixtures)
       "unrelated quest data is not re-read during the action sequence")
   end)
 
+  Harness.test("accepting a quest whose items are already collected activates its hand-in", function()
+    -- Quest 1578 shape: precollected Copper Axe and Copper Chain Belt.
+    local client = fixtures.FakeWoWClient.new()
+    local tracker = policy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+    local function planned(fields)
+      fields.questID = 1578
+      fields.futureQuestStage = true
+      fields.futureUntilAccepted = true
+      fields.plannedForAvailableQuestID = 1578
+      return fields
+    end
+    local route = {
+      { kind = "availableQuest", questID = 1578, routeKey = "quest-accept:1578" },
+      planned({ kind = "objective", questObjectiveIndex = 1,
+        routeKey = "quest-objective:1578:1" }),
+      planned({ kind = "turnin", routeKey = "quest-turnin:1578", futureTurnIn = true,
+        requiredStopKeys = { "quest-objective:1578:1" } }),
+    }
+    client:On("QUEST_ACCEPTED", function(eventName, questID)
+      local _, diff = tracker:ObserveEvent(eventName, client, questID)
+      local result = confirmation.ObserveQuest(
+        route[1], eventName, questID, diff, tracker.snapshot)
+      Harness.assertEqual("confirmed", result and result.status)
+      route = confirmation.ApplyToRoute(route, 1, result, { route[2], route[3] })
+    end)
+
+    client:ApplyAction({
+      type = "acceptQuest",
+      questID = 1578,
+      objectives = {
+        [1] = { text = "Copper Axe", current = 1, required = 1, complete = true },
+      },
+    })
+    Harness.assertEqual(1, #route, "satisfied objective stages are dropped")
+    Harness.assertEqual("turnin", route[1].kind)
+    Harness.assertNil(route[1].futureTurnIn, "the hand-in is routeable immediately")
+    Harness.assertNil(route[1].requiredStopKeys)
+  end)
+
   Harness.test("a simulated flight-path discovery completes only its planned task", function()
     local client = fixtures.FakeWoWClient.new()
     local flightTask = {

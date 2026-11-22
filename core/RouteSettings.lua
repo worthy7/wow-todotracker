@@ -27,6 +27,11 @@ local QUEST_OBJECTIVE_FALLBACKS = {
   { id = "crafting", label = "Crafting only", categories = { "crafting" } },
   { id = "none", label = "Questie sources only", categories = {} },
 }
+local TASK_GROUPING_MODES = {
+  { id = "replace", label = "Fast" },
+  { id = "additive", label = "Exact" },
+  { id = "off", label = "Off" },
+}
 
 ToDo.RouteObjective = ToDo.RouteObjective or {}
 ToDo.RouteObjective.TRAVEL_TIME = "travelTime"
@@ -44,6 +49,14 @@ end
 
 Settings.SourceDefaults = sourceDefaults
 Settings.QuestObjectiveFallbacks = QUEST_OBJECTIVE_FALLBACKS
+Settings.TaskGroupingModes = TASK_GROUPING_MODES
+
+function Settings.NormalizeTaskGrouping(value)
+  for _, option in ipairs(TASK_GROUPING_MODES) do
+    if option.id == value then return value end
+  end
+  return TASK_GROUPING_MODES[1].id
+end
 
 function Settings.EffectiveGoalFilters(planTarget, filters, includeDungeons)
   filters = type(filters) == "table" and filters or {}
@@ -140,8 +153,7 @@ function Settings.NormalizeInPlace(db)
   end
   db.planTarget = planTarget
   db.goalPlan = nil
-  db.experimentalWalkRefinement = ToDo.WalkRouteRefinement.NormalizeSettings(
-    db.experimentalWalkRefinement)
+  db.experimentalWalkRefinement = nil
   if type(db.openOnLogin) ~= "boolean" then db.openOnLogin = true end
   if type(db.autoRebuildOnEvents) ~= "boolean" then db.autoRebuildOnEvents = true end
   if type(db.autoLoadCatalogs) ~= "boolean" then db.autoLoadCatalogs = true end
@@ -160,6 +172,7 @@ function Settings.NormalizeInPlace(db)
     db.questObjectiveClusterRadius)
   if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
   db.questObjectiveFallback = Settings.NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
+  db.taskGrouping = Settings.NormalizeTaskGrouping(db.taskGrouping)
   db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
   return db, planTargetWarning
 end

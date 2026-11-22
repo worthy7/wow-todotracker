@@ -22,6 +22,29 @@ return function(Harness, ToDo)
     Harness.assertTrue(state.bagItems ~= nextState.bagItems)
   end)
 
+  Harness.test("planner simulation accepts quests past the client quest-log cap", function()
+    local activeQuests = {}
+    for questID = 1, ToDo.ActionState.MAX_QUEST_LOG_SIZE do
+      activeQuests[questID] = true
+    end
+    local state = ToDo.ActionState.Create({
+      level = 1,
+      faction = "Alliance",
+      activeQuests = activeQuests,
+      completedQuests = {},
+      simulationReady = true,
+    })
+    local stop = { kind = "availableQuest", questID = 9100, questTitle = "Overflow" }
+    local nextState, _, _, applyError = ToDo.GoalActionModel.ApplyStop(
+      state, stop, nil, nil, true)
+
+    Harness.assertNotNil(nextState, applyError)
+    Harness.assertTrue(nextState.activeQuests[9100] ~= nil)
+    local clientState = ToDo.TaskActionSimulator.Apply(state, stop, nil,
+      { strictAvailability = true })
+    Harness.assertNil(clientState)
+  end)
+
   Harness.test("task simulation can omit captured actions without mutating its input", function()
     local state = ToDo.ActionState.Create({
       level = 1,
@@ -390,6 +413,47 @@ return function(Harness, ToDo)
     Harness.assertFalse(estimate.travelChoices[1].hearthstone)
     Harness.assertEqual(90, estimate.travelChoices[2].seconds)
     Harness.assertTrue(estimate.travelChoices[2].hearthstone)
+  end)
+
+  Harness.test("buying a collect item from the Auction House costs no task time", function()
+    local auctionHouse = { c = 0, x = 50, y = 0, itemSourceCategory = "auctionHouse" }
+    local distantAuctionHouse = { c = 0, x = 400, y = 0, itemSourceCategory = "auctionHouse" }
+    local farm = { c = 0, x = 10, y = 0, itemSourceCategory = "farming" }
+    local function estimateAt(destination, buyFrom)
+      return ToDo.GoalActionCost.Estimate({
+        kind = "objective",
+        objectiveTaskType = "collect",
+        questTitle = "Auction House timing test",
+        points = { farm, buyFrom },
+        estimatedTaskSeconds = 300,
+      }, { c = 0, x = 0, y = 0 }, function(from, to)
+        return math.abs(to.x - from.x)
+      end, {
+        closestStopPoint = function() return destination end,
+      })
+    end
+
+    local bought = estimateAt(auctionHouse, auctionHouse)
+    Harness.assertEqual(0, bought.taskSeconds)
+    Harness.assertEqual(50, bought.travelChoices[1].seconds)
+
+    -- The travel-closest farm costs 10 + 300 s, so the AH at 50 s wins.
+    local preferred = estimateAt(farm, auctionHouse)
+    Harness.assertEqual(auctionHouse, preferred.point)
+    Harness.assertEqual(0, preferred.taskSeconds)
+
+    local farmed = estimateAt(farm, distantAuctionHouse)
+    Harness.assertEqual(farm, farmed.point)
+    Harness.assertEqual(300, farmed.taskSeconds)
+
+    local stop = {
+      kind = "objective",
+      objectiveTaskType = "collect",
+      objectiveRemaining = 3,
+      point = auctionHouse,
+    }
+    Harness.assertEqual(0, ToDo.QuestXPProjection.EstimateTaskSeconds({ stop }, true, 10))
+    Harness.assertStringContains(stop.details[#stop.details], "Auction House")
   end)
 
   Harness.test("goal action cost passes simulated state to state-aware travel", function()

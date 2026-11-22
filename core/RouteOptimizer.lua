@@ -45,7 +45,7 @@ local function ReverseStops(stops, first, last)
   end
 end
 
-local function ExactTravelOrder(stops, start, travelTime, initialQuestLogCount, checkpoint)
+local function ExactTravelOrder(stops, start, travelTime, checkpoint)
   local count = #stops
   if count < 2 or count > EXACT_ORDER_STOP_LIMIT then return nil end
   local workSinceCheckpoint = 0
@@ -93,88 +93,58 @@ local function ExactTravelOrder(stops, start, travelTime, initialQuestLogCount, 
     end
   end
 
-  local hasQuestCapacity = initialQuestLogCount ~= nil
-  local initialCount = initialQuestLogCount or 0
-  local maxQuestCount = hasQuestCapacity
-    and ToDo.ActionState.MAX_QUEST_LOG_SIZE or 0
-  local layers = { [0] = { [0] = {
-    [initialCount] = { cost = 0, orderKey = "" },
-  } } }
+  local layers = { [0] = { [0] = { cost = 0, orderKey = "" } } }
   local stateCount, transitionCount = 1, 0
   local fullMask = 2 ^ count - 1
   for mask = 0, fullMask do
     local layer = layers[mask]
     if layer then
       for lastIndex = 0, count do
-        local statesByQuestCount = layer[lastIndex]
-        if statesByQuestCount then
-          for questCount = 0, maxQuestCount do
-            local current = statesByQuestCount[questCount]
-            if current then
-              CheckpointWork("Searching exact route order...")
-              for nextIndex, stop in ipairs(stops) do
-                local bit = 2 ^ (nextIndex - 1)
-                if math.floor(mask / bit) % 2 == 0 then
-                  local dependenciesReady = true
-                  for _, requiredIndex in ipairs(requiredIndices[nextIndex]) do
-                    local requiredBit = 2 ^ (requiredIndex - 1)
-                    if math.floor(mask / requiredBit) % 2 == 0 then
-                      dependenciesReady = false
-                      break
+        local current = layer[lastIndex]
+        if current then
+          CheckpointWork("Searching exact route order...")
+          for nextIndex = 1, count do
+            local bit = 2 ^ (nextIndex - 1)
+            if math.floor(mask / bit) % 2 == 0 then
+              local dependenciesReady = true
+              for _, requiredIndex in ipairs(requiredIndices[nextIndex]) do
+                local requiredBit = 2 ^ (requiredIndex - 1)
+                if math.floor(mask / requiredBit) % 2 == 0 then
+                  dependenciesReady = false
+                  break
+                end
+              end
+              if dependenciesReady then
+                transitionCount = transitionCount + 1
+                CheckpointWork("Searching exact route order...")
+                local nextMask = mask + bit
+                local nextCost = current.cost + travel[lastIndex][nextIndex]
+                local nextLayer = layers[nextMask]
+                if not nextLayer then
+                  nextLayer = {}
+                  layers[nextMask] = nextLayer
+                end
+                local previous = nextLayer[nextIndex]
+                local orderKey = current.orderKey .. string.char(64 + nextIndex)
+                if not previous or nextCost < previous.cost - 0.000001
+                  or math.abs(nextCost - previous.cost) <= 0.000001
+                    and orderKey < previous.orderKey then
+                  if not previous then
+                    stateCount = stateCount + 1
+                    if stateCount > EXACT_ORDER_MAX_STATES then
+                      return nil, {
+                        stateCount = stateCount,
+                        transitionCount = transitionCount,
+                        limitReached = true,
+                      }
                     end
                   end
-                  if dependenciesReady then
-                    local nextQuestCount = questCount
-                    if hasQuestCapacity and stop.kind == "availableQuest" then
-                      if questCount >= maxQuestCount then
-                        nextQuestCount = nil
-                      else
-                        nextQuestCount = questCount + 1
-                      end
-                    elseif stop.kind == "turnin" then
-                      nextQuestCount = math.max(0, questCount - 1)
-                    end
-                    if nextQuestCount ~= nil then
-                      transitionCount = transitionCount + 1
-                      CheckpointWork("Searching exact route order...")
-                      local nextMask = mask + bit
-                      local nextCost = current.cost + travel[lastIndex][nextIndex]
-                      local nextLayer = layers[nextMask]
-                      if not nextLayer then
-                        nextLayer = {}
-                        layers[nextMask] = nextLayer
-                      end
-                      local nextStates = nextLayer[nextIndex]
-                      if not nextStates then
-                        nextStates = {}
-                        nextLayer[nextIndex] = nextStates
-                      end
-                      local previous = nextStates[nextQuestCount]
-                      local orderKey = (current.orderKey or "")
-                        .. string.char(64 + nextIndex)
-                      if not previous or nextCost < previous.cost - 0.000001
-                        or math.abs(nextCost - previous.cost) <= 0.000001
-                          and orderKey < previous.orderKey then
-                        if not previous then
-                          stateCount = stateCount + 1
-                          if stateCount > EXACT_ORDER_MAX_STATES then
-                            return nil, {
-                              stateCount = stateCount,
-                              transitionCount = transitionCount,
-                              limitReached = true,
-                            }
-                          end
-                        end
-                        nextStates[nextQuestCount] = {
-                          cost = nextCost,
-                          orderKey = orderKey,
-                          previousMask = mask,
-                          previousIndex = lastIndex,
-                          previousQuestCount = questCount,
-                        }
-                      end
-                    end
-                  end
+                  nextLayer[nextIndex] = {
+                    cost = nextCost,
+                    orderKey = orderKey,
+                    previousMask = mask,
+                    previousIndex = lastIndex,
+                  }
                 end
               end
             end
@@ -191,19 +161,13 @@ local function ExactTravelOrder(stops, start, travelTime, initialQuestLogCount, 
       transitionCount = transitionCount,
     }
   end
-  local bestIndex, bestQuestCount, bestCost
+  local bestIndex, bestCost
   for lastIndex = 1, count do
-    local statesByQuestCount = finalLayer[lastIndex]
-    if statesByQuestCount then
-      for questCount = 0, maxQuestCount do
-        local state = statesByQuestCount[questCount]
-        if state and (not bestCost or state.cost < bestCost - 0.000001
-          or math.abs(state.cost - bestCost) <= 0.000001
-            and state.orderKey < finalLayer[bestIndex][bestQuestCount].orderKey) then
-          bestIndex, bestQuestCount, bestCost =
-            lastIndex, questCount, state.cost
-        end
-      end
+    local state = finalLayer[lastIndex]
+    if state and (not bestCost or state.cost < bestCost - 0.000001
+      or math.abs(state.cost - bestCost) <= 0.000001
+        and state.orderKey < finalLayer[bestIndex].orderKey) then
+      bestIndex, bestCost = lastIndex, state.cost
     end
   end
   if not bestIndex then
@@ -213,13 +177,11 @@ local function ExactTravelOrder(stops, start, travelTime, initialQuestLogCount, 
     }
   end
 
-  local ordered, mask = {}, fullMask
-  local lastIndex, questCount = bestIndex, bestQuestCount
+  local ordered, mask, lastIndex = {}, fullMask, bestIndex
   while mask ~= 0 do
     ordered[#ordered + 1] = stops[lastIndex]
-    local state = layers[mask][lastIndex][questCount]
-    mask, lastIndex, questCount = state.previousMask,
-      state.previousIndex, state.previousQuestCount
+    local state = layers[mask][lastIndex]
+    mask, lastIndex = state.previousMask, state.previousIndex
   end
   for index = 1, math.floor(#ordered / 2) do
     local opposite = #ordered - index + 1
@@ -232,7 +194,7 @@ local function ExactTravelOrder(stops, start, travelTime, initialQuestLogCount, 
   }
 end
 
-local function ImproveOrder(stops, start, travelTime, initialQuestLogCount,
+local function ImproveOrder(stops, start, travelTime,
     routeObjective, xpState, checkpoint)
   if routeObjective == XP_PER_TRAVEL_TIME then
     if #stops < 2 or #stops > TWO_OPT_STOP_LIMIT then return false end
@@ -290,20 +252,11 @@ local function ImproveOrder(stops, start, travelTime, initialQuestLogCount,
         if not previous or position < previous then positions[stop.routeKey] = position end
       end
     end
-    local questLogCount = initialQuestLogCount
     for position, stop in ipairs(proposed) do
       if checkpoint then checkpoint("Checking route task dependencies...") end
       for _, key in ipairs(stop.requiredStopKeys or {}) do
         local requiredPosition = positions[key]
         if not requiredPosition or requiredPosition >= position then return false end
-      end
-      if questLogCount ~= nil then
-        if stop.kind == "availableQuest" then
-          if questLogCount >= ToDo.ActionState.MAX_QUEST_LOG_SIZE then return false end
-          questLogCount = questLogCount + 1
-        elseif stop.kind == "turnin" then
-          questLogCount = math.max(0, questLogCount - 1)
-        end
       end
     end
     return true
@@ -389,6 +342,32 @@ function Optimizer.SetStopPoint(stop, point)
     stop.questID = point.questID
     stop.questTitle = point.questTitle or stop.questTitle
   end
+end
+
+-- Re-picks one stop's location for its current neighbours, e.g. after the
+-- step between them was removed. Returns true when the chosen point changed.
+function Optimizer.ReselectStopPoint(stop, before, after, travelTime)
+  if type(stop) ~= "table" or type(travelTime) ~= "function" or not before then
+    return false
+  end
+  local bestPoint, bestTime
+  for _, point in ipairs(stop.routeCandidates or stop.points or {}) do
+    local ok, estimate = pcall(travelTime, before, point)
+    if ok and type(estimate) == "number" and after then
+      local afterOK, afterEstimate = pcall(travelTime, point, after)
+      estimate = afterOK and type(afterEstimate) == "number"
+        and estimate + afterEstimate or nil
+    end
+    if type(estimate) == "number" and estimate >= 0
+      and (not bestTime or estimate < bestTime - 0.001) then
+      bestPoint, bestTime = point, estimate
+    end
+  end
+  if bestPoint and bestPoint ~= stop.point then
+    Optimizer.SetStopPoint(stop, bestPoint)
+    return true
+  end
+  return false
 end
 
 local function RefineStopPoints(stops, start, travelTime, checkpoint)
@@ -529,34 +508,6 @@ function Optimizer.OrderStops(stops, current, options)
       greedyMs, improveMs, routeCostMs, hearthstoneMs, otherMs))
   end
 
-  local hasAvailableQuest = false
-  for _, stop in ipairs(stops) do
-    if stop.kind == "availableQuest" then
-      hasAvailableQuest = true
-      break
-    end
-  end
-  local questLogCount, deferredQuestStops = options.questLogCount, {}
-  if hasAvailableQuest then
-    if questLogCount == nil then
-      local readCount = options.readQuestLogCount
-      if type(readCount) ~= "function" then
-        return nil, false, nil, "The quest-log capacity reader is unavailable."
-      end
-      local countError
-      questLogCount, countError = readCount()
-      if questLogCount == nil then
-        return nil, false, nil, "Could not determine quest-log occupancy: "
-          .. tostring(countError)
-      end
-    end
-    if type(questLogCount) ~= "number" or questLogCount < 0
-      or questLogCount ~= math.floor(questLogCount) then
-      return nil, false, nil, "The current quest-log occupancy is invalid."
-    end
-  end
-  local initialRouteQuestLogCount = questLogCount
-
   if report then
     report("Building the transport-aware travel-time model...")
   end
@@ -567,13 +518,12 @@ function Optimizer.OrderStops(stops, current, options)
   local travelTime, modelError, walkingTime, travelPath, closestStopPoint,
     travelTimeForState, closestStopPointForState, distanceSpeedCeiling,
     fastestCrossContinentTransitSeconds
-  local travelTimeOverride, walkingTimeOverride = options.travelTime, options.walkingTime
+  local travelTimeOverride = options.travelTime
   if travelTimeOverride ~= nil then
     if type(travelTimeOverride) ~= "function" then
       return nil, false, nil, "The supplied travel-time model is invalid."
     end
     travelTime = travelTimeOverride
-    walkingTime = walkingTimeOverride
   elseif options.buildTravelModel then
     travelTime, modelError, walkingTime, travelPath, hubMatrixMs,
       closestStopPoint, travelTimeForState, closestStopPointForState,
@@ -586,26 +536,11 @@ function Optimizer.OrderStops(stops, current, options)
     return nil, false, nil,
       modelError or "MapWise could not build the transport-aware travel-time model."
   end
-  if walkingTimeOverride then
-    if type(walkingTimeOverride) ~= "function" then
-      return nil, false, nil, "The supplied walking-time model is invalid."
-    end
-    local baselineTravelTime = travelTime
-    travelTime = function(from, to)
-      return baselineTravelTime(from, to, walkingTimeOverride)
-    end
-    walkingTime = walkingTimeOverride
-    closestStopPoint = nil
-    travelTimeForState = nil
-    closestStopPointForState = nil
-    distanceSpeedCeiling = nil
-    fastestCrossContinentTransitSeconds = nil
-  end
   if timingEnabled then
     local unmeasuredTravelTime = travelTime
-    travelTime = function(from, to, override)
+    travelTime = function(from, to)
       local queryStartedAt = timingNow()
-      local estimate = unmeasuredTravelTime(from, to, override)
+      local estimate = unmeasuredTravelTime(from, to)
       travelTimeQueryMs = travelTimeQueryMs + math.max(0,
         timingNow() - queryStartedAt)
       travelTimeQueryCount = travelTimeQueryCount + 1
@@ -661,7 +596,6 @@ function Optimizer.OrderStops(stops, current, options)
   for _, stop in ipairs(stops) do remaining[#remaining + 1] = stop end
   while #remaining > 0 do
     local bestIndex, bestPoint, bestTime
-    local capacityBlocked = false
     for index, stop in ipairs(remaining) do
       OptimizerCheckpoint("Ordering route stops...")
       local ready = true
@@ -669,10 +603,7 @@ function Optimizer.OrderStops(stops, current, options)
         OptimizerCheckpoint("Checking route task dependencies...")
         if not orderedRouteKeys[key] then ready = false; break end
       end
-      if ready and stop.kind == "availableQuest"
-        and questLogCount >= ToDo.ActionState.MAX_QUEST_LOG_SIZE then
-        capacityBlocked = true
-      elseif ready then
+      if ready then
         local point, estimate = ClosestPoint(
           stop, current, travelTime, OptimizerCheckpoint, closestStopPoint)
         if not bestIndex or estimate < bestTime then
@@ -681,53 +612,14 @@ function Optimizer.OrderStops(stops, current, options)
       end
     end
     if not bestIndex then
-      if capacityBlocked then
-        local deferredQuestIDs, retained = {}, {}
-        for _, stop in ipairs(remaining) do
-          if stop.kind == "availableQuest"
-            and questLogCount >= ToDo.ActionState.MAX_QUEST_LOG_SIZE then
-            deferredQuestStops[#deferredQuestStops + 1] = stop
-            local questID = tonumber(stop.questID)
-            if questID then deferredQuestIDs[questID] = true end
-          end
-        end
-        if next(deferredQuestIDs) then
-          for _, stop in ipairs(remaining) do
-            local deferredPickup = stop.kind == "availableQuest"
-              and deferredQuestIDs[tonumber(stop.questID)]
-            local deferredFutureStage = stop.futureQuestStage
-              and deferredQuestIDs[tonumber(stop.plannedForAvailableQuestID)]
-            if not deferredPickup and not deferredFutureStage then
-              retained[#retained + 1] = stop
-            end
-          end
-          remaining = retained
-          if #remaining == 0 then break end
-        else
-          LogOrderTiming()
-          return nil, false, nil, "The route contains tasks with unsatisfied ordering prerequisites."
-        end
-      else
-        LogOrderTiming()
-        return nil, false, nil, "The route contains tasks with unsatisfied ordering prerequisites."
-      end
+      LogOrderTiming()
+      return nil, false, nil, "The route contains tasks with unsatisfied ordering prerequisites."
     end
-    if not bestIndex then
-      if #remaining == 0 then break end
-    else
-      local stop = table.remove(remaining, bestIndex)
-      Optimizer.SetStopPoint(stop, bestPoint)
-      ordered[#ordered + 1] = stop
-      if stop.routeKey then orderedRouteKeys[stop.routeKey] = true end
-      if questLogCount ~= nil then
-        if stop.kind == "availableQuest" then
-          questLogCount = questLogCount + 1
-        elseif stop.kind == "turnin" then
-          questLogCount = math.max(0, questLogCount - 1)
-        end
-      end
-      current = bestPoint
-    end
+    local stop = table.remove(remaining, bestIndex)
+    Optimizer.SetStopPoint(stop, bestPoint)
+    ordered[#ordered + 1] = stop
+    if stop.routeKey then orderedRouteKeys[stop.routeKey] = true end
+    current = bestPoint
   end
   if timingEnabled then
     greedyMs = math.max(0,
@@ -761,7 +653,7 @@ function Optimizer.OrderStops(stops, current, options)
   if routeObjective == TRAVEL_TIME and not hasNoLocationStops then
     local exactOrder
     exactOrder, exactOrderStats = ExactTravelOrder(ordered, origin,
-      travelTime, initialRouteQuestLogCount, OptimizerCheckpoint)
+      travelTime, OptimizerCheckpoint)
     if exactOrderStats then
       log("Exact route ordering", string.format(
         "Checked %d states and %d transitions for %d stops%s.",
@@ -794,7 +686,7 @@ function Optimizer.OrderStops(stops, current, options)
       local twoOptStartedAt = timingEnabled
         and timingNow()
       local orderImproved = ImproveOrder(ordered, origin, travelTime,
-        initialRouteQuestLogCount, routeObjective, xpState, OptimizerCheckpoint)
+        routeObjective, xpState, OptimizerCheckpoint)
       improved = orderImproved or improved
       if timingEnabled then
         log("Route refinement", string.format(
@@ -928,7 +820,7 @@ function Optimizer.OrderStops(stops, current, options)
 
   if not options.readHearthstone then
     return ordered, improved, travelTime, nil, walkingTime, travelPath,
-      deferredQuestStops, travelTimeForState, closestStopPointForState,
+      travelTimeForState, closestStopPointForState,
       distanceSpeedCeiling, fastestCrossContinentTransitSeconds
   end
   local hearthstoneStartedAt = timingEnabled and timingNow()
@@ -977,7 +869,7 @@ function Optimizer.OrderStops(stops, current, options)
       timingNow() - hearthstoneStartedAt)
     LogOrderTiming()
   end
-  return ordered, improved, travelTime, nil, walkingTime, travelPath, nil,
+  return ordered, improved, travelTime, nil, walkingTime, travelPath,
     travelTimeForState, closestStopPointForState, distanceSpeedCeiling,
     fastestCrossContinentTransitSeconds
 end

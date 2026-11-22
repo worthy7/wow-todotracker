@@ -148,6 +148,75 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   end
 
   specs[#specs + 1] = {
+    name = "Polestar fills only objectives and hand-ins QuestieDB lacks",
+    callback = function()
+      local context = makeContext()
+      loadAddonChunk("PolestarSources.lua", context.ToDo)
+      local world = context.ToDo.WorldContext.World
+      context.ToDo.WorldContext.World = function(mapID, x, y, name)
+        return { c = 0, x = x * 10000, y = y * 10000, zone = tostring(mapID),
+          mx = x, my = y, name = name }
+      end
+      local function npc(id, name, spawns) return { id = id, name = name, spawns = spawns } end
+      context.ToDo.Ports.Set("polestar", {
+        IsLoaded = function() return true end,
+        GetQuest = function(id)
+          if id ~= 7 then return nil end
+          return {
+            objectives = { { kind = "kill", id = 10, count = 1 }, { kind = "item", id = 20, count = 3 } },
+            start = { npc = {}, object = {} },
+            finish = { npc = { 10 }, object = {} },
+          }
+        end,
+        GetNpc = function(id)
+          if id == 10 then return npc(10, "Raider", { { map = 1, x = 50, y = 50 } }) end
+          if id == 11 then return npc(11, "Era Raider", { { map = 1, f = "e", x = 10, y = 10 } }) end
+        end,
+        GetObject = function(id)
+          if id == 30 then return npc(30, "Loot Pile", { { map = 1, x = 20, y = 40 } }) end
+        end,
+        GetItem = function(id)
+          if id == 20 then
+            return { id = 20, name = "Loot", droppers = { { id = 11 } }, objects = { { id = 30 } } }
+          end
+        end,
+      })
+      local ok, testError = pcall(function()
+        local questiePoint = { c = 0, x = 1, y = 1, locationSource = "QuestieDB" }
+        local plan = {
+          goals = { { kind = "npc", id = 10, npcIDs = { 10 }, points = { questiePoint } } },
+          starts = {}, turnIns = {}, missing = 0,
+        }
+        context.ToDo.PolestarSources.EnrichQuestPlan(plan, 7)
+        Harness.assertEqual(1, #plan.goals[1].points, "QuestieDB locations are kept as they are")
+        Harness.assertEqual(questiePoint, plan.goals[1].points[1])
+        local loot = plan.goals[2]
+        Harness.assertEqual("item", loot.kind)
+        Harness.assertEqual(3, loot.count)
+        Harness.assertEqual(1, #loot.points, "Era-frame dropper spawns are skipped")
+        Harness.assertEqual("Loot Pile", loot.points[1].targetName)
+        Harness.assertEqual("Polestar", loot.points[1].locationSource)
+        Harness.assertEqual("Raider", plan.turnIns[1].name)
+        Harness.assertEqual("Polestar", plan.turnIns[1].locationSource)
+
+        -- A QuestieDB goal Polestar does not describe means the leftovers may be the
+        -- same objectives under other IDs, so nothing is added.
+        local unmatched = {
+          goals = { { kind = "npc", id = 99, npcIDs = { 99 }, points = {} } },
+          turnIns = { { name = "Questie finisher", positions = { questiePoint } } },
+          missing = 1,
+        }
+        context.ToDo.PolestarSources.EnrichQuestPlan(unmatched, 7)
+        Harness.assertEqual(1, #unmatched.goals)
+        Harness.assertEqual("Questie finisher", unmatched.turnIns[1].name)
+      end)
+      context.ToDo.WorldContext.World = world
+      context.ToDo.Ports.Set("polestar", nil)
+      if not ok then error(testError, 0) end
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "missing QuestieDB quest XP uses the zero-XP assumption",
     callback = function()
       local context = makeContext()
@@ -637,6 +706,20 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         context.api, 6011, function() end, nil, true)
       Harness.assertTrue(#auctionableItem.auctionHousePoints > 0,
         "confirmed bind-on-equip items may be bought from the Auction House")
+
+      -- WoW Forever exposes only C_Item.GetItemInfo (no legacy global).
+      local legacyGetItemInfo = context.player.GetItemInfo
+      context.player.GetItemInfo = nil
+      context.player.C_Item = { GetItemInfo = legacyGetItemInfo }
+      itemBindType = 4
+      local cItemQuestBound = context.sources.ItemObjectiveSources(
+        context.api, 6011, function() end, nil, true)
+      Harness.assertEqual(0, #cItemQuestBound.auctionHousePoints,
+        "C_Item quest-bound items must not produce an Auction House option")
+      Harness.assertFalse(cItemQuestBound.precollectable)
+      context.player.C_Item = nil
+      context.player.GetItemInfo = legacyGetItemInfo
+      itemBindType = 2
 
       context.player.GetProfessions = function() return 1 end
       context.player.IsPlayerSpell = function() return false end

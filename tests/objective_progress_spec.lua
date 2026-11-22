@@ -16,7 +16,6 @@ return function(Harness, fixtures, loadAddonChunk)
   load("RouteRefreshCoordinator.lua")
   load("QuestieSources.lua")
   load("BookSources.lua")
-  load("WalkRouteRefinement.lua")
   ToDo.Ports.Set("wow", player)
   ToDo.Ports.Set("questie", {})
   ToDo.Ports.Set("questieDB", {})
@@ -169,6 +168,102 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(stops[1].routeKey, stops[2].requiredStopKeys[1])
     Harness.assertEqual("Original title", snapshot.title)
     Harness.assertFalse(snapshot.onQuest)
+  end)
+
+  Harness.test("unmapped objectives use only same-quest objective locations", function()
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local rules = library.QuestObjectiveRules
+    local bossPoint = {
+      c = 0, x = 120, y = 30, zone = 101, mx = 0.4, my = 0.5,
+      targetName = "Other objective target", recordID = 123,
+    }
+    local handIn = { c = 0, x = 500, y = 500 }
+    local plans = {
+      [10] = {
+        goals = {
+          { kind = "npc", id = 1, label = "Defeat boss",
+            points = { bossPoint } },
+          { kind = "npc", id = 2, label = "Defeat patrol",
+            points = { { c = 0, x = 300, y = 60, targetName = "Patrol" } } },
+        },
+        turnIns = { { name = "Quest giver", points = { handIn } } },
+      },
+      [11] = { goals = {}, turnIns = {} },
+    }
+    local snapshots = {
+      [10] = { onQuest = true, objectives = {
+        { index = 1, key = "a", kind = "monster", text = "Defeat boss",
+          current = 1, required = 1, numFulfilled = 1, numRequired = 1,
+          finished = true },
+        { index = 2, key = "b", kind = "item", text = "Collect the loot",
+          current = 0, required = 1, numFulfilled = 0, numRequired = 1 },
+        { index = 3, key = "d", kind = "monster", text = "Defeat patrol",
+          current = 0, required = 1, numFulfilled = 0, numRequired = 1 },
+      } },
+      [11] = { onQuest = true, objectives = {
+        { index = 1, key = "c", kind = "item", text = "Unrelated loot",
+          current = 0, required = 1, numFulfilled = 0, numRequired = 1 },
+      } },
+    }
+    local stops, missing, err, unmapped = library.QuestStopCollector.Collect(
+      { 10, 11 }, {}, {
+        getQuestTaskData = function(id) return plans[id] end,
+        getQuestSnapshot = function(id) return snapshots[id] end,
+        displayTitle = function(id) return "Quest " .. id end,
+        candidatePoint = rules.CandidatePoint,
+        getObjectiveData = function() return nil end,
+        questXPReward = function() return 0, 10 end,
+        questXPDetail = function() return "0 XP" end,
+      })
+    Harness.assertNotNil(stops, err)
+    local loot, patrol, turnIn
+    for _, stop in ipairs(stops) do
+      if stop.questID == 10 and stop.kind == "objective"
+        and stop.questObjectiveIndex == 2 then loot = stop end
+      if stop.questID == 10 and stop.kind == "objective"
+        and stop.questObjectiveIndex == 3 then patrol = stop end
+      if stop.questID == 10 and stop.kind == "turnin" then turnIn = stop end
+    end
+    Harness.assertNotNil(loot)
+    Harness.assertTrue(loot.assumedSiblingObjective)
+    Harness.assertEqual(2, loot.questObjectiveIndex)
+    Harness.assertEqual("collect", loot.objectiveTaskType)
+    Harness.assertEqual(2, #loot.points)
+    local byX = {}
+    for _, point in ipairs(loot.points) do
+      byX[point.x] = point
+      Harness.assertNil(point.targetName)
+      Harness.assertNil(point.recordID)
+    end
+    Harness.assertEqual(0.4, byX[120].mx)
+    Harness.assertNotNil(byX[300])
+    Harness.assertNotNil(patrol)
+    Harness.assertNil(patrol.assumedSiblingObjective)
+    Harness.assertEqual("Patrol", patrol.points[1].targetName)
+    Harness.assertStringContains(table.concat(loot.details, " "), "another objective")
+    Harness.assertNotNil(turnIn)
+    local requiresLoot = false
+    for _, key in ipairs(turnIn.requiredStopKeys) do
+      if key == loot.routeKey then requiresLoot = true end
+    end
+    Harness.assertTrue(requiresLoot)
+    local unrelated
+    for _, row in ipairs(unmapped) do
+      if row.task and row.task.questID == 11
+        and row.task.kind == "objective" then unrelated = row end
+    end
+    Harness.assertNotNil(unrelated, "another quest cannot supply the fallback")
+    Harness.assertTrue(missing > 0)
+    local nonObjectiveSources = rules.SiblingObjectivePoints({
+      { index = 3, points = {
+        { c = 0, x = 1, y = 2, itemSourceCategory = "auctionHouse" },
+        { c = 0, x = 3, y = 4, itemSourceCategory = "crafting" },
+      } },
+    }, 2)
+    Harness.assertEqual(0, #nonObjectiveSources,
+      "auction houses and crafting locations do not identify the quest area")
   end)
 
   Harness.test("shared item progress uses only the supplied count and objective", function()

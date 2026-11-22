@@ -24,6 +24,8 @@ lua tests\run_lua.lua "all-task search batches town quests around unlocked chain
 lua tests\run_lua.lua "goal-directed search reranks actions from the current point"
 lua tests\run_lua.lua "goal search handles more than 96 candidate tasks exactly"
 lua tests\run_lua.lua "all-task search adds a safe remaining-travel lower bound"
+lua tests\run_lua.lua "level-goal search prunes branches by remaining-XP lower bound"
+lua tests\run_lua.lua "goal search ranks candidates once per shared travel context"
 lua tests\run_lua.lua "shared route optimizer orders quest prerequisites without a client"
 lua tests\run_lua.lua "shared route inputs keep enabled tasks and report missing source data"
 lua tests\run_lua.lua "shared quest collector links future objectives and hand-in without a client"
@@ -71,6 +73,11 @@ cached transport catalog rather than rescanning MapWise and respects an
 explicit projected flight profile. Cross-continent transport coverage remains.
 World-context tests also cover a clearly marked approximate dungeon-entrance
 route origin when the client cannot provide an in-instance player position.
+The real quest 2398 test checks that a hand-in whose finisher is inside a
+dungeon gets an "Enter <dungeon>" step (with the dungeon time estimate) that
+the hand-in requires. OneForAll's quest mapping is preferred; otherwise the
+step uses QuestieDB's entrance under a `questie:<dungeonID>` key, which the
+already-inside-dungeon removal does not match.
 
 The default Lua run includes the unit, FakeQuestie, real QuestieDB, and offline
 service integration tests. Use `--unit-only` to skip tests that load the
@@ -117,7 +124,8 @@ The benchmark runs the `lvl1human` level-two and all-selected-tasks targets
 with a one-level planning window. Its arguments are the expansion cap and
 the number of warm-runtime trials. An optional third argument selects
 `depthFirst`, `aStar`, or `dijkstra` ordering for the all-task search; an
-optional fourth argument caps its queued states. Reach-level searches remain
+optional fourth argument caps its queued states; an optional fifth selects
+task grouping (`replace`, the default, `additive`, or `off`). Reach-level searches remain
 depth-first. Compare search time, queue size, expansion count, best route cost,
 and status together: a capped `bestFound` run is not an optimality proof. The
 focused Lua test checks that best-first modes prove the same exact small-case
@@ -125,7 +133,7 @@ route and report queue-limit interruptions. These modes are diagnostic only;
 the measured `lvl1human` case currently favors depth-first search, so it remains
 the production default.
 
-Travel-time route ordering also runs a dependency- and quest-log-aware exact
+Travel-time route ordering also runs a dependency-aware exact
 stop-order search for routes of at most 12 located stops, capped at 100,000
 search states. It minimizes travel time over the current stop locations; XP
 objectives, unlocated stops, larger routes, and state-cap exhaustion retain
@@ -203,7 +211,13 @@ data provider. Quest state and map markers come from WoW APIs, while the shared
 QuestieDB task catalog supplies quest objectives, indexed hidden-objective
 locations, and NPC/item candidates. MapWise is not used to resolve quest
 definitions or locations; it remains available for transport and walking-route
-assistance. The harness covers quest 1382's QuestieDB mob fallback, quest 95534's
+assistance. When Polestar and Polestar_QuestDB are installed beside ToDoTracker,
+the harness loads them through `offline/polestar_questdb.lua` as the
+quest-data fallback; otherwise the Polestar real-data test is reported as
+skipped. That coverage checks quests 96085 (Krek the Noxious
+target macro), 95561 (Fresh Apple pickups) and 95124 (Lamora's Loot). The
+95124 sibling-objective test disables Polestar so the approximate-location
+fallback stays covered. The harness covers quest 1382's QuestieDB mob fallback, quest 95534's
 native WoW quest-map marker fallback when no applicable QuestieDB coordinates exist,
 and quest 86620's clearly labeled hand-in-location fallback when its item objective
 has no coordinates. It also covers
@@ -360,15 +374,29 @@ The browser, Lua runtime, and usage instructions live in
   turn-ins, book pickup/hand-in, and level transitions in a depth-first
   branch-and-bound shortest-estimated-time search over the collected candidate
   stops, including an available Hearthstone as an optional single-use travel
-  leg. Production search has no expansion limit; it memoizes up to 50,000
-  states before clearing the cache, which affects pruning efficiency but not
-  completeness. The offline route runner uses a 10,000-expansion diagnostic
+  leg. Production search defaults to a 50-action depth limit, configurable
+  with the goal planner's `maxDepth` option. The `taskGrouping` option adds
+  hub actions (every eligible pickup or turn-in within 300 yd) and area
+  actions (every eligible objective within 300 yd), each costing one depth
+  level and simulated nearest-first. `"replace"` lets a group stand in for
+  the single actions it covers and reports the result as not proven optimal;
+  `"additive"` keeps the single actions too; `"off"` (the planner default)
+  disables grouping. The addon's Task grouping setting defaults to
+  `"replace"`. Search states are memoized by quest content, so transposed
+  hand-ins reaching the same state merge. At the limit it publishes a
+  replay-verified partial route and continues searching other branches for a
+  faster partial route or a complete solution. Partial routes remain labeled
+  incomplete. Complete their steps and rebuild to plan the remaining work.
+  It memoizes up to 50,000 states before
+  clearing the cache, which affects pruning efficiency but not completeness.
+  The offline route runner uses a 10,000-expansion diagnostic
   limit and reports any incumbent as unproven rather than substituting a route.
   When available-quest tasks
   are enabled, the planner reevaluates Questie eligibility after simulated
   quest hand-ins and level-ups, adding newly eligible starters and their future
-  objectives/hand-ins. If a search bound is reached, it reports failure and
-  does not substitute an ordered route. Questie `preQuestSingle` alternatives
+  objectives/hand-ins. Other search bounds retain a partial or complete
+  incumbent when available, rather than substituting an ordered route.
+  Questie `preQuestSingle` alternatives
   are searched as OR choices,
   while every `preQuestGroup` entry remains required; group prerequisites may
   also be satisfied by Questie's declared exclusive alternatives. Level goals use
@@ -411,7 +439,8 @@ The browser, Lua runtime, and usage instructions live in
   actionable warning naming the unplanned task. Newly captured taxi-node IDs
   add candidate tasks and travel hubs, so they trigger a route refresh;
   status-only flight-path discovery is reconciled without a catalog rebuild.
-  Capacity-deferred pickups defer their planned stages too. A future hand-in
+  Route search ignores the quest-log limit and warns at the first step that
+  would exceed it. A future hand-in
   with unresolved prerequisites stays visible as blocked instead of becoming
   navigable.
 - Quest-related task buttons resolve quest IDs for objective, available-quest,
@@ -425,10 +454,26 @@ The browser, Lua runtime, and usage instructions live in
 - Core route optimization uses cached MapWise transport data and persisted
   flight-master knowledge; it does not call MapWise `RoutePlanner.Data()` or
   `RoutePlanner.Character()` while building the travel model. ToDo supplies
-  player position and local distance/movement estimates. Optional walking
-  refinement may still use MapWise movement and walk-plan APIs. Greedy ordering
-  and refinement phases cooperatively yield between bounded work slices when
-  running in a route-build coroutine.
+  player position and local distance/movement estimates. Greedy ordering
+  cooperatively yields between bounded work slices when running in a
+  route-build coroutine.
+- Walking estimates in the real-data suite use the precomputed walking network:
+  a Menethil Harbor to Ironforge walk costs far more than the straight line,
+  uncovered pairs use the 1.6x detour factor, no estimate is shorter than
+  the straight line, and points on different continents have no walking
+  estimate. Unit specs that do not load `WalkNetwork.lua` keep
+  straight-line walking.
+- Quest-only drops (QuestieDB MULTI_DROP items and dropped weapons/armor without
+  vendors, such as quest 719's Ryedol's Lucky Pick and Shadow Hunter Knife)
+  have no Auction House option and are not precollectable; vendor-sold
+  MULTI_DROP items and crafted objective gear stay precollectable.
+- Buying a collect objective from the Auction House costs no activity time, and
+  the goal action cost picks an Auction House candidate over the travel-closest
+  farm when its travel beats the farm's travel plus farming time.
+- The walking network's turn points (`WalkNetwork.Path`) route the same
+  Wetlands-to-Ironforge walk through Dun Algaz with a polyline close to the
+  walking estimate; short straight walks have no turns, and different
+  continents or uncovered points have no path.
 - Flight, boat, zeppelin, and tram travel rows are reconstructed from ToDo's
   local transit graph and current player position, without consuming
   `MapWise.RouteUI:Itinerary()`; completed flight legs disappear after arrival.
@@ -437,11 +482,8 @@ The browser, Lua runtime, and usage instructions live in
   estimates do not display MapWise itinerary details.
 - Profession cap eligibility after level changes using fake WoW and QuestieDB
   data; switching master-data endpoints invalidates source caches.
-- MapWise walking-cost refinement of all eligible edges, cache reuse, and new
-  origin edges after simulated movement, without touching MapWise's visible route;
-  final route ordering changes when travel-time costs change, book turn-ins
-  have no dependency on future pickups, background refinement pauses/resumes or
-  cancels without affecting a newer route, and route refresh events arriving
+- Final route ordering changes when travel-time costs change, book turn-ins
+  have no dependency on future pickups, and route refresh events arriving
   during an in-progress build survive the handoff.
 - Questie player-level XP scaling and rounding, projected level-ups that reduce
   later turn-in rewards, including a nearby kill objective that would level the

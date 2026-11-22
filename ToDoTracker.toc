@@ -4,7 +4,7 @@
 ## Author: FlowUp
 ## Version: 0.1.0
 ## SavedVariables: FlowUpPlannerDB
-## OptionalDeps: Blizzard_SharedXML, MapWise, QuestieDB, OneForAll, Questie, TomTom
+## OptionalDeps: Blizzard_SharedXML, MapWise, QuestieDB, OneForAll, Polestar, Questie, TomTom
 ## X-WoW-Flavor: Forever
 
 WoW\WoWClient.lua
@@ -13,6 +13,8 @@ core\IntegrationPorts.lua
 game\AddonEventLog.lua
 game\TargetMacroSync.lua
 core\WorldGeometry.lua
+core\WalkNetworkData.lua
+core\WalkNetwork.lua
 WoW\WorldContext.lua
 core\ActionState.lua
 core\TaskActionSimulator.lua
@@ -37,6 +39,7 @@ core\HearthstoneAvailability.lua
 core\GoalPlanner.lua
 core\GoalQuestDiscovery.lua
 core\QuestieSources.lua
+core\PolestarSources.lua
 core\GoalXPGrind.lua
 core\BookSources.lua
 core\PlayerStateProvider.lua
@@ -47,7 +50,6 @@ core\QuestObjectiveRules.lua
 core\TaskDiscovery.lua
 core\QuestStopCollector.lua
 core\RouteInputs.lua
-core\WalkRouteRefinement.lua
 core\TravelTimeModel.lua
 core\RouteOptimizer.lua
 core\RouteSettings.lua

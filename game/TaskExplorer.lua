@@ -548,6 +548,15 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
   end
 
   local goals = type(plan.goals) == "table" and plan.goals or {}
+  local siblingLocations = {}
+  for index, goal in ipairs(goals) do
+    local points = mapPoints(goal)
+    local info = type(objectivePointInfo) == "table" and objectivePointInfo[goal]
+    if #points == 0 and type(info) == "table" then points = info.points or {} end
+    if #points > 0 then
+      siblingLocations[#siblingLocations + 1] = { index = index, points = points }
+    end
+  end
   local usedObjectives = {}
   if #goals > 0 then
     for index, goal in ipairs(goals) do
@@ -557,9 +566,16 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
         if #points == 0 and type(pointInfo) == "table" then
           points = pointInfo.points or {}
         end
+        local assumedSibling = false
+        if #points == 0 then
+          points = ToDo.QuestObjectiveRules.SiblingObjectivePoints(siblingLocations, index)
+          assumedSibling = #points > 0
+        end
         local name = questRecordLabel(goal, "Objective " .. tostring(index))
         local label = "Objective: " .. name
-        if #points > 1 then
+        if assumedSibling then
+          label = label .. " (approximate; near another quest objective)"
+        elseif #points > 1 then
           label = label .. " (" .. tostring(#points) .. " locations; Map opens the first)"
         elseif #points == 0 then
           label = label .. " (no map location)"
@@ -1661,6 +1677,14 @@ local function updateTargetOptions()
   else window.targetLevelInput:Disable() end
   if levelMode or plannerSnapshotLoading then window.horizonInput:Disable()
   else window.horizonInput:Enable() end
+  local grouping = ToDo.RouteSettings.NormalizeTaskGrouping(options.taskGrouping)
+  for _, mode in ipairs(ToDo.RouteSettings.TaskGroupingModes) do
+    if mode.id == grouping then
+      window.taskGroupingButton:SetText("Task grouping: " .. mode.label)
+    end
+  end
+  if plannerSnapshotLoading then window.taskGroupingButton:Disable()
+  else window.taskGroupingButton:Enable() end
   return levelMode
 end
 
@@ -2044,8 +2068,19 @@ render = function()
       rowFrames[index] = rowFrame
     end
     updateRowFrame(rowFrame, index, row, columns, layout, topOffset)
-    rowFrame:EnableMouse(false)
-    rowFrame:SetScript("OnMouseUp", nil)
+    rowFrame.plannerTask = row.plannerTask
+    rowFrame:EnableMouse(true)
+    rowFrame:SetScript("OnMouseUp", function(self, button)
+      if button ~= "RightButton" then return end
+      local menu = ToDo.TaskContextMenu
+      if type(menu) ~= "table" or type(menu.Open) ~= "function" then
+        window.status:SetText("The task context menu is unavailable.")
+        return
+      end
+      menu.Open(self, self.plannerTask, function(message)
+        window.status:SetText(message)
+      end)
+    end)
     topOffset = topOffset + ROW_HEIGHT
   end
 
@@ -2249,11 +2284,7 @@ local function renderBlacklist()
         blacklistWindow.status:SetText(tostring(reason or "Quest was not blacklisted."))
         return
       end
-      local routeAnalysis = ToDo.RouteAnalysis
-      if type(routeAnalysis) == "table" and type(routeAnalysis.BuildRoute) == "function" then
-        routeAnalysis.BuildRoute()
-      end
-      Explorer.Refresh()
+      loadPlannerTasks()
       renderBlacklist()
     end)
     row:Show()
@@ -2278,7 +2309,7 @@ showBlacklist = function()
     blacklistWindow.title = blacklistWindow:CreateFontString(
       nil, "OVERLAY", "GameFontNormalLarge")
     blacklistWindow.title:SetPoint("TOPLEFT", blacklistWindow, "TOPLEFT", 14, -14)
-    blacklistWindow.title:SetText("Available Quest Blacklist")
+    blacklistWindow.title:SetText("Quest Blacklist")
     colorText(blacklistWindow.title, { 0.45, 0.9, 0.8 })
     local close = CreateFrame("Button", nil, blacklistWindow, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", blacklistWindow, "TOPRIGHT", -3, -3)
@@ -2435,6 +2466,25 @@ local function createWindow()
     edit:SetText(tostring(constraints.planningHorizonLevels))
     edit:ClearFocus()
   end)
+  window.taskGroupingButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.taskGroupingButton:SetSize(170, 22)
+  window.taskGroupingButton:SetPoint("TOPLEFT", window, "TOPLEFT", 300, -101)
+  window.taskGroupingButton:SetScript("OnClick", function()
+    markTargetGoalOptionsChanged(ToDo.RouteAnalysis.CycleTaskGrouping)
+  end)
+  window.taskGroupingButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Task grouping", 1, 1, 1)
+    GameTooltip:AddLine("Pickups/turn-ins at one hub and objectives in one area (300 yd) are planned as a single step.",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine("Fast: groups replace individual choices (much faster, near-optimal).",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine("Exact: groups are tried alongside individual choices.",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine("Off: no grouping.", 0.8, 0.8, 0.8, true)
+    GameTooltip:Show()
+  end)
+  window.taskGroupingButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.targetDescription = window:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
   window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -131)

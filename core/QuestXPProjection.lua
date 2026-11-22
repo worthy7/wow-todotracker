@@ -455,6 +455,10 @@ local function levelTimeDetail(stop, playerLevel)
     multiplier, mobLevel, playerLevel)
 end
 
+function Projection.IsInstantItemSource(point)
+  return type(point) == "table" and point.itemSourceCategory == "auctionHouse"
+end
+
 function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
   local seconds, approximateCounts, dungeonKeys = 0, 0, {}
   local function addDetail(stop, detail)
@@ -500,7 +504,9 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       local playerLevel = projectedLevelForStop(playerLevelOrByStop, stop)
       local levelMultiplier, averageMobLevel =
         Projection.MobLevelTimeMultiplier(stop, playerLevel)
-      if insideDungeon then
+      local instantPurchase = activity == "collect"
+        and Projection.IsInstantItemSource(stop.point)
+      if insideDungeon or instantPurchase then
         duration = 0
       else
         local required = tonumber(stop.objectiveRequired)
@@ -546,7 +552,9 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       seconds = seconds + duration
       if annotate then
         stop.estimatedTaskSeconds = duration
-        if not insideDungeon then
+        if instantPurchase then
+          addDetail(stop, "Estimated activity time: none (bought from the Auction House).")
+        elseif not insideDungeon then
           if missingCount then
             addDetail(stop,
               string.format(

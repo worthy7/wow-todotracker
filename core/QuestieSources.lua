@@ -865,6 +865,7 @@ local function pointKey(point)
   return string.format("%s:%.2f:%.2f", tostring(point.c), point.x, point.y)
 end
 
+-- Returns the dungeon's entrances plus its ZoneDB id and name.
 local function dungeonLocations(lib, areaID, cachedDungeons)
   local dungeons = cachedDungeons
   if type(dungeons) ~= "table" then
@@ -875,16 +876,30 @@ local function dungeonLocations(lib, areaID, cachedDungeons)
   end
   if type(dungeons) ~= "table" then return {} end
   local dungeon = dungeons[areaID] or dungeons[tostring(areaID)]
-  if type(dungeon) == "table" then return dungeon[4] or {} end
-  for _, candidate in pairs(dungeons) do
-    for _, relatedAreaID in ipairs(
-        type(candidate) == "table" and type(candidate[2]) == "table" and candidate[2] or {}) do
-      if tonumber(relatedAreaID) == areaID then
-        return type(candidate[4]) == "table" and candidate[4] or {}
+  local dungeonID = areaID
+  if type(dungeon) ~= "table" then
+    dungeon = nil
+    for candidateID, candidate in pairs(dungeons) do
+      for _, relatedAreaID in ipairs(
+          type(candidate) == "table" and type(candidate[2]) == "table" and candidate[2] or {}) do
+        if tonumber(relatedAreaID) == areaID then
+          dungeon, dungeonID = candidate, tonumber(candidateID) or candidateID
+          break
+        end
       end
+      if dungeon then break end
     end
   end
-  return {}
+  if type(dungeon) ~= "table" then return {} end
+  return type(dungeon[4]) == "table" and dungeon[4] or {}, dungeonID,
+    type(dungeon[1]) == "string" and dungeon[1] or nil
+end
+
+local function markDungeonEntrance(point, dungeonID, dungeonName)
+  point.questieDungeonEntrance = true
+  point.questieDungeonID = dungeonID
+  point.questieDungeonName = dungeonName
+  return point
 end
 
 local function npcPoints(lib, areaMap, info, includeHostile, projectedState,
@@ -899,7 +914,9 @@ local function npcPoints(lib, areaMap, info, includeHostile, projectedState,
       for _, spawn in ipairs(spawns) do
         local x, y = type(spawn) == "table" and tonumber(spawn[1]), type(spawn) == "table" and tonumber(spawn[2])
         if includeDungeonEntrances and (x == -1 or y == -1) then
-          for _, entrance in ipairs(dungeonLocations(lib, areaID, cachedDungeons)) do
+          local entrances, dungeonID, dungeonName =
+            dungeonLocations(lib, areaID, cachedDungeons)
+          for _, entrance in ipairs(entrances) do
             local entranceMap = type(entrance) == "table" and tonumber(entrance[1])
             local entranceX = type(entrance) == "table" and tonumber(entrance[2])
             local entranceY = type(entrance) == "table" and tonumber(entrance[3])
@@ -907,6 +924,7 @@ local function npcPoints(lib, areaMap, info, includeHostile, projectedState,
               local point = worldPoint(entranceMap,
                 entranceX / 100, entranceY / 100, info.name)
               if point then
+                markDungeonEntrance(point, dungeonID, dungeonName)
                 point.targetName = info.name
                 point.recordID = info.id
                 point.locationEntityType = "npc"
@@ -1204,13 +1222,14 @@ local function questFinisherPoints(_, questID)
           type(spawn) == "table" and tonumber(spawn[2])
         if number(x) and number(y) then
           if x == -1 or y == -1 then
-            for _, entrance in ipairs(dungeonLocations(lib, areaID)) do
+            local entrances, dungeonID, dungeonName = dungeonLocations(lib, areaID)
+            for _, entrance in ipairs(entrances) do
               local before = #points
               if type(entrance) == "table"
                 and addPoint(entrance[1], entrance[2], entrance[3], npcID, name) then
                 usedDungeonEntrance = true
                 if #points > before then
-                  points[#points].questieDungeonEntrance = true
+                  markDungeonEntrance(points[#points], dungeonID, dungeonName)
                 end
               end
             end
@@ -1452,28 +1471,83 @@ local function collectAuctioneerPoints(api, lib, areaMap, progress)
   return points
 end
 
+-- Returns pcall-packed GetItemInfo results ({ ok, name, ... }); WoW Forever
+-- exposes only C_Item.GetItemInfo, without the legacy global.
+local function clientItemInfo(api, itemID)
+  local getInfo = api.GetItemInfo
+  if type(getInfo) ~= "function" and type(api.C_Item) == "table" then
+    getInfo = api.C_Item.GetItemInfo
+  end
+  if type(getInfo) ~= "function" then return {} end
+  return { pcall(getInfo, itemID) }
+end
+
 local function itemName(lib, itemID)
   if lib and lib.Item and type(lib.Item.GetAll) == "function" then
     local packed = lib.Item.GetAll(itemID, { "name" })
     if type(packed) == "table" and type(packed[1]) == "string" then return packed[1] end
   end
-  local api = wow()
-  if type(api.GetItemInfo) == "function" then
-    local ok, name = pcall(api.GetItemInfo, itemID)
-    if ok and type(name) == "string" then return name end
-  end
+  local info = clientItemInfo(wow(), itemID)
+  if info[1] and type(info[2]) == "string" then return info[2] end
   return "Item #" .. tostring(itemID)
 end
 
-local function itemCanBePrecollected(lib, itemID)
-  local itemClass, flags
+-- cmangos ITEM_FLAG_MULTI_DROP (party loot). QuestieDB sets it on quest-specific
+-- drops such as Ryedol's Lucky Pick that only drop while the quest is active.
+local MULTI_DROP_FLAG = 0x800
+local GEAR_CLASSES = { [2] = true, [4] = true }
+
+local function itemRecord(lib, itemID)
   if lib and lib.Item and type(lib.Item.GetAll) == "function" then
-    local packed = lib.Item.GetAll(itemID, { "class", "flags" })
-    if type(packed) == "table" then itemClass, flags = packed[1], packed[2] end
+    local packed = lib.Item.GetAll(itemID, { "class", "flags", "vendors",
+      "npcDrops", "objectDrops", "itemDrops", "subClass" })
+    if type(packed) == "table" then return packed end
   end
+  return {}
+end
+
+local function hasEntries(value)
+  return type(value) == "table" and next(value) ~= nil
+end
+
+local TRADE_CLASSES = { [5] = true, [7] = true }
+local MISC_CLASS, MISC_REAGENT_SUBCLASS = 15, 1
+
+-- Looted only from objects, and not a trade good/reagent (ore, cloth, herbs,
+-- clams). QuestieDB often mislabels these quest objects' loot as consumables;
+-- live WoW Forever reports them quest-bound, and object-only books as BoP.
+local function objectLootOnly(record)
+  return hasEntries(record[5]) and not hasEntries(record[3])
+    and not hasEntries(record[4]) and not hasEntries(record[6])
+    and not TRADE_CLASSES[tonumber(record[1])]
+end
+
+-- Quest drops that cannot be bought or collected before the quest: party-loot
+-- drops, dropped weapons/armor (quest-bound or bind-on-pickup; crafted
+-- objective gear has no drop source), and object-only loot other than books.
+-- Vendor-sold items are excluded.
+local function questOnlyDrop(record)
+  if hasEntries(record[3]) then return false end
+  if hasFlag(record[2], MULTI_DROP_FLAG) then return true end
+  if objectLootOnly(record) and not (tonumber(record[1]) == MISC_CLASS
+    and tonumber(record[7]) == MISC_REAGENT_SUBCLASS) then
+    return true
+  end
+  return GEAR_CLASSES[tonumber(record[1])] == true
+    and (hasEntries(record[4]) or hasEntries(record[5]))
+end
+
+local QUEST_BIND = 4
+
+local function itemCanBePrecollected(lib, itemID)
+  local record = itemRecord(lib, itemID)
+  if questOnlyDrop(record) then return false end
+  local itemClass, flags = record[1], record[2]
   local api = wow()
   local enum = lib and lib.Enum
   local questClass = enum and enum.itemClasses and enum.itemClasses.QUEST or 12
+  local info = clientItemInfo(api, itemID)
+  if info[1] and tonumber(info[15]) == QUEST_BIND then return false end
   local itemFlags = (enum and enum.itemFlags) or (api.Enum and api.Enum.ItemFlags)
   local questFlag = type(itemFlags) == "table"
     and (itemFlags.QUEST_ITEM or itemFlags.QuestItem)
@@ -1483,21 +1557,16 @@ local function itemCanBePrecollected(lib, itemID)
   end
   if number(flags) and number(questFlag) then return true end
 
-  if type(api.GetItemInfo) == "function" then
-    local info = { pcall(api.GetItemInfo, itemID) }
-    local clientClass = info[1] and tonumber(info[13])
-    if number(clientClass) then return clientClass ~= tonumber(questClass) end
-  end
+  local clientClass = info[1] and tonumber(info[13])
+  if number(clientClass) then return clientClass ~= tonumber(questClass) end
   return false
 end
 
 local function itemAuctionable(lib, itemID)
   local api = wow()
-  local itemClass, flags
-  if lib and lib.Item and type(lib.Item.GetAll) == "function" then
-    local packed = lib.Item.GetAll(itemID, { "class", "flags" })
-    if type(packed) == "table" then itemClass, flags = packed[1], packed[2] end
-  end
+  local record = itemRecord(lib, itemID)
+  if questOnlyDrop(record) or objectLootOnly(record) then return false, true end
+  local itemClass, flags = record[1], record[2]
   local enum = lib and lib.Enum
   local questClass = enum and enum.itemClasses and enum.itemClasses.QUEST or 12
   if tonumber(itemClass) == tonumber(questClass) then return false, true end
@@ -1508,16 +1577,14 @@ local function itemAuctionable(lib, itemID)
     and (itemFlags.NO_AUCTION or itemFlags.NoAuction)
   if hasFlag(flags, questFlag) or hasFlag(flags, noAuctionFlag) then return false, true end
 
-  if type(api.GetItemInfo) == "function" then
-    local info = { pcall(api.GetItemInfo, itemID) }
-    if info[1] and info[2] then
-      local clientClass = tonumber(info[13])
-      local bindType = tonumber(info[15])
-      if clientClass == tonumber(questClass) or bindType == 1 or bindType == 4 then
-        return false, true
-      end
-      if bindType ~= nil then return true, true end
+  local info = clientItemInfo(api, itemID)
+  if info[1] and info[2] then
+    local clientClass = tonumber(info[13])
+    local bindType = tonumber(info[15])
+    if clientClass == tonumber(questClass) or bindType == 1 or bindType == QUEST_BIND then
+      return false, true
     end
+    if bindType ~= nil then return true, true end
   end
   if type(api.C_Item) == "table" and type(api.C_Item.RequestLoadItemDataByID) == "function" then
     pcall(api.C_Item.RequestLoadItemDataByID, itemID)
@@ -2138,7 +2205,8 @@ questEntityPoints = function(kind, ids, label)
               local x = type(spawn) == "table" and tonumber(spawn[1])
               local y = type(spawn) == "table" and tonumber(spawn[2])
               if (x == -1 or y == -1) and number(areaID) then
-                for _, entrance in ipairs(dungeonLocations(lib, areaID)) do
+                local entrances, dungeonID, dungeonName = dungeonLocations(lib, areaID)
+                for _, entrance in ipairs(entrances) do
                   local entranceMap = type(entrance) == "table" and tonumber(entrance[1])
                   local entranceX = type(entrance) == "table" and tonumber(entrance[2])
                   local entranceY = type(entrance) == "table" and tonumber(entrance[3])
@@ -2149,7 +2217,7 @@ questEntityPoints = function(kind, ids, label)
                       point.recordID = id
                       point.targetName = name
                       point.locationEntityType = "object"
-                      point.questieDungeonEntrance = true
+                      markDungeonEntrance(point, dungeonID, dungeonName)
                       entityPoints[#entityPoints + 1] = point
                       usedDungeonEntrance = true
                     end

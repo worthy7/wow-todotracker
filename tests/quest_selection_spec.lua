@@ -80,6 +80,31 @@ return function(Harness, loadAddonChunk)
     Harness.assertNil(stats.excludedByLevel)
   end)
 
+  Harness.test("quest blacklist excludes active objectives and ready turn-ins", function()
+    local rows = {
+      { id = 21, complete = false },
+      { id = 22, complete = true },
+      { id = 23, complete = false },
+      { id = 24, complete = true },
+    }
+    local options = {
+      goalFilters = { quests = true, turnIns = true, pvpQuests = true },
+      questBlacklist = { [21] = "Ignored", ["22"] = "Ignored too" },
+      pvpStatus = function(id) return id == 22 end,
+    }
+    local objectives, turnIns = select(rows, options)
+    Harness.assertEqual(1, #objectives)
+    Harness.assertEqual(23, objectives[1])
+    Harness.assertEqual(1, #turnIns)
+    Harness.assertEqual(24, turnIns[1])
+
+    options.questBlacklist[21] = nil
+    options.questBlacklist["22"] = nil
+    objectives, turnIns = select(rows, options)
+    Harness.assertEqual(2, #objectives)
+    Harness.assertEqual(2, #turnIns)
+  end)
+
   Harness.test("dungeon filter keeps unclassified quests with an explicit warning count", function()
     local rows = {
       { id = 21, complete = false, level = 10 },

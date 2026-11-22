@@ -146,7 +146,7 @@ function Diagnostics.DescribeAction(eventName, stateChanged, questDiff, inventor
     return "Player spell cast completed: #" .. tostring(spellID or "unknown")
   end
   if eventName == "PLAYER_REGEN_ENABLED" then
-    return "Combat ended; resuming any queued route build or refinement"
+    return "Combat ended; resuming any queued route build"
   end
   return tostring(eventName or "Unknown event")
 end

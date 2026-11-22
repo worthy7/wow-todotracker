@@ -47,6 +47,26 @@ prerequisites, and source options are evaluated for the supplied character state
 `core/QuestObjectiveRules.lua` provides client-independent point preparation
 and item-source selection shared by both runners.
 
+Items that QuestieDB flags MULTI_DROP (cmangos `0x800`, party loot), and
+weapons/armor that drop from NPCs or objects, are treated as quest-only drops
+when no vendor sells them, for example quest 719's Ryedol's Lucky Pick and
+Shadow Hunter Knife. They get no Auction House option and are never collected
+before the quest is accepted. Crafted objective gear has no drop source and
+stays eligible. Quest-class items and items the client reports as
+bind-on-pickup or quest-bound are also excluded from the Auction House.
+Items looted only from world objects (no vendor, NPC, or container source) are
+quest-only too unless they are trade goods/reagents (item class 5 or 7), since
+QuestieDB often mislabels such quest loot as consumables (for example quest
+2438's Emerald Dreamcatcher). Object-only books (class 15/1) are BoP: no Auction
+House option, but they can still be picked up in advance. The WoW Forever client
+has no global `GetItemInfo`, so live bind and class checks use
+`C_Item.GetItemInfo` (observed bind type 4 = quest-bound for 8048, 13703, 22434).
+
+Buying a collect objective from the Auction House costs travel only, with no
+per-item activity time. Because candidate locations are chosen by travel, the
+planner also checks each Auction House candidate against the closest farm's
+travel plus farming time and buys when that is faster.
+
 Planning consumes already-resolved world points (`c`, `x`, `y`), not UI-map
 coordinates or client map APIs. `WoW/WorldContext.lua` owns map-to-world
 conversion, current-character location reads, and movement capability capture.
@@ -63,6 +83,41 @@ Straight-line distance is only meaningful within one coordinate space; the
 travel model handles inter-continent transport instead of walking between
 unrelated spaces.
 
+Walking legs use terrain-aware yards rather than straight lines.
+`core/WalkNetworkData.lua` is a precomputed walking network for the Eastern
+Kingdoms and Kalimdor: one node per 250 yd cell of QuestieDB quest
+giver/turn-in/objective points, each linked to its nearest neighbours with the
+measured length of a MapWise walking route (roads plus terrain grid).
+`core/WalkNetwork.lua` snaps both endpoints to their nearest node (within
+400 yd) and scales the straight-line distance by the network path's detour
+ratio. The builder precomputes every node pair's shortest-path detour ratio
+(quantized to 4% steps), so runtime lookups need no graph search. Pairs the
+network does not cover use a 1.6x detour factor (the median
+measured MapWise/straight-line ratio). Estimates are never shorter than the
+straight line, so the planner's straight-line lower bound stays admissible.
+Level-goal searches also prune with an optimistic remaining-XP bound: the
+cheapest activity time (objectives valued by mob XP plus a share of their
+turn-in XP, topped up by XP grinding when offered) that could earn the XP
+still needed. It ignores travel, so it is loose when travel dominates.
+Candidates are tried nearest-first from the current point. The ranking is
+cached per travel context (position, level, hearthstone use, known flight
+paths), because many search nodes share one position; finished tasks are
+skipped while iterating, so the cached order stays valid and route costs
+remain exact.
+Rebuild the data after QuestieDB or MapWise updates with
+`lua offline\build_walk_network.lua` (about 40 minutes of MapWise
+measurement; `--continent`, `--cell`, `--radius`, `--neighbors`, and `--out`
+adjust the build). `--reuse` recomputes only the detour ratios from the
+measured edges already in the output file (about 20 seconds).
+
+The TomTom arrow option follows the same network: when the current task is a
+walk the network covers, `WalkNetwork.Path` returns the significant turn
+points (shortest node path, simplified to turns that leave the straight line
+by more than 60 yd), and the arrow points at one turn at a time, titled
+"walk via i/n". Coming within 50 yd of a turn advances the arrow to the next
+turn and finally to the task. The turns are recomputed whenever navigation to
+the task restarts; uncovered or straight walks point directly at the task.
+
 Source preparation resolves Questie/book/map-marker locations before planning.
 XP-grind action construction also receives resolved enemy locations, separately
 from the nearby-enemy source lookup, and does not read the client or convert
@@ -78,6 +133,35 @@ The view follows an options → Load tasks → inspect tasks → Build route flo
 During a build, the control pauses and resumes the same search; pausing keeps
 the current best route visible. Changing Target Goals options marks the loaded
 snapshot dirty and requires another load before a new build.
+
+The search explores routes up to 50 actions deep. When it finds a partial
+route, it shows it while continuing to look for a faster one or a complete
+route, until the search finishes or reaches the in-game three-minute budget.
+Complete its steps and rebuild to plan the remaining work.
+
+The **Task grouping** button in Target Goals treats every pickup or turn-in at
+one hub, and every objective within 300 yards, as a single search step:
+- **Fast** (default): groups replace the individual choices. This is much
+  faster and covers more of the route within the depth limit, but optimality
+  is not proven.
+- **Exact**: groups are tried alongside the individual choices.
+- **Off**: no grouping.
+
+Planning ignores the 25-quest log limit. If the route would exceed it, the
+build status names the first step where you need to abandon or turn in quests.
+
+When a quest objective has no known location, the planner can use locations
+from its other objectives as an approximate search area. This is an assumption,
+not a confirmed location; the route and Target Goals identify it as approximate.
+
+Right-click a quest task in the route or Target Goals and select **Blacklist
+quest** to exclude all its stages, including objectives and turn-ins for
+accepted quests. This does not abandon the quest. Its steps, plus any steps
+that depend on them, are removed from the current route immediately. Only the
+location choices next to the gap are updated; the route is not rebuilt. If a
+build is running, the change is applied by the next build instead. Abandoned
+quests and other out-of-order changes are removed from the route the same way.
+Use **View blacklist** on the Quests tab to remove an entry.
 
 ### System boundaries
 
@@ -326,7 +410,17 @@ encodes and decodes exports. Character reads include quest-log snapshots through
 or profession APIs, position through `C_Map`, taxi data through `C_TaxiMap`,
 and the bind location through `GetBindLocation`. Other ports expose Questie
 and LibQuestieDB for quest data, MapWise for route data, and OneForAll for
-class-trainer and reagent data. Bookgiver quests are ordinary Questie quests.
+class-trainer and reagent data. Polestar is optional: ToDoTracker never loads
+or requires the Polestar addon. Only when Polestar is already loaded (its
+Polestar_QuestDB data loads on demand through Polestar's own loader) does it
+act as a fallback; otherwise those objectives stay on the sibling-objective
+approximation or remain unmapped. Polestar
+fills an objective's locations, target names, or start/hand-in records only
+where QuestieDB has none. It adds a missing objective (for example quest
+95124's Lamora's Loot) only when every QuestieDB objective for that quest
+matched a Polestar objective. Polestar never overrides QuestieDB data, only
+live-frame Polestar spawns are used, and its points and details are labelled
+"Polestar" in Task Explorer. Bookgiver quests are ordinary Questie quests.
 The Quests filters can include or exclude quests started by NPC 211022 or
 211033 without querying a separate book catalog.
 
