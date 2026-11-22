@@ -15,7 +15,7 @@ Optimizer.EXACT_ORDER_STOP_LIMIT = EXACT_ORDER_STOP_LIMIT
 Optimizer.EXACT_ORDER_MAX_STATES = EXACT_ORDER_MAX_STATES
 
 local function Number(value)
-  return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function HasWorldPoint(point)

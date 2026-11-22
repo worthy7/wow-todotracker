@@ -47,8 +47,7 @@ local function stringValue(value)
 end
 
 local function finiteNumber(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function displayQuestLevel(record, logRow)

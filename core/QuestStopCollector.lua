@@ -8,7 +8,7 @@ ToDo.QuestStopCollector = Collector
 local QuestObjectiveRules = ToDo.QuestObjectiveRules
 
 local function Number(value)
-  return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function AddUnmapped(rows, source, title, reason, task)

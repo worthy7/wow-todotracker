@@ -8,8 +8,7 @@ ActionState.MAX_QUEST_LOG_SIZE = 40
 local unpackValues = unpack or table.unpack
 
 local function finiteNumber(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function positiveID(value, label)

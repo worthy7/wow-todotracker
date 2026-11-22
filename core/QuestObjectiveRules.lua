@@ -7,7 +7,7 @@ local Rules = {}
 ToDo.QuestObjectiveRules = Rules
 
 local function Number(value)
-  return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 function Rules.Details(objective, fallback)

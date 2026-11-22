@@ -11,8 +11,7 @@ GoalModel.TYPE_BOOKS = "handInBooks"
 local MAX_LEVEL = 60
 
 local function number(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function integer(value, minimum, maximum)

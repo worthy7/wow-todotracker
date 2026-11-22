@@ -62,8 +62,7 @@ local function heapPop(heap)
 end
 
 local function number(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function isInsideDungeon(route, stop)
@@ -1089,8 +1088,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   end
   -- Ranks a node's candidates in one pass: done or inapplicable stops sort
   -- last without a travel estimate, and estimates are kept for the candidate
-  -- loop. Projected candidate states are not kept, so a deep path does not
-  -- retain every sibling's state.
+  -- loop. Ranking checks only the eligibility gates; a candidate is simulated
+  -- when the loop reaches it, so a deep path neither simulates nor retains
+  -- every sibling's state.
   -- A dungeon entry's value is the held-quest work it unlocks, so its rank
   -- (not its cost) is shared among those pending stops; the entry then sorts
   -- early once several of its quests are in the log.
@@ -1131,9 +1131,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       if isDone(node.done, index) then return nil end
       actionEligibilityOptions.done = node.done
       actionEligibilityOptions.captureActions = false
+      actionEligibilityOptions.gatesOnly = true
       local candidate, candidateError, ineligibility =
         GoalActionProvider.GetApplicableAction(stop, index, node, plan,
           actionContext, actionEligibilityOptions)
+      actionEligibilityOptions.gatesOnly = nil
       local entry = {
         candidateError = candidateError,
         ineligibility = ineligibility,
@@ -1802,7 +1804,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       taskSeconds = taskSeconds + pathStep.taskSeconds
       local nextState, nextXPState, _, transitionError =
         GoalActionModel.ApplyStop(currentState, stop, currentXPState,
-          actionContext.catalog)
+          actionContext.catalog, nil, nil, nil,
+          { copyOnWrite = true, captureActions = false })
       if not nextState then
         return nil, transitionError or "A selected goal action could not be simulated."
       end

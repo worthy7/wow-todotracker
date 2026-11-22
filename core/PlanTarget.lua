@@ -10,8 +10,7 @@ PlanTarget.DEFAULT_LEVEL = 60
 local MAX_LEVEL = 60
 
 local function integer(value, minimum, maximum)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
     and value == math.floor(value) and value >= minimum and value <= maximum
 end
 

@@ -5,8 +5,7 @@ local HearthstoneAvailability = {}
 ToDo.HearthstoneAvailability = HearthstoneAvailability
 
 local function number(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function hasWorldPoint(point)

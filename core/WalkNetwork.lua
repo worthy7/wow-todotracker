@@ -19,8 +19,7 @@ local loadedData
 local nodeByPoint = setmetatable({}, { __mode = "k" })
 
 local function Number(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function Straight(a, b)

@@ -158,6 +158,9 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   if requiredLevel and (tonumber(node.state.level) or 0) < requiredLevel then
     return nil, nil, "levelBlocked"
   end
+  -- Candidate ranking only needs the gates; the chosen action is simulated
+  -- when it is expanded.
+  if options.gatesOnly == true then return true end
 
   local actionModel = ToDo.GoalActionModel
   if type(actionModel) ~= "table" or type(actionModel.ApplyStop) ~= "function" then

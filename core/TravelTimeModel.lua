@@ -9,8 +9,7 @@ ToDo.TravelTimeModel = TravelTimeModel
 TravelTimeModel.UNREACHABLE_TRAVEL_TIME = UNREACHABLE_TRAVEL_TIME
 
 local function Number(value)
-  return type(value) == "number" and value == value
-    and value ~= math.huge and value ~= -math.huge
+  return type(value) == "number" and value - value == 0
 end
 
 local function HasWorldPoint(point)
@@ -654,14 +653,15 @@ function TravelTimeModel.Build(options)
 
     local best = WalkTimeBetween(a, b)
     local profile, access = TravelProfile(a), AccessCosts(b)
-    for hub = 1, #hubs do
+    local hubCount = #hubs
+    for hub = 1, hubCount do
       local toHub, fromHub = profile[hub], access[hub]
       if toHub and fromHub then
         local estimate = toHub + fromHub
         if not best or estimate < best then best = estimate end
       end
-      CheckpointWork()
     end
+    CheckpointWork(hubCount)
     best = best or UNREACHABLE_TRAVEL_TIME
     row = row or {}
     routeCostCache[a] = row
