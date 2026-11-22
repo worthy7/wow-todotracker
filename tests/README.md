@@ -503,10 +503,6 @@ The browser, Lua runtime, and usage instructions live in
   objective stops with no activity time, not the quest hand-in fallback.
 - A travel model built inside the route-build coroutine skips work-slice yields
   when it is later reused from a quest event handler outside a coroutine.
-- The walking network's turn points (`WalkNetwork.Path`) route the same
-  Wetlands-to-Ironforge walk through Dun Algaz with a polyline close to the
-  walking estimate; short straight walks have no turns, and different
-  continents or uncovered points have no path.
 - Flight, boat, zeppelin, and tram travel rows are reconstructed from ToDo's
   local transit graph and current player position, without consuming
   `MapWise.RouteUI:Itinerary()`; completed flight legs disappear after arrival.

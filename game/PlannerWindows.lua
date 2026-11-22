@@ -1502,10 +1502,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
     windows.settingsFrame.routeDisplayToggles = {}
     local routeDisplayOptions = {
-      { id = "blizzardWaypoint", label = "Blizzard", help = "Set the Blizzard user waypoint at the place to walk to now (the boarding flight master, dock, or tram when transport is needed, otherwise the task) and supertrack it. MapWise may manage this same waypoint while its route is active.", x = 12, width = 70 },
-      { id = "mapWiseRoute", label = "MapWise", help = "Calculate and display this task's route in MapWise. ToDo Tracker clears only the MapWise route it created.", x = 104, width = 70 },
+      { id = "blizzardWaypoint", label = "Blizzard", help = "Set the Blizzard user waypoint at the place to walk to now (the boarding flight master, dock, or tram when transport is needed, otherwise the task)       and supertrack it. While a MapWise route is active, MapWise keeps this waypoint on the same destination rather than its path checkpoints.", x = 12, width = 70 },
+            { id = "mapWiseRoute", label = "MapWise", help = "Ask MapWise for a walking route to the place to walk to now (the boarding flight master, dock, or tram when transport is needed, otherwise the task). ToDo Tracker clears only the MapWise route it created.", x = 104, width = 70 },
       { id = "tomTomArrow", label = "TomTom", help = "Point a temporary TomTom arrow straight at the place to walk to now: the boarding flight master, dock, or tram when transport is needed, otherwise the task. It is removed when this option is turned off or the route changes.", x = 196, width = 70 },
-      { id = "minimapRoute", label = "Minimap", help = "Draw the walking path to the place to walk to now on the minimap, using ToDo Tracker's precomputed walk network instead of a MapWise route calculation.", x = 288, width = 70 },
     }
     for _, option in ipairs(routeDisplayOptions) do
       local displayID, displayLabel, displayHelp = option.id, option.label, option.help

@@ -357,7 +357,6 @@ loadChunk(ADDON_DIR .. "\\WoW\\CharacterSnapshot.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\RouteSettings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerWindows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
-loadChunk(ADDON_DIR .. "\\game\\MinimapRoute.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerBindings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
@@ -617,30 +616,6 @@ Harness.test("Real quest data: walking estimates follow the terrain network", fu
   Harness.assertEqual("estimate", openSource)
   Harness.assertEqual(500 * WalkNetwork.DETOUR_FACTOR, openYards)
   Harness.assertNil(WalkNetwork.Yards(riggs, { c = 1, x = riggs.x, y = riggs.y }))
-end)
-
-Harness.test("Real quest data: walking turns lead around the mountains", function()
-  local WalkNetwork, Geometry = ToDo.WalkNetwork, ToDo.WorldGeometry
-  local riggs = { c = 0, x = -3762.8, y = -723.7 }
-  local bink = { c = 0, x = -4613.0, y = -929.0 }
-  local turns = WalkNetwork.Path(riggs, bink)
-  Harness.assertTrue(type(turns) == "table" and #turns >= 3,
-    "the Wetlands-to-Ironforge walk turns through Dun Algaz")
-  local length, previous = 0, riggs
-  for _, turn in ipairs(turns) do
-    Harness.assertEqual(0, turn.c)
-    length = length + Geometry.Distance(previous, turn)
-    previous = turn
-  end
-  length = length + Geometry.Distance(previous, bink)
-  local straight, yards = Geometry.Distance(riggs, bink), WalkNetwork.Yards(riggs, bink)
-  Harness.assertTrue(length > straight * 4, "the turns avoid the direct mountain line: " .. length)
-  Harness.assertTrue(length > yards * 0.5 and length < yards * 1.5,
-    "the turn polyline matches the walking estimate: " .. length .. " vs " .. yards)
-
-  Harness.assertEqual(0, #WalkNetwork.Path(riggs, { c = 0, x = -3700, y = -700 }))
-  Harness.assertNil(WalkNetwork.Path(riggs, { c = 1, x = riggs.x, y = riggs.y }))
-  Harness.assertNil(WalkNetwork.Path(riggs, { c = 0, x = 90000, y = 90000 }))
 end)
 
 Harness.test("Real quest data: Quest 1175 uses objective-text kill counts for XP", function()

@@ -19,7 +19,6 @@ local routeDisplayDefaults = {
   blizzardWaypoint = true,
   mapWiseRoute = false,
   tomTomArrow = false,
-  minimapRoute = true,
 }
 local QUEST_OBJECTIVE_FALLBACKS = {
   { id = "all", label = "All sources (nearest)", categories = { "auctionHouse", "farming", "crafting" } },
@@ -132,6 +131,7 @@ function Settings.NormalizeInPlace(db)
   db.sources = nil
   db.taskFilters = nil
   db.routeDisplays = type(db.routeDisplays) == "table" and db.routeDisplays or {}
+  db.routeDisplays.minimapRoute = nil
   db.availableQuestBlacklist = type(db.availableQuestBlacklist) == "table"
     and db.availableQuestBlacklist or {}
   db.classSkillBlacklist = type(db.classSkillBlacklist) == "table"

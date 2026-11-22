@@ -314,9 +314,9 @@ signals this client emits.
 - **Source state:** None.
 - **Evaluate:** The active step's walk target (boarding transport hub or the
   task location) is recomputed from the player position. When it is
-  unchanged nothing happens; otherwise the TomTom arrow, Blizzard waypoint
-  (unless MapWise owns it), and minimap route are retargeted and diagnostics
-  log "retargeted … route unchanged".
+  unchanged nothing happens; otherwise the step is re-navigated, retargeting
+  the TomTom arrow, Blizzard waypoint, and optional MapWise route, and
+  diagnostics log "retargeted … route unchanged".
 - **Reorder:** No. Retargeting navigation never rebuilds or reorders the route;
   the other handlers above still apply to the zone and world events.
 

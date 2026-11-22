@@ -75,6 +75,15 @@ factions, such as Booty Bay (IDs 18 and 19), Light's Hope Chapel (67 and 68),
 and Thorium Point (74 and 75). Keep those as separate taxi nodes unless other
 evidence proves they are duplicates.
 
+`C_TaxiMap.GetAllTaxiNodes` needs `Vector2DMixin` to be present in the
+calling file's own (raw) environment table. Observed in saved
+`flightPathLog` entries: after a refactor dropped
+`FlightPathKnowledge.EnsureSharedMapVectors` from the capture path, every map
+with rows failed with `unable to find mixin or metatable (Vector2DMixin)`,
+while maps with zero rows succeeded, so no new snapshots were saved.
+`CaptureTaxiMapSnapshot` now ensures the mixin before scanning. A live
+re-check after the fix is still pending.
+
 ## Legacy and current-flight-master evidence
 
 The map list included suspicious records:
