@@ -387,6 +387,35 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(satisfied)
   end)
 
+  Harness.test("world-object item sources are used only when nothing else supplies the item", function()
+    local isolated = {}
+    loadAddonChunk("QuestObjectiveRules.lua", isolated)
+    local itemCandidates = isolated.QuestObjectiveRules.ItemSourceCandidates
+    -- Silver Bar (quest 2199): QuestieDB lists only chests, but it is auctionable.
+    local chest = { c = 0, x = 10, y = 20, targetName = "Battered Chest" }
+    local silverBar = {
+      questieObjectDropPoints = { chest },
+      auctionHousePoints = { { c = 0, x = 50, y = 50, targetName = "Auctioneer" } },
+    }
+    local all = { "auctionHouse", "farming", "crafting" }
+    local points = itemCandidates(silverBar, all,
+      { { c = 0, x = 10, y = 20, targetName = "Battered Chest" } })
+    Harness.assertEqual(1, #points, "the catalog's copy of the chest is dropped too")
+    Harness.assertEqual("auctionHouse", points[1].itemSourceCategory)
+
+    local mobDrop = { questieObjectDropPoints = { chest },
+      questieMobDropPoints = { { c = 0, x = 30, y = 40 } } }
+    points = itemCandidates(mobDrop, all)
+    Harness.assertEqual(1, #points)
+    Harness.assertEqual(30, points[1].x, "mob drops win over chests")
+
+    points = itemCandidates({ questieObjectDropPoints = { chest } }, all, { chest })
+    Harness.assertEqual(1, #points, "a chest-only item still has a location")
+    Harness.assertEqual("farming", points[1].itemSourceCategory)
+    points = itemCandidates({ questieObjectDropPoints = { chest } }, {})
+    Harness.assertEqual("questData", points[1].itemSourceCategory)
+  end)
+
   Harness.test("task icons vary by quest objective kind", function()
     local iconForStep = ToDo.QuestRoute.IconForStep
     Harness.assertEqual("Interface\\Icons\\INV_Sword_04",

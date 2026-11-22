@@ -357,6 +357,7 @@ loadChunk(ADDON_DIR .. "\\WoW\\CharacterSnapshot.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\RouteSettings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerWindows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\MinimapRoute.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerBindings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())

@@ -108,6 +108,7 @@ local function loadAddonChunk(fileName, ToDo)
     loadAddonChunk("RouteSettings.lua", ToDo)
     loadAddonChunk("PlannerWindows.lua", ToDo)
     loadAddonChunk("FutureQuestItemTooltip.lua", ToDo)
+    loadAddonChunk("MinimapRoute.lua", ToDo)
   end
   local path = resolveAddonPath(fileName)
   local chunk, loadError = loadfile(path)

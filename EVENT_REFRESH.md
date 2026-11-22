@@ -307,6 +307,19 @@ signals this client emits.
 - **Evaluate / recollect / reorder:** No. A zone transition alone does not
   change task data or rebuild the installed route.
 
+### The walk-now target may change
+
+- **Detect:** `PLAYER_CONTROL_GAINED` (for example landing from a flight),
+  `ZONE_CHANGED_NEW_AREA`, and `PLAYER_ENTERING_WORLD`.
+- **Source state:** None.
+- **Evaluate:** The active step's walk target (boarding transport hub or the
+  task location) is recomputed from the player position. When it is
+  unchanged nothing happens; otherwise the TomTom arrow, Blizzard waypoint
+  (unless MapWise owns it), and minimap route are retargeted and diagnostics
+  log "retargeted … route unchanged".
+- **Reorder:** No. Retargeting navigation never rebuilds or reorders the route;
+  the other handlers above still apply to the zone and world events.
+
 ### The hearthstone bind location changes
 
 - **Detect:** `HEARTHSTONE_BOUND`; the handler compares the recorded destination

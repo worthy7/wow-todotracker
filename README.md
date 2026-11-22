@@ -119,13 +119,21 @@ measurement; `--continent`, `--cell`, `--radius`, `--neighbors`, and `--out`
 adjust the build). `--reuse` recomputes only the detour ratios from the
 measured edges already in the output file (about 20 seconds).
 
-The TomTom arrow option follows the same network: when the current task is a
-walk the network covers, `WalkNetwork.Path` returns the significant turn
-points (shortest node path, simplified to turns that leave the straight line
-by more than 60 yd), and the arrow points at one turn at a time, titled
-"walk via i/n". Coming within 50 yd of a turn advances the arrow to the next
-turn and finally to the task. The turns are recomputed whenever navigation to
-the task restarts; uncovered or straight walks point directly at the task.
+The TomTom arrow and Blizzard waypoint point at the place to walk to now:
+the boarding flight master, boat or zeppelin dock, or tram station when the
+planned travel to the task starts with transport (the first leg of
+`RouteOrdering.TravelPath`), otherwise the task location (or a dungeon
+entrance). The target is re-evaluated on `PLAYER_CONTROL_GAINED` (landing),
+`ZONE_CHANGED_NEW_AREA`, and `PLAYER_ENTERING_WORLD`.
+
+The separate "Minimap route" option draws the walk to that target on the
+minimap from the precomputed network, without a MapWise calculation:
+`WalkNetwork.Path` returns the significant turn points (shortest node path,
+simplified to turns that leave the straight line by more than 60 yd). A turn
+is dropped once the player is within 15 yd of it or has walked past it, and
+the path is recomputed (at most once a second) when the player strays more
+than 60 yd from the current leg. Uncovered walks draw a straight line. The
+MapWise route option is unchanged and independent.
 
 Source preparation resolves Questie/book/map-marker locations before planning.
 XP-grind action construction also receives resolved enemy locations, separately

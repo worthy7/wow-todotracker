@@ -1,6 +1,6 @@
 return function(Harness, fixtures, loadAddonChunk)
-  local function loadPlanner(player)
-    local namespace = {}
+  local function loadPlanner(player, namespace)
+    namespace = namespace or {}
     for _, fileName in ipairs({
       "IntegrationPorts.lua",
       "ActionState.lua",
@@ -65,6 +65,145 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertStringContains(status, "removed from the route")
     end)
     ToDo.Ports.Set("wow", oldGame)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("mounted travel speed is ignored when the client returns a secret value", function()
+    local game = fixtures.FakeWoWClient.new()
+    game.IsMounted = function() return true end
+    game.GetUnitSpeed = function() return 0, 14 end
+    local oldGame = ToDo.Ports.Get("wow")
+    ToDo.Ports.Set("wow", game)
+    local function mountOption()
+      for _, option in ipairs(ToDo.WorldContext.Movement()) do
+        if option.name == "Current mount" then return option end
+      end
+    end
+    local ok, failure = pcall(function()
+      Harness.assertEqual(14, mountOption().speed)
+      game.issecretvalue = function(value) return value == 14 end
+      Harness.assertNil(mountOption(), "a secret speed must not be compared")
+    end)
+    ToDo.Ports.Set("wow", oldGame)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("navigation points at the boarding flight master, then the task after landing", function()
+    local game = fixtures.FakeWoWClient.new()
+    local waypoints, minimapTargets = {}, {}
+    game.TomTom = {
+      AddWaypoint = function(_, map, x, y, options)
+        waypoints[#waypoints + 1] = { map = map, x = x, y = y, title = options.title }
+        return #waypoints
+      end,
+      RemoveWaypoint = function() end,
+    }
+    local captured
+    local namespace = setmetatable({}, {
+      __newindex = function(target, key, value)
+        if key == "AttachPlannerWindows" then
+          local attach = value
+          value = function(windows, read, actions)
+            captured = { read = read, actions = actions }
+            return attach(windows, read, actions)
+          end
+        end
+        rawset(target, key, value)
+      end,
+    })
+    local planner = loadPlanner(game, namespace)
+    planner.MinimapRoute = {
+      Show = function(point) minimapTargets[#minimapTargets + 1] = point return true end,
+      Clear = function() end,
+    }
+    local settings = planner.RouteAnalysis.InitializeSavedVariables({})
+    settings.routeDisplays = {
+      blizzardWaypoint = false, mapWiseRoute = false, tomTomArrow = true, minimapRoute = true,
+    }
+    local flightMaster = { c = 0, x = 10, y = 10, zone = "1429", mx = 0.4, my = 0.6 }
+    local task = { c = 0, x = 1000, y = 1000, zone = "1436", mx = 0.5, my = 0.5 }
+    planner.RouteOrdering.TravelPath = function(from)
+      if from.x < 500 then return { { k = "flight", a = flightMaster, b = { c = 0, x = 990, y = 990 } } } end
+      return {}
+    end
+    table.insert(captured.read.Route(), {
+      kind = "objective", questTitle = "Red Silk Bandanas", objectiveText = "Collect bandanas", point = task,
+    })
+
+    game.worldPosition = { c = 0, x = 0, y = 0 }
+    local routed, message = captured.actions.RouteToStep(1)
+    Harness.assertTrue(routed, message)
+    Harness.assertEqual(1429, waypoints[#waypoints].map, "the arrow points at the flight master")
+    Harness.assertEqual(0.4, waypoints[#waypoints].x)
+    Harness.assertStringContains(waypoints[#waypoints].title, "Flight master for Red Silk Bandanas")
+    Harness.assertEqual(flightMaster, minimapTargets[#minimapTargets])
+
+    local shown = #waypoints
+    planner.HandleAddonEvent("PLAYER_CONTROL_GAINED")
+    Harness.assertEqual(shown, #waypoints, "nothing changes while the flight is still ahead")
+
+    game.worldPosition = { c = 0, x = 990, y = 990 }
+    planner.HandleAddonEvent("PLAYER_CONTROL_GAINED")
+    Harness.assertEqual(1436, waypoints[#waypoints].map, "after landing the arrow points at the task")
+    Harness.assertStringContains(waypoints[#waypoints].title, "Collect bandanas")
+    Harness.assertEqual(task, minimapTargets[#minimapTargets])
+  end)
+
+  Harness.test("minimap route draws the walk through turns and drops reached turns", function()
+    local game = fixtures.FakeWoWClient.new()
+    local function newWidget()
+      local widget = { shown = true, lines = {} }
+      function widget.Show(self) self.shown = true end
+      function widget.Hide(self) self.shown = false end
+      function widget.SetStartPoint(self, _, _, x, y) self.start = { x, y } end
+      function widget.SetEndPoint(self, _, _, x, y) self.finish = { x, y } end
+      function widget.CreateLine(self)
+        local line = newWidget()
+        self.lines[#self.lines + 1] = line
+        return line
+      end
+      function widget.GetWidth() return 140 end
+      function widget.GetHeight() return 140 end
+      function widget.GetFrameLevel() return 1 end
+      return setmetatable(widget, { __index = function() return function() end end })
+    end
+    local frame
+    game.CreateFrame = function() frame = newWidget() return frame end
+    game.Minimap = newWidget()
+    game.C_Minimap = { GetViewRadius = function() return 200 end }
+    game.GetCVar = function() return "0" end
+    game.GetMinimapShape = function() return "ROUND" end
+    local north, west = 0, 0
+    game.UnitPosition = function() return north, west, 0, 0 end
+    local oldGame, oldNetwork = ToDo.Ports.Get("wow"), ToDo.WalkNetwork
+    ToDo.Ports.Set("wow", game)
+    ToDo.WalkNetwork = { Path = function() return { { c = 0, x = 0, y = 100 } } end }
+    local function round(value) return math.floor(value + 0.5) end
+    local function shownLines()
+      local lines = {}
+      for _, line in ipairs(frame.lines or {}) do
+        if line.shown then lines[#lines + 1] = line end
+      end
+      return lines
+    end
+    local ok, failure = pcall(function()
+      Harness.assertTrue(ToDo.MinimapRoute.Show({ c = 0, x = 100, y = 100 }))
+      local lines = shownLines()
+      Harness.assertEqual(2, #lines, "player to turn, then turn to target")
+      Harness.assertEqual(-35, round(lines[1].finish[1]), "the turn is 100 yards east on a 200-yard radius")
+      Harness.assertEqual(0, round(lines[1].finish[2]))
+      Harness.assertEqual(35, round(lines[2].finish[2]))
+
+      west = 95
+      Harness.assertEqual(1, ToDo.MinimapRoute.Draw(), "a reached turn is dropped")
+      Harness.assertEqual(35, round(shownLines()[1].finish[2]))
+
+      ToDo.MinimapRoute.Clear()
+      Harness.assertEqual(0, #shownLines())
+      Harness.assertFalse(frame.shown)
+    end)
+    ToDo.Ports.Set("wow", oldGame)
+    ToDo.WalkNetwork = oldNetwork
     Harness.assertTrue(ok, tostring(failure))
   end)
 

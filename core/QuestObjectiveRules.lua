@@ -142,12 +142,25 @@ end
 function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
   local selected, candidates, seen, detailsByCategory = {}, {}, {}, {}
   for _, category in ipairs(categories or {}) do selected[category] = true end
-  local function addCandidates(category, points)
+  -- World objects such as chests are a last resort: they are used only when
+  -- no mob drop, vendor, Auction House, crafting, or marker location exists.
+  local objectDropKeys, deferredObjectDrops = {}, {}
+  local objectDropPoints = itemSources and itemSources.questieObjectDropPoints
+  for _, point in ipairs(type(objectDropPoints) == "table" and objectDropPoints or {}) do
+    if type(point) == "table" then
+      objectDropKeys[tostring(point.c) .. ":" .. tostring(point.x) .. ":"
+        .. tostring(point.y)] = true
+    end
+  end
+  local function addCandidates(category, points, objectDrops)
     for _, candidate in ipairs(type(points) == "table" and points or {}) do
       if type(candidate) == "table" and Number(candidate.c)
         and Number(candidate.x) and Number(candidate.y) then
         local key = category .. ":" .. candidate.c .. ":" .. candidate.x .. ":" .. candidate.y
-        if not seen[key] then
+        if not objectDrops and objectDropKeys[candidate.c .. ":"
+            .. candidate.x .. ":" .. candidate.y] then
+          deferredObjectDrops[#deferredObjectDrops + 1] = candidate
+        elseif not seen[key] then
           seen[key] = true
           local point = {}
           for field, value in pairs(candidate) do point[field] = value end
@@ -163,7 +176,6 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
         addCandidates(category, itemSources and itemSources.auctionHousePoints)
       elseif category == "farming" then
         addCandidates(category, itemSources and itemSources.questieMobDropPoints)
-        addCandidates(category, itemSources and itemSources.questieObjectDropPoints)
         addCandidates(category, itemSources and itemSources.farmingPoints)
         addCandidates(category, extraFarmingPoints)
       else
@@ -180,11 +192,15 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
   end
   if not next(selected) then
     addCandidates("questData", itemSources and itemSources.questieMobDropPoints)
-    addCandidates("questData", itemSources and itemSources.questieObjectDropPoints)
     addCandidates("questData", extraFarmingPoints)
   end
   -- Vendor purchases are part of the quest's own data, not a sourcing choice.
   addCandidates("vendor", itemSources and itemSources.vendorPoints)
+  if #candidates == 0 and (selected.farming or not next(selected)) then
+    local category = selected.farming and "farming" or "questData"
+    addCandidates(category, objectDropPoints, true)
+    addCandidates(category, deferredObjectDrops, true)
+  end
   local vendorDetails = itemSources and itemSources.fallbackDetails
     and itemSources.fallbackDetails.vendor
   if type(vendorDetails) == "table" then detailsByCategory.vendor = vendorDetails end

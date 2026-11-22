@@ -19,6 +19,7 @@ local routeDisplayDefaults = {
   blizzardWaypoint = true,
   mapWiseRoute = false,
   tomTomArrow = false,
+  minimapRoute = true,
 }
 local QUEST_OBJECTIVE_FALLBACKS = {
   { id = "all", label = "All sources (nearest)", categories = { "auctionHouse", "farming", "crafting" } },

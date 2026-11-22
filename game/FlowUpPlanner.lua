@@ -24,8 +24,7 @@ local sourceTaskCountDetails = {}
 local unmappedGroups = {}
 local immediateWaypointHandoff
 local tomTomWaypointUID
-local tomTomLeg
-local TOMTOM_TURN_ARRIVAL_YARDS = 50
+local walkNavigation
 local mapwiseRouteOwned = false
 local mapwiseRouteGoal
 local mapwiseRouteActiveRoute
@@ -4077,7 +4076,6 @@ end
 
 local function RemoveTomTomWaypoint()
   local hadWaypoint = tomTomWaypointUID ~= nil
-  tomTomLeg = nil
   local removed, message = ClearTomTomWaypoint()
   if removed and hadWaypoint then
     ToDo.LogDiagnostic("Route navigation", "Removed ToDo Tracker's temporary TomTom waypoint.")
@@ -4085,74 +4083,27 @@ local function RemoveTomTomWaypoint()
   return removed, message
 end
 
--- Shows the leg's next walking turn, or its destination after the last turn.
--- Reaching a turn advances the arrow to the following one.
-local function ShowTomTomLeg(leg)
-  local removed, removeMessage = ClearTomTomWaypoint()
-  if not removed then return false, removeMessage end
-  local map, x, y
-  while leg.index <= #leg.turns do
-    map, x, y = TomTomMapPoint(leg.turns[leg.index])
-    if map then break end
-    leg.index = leg.index + 1
-  end
-  local isTurn = leg.index <= #leg.turns
-  if not isTurn then map, x, y = TomTomMapPoint(leg.point) end
-  if not map then return false, "MapWise could not convert this task to TomTom map coordinates." end
-  local options = {
-    title = isTurn and string.format("%s (walk via %d/%d)", leg.title, leg.index, #leg.turns)
-      or leg.title,
-    persistent = false,
-    crazy = true,
-    from = "ToDoTracker",
-  }
-  if isTurn then
-    local callbacks = TomTom:DefaultCallbacks({ cleardistance = 0, arrivaldistance = 0 })
-    callbacks.distance = {
-      [TOMTOM_TURN_ARRIVAL_YARDS] = function(_, uid)
-        if tomTomLeg ~= leg or uid ~= tomTomWaypointUID then return end
-        leg.index = leg.index + 1
-        local shown, warning = ShowTomTomLeg(leg)
-        if not shown then ToDo.LogDiagnostic("Route navigation", "TomTom: " .. tostring(warning)) end
-      end,
-    }
-    options.callbacks = callbacks
-  end
-  local added, uid = pcall(TomTom.AddWaypoint, TomTom, map, x, y, options)
-  if not added or not uid then
-    return false, "TomTom could not add the route waypoint: " .. tostring(uid)
-  end
-  tomTomWaypointUID, tomTomLeg = uid, leg
-  return true
-end
-
-local function AddTomTomWaypoint(step)
+-- The arrow points straight at the place to walk to now; walking turns are
+-- drawn by the minimap route instead.
+local function AddTomTomWaypoint(point, title)
   local removed, removeMessage = RemoveTomTomWaypoint()
   if not removed then return false, removeMessage end
   if type(TomTom) ~= "table" or type(TomTom.AddWaypoint) ~= "function" then
     return false, "TomTom is not loaded; its arrow could not be enabled."
   end
-  local title = "ToDo Tracker: " .. tostring(step.questTitle or "Task")
-  if step.objectiveText then
-    title = title .. " - " .. tostring(step.objectiveText)
-  elseif step.kind == "turnin" then
-    title = title .. " - turn in"
+  local map, x, y = TomTomMapPoint(point)
+  if not map then return false, "MapWise could not convert this task to TomTom map coordinates." end
+  local added, uid = pcall(TomTom.AddWaypoint, TomTom, map, x, y, {
+    title = title,
+    persistent = false,
+    crazy = true,
+    from = "ToDoTracker",
+  })
+  if not added or not uid then
+    return false, "TomTom could not add the route waypoint: " .. tostring(uid)
   end
-  local turns = {}
-  local network = ToDo.WalkNetwork
-  if HasWorldPoint(step.point) and type(network) == "table"
-    and type(network.Path) == "function" and type(TomTom.DefaultCallbacks) == "function"
-    and type(ToDo.WorldContext) == "table" and type(ToDo.WorldContext.Player) == "function" then
-    local playerOK, player = pcall(ToDo.WorldContext.Player)
-    if playerOK and HasWorldPoint(player) then
-      local pathOK, path = pcall(network.Path, player, step.point)
-      if pathOK and type(path) == "table" then turns = path end
-    end
-  end
-  local shown, message = ShowTomTomLeg({ point = step.point, title = title, turns = turns, index = 1 })
-  if not shown then return false, message end
-  ToDo.LogDiagnostic("Route navigation", string.format(
-    "Added a temporary TomTom waypoint for the current route task (%d walking turns).", #turns))
+  tomTomWaypointUID = uid
+  ToDo.LogDiagnostic("Route navigation", "Added a temporary TomTom waypoint: " .. tostring(title))
   return true
 end
 
@@ -4312,6 +4263,39 @@ ToDo.RouteOrdering.GetTravelLegs = function(origin, destination)
   return legs
 end
 
+local BOARDING_LABELS = {
+  flight = "Flight master",
+  boat = "Boat dock",
+  zeppelin = "Zeppelin dock",
+  tram = "Tram station",
+}
+
+-- The place to walk to right now: the boarding point of the first flight,
+-- boat, zeppelin, or tram on the way to the task, else the task itself.
+ToDo.RouteOrdering.WalkTarget = function(step)
+  local travelPath = ToDo.RouteOrdering.TravelPath
+  local context = ToDo.WorldContext
+  if type(travelPath) == "function" and type(context) == "table"
+    and type(context.Player) == "function" then
+    local playerOK, player = pcall(context.Player)
+    if playerOK and HasWorldPoint(player) then
+      local legsOK, legs = pcall(travelPath, player, step.point)
+      local first = legsOK and type(legs) == "table" and legs[1]
+      if type(first) == "table" and HasWorldPoint(first.a) then
+        return first.a, string.format("ToDo Tracker: %s for %s",
+          BOARDING_LABELS[first.k] or "Transport", tostring(step.questTitle or "the next task"))
+      end
+    end
+  end
+  local title = "ToDo Tracker: " .. tostring(step.questTitle or "Task")
+  if step.objectiveText then
+    title = title .. " - " .. tostring(step.objectiveText)
+  elseif step.kind == "turnin" then
+    title = title .. " - turn in"
+  end
+  return step.point, title
+end
+
 ToDo.RouteOrdering.GetTravelLegsForStops = function(origin, stops, firstIndex, bindPoint)
   local legsByStep, legCount = {}, 0
   firstIndex = math.max(1, math.floor(tonumber(firstIndex) or 1))
@@ -4458,8 +4442,34 @@ local function StopOwnedMapWiseRoute()
   return true, warningMessage
 end
 
+-- Points TomTom and the minimap route at the place to walk to now. Returns
+-- their warnings, if any.
+local function ShowWalkDisplays(point, title)
+  local displays = db and db.routeDisplays or {}
+  local tomTomMessage, minimapMessage
+  if displays.tomTomArrow == true then
+    local added, warning = AddTomTomWaypoint(point, title)
+    if not added then tomTomMessage = warning end
+  else
+    local removed, warning = RemoveTomTomWaypoint()
+    if not removed then tomTomMessage = warning end
+  end
+  local minimap = ToDo.MinimapRoute
+  if displays.minimapRoute ~= true then
+    if type(minimap) == "table" then minimap.Clear() end
+  elseif type(minimap) ~= "table" then
+    minimapMessage = "The minimap route is unavailable."
+  else
+    local shown, warning = minimap.Show(point)
+    if not shown then minimapMessage = warning end
+  end
+  return tomTomMessage, minimapMessage
+end
+
 local function ClearToDoRouteDisplays()
   mapWiseRouteGeneration = mapWiseRouteGeneration + 1
+  walkNavigation = nil
+  if type(ToDo.MinimapRoute) == "table" then ToDo.MinimapRoute.Clear() end
   local warnings = {}
   local stopped, stopMessage = StopOwnedMapWiseRoute()
   if not stopped or stopMessage and stopMessage ~= "" then warnings[#warnings + 1] = stopMessage end
@@ -4549,8 +4559,18 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
     if mapwiseRouteOwned then mapwiseRouteActiveRoute = nil end
   end
 
+  local walkPoint, walkTitle
+  if navigationPoint then
+    walkPoint = targetPoint
+    walkTitle = "ToDo Tracker: " .. tostring(navigationTitle or "Flight master")
+  else
+    walkPoint, walkTitle = ToDo.RouteOrdering.WalkTarget(step)
+  end
+  walkNavigation = { stepIndex = index, point = walkPoint }
+
   local nativeEnabled = db and db.routeDisplays and db.routeDisplays.blizzardWaypoint == true
   local tomTomEnabled = db and db.routeDisplays and db.routeDisplays.tomTomArrow == true
+  local minimapEnabled = db and db.routeDisplays and db.routeDisplays.minimapRoute == true
   local nativeMessage
   local ownedRoute
   if mapwiseRouteOwned and type(routeUI) == "table" and routeUI.goal == mapwiseRouteGoal
@@ -4572,7 +4592,7 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
       local applied, warning = SetMapWiseNativeWaypoint(ownedRoute, true)
       if not applied then nativeMessage = warning end
     elseif not (sameMapWiseRoute and mapwiseRouteOwned and mapwiseRouteActiveRoute) then
-      local waypointState, warning = PlaceImmediateWaypoint(targetPoint)
+      local waypointState, warning = PlaceImmediateWaypoint(walkPoint)
       immediateWaypointHandoff = waypointState or immediateWaypointHandoff
       nativeMessage = nativeMessage or warning
       if not waypointState and not nativeMessage then
@@ -4594,22 +4614,7 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
     end
   end
 
-  local tomTomMessage
-  if tomTomEnabled then
-    local navigationStep = step
-    if navigationPoint then
-      navigationStep = {
-        point = targetPoint,
-        questTitle = navigationTitle or "Flight master",
-        objectiveText = "Board flight here",
-      }
-    end
-    local added, warning = AddTomTomWaypoint(navigationStep)
-    if not added then tomTomMessage = warning end
-  else
-    local removed, warning = RemoveTomTomWaypoint()
-    if not removed then tomTomMessage = warning end
-  end
+  local tomTomMessage, minimapMessage = ShowWalkDisplays(walkPoint, walkTitle)
 
   local mapWiseMessage
   if useMapWise then
@@ -4630,7 +4635,10 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
       if type(modernUI) == "table" and type(modernUI.Activate) == "function" then
         modernUI:Activate("route")
       end
-      if routeUI:RouteTo(targetPoint, true) then
+      -- MapWise can raise errors (e.g. comparing secret unit-speed values);
+      -- keep them from aborting the click's other waypoint providers.
+      local routedOK, routed = pcall(routeUI.RouteTo, routeUI, targetPoint, true)
+      if routedOK and routed then
         mapwiseRouteOwned = true
         mapwiseRouteGoal = routeUI.goal
         mapwiseRouteActiveRoute = nil
@@ -4642,6 +4650,8 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
         else
           mapWiseMessage = selectionMessage
         end
+      elseif not routedOK then
+        mapWiseMessage = "MapWise failed to plan this route: " .. tostring(routed)
       else
         mapWiseMessage = "MapWise could not start routing to this objective."
       end
@@ -4663,10 +4673,40 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
   else
     messages[#messages + 1] = "TomTom arrow off."
   end
+  if minimapEnabled then
+    messages[#messages + 1] = minimapMessage and ("Minimap: " .. minimapMessage) or "Minimap route enabled."
+  else
+    messages[#messages + 1] = "Minimap route off."
+  end
   if stopMessage and stopMessage ~= "" then messages[#messages + 1] = stopMessage end
   ToDo.LogDiagnostic("Route navigation", string.format("Step %d navigation result: %s",
     index, table.concat(messages, " ")))
   return true, table.concat(messages, " ")
+end
+
+-- Landing, zone changes, and loading screens can carry the player past a
+-- boarding point; retarget the walk-now displays without touching the route.
+local function RefreshWalkNavigation(event)
+  local current = walkNavigation
+  local step = current and current.stepIndex == activeStepIndex and routeSteps[current.stepIndex]
+  if not step or not HasWorldPoint(step.point) then return false end
+  local point, title = ToDo.RouteOrdering.WalkTarget(step)
+  if SameWorldPoint(point, current.point) then return false end
+  current.point = point
+  local warnings = {}
+  if db and db.routeDisplays and db.routeDisplays.blizzardWaypoint == true and not mapwiseRouteOwned then
+    local waypointState, warning = PlaceImmediateWaypoint(point)
+    immediateWaypointHandoff = waypointState or immediateWaypointHandoff
+    warnings[#warnings + 1] = warning
+  end
+  local tomTomMessage, minimapMessage = ShowWalkDisplays(point, title)
+  warnings[#warnings + 1] = tomTomMessage
+  warnings[#warnings + 1] = minimapMessage
+  ToDo.LogDiagnostic("Route navigation", string.format(
+    "%s: retargeted step %d navigation to %s; route unchanged.%s",
+    tostring(event), current.stepIndex, title,
+    #warnings > 0 and (" " .. table.concat(warnings, " ")) or ""))
+  return true
 end
 
 ToDo.RouteActionIntegration = ToDo.RouteActionIntegration or {}
@@ -4967,7 +5007,6 @@ ToDo.RouteActionIntegration.AppendUnplannedQuestTasks = function(stops, unmapped
     routeSteps.estimatedTravelSeconds = nil
     routeSteps.estimatedTotalSeconds = nil
     ToDo.RouteOrdering.TravelLegCache = nil
-    ToDo.RouteOrdering.TravelPath = nil
     ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
       routeSteps, routeTravelTime, db and db.hearthstoneDestination)
     RenderOpenWindows()
@@ -5106,7 +5145,6 @@ function ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, descript
 
   ToDo.RouteOrdering.TravelLegCache = nil
   ToDo.RouteOrdering.TaskEdges = nil
-  ToDo.RouteOrdering.TravelPath = nil
   local remapped = 0
   if type(routeTravelTime) == "function" then
     for _, gapIndex in ipairs(gaps) do
@@ -5212,7 +5250,6 @@ function ToDo.RouteActionIntegration.ReconcileBookPickup(itemID, trigger)
 
   ToDo.RouteOrdering.TravelLegCache = nil
   ToDo.RouteOrdering.TaskEdges = nil
-  ToDo.RouteOrdering.TravelPath = nil
   ToDo.RouteActionIntegration.RefreshRouteEstimates()
 
   local actionMessage = string.format(
@@ -5425,7 +5462,6 @@ function ToDo.RouteActionIntegration.ApplyConfirmation(index, result, trigger)
       end
       if activeStepIndex > #routeSteps then activeStepIndex = nil end
     end
-    ToDo.RouteOrdering.TravelPath = nil
     ToDo.RouteActionIntegration.RefreshRouteEstimates()
     ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.TaskEdges
       or ToDo.RouteOrdering.BuildTaskEdges(
@@ -5495,7 +5531,6 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
         end
       end
       ToDo.RouteOrdering.TravelLegCache = nil
-      ToDo.RouteOrdering.TravelPath = nil
       ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
         routeSteps, routeTravelTime, db and db.hearthstoneDestination)
       RouteBuildLog(event,
@@ -6001,7 +6036,6 @@ function ToDo.RouteActionIntegration.ReconcileClassSkillObjectives(event)
     "Updated %d planned class-skill task(s) in place; %d completed. Route order unchanged.",
     updatedCount, newlySatisfied))
   ToDo.RouteOrdering.TravelLegCache = nil
-  ToDo.RouteOrdering.TravelPath = nil
   ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
     routeSteps, routeTravelTime, db and db.hearthstoneDestination)
   if activeStepIndex then
@@ -6053,6 +6087,7 @@ local function ToggleRouteDisplay(id, enabled)
     blizzardWaypoint = "Blizzard waypoint",
     mapWiseRoute = "MapWise route",
     tomTomArrow = "TomTom arrow",
+    minimapRoute = "Minimap route",
   })[id] or tostring(id)
   local preference = enabled and "enabled" or "disabled"
   if #routeSteps == 0 then
@@ -9702,6 +9737,11 @@ ToDo.HandleAddonEvent = function(event, ...)
   if event ~= "QUEST_LOG_UPDATE" and event ~= "QUEST_WATCH_UPDATE"
     and event ~= "QUEST_ACCEPTED" and event ~= "QUEST_TURNED_IN" then
     questLogStateTracker:ClearPendingQuestLogUpdate()
+  end
+  if event == "PLAYER_CONTROL_GAINED" or event == "ZONE_CHANGED_NEW_AREA"
+    or event == "PLAYER_ENTERING_WORLD" then
+    RefreshWalkNavigation(event)
+    if event == "PLAYER_CONTROL_GAINED" then return end
   end
   if event == "BAG_UPDATE_DELAYED" then
     if windows.frame and windows.frame.buildingRoute and windows.frame.goalSearchActive then

@@ -280,6 +280,11 @@ function Context.Movement()
   if type(game.IsMounted) == "function" and type(game.GetUnitSpeed) == "function" then
     local mountedOK, mounted = pcall(game.IsMounted)
     local speedOK, _, runSpeed = pcall(game.GetUnitSpeed, "player")
+    -- Clients with secret values reject addon comparisons of a secret speed.
+    if speedOK and type(game.issecretvalue) == "function"
+      and game.issecretvalue(runSpeed) then
+      speedOK = false
+    end
     if mountedOK and (mounted == true or mounted == 1)
       and speedOK and number(runSpeed) and runSpeed > 7 and runSpeed <= 28 then
       options[#options + 1] = {
