@@ -22,6 +22,7 @@ core\RouteConstraints.lua
 core\GoalModel.lua
 core\PlanTarget.lua
 core\FakeWoWState.lua
+core\QuestieData.lua
 core\QuestAvailability.lua
 core\RouteSimulation.lua
 core\QuestSelection.lua
@@ -54,7 +55,7 @@ core\TravelTimeModel.lua
 core\RouteOptimizer.lua
 core\RouteSettings.lua
 game\PlannerWindows.lua
-game\FutureQuestItemTooltip.lua
+game\QuestItemKeep.lua
 game\FlowUpPlanner.lua
 game\PlannerBindings.lua
 game\TaskExplorer.lua

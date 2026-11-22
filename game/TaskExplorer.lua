@@ -756,37 +756,15 @@ local function completedQuestSet(game, questIDs)
 end
 
 local function currentAvailableQuestSet()
-  local loader = ToDo.Ports.Get("questie")
-  if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then
-    return {}, "Questie's current available-quest list is unavailable."
+  local capture = ToDo.AvailableQuest and ToDo.AvailableQuest.CaptureProjection
+  if type(capture) ~= "function" then
+    return {}, "ToDo Tracker quest availability is unavailable."
   end
-
-  local availableOK, available = pcall(loader.ImportModule, loader, "AvailableQuests")
-  if not availableOK or type(available) ~= "table"
-    or type(available.__availableQuests) ~= "table" then
-    return {}, "Questie's current available-quest list is unavailable."
+  local _, _, availability, captureError = capture()
+  if type(availability) ~= "table" or type(availability.available) ~= "table" then
+    return {}, captureError or "ToDo Tracker quest availability is unavailable."
   end
-
-  local questIDs = {}
-  for rawQuestID, isAvailable in pairs(available.__availableQuests) do
-    local questID = tonumber(rawQuestID)
-    if isAvailable == true and questID and questID > 0
-      and questID < math.huge and questID == math.floor(questID) then
-      questIDs[questID] = true
-    end
-  end
-
-  local warnings = {}
-  if type(available.__getPassState) == "function" then
-    local passOK, passRunning = pcall(available.__getPassState)
-    if not passOK then
-      warnings[#warnings + 1] = "Could not read Questie's available-list refresh state: "
-        .. tostring(passRunning)
-    elseif passRunning == true then
-      warnings[#warnings + 1] = "Questie is refreshing its available-quest list; this count may be incomplete."
-    end
-  end
-  return questIDs, #warnings > 0 and table.concat(warnings, " ") or nil
+  return availability.available
 end
 
 getQuestCatalogProvider = function()
@@ -1522,7 +1500,13 @@ local rowFrames = {}
 local blacklistWindow
 local showBlacklist
 local ROW_HEIGHT = 42
+-- Only rows near the viewport are bound to pooled frames.
+local VIEWPORT_MARGIN_ROWS = 4
+local FALLBACK_VIEW_HEIGHT = 800
+local visibleList = { rows = {} }
 local plannerRows, plannerInputSnapshot, lastWarning, lastError, lastRefreshedAt
+-- Snapshot whose rows are built when the hidden explorer is next drawn.
+local pendingRowsSnapshot
 local plannerSnapshotDirty = false
 local plannerSnapshotDirtyReason
 local plannerSnapshotLoading = false
@@ -1754,6 +1738,7 @@ local function updateGoalFilters()
 end
 
 local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height)
+  rowFrame.row = row
   rowFrame:ClearAllPoints()
   rowFrame:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -(topOffset or (rowIndex - 1) * ROW_HEIGHT))
   rowFrame:SetSize(window.content:GetWidth(), height or ROW_HEIGHT)
@@ -1778,13 +1763,13 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
           GameTooltip:Show()
         end)
         rowFrame.mapButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        rowFrame.mapButton:SetScript("OnClick", function()
+          reportMapAction(rowFrame.row and rowFrame.row.id)
+        end)
       end
       rowFrame.mapButton:ClearAllPoints()
       rowFrame.mapButton:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", placement.offset, -9)
       rowFrame.mapButton:SetSize(placement.width, 24)
-      rowFrame.mapButton:SetScript("OnClick", function()
-        reportMapAction(row.id)
-      end)
       rowFrame.mapButton:Show()
     else
       local cell = rowFrame.cells[columnIndex]
@@ -1828,12 +1813,13 @@ local function updatePlanStatus()
     and ToDo.RouteAnalysis.GetBuildState() or {}
   local snapshotDirty = plannerSnapshotDirty
     or type(snapshotReason) == "string" and snapshotReason ~= ""
+  local hasRows = plannerRows or pendingRowsSnapshot
   for _, check in ipairs(window.filterChecks or {}) do
     if plannerSnapshotLoading then check:Disable() else check:Enable() end
   end
   if window.refreshButton then
     window.refreshButton:SetText(plannerSnapshotLoading and "Loading..."
-      or plannerRows and "Reload tasks" or "Load tasks")
+      or hasRows and "Reload tasks" or "Load tasks")
     if buildState.active or plannerSnapshotLoading then window.refreshButton:Disable()
     else window.refreshButton:Enable() end
   end
@@ -1852,9 +1838,9 @@ local function updatePlanStatus()
       end
     else
       window.buildRouteButton:SetText(snapshotDirty
-        and (plannerRows and "Reload + build" or "Load + build")
-        or plannerRows and "Build route" or "Load + build")
-      if snapshotDirty or type(plannerInputSnapshot) == "table" or not plannerRows then
+        and (hasRows and "Reload + build" or "Load + build")
+        or hasRows and "Build route" or "Load + build")
+      if snapshotDirty or type(plannerInputSnapshot) == "table" or not hasRows then
         window.buildRouteButton:Enable()
       else
         window.buildRouteButton:Disable()
@@ -2014,8 +2000,68 @@ local function plannerRowsByTab(snapshot)
   return rows
 end
 
+local function acquireRowFrame(slot)
+  local rowFrame = rowFrames[slot]
+  if rowFrame then return rowFrame end
+  rowFrame = CreateFrame("Frame", nil, window.content)
+  rowFrame.bg = rowFrame:CreateTexture(nil, "BACKGROUND")
+  rowFrame.bg:SetAllPoints()
+  rowFrame.cells = {}
+  rowFrame:EnableMouse(true)
+  rowFrame:SetScript("OnMouseUp", function(self, button)
+    if button ~= "RightButton" then return end
+    local menu = ToDo.TaskContextMenu
+    if type(menu) ~= "table" or type(menu.Open) ~= "function" then
+      window.status:SetText("The task context menu is unavailable.")
+      return
+    end
+    menu.Open(self, self.plannerTask, function(message)
+      window.status:SetText(message)
+    end)
+  end)
+  rowFrames[slot] = rowFrame
+  return rowFrame
+end
+
+local function layoutVisibleRows()
+  if not window then return end
+  local rows = visibleList.rows
+  local offset = tonumber((window.scroll.GetVerticalScroll
+    and window.scroll:GetVerticalScroll())) or 0
+  local viewHeight = tonumber((window.scroll:GetHeight()))
+  if not viewHeight or viewHeight <= 0 then viewHeight = FALLBACK_VIEW_HEIGHT end
+  local first = math.max(1, math.floor(offset / ROW_HEIGHT) + 1 - VIEWPORT_MARGIN_ROWS)
+  local last = math.min(#rows,
+    math.ceil((offset + viewHeight) / ROW_HEIGHT) + VIEWPORT_MARGIN_ROWS)
+  local slot = 0
+  for index = first, last do
+    slot = slot + 1
+    local rowFrame = acquireRowFrame(slot)
+    local row = rows[index]
+    updateRowFrame(rowFrame, index, row, visibleList.columns, visibleList.layout,
+      (index - 1) * ROW_HEIGHT)
+    rowFrame.plannerTask = row.plannerTask
+  end
+  for index = slot + 1, #rowFrames do rowFrames[index]:Hide() end
+end
+
+local function setPlannerRowsError(rowsError)
+  plannerRows = nil
+  plannerInputSnapshot = nil
+  pendingRowsSnapshot = nil
+  lastWarning = nil
+  lastError = rowsError
+  lastRefreshedAt = nil
+end
+
 render = function()
   if not window then return end
+  if pendingRowsSnapshot then
+    if not window:IsShown() then return end
+    local rows, rowsError = plannerRowsByTab(pendingRowsSnapshot)
+    pendingRowsSnapshot = nil
+    if rows then plannerRows = rows else setPlannerRowsError(rowsError) end
+  end
   updateTabs()
   updateGoalFilters()
   local isQuestPage = activeTab == "quests"
@@ -2040,8 +2086,9 @@ render = function()
   window.sourceNote:SetText(TAB_SOURCE_NOTES[activeTab])
   window.sourceNote:Show()
   window.refreshButton:SetText(plannerRows and "Reload tasks" or "Load tasks")
-  for _, rowFrame in ipairs(rowFrames) do rowFrame:Hide() end
   if not plannerRows then
+    visibleList = { rows = {} }
+    for _, rowFrame in ipairs(rowFrames) do rowFrame:Hide() end
     window.entryStatusText = lastError and ("Could not load planner tasks: "
       .. tostring(lastError)) or "Planner tasks have not been loaded."
     updatePlanStatus()
@@ -2055,36 +2102,18 @@ render = function()
   local lastRows = plannerRows[activeTab] or {}
   local displayRows = isQuestPage and filterQuestRows(lastRows, questSearchText) or lastRows
 
-  local topOffset = 0
-  for index, row in ipairs(displayRows) do
-    local rowFrame = rowFrames[index]
-    if not rowFrame then
-      rowFrame = CreateFrame("Frame", nil, window.content)
-      rowFrame:EnableMouse(false)
-      rowFrame.bg = rowFrame:CreateTexture(nil, "BACKGROUND")
-      rowFrame.bg:SetAllPoints()
-      rowFrame.cells = {}
-      rowFrames[index] = rowFrame
-    end
-    updateRowFrame(rowFrame, index, row, columns, layout, topOffset)
-    rowFrame.plannerTask = row.plannerTask
-    rowFrame:EnableMouse(true)
-    rowFrame:SetScript("OnMouseUp", function(self, button)
-      if button ~= "RightButton" then return end
-      local menu = ToDo.TaskContextMenu
-      if type(menu) ~= "table" or type(menu.Open) ~= "function" then
-        window.status:SetText("The task context menu is unavailable.")
-        return
-      end
-      menu.Open(self, self.plannerTask, function(message)
-        window.status:SetText(message)
-      end)
-    end)
-    topOffset = topOffset + ROW_HEIGHT
-  end
-
-  window.content:SetHeight(math.max(1, topOffset))
+  visibleList = { rows = displayRows, columns = columns, layout = layout }
+  local listHeight = #displayRows * ROW_HEIGHT
+  window.content:SetHeight(math.max(1, listHeight))
   if window.scroll.UpdateScrollChildRect then window.scroll:UpdateScrollChildRect() end
+  local scrollRange = window.scroll.GetVerticalScrollRange
+    and tonumber((window.scroll:GetVerticalScrollRange()))
+  local offset = tonumber((window.scroll.GetVerticalScroll
+    and window.scroll:GetVerticalScroll()))
+  if scrollRange and offset and offset > scrollRange then
+    window.scroll:SetVerticalScroll(scrollRange)
+  end
+  layoutVisibleRows()
   if #displayRows == 0 then
     if isQuestPage and questSearchText:match("%S") then
       window.empty:SetText("No planner tasks match the search.")
@@ -2105,18 +2134,25 @@ render = function()
   updatePlanStatus()
 end
 
+-- Event reconciliation republishes the snapshot often; rows for a hidden
+-- explorer are built when it is next shown.
 function Explorer.UsePlannerInputSnapshot(snapshot)
-  local rows, rowsError = plannerRowsByTab(snapshot)
-  if not rows then
-    plannerRows = nil
-    plannerInputSnapshot = nil
-    lastWarning = nil
-    lastError = rowsError
-    lastRefreshedAt = nil
+  local rows, rowsError
+  if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
+    rowsError = "The planner task snapshot is unavailable."
+  elseif window and window:IsShown() then
+    rows, rowsError = plannerRowsByTab(snapshot)
+  end
+  if rowsError then
+    setPlannerRowsError(rowsError)
     if window then render() end
     return false, rowsError
   end
-  plannerRows = rows
+  if rows then
+    plannerRows, pendingRowsSnapshot = rows, nil
+  else
+    pendingRowsSnapshot = snapshot
+  end
   plannerInputSnapshot = snapshot
   plannerSnapshotLoadProgress = nil
   local plannerInputs = ToDo.RoutePlannerInputSnapshot
@@ -2171,11 +2207,7 @@ loadPlannerTasks = function(buildAfterLoad)
   local routeAnalysis = ToDo.RouteAnalysis
   if type(routeAnalysis) ~= "table"
     or type(routeAnalysis.BeginBuildPlannerInputSnapshot) ~= "function" then
-    plannerRows = nil
-    plannerInputSnapshot = nil
-    lastWarning = nil
-    lastError = "The asynchronous route planner input loader is unavailable."
-    lastRefreshedAt = nil
+    setPlannerRowsError("The asynchronous route planner input loader is unavailable.")
     render()
     return
   end
@@ -2206,11 +2238,7 @@ loadPlannerTasks = function(buildAfterLoad)
       plannerSnapshotLoading = false
       plannerSnapshotLoadProgress = nil
       if type(snapshot) ~= "table" then
-        plannerRows = nil
-        plannerInputSnapshot = nil
-        lastWarning = nil
-        lastError = snapshotError or "The planner did not return a task snapshot."
-        lastRefreshedAt = nil
+        setPlannerRowsError(snapshotError or "The planner did not return a task snapshot.")
         render()
         return
       end
@@ -2641,6 +2669,7 @@ local function createWindow()
   window.content = CreateFrame("Frame", nil, window.scroll)
   window.content:SetSize(840, 1)
   window.scroll:SetScrollChild(window.content)
+  window.scroll:HookScript("OnVerticalScroll", function() layoutVisibleRows() end)
   local scrollWidth = window.scroll:GetWidth()
   if scrollWidth > 0 then window.content:SetWidth(scrollWidth) end
   window.empty = window.content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")

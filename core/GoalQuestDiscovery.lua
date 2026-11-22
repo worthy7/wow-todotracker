@@ -241,7 +241,9 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
       for _, stop in ipairs(filtered) do
         local questID = tonumber(stop.questID)
         if questID then
-          if stop.kind == "availableQuest" then stop.goalAvailabilityQuestID = questID end
+          if stop.kind == "availableQuest" or stop.handInOnly == true then
+            stop.goalAvailabilityQuestID = questID
+          end
           local bucket = preparedStops[questID] or {}
           preparedStops[questID] = bucket
           -- A shared dungeon entrance must be present even if its owning quest is locked.

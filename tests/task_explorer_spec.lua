@@ -57,13 +57,14 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         return true
       end,
     }
-    local availableModule = {
-      __availableQuests = { [505] = true },
+    local previousAvailableQuest = ToDo.AvailableQuest
+    ToDo.AvailableQuest = {
+      CaptureProjection = function()
+        return nil, nil, { available = { [505] = true } }
+      end,
     }
     local loader = {}
-    function loader:ImportModule(name)
-      if name == "AvailableQuests" then return availableModule end
-    end
+    function loader:ImportModule() end
     local game = {
       C_QuestLog = questLog,
       UnitFactionGroup = function() return "Alliance" end,
@@ -75,6 +76,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local rows, warning = ToDo.TaskExplorer.GetSnapshot("quests")
     ToDo.QuestAvailability.FromPorts = previousFromPorts
     ToDo.GoalQuestDiscovery = previousGoalDiscovery
+    ToDo.AvailableQuest = previousAvailableQuest
 
     Harness.assertTrue(type(rows) == "table", warning)
     Harness.assertEqual(4, #rows)
@@ -152,11 +154,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       },
       UnitFactionGroup = function() return "Alliance" end,
     })
-    ToDo.Ports.Set("questie", {
-      ImportModule = function(_, name)
-        if name == "AvailableQuests" then return { __availableQuests = {} } end
-      end,
-    })
+    local oldAvailableQuest = ToDo.AvailableQuest
+    ToDo.AvailableQuest = {
+      CaptureProjection = function() return nil, nil, { available = {} } end,
+    }
+    ToDo.Ports.Set("questie", { ImportModule = function() end })
 
     local rows, warning = ToDo.TaskExplorer.GetSnapshot("quests")
     Harness.assertTrue(type(rows) == "table", warning)
@@ -167,6 +169,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     ToDo.GoalQuestDiscovery = oldIdentityMasks
     ToDo.GoalFilters = oldGoalFilters
     ToDo.QuestieSources.QuestXPReward = oldQuestXPReward
+    ToDo.AvailableQuest = oldAvailableQuest
     ToDo.Ports.Reset()
     ToDo.Ports.Set("wow", oldWow)
     ToDo.Ports.Set("questie", oldQuestie)
@@ -294,10 +297,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       UnitXPMax = function() return ToDo.QuestXPProjection.XPToNextLevel(20) end,
       GetMaxPlayerLevel = function() return 60 end,
     }
-    local loader = {
-      ImportModule = function(_, name)
-        if name == "AvailableQuests" then return { __availableQuests = {} } end
-      end,
+    local loader = { ImportModule = function() end }
+    local oldAvailableQuest = ToDo.AvailableQuest
+    ToDo.AvailableQuest = {
+      CaptureProjection = function() return nil, nil, { available = {} } end,
     }
     ToDo.QuestAvailability.FromPorts = function() return provider end
     ToDo.GoalQuestDiscovery = {
@@ -367,6 +370,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     ToDo.GoalQuestDiscovery = oldIdentityMasks
     ToDo.QuestieSources.QuestXPReward = oldQuestXPReward
     ToDo.QuestieSources.MobExperienceInfo = oldMobExperienceInfo
+    ToDo.AvailableQuest = oldAvailableQuest
     ToDo.QuestXPProjection.QuestieMultiplier = oldQuestieMultiplier
     catalog.GetQuestObjectiveData = oldObjectiveData
     catalog.GetQuestTaskData = oldTaskData
@@ -955,6 +959,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:Enable() self.disabled = false end
       function frame:SetSize(width) self.width = width end
       function frame:SetWidth(width) self.width = width end
+      function frame:SetHeight(height) self.height = height end
+      function frame:HookScript(name, callback) self.scripts[name] = callback end
       function frame:GetWidth() return self.width end
       function frame:IsShown() return self.shown end
       function frame:Show() self.shown = true end
@@ -1351,6 +1357,61 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(openedWithExplorer, explorerMapWarning)
     Harness.assertTrue(taskExplorerWindow.shown,
       "placing a quest waypoint leaves Task Explorer open")
+    -- Long task lists bind only the rows near the viewport, and scrolling
+    -- rebinds the same pooled frames to later rows.
+    taskExplorerWindow.questSearch:SetText("")
+    taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
+    local bulkTasks = {}
+    for index = 1, 300 do
+      bulkTasks[index] = {
+        routeKey = "quest-objective:" .. (20000 + index) .. ":1",
+        kind = "objective",
+        questTitle = "Bulk quest " .. index,
+        objectiveText = "Defeat",
+        questID = 20000 + index,
+        points = { { c = 0, x = 1, y = 1, zone = "1434", mx = 0.5, my = 0.5, n = "Spot" } },
+      }
+    end
+    local scrollOffset = 0
+    taskExplorerWindow.scroll.GetHeight = function() return 420 end
+    taskExplorerWindow.scroll.GetVerticalScroll = function() return scrollOffset end
+    Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot({ tasks = bulkTasks }))
+    local function shownBulkRows()
+      local keys, count = {}, 0
+      for _, created in ipairs(createdFrames) do
+        if created.shown and type(created.plannerTask) == "table"
+          and tostring(created.plannerTask.routeKey):find("^quest%-objective:2") then
+          keys[created.plannerTask.routeKey] = true
+          count = count + 1
+        end
+      end
+      return keys, count
+    end
+    local topRows, topCount = shownBulkRows()
+    Harness.assertTrue(topCount > 0 and topCount <= 20,
+      "only rows near the viewport are bound, got " .. topCount)
+    Harness.assertEqual(300 * 42, taskExplorerWindow.content.height,
+      "the scroll child keeps the full list height")
+    scrollOffset = 100 * 42
+    taskExplorerWindow.scroll.scripts.OnVerticalScroll(taskExplorerWindow.scroll, scrollOffset)
+    local scrolledRows, scrolledCount = shownBulkRows()
+    Harness.assertTrue(scrolledCount > 0 and scrolledCount <= 20,
+      "scrolling keeps the bound row count small, got " .. scrolledCount)
+    for key in pairs(scrolledRows) do
+      Harness.assertNil(topRows[key], "scrolling rebinds rows to later tasks: " .. key)
+    end
+    -- Route updates while the explorer is hidden defer row building to the
+    -- next show instead of rebuilding rows nobody can see.
+    taskExplorerWindow:Hide()
+    local shorterTasks = {}
+    for index = 1, 100 do shorterTasks[index] = bulkTasks[index] end
+    Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot({ tasks = shorterTasks }))
+    Harness.assertEqual(300 * 42, taskExplorerWindow.content.height,
+      "a hidden explorer does not rebuild its rows")
+    taskExplorerWindow:Show()
+    flightToDo.TaskExplorer.SelectTab("quests")
+    Harness.assertEqual(100 * 42, taskExplorerWindow.content.height,
+      "showing the explorer builds the deferred rows")
     flightToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot =
       oldBeginBuildPlannerInputSnapshot
     flightToDo.RouteAnalysis.GetTargetGoalOptions = oldGetTargetGoalOptions

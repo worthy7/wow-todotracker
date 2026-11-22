@@ -44,16 +44,6 @@ local function entityAPI(records)
   return api
 end
 
-local function questieQuest(record, id)
-  if type(record) ~= "table" then return nil end
-  local result = {}
-  for key, value in pairs(record) do result[key] = value end
-  result.id = tonumber(result.id) or tonumber(id)
-  result.ObjectiveData = result.ObjectiveData or result.objectiveData
-  result.isHidden = result.isHidden == true or result.hidden == true
-  return result
-end
-
 function FakeQuestie.new(definitions)
   assert(type(definitions) == "table", "FakeQuestie definitions must be a table")
 
@@ -62,25 +52,8 @@ function FakeQuestie.new(definitions)
   local items = definitions.items or {}
   local objects = definitions.objects or {}
   local supportData = definitions.support or {}
-  local questieDB = {}
-
-  function questieDB.GetQuest(id)
-    return questieQuest(recordFor(quests, id), id)
-  end
-  function questieDB.GetNPC(id)
-    return recordFor(npcs, id)
-  end
-  function questieDB.GetObject(id)
-    return recordFor(objects, id)
-  end
-  function questieDB.GetItem(id)
-    return recordFor(items, id)
-  end
-
+  -- Questie runtime modules the addon still reads; quest data comes from LibQuestieDB.
   local modules = {
-    QuestieDB = questieDB,
-    ZoneDB = definitions.zoneDB,
-    AvailableQuests = definitions.availableQuests,
     TrackerData = definitions.trackerData,
     Phasing = definitions.phasing,
     QuestXP = definitions.questXP,
@@ -91,10 +64,6 @@ function FakeQuestie.new(definitions)
 
   local questie = {
     API = definitions.api or { isReady = true },
-    db = definitions.db,
-    LOWLEVEL_NONE = definitions.LOWLEVEL_NONE,
-    LOWLEVEL_ALL = definitions.LOWLEVEL_ALL,
-    LOWLEVEL_OFFSET = definitions.LOWLEVEL_OFFSET,
   }
   function questie:ImportModule(name)
     return modules[name]
@@ -123,7 +92,6 @@ function FakeQuestie.new(definitions)
     data = definitions,
     modules = modules,
     questie = questie,
-    questieDB = questieDB,
     libQuestieDB = libQuestieDB,
   }
 end

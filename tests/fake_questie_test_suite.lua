@@ -34,6 +34,7 @@ return function(Harness, fixtures)
     for _, fileName in ipairs({
       "core\\WorldGeometry.lua",
       "WoW\\WorldContext.lua",
+      "core\\QuestieData.lua",
       "core\\QuestAvailability.lua",
       "core\\MasterDataCatalog.lua",
       "core\\QuestieSources.lua",
@@ -53,15 +54,6 @@ return function(Harness, fixtures)
           requiredLevel = 1,
           questLevel = 1,
           preQuestSingle = { 99000 },
-          objectiveData = {
-            {
-              Id = 99303,
-              Type = "killcredit",
-              RootId = 99303,
-              IdList = { 99303, 99304 },
-              text = "Defeat either creature",
-            },
-          },
           objectives = {
             [5] = {
               { { 99303, 99304 }, 99303, "Defeat either creature" },
@@ -129,9 +121,8 @@ return function(Harness, fixtures)
 
     local objectiveData =
       context.ToDo.MasterDataCatalog.GetQuestObjectiveData(99001)
-    Harness.assertEqual("Defeat either creature", objectiveData[1].text)
-    Harness.assertEqual(99001,
-      context.fakeQuestie.questie:ImportModule("QuestieDB").GetQuest(99001).id)
+    Harness.assertEqual("Defeat either creature", objectiveData[1].Text)
+    Harness.assertEqual(99303, objectiveData[1].RootId)
   end)
 
   Harness.test("FakeQuestie task catalog prepares every Questie objective location", function()

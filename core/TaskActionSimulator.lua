@@ -94,17 +94,11 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
   end
 
   local questID = tonumber(task.questID)
-  if task.kind == "availableQuest" and questID then
-    if hasQuest(nextState.activeQuests, questID)
-      or hasQuest(nextState.completedQuests, questID) then
-      if strictAvailability then
-        return nil, nil, "Quest is already active or complete."
-      end
-      return nextState, actions
-    end
+  -- Accepts the quest, seeding item objectives already satisfied by bag items.
+  local function acceptQuest(ignoreQuestLogCapacity)
     local requiredLevel = tonumber(task.requiredPlayerLevel)
     if requiredLevel and nextState.level < requiredLevel then
-      return nil, nil, string.format("Quest requires level %d.", requiredLevel)
+      return nil, string.format("Quest requires level %d.", requiredLevel)
     end
     local objectives = type(catalog) == "table"
       and lookup(catalog, questID) or nil
@@ -120,7 +114,7 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       end
       for _, requirement in ipairs(requirements) do
         if type(requirement) ~= "table" then
-          return nil, nil, "A pre-quest item requirement is invalid."
+          return nil, "A pre-quest item requirement is invalid."
         end
         local objectiveID = tonumber(requirement.objectiveID)
         local itemID = tonumber(requirement.itemID)
@@ -129,7 +123,7 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
           or objectiveID ~= math.floor(objectiveID)
           or not number(itemID) or itemID <= 0 or itemID ~= math.floor(itemID)
           or not number(required) or required <= 0 or required ~= math.floor(required) then
-          return nil, nil, "A pre-quest item requirement is missing valid IDs or counts."
+          return nil, "A pre-quest item requirement is missing valid IDs or counts."
         end
         local progress = seededObjectives[objectiveID] or {}
         local owned = tonumber(nextState.bagItems[itemID]) or 0
@@ -141,13 +135,24 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       end
       objectives = seededObjectives
     end
-    local ok, reason = apply({
+    return apply({
       type = "acceptQuest",
       questID = questID,
       quest = task.quest,
       objectives = objectives,
-      ignoreQuestLogCapacity = options.ignoreQuestLogCapacity == true,
+      ignoreQuestLogCapacity = ignoreQuestLogCapacity,
     })
+  end
+
+  if task.kind == "availableQuest" and questID then
+    if hasQuest(nextState.activeQuests, questID)
+      or hasQuest(nextState.completedQuests, questID) then
+      if strictAvailability then
+        return nil, nil, "Quest is already active or complete."
+      end
+      return nextState, actions
+    end
+    local ok, reason = acceptQuest(options.ignoreQuestLogCapacity == true)
     if not ok then return nil, nil, reason end
   elseif task.kind == "objective" and questID then
     local objectiveID = tonumber(task.questObjectiveIndex)
@@ -207,6 +212,13 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       if not ok then return nil, nil, reason end
     end
   elseif task.kind == "turnin" and questID then
+    -- A hand-in-only quest is accepted and completed in the same step, so it
+    -- never holds a quest-log slot.
+    if task.handInOnly == true and not hasQuest(nextState.activeQuests, questID)
+      and not hasQuest(nextState.completedQuests, questID) then
+      local ok, reason = acceptQuest(true)
+      if not ok then return nil, nil, reason end
+    end
     if not hasQuest(nextState.activeQuests, questID) then
       return nil, nil, "Quest is not active."
     end

@@ -24,7 +24,6 @@ local state = {
 }
 local readyCallback
 local questAvailabilityProviders = {}
-local questieDBModules = {}
 local questExtraObjectiveProviders = {}
 local questTaskProviders = {}
 
@@ -203,23 +202,6 @@ local function sameOptions(first, second)
   return true
 end
 
-local function questieDBModuleFor(questie)
-  if type(questie) ~= "table" or type(questie.ImportModule) ~= "function" then
-    return nil, "Questie does not expose ImportModule for master-data access."
-  end
-  for _, cached in ipairs(questieDBModules) do
-    if cached.questie == questie then return cached end
-  end
-
-  local ok, questieDB = pcall(questie.ImportModule, questie, "QuestieDB")
-  if not ok or type(questieDB) ~= "table" then
-    return nil, "Questie QuestieDB module is unavailable: " .. tostring(questieDB)
-  end
-  local cached = { questie = questie, questieDB = questieDB, objectiveData = {} }
-  questieDBModules[#questieDBModules + 1] = cached
-  return cached
-end
-
 local function questExtraObjectiveProviderFor(lib)
   for _, cached in ipairs(questExtraObjectiveProviders) do
     if cached.lib == lib then return cached end
@@ -229,77 +211,35 @@ local function questExtraObjectiveProviderFor(lib)
   return cached
 end
 
-local function decodeQuestieTable(value, label)
-  if type(value) == "table" then return value end
-  if type(value) ~= "string" then
-    return nil, "QuestieDB did not provide " .. label .. " data."
-  end
-  local loader = loadstring or load
-  if type(loader) ~= "function" then
-    return nil, "This client cannot read QuestieDB " .. label .. " data."
-  end
-  local chunk, compileError = loader(value, "@QuestieDB:" .. label)
-  if not chunk then return nil, tostring(compileError) end
-  local ok, result = pcall(chunk)
-  if not ok or type(result) ~= "table" then
-    return nil, "QuestieDB " .. label .. " data could not be decoded."
-  end
-  return result
-end
-
-local function questExtraObjectiveZoneData(cache, lib)
-  if cache.zoneData then return cache.zoneData end
-  local support = type(lib.Support) == "table" and type(lib.Support.Get) == "function"
-    and lib.Support.Get("ZoneDB")
-  local private = type(support) == "table" and support.private
-  if type(private) ~= "table" then
-    return nil, "QuestieDB zone mapping is unavailable."
-  end
-  local areaMap, reason = decodeQuestieTable(private.areaIdToUiMapId, "AreaID-to-map")
-  if not areaMap then return nil, reason end
-  areaMap = copyTable(areaMap)
-  local overrides = decodeQuestieTable(
-    private.areaIdToUiMapIdOverride, "AreaID map overrides")
-  if overrides then
-    for area, mapID in pairs(overrides) do areaMap[area] = mapID end
-  end
-  cache.zoneData = {
-    areaMap = areaMap,
-    dungeons = type(private.dungeons) == "table" and private.dungeons or {},
-  }
-  return cache.zoneData
-end
-
 function Catalog.GetQuestAvailabilityProvider(options)
   local ports = ToDo.Ports
   if type(ports) ~= "table" or type(ports.Get) ~= "function" then
     error("Quest availability integration ports are unavailable.", 2)
   end
 
-  local questie = ports.Get("questie")
   local libQuestieDB = ports.Get("questieDB")
   if type(libQuestieDB) ~= "table" then
     error("LibQuestieDB is unavailable.", 2)
   end
+  local questieDB, databaseError = ToDo.QuestieData.Database()
+  if not questieDB then error(databaseError, 2) end
 
   local selectedOptions = copyFields(options)
   for _, cached in ipairs(questAvailabilityProviders) do
-    if cached.questie == questie and cached.libQuestieDB == libQuestieDB
+    if cached.questieDB == questieDB and cached.libQuestieDB == libQuestieDB
       and sameOptions(cached.options, selectedOptions) then
       return cached.provider
     end
   end
 
-  local module, moduleError = questieDBModuleFor(questie)
-  if not module then error(moduleError, 2) end
   local availability = ToDo.QuestAvailability
   if type(availability) ~= "table" or type(availability.FromQuestie) ~= "function" then
     error("Quest availability adapter is unavailable.", 2)
   end
 
-  local provider = availability.FromQuestie(module.questieDB, libQuestieDB, selectedOptions)
+  local provider = availability.FromQuestie(questieDB, libQuestieDB, selectedOptions)
   questAvailabilityProviders[#questAvailabilityProviders + 1] = {
-    questie = questie,
+    questieDB = questieDB,
     libQuestieDB = libQuestieDB,
     options = selectedOptions,
     provider = provider,
@@ -312,28 +252,11 @@ function Catalog.GetQuestObjectiveData(questID)
   if not questID or questID <= 0 or questID ~= math.floor(questID) then
     return nil, "A valid quest ID is required."
   end
-  local ports = ToDo.Ports
-  if type(ports) ~= "table" or type(ports.Get) ~= "function" then
-    return nil, "Questie integration ports are unavailable."
-  end
-  local module, moduleError = questieDBModuleFor(ports.Get("questie"))
-  if not module then return nil, moduleError end
-  if module.objectiveData[questID] ~= nil then
-    return module.objectiveData[questID] or nil
-  end
-  if type(module.questieDB.GetQuest) ~= "function" then
-    return nil, "Questie's QuestieDB module does not expose GetQuest()."
-  end
-
-  local quest = module.questieDB.GetQuest(questID)
-  if type(quest) ~= "table" then return nil end
-  local objectiveData = quest.ObjectiveData
-  if type(objectiveData) ~= "table" then
-    module.objectiveData[questID] = false
-    return nil
-  end
-  module.objectiveData[questID] = objectiveData
-  return objectiveData
+  local questieDB, databaseError = ToDo.QuestieData.Database()
+  if not questieDB then return nil, databaseError end
+  local quest = questieDB.GetQuest(questID)
+  return type(quest) == "table" and type(quest.ObjectiveData) == "table"
+    and quest.ObjectiveData or nil
 end
 
 function Catalog.GetQuestExtraObjectiveData(questID)
@@ -396,7 +319,7 @@ function Catalog.GetQuestExtraObjectiveData(questID)
   end
 
   if #npcs == 0 then return { areaMap = {}, dungeons = {}, npcs = {} } end
-  local zoneData, zoneError = questExtraObjectiveZoneData(cache, lib)
+  local zoneData, zoneError = ToDo.QuestieData.ZoneDB()
   if not zoneData then return nil, zoneError end
   local copiedNPCs = {}
   for index, npc in ipairs(npcs) do

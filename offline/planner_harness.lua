@@ -300,7 +300,6 @@ end
 local masterInitialized = false
 local mapwise
 local mapwiseRouteKnown
-local availableQuestsSet
 
 -- QuestieDB and MapWise capture this proxy at load time; it always reads the
 -- currently seeded client so re-seeding does not leave them a stale client.
@@ -382,22 +381,16 @@ local function initializeMasterData()
   loadTocFiles(QUESTIE_DB_DIR .. "\\QuestieDB_Forever.toc", QUESTIE_DB_DIR,
     "QuestieDB", libQuestieDB, clientEnvironment(wowProxy))
   ToDo.Ports.Set("questieDB", libQuestieDB)
-  local function getEntity(entity, id, fields)
-    if type(entity) ~= "table" or type(entity.GetAll) ~= "function" then return nil end
-    local values = entity.GetAll(tonumber(id), fields)
-    if type(values) ~= "table" then return nil end
-    local record = {}
-    for index, field in ipairs(fields) do record[field] = values[index] end
-    return record
-  end
-  local questieDBModule = {}
-  -- Load Questie's base policy for Forever without booting its UI or live events.
+  -- Load Questie's static Forever policy modules without booting its UI,
+  -- runtime caches, or user settings; ToDo.QuestieData reads them like live.
   local questiePolicyModules = {}
+  local function noop() end
   local questiePolicyEnvironment = clientEnvironment({
-    Questie = { IsForever = true },
+    Questie = { IsForever = true, Debug = noop, Error = noop },
+    LibQuestieDB = libQuestieDB,
     QuestieLoader = {
       CreateModule = function(_, name)
-        local module = {}
+        local module = questiePolicyModules[name] or {}
         questiePolicyModules[name] = module
         return module
       end,
@@ -406,70 +399,29 @@ local function initializeMasterData()
   })
   local questieDir = ADDON_DIR .. "\\..\\Questie"
   loadChunk(questieDir .. "\\Modules\\Expansions.lua", "Questie", {}, questiePolicyEnvironment)
-  local questieDBPolicy = { private = {} }
-  questiePolicyModules.QuestieDB = questieDBPolicy
+  questiePolicyModules.QuestieDB = { private = {} }
   questiePolicyModules.l10n = function(text) return text end
   questiePolicyModules.TitanReforgedQuestTags = {}
   loadChunk(questieDir .. "\\Database\\Corrections\\questTagInfoCorrections.lua",
     "Questie", {}, questiePolicyEnvironment)
-  questieDBPolicy.private.InitializeQuestTagInfoCorrections()
-  local questTagCorrections = questieDBPolicy.private.questTagCorrections
+  questiePolicyModules.QuestieDB.private.InitializeQuestTagInfoCorrections()
+  loadChunk(questieDir .. "\\Database\\Corrections\\ContentPhases\\ContentPhases.lua",
+    "Questie", {}, questiePolicyEnvironment)
   loadChunk(questieDir .. "\\Database\\Corrections\\QuestieQuestBlacklist.lua",
     "Questie", {}, questiePolicyEnvironment)
-  local hiddenQuests = questiePolicyModules.QuestieQuestBlacklist:Load()
-  questieDBModule.questTagIds = { ELITE = 1, PVP = 41, DUNGEON = 81 }
-  function questieDBModule.GetQuestTagInfo(id)
-    local correction = questTagCorrections[tonumber(id)]
-    if correction then return correction[1], correction[2] end
+  loadChunk(questieDir .. "\\Database\\SupportValidation.lua",
+    "Questie", {}, questiePolicyEnvironment)
+  loadChunk(questieDir .. "\\Database\\DropTables\\dropDB.lua",
+    "Questie", {}, questiePolicyEnvironment)
+  local dropReady, dropReport = questiePolicyModules.DropDB:Initialize()
+  if not dropReady then
+    error("Questie DropDB could not initialize offline: " .. tostring(dropReport), 0)
   end
-  function questieDBModule.IsGroupQuest(id)
-    local tagID = questieDBModule.GetQuestTagInfo(id)
-    return tagID == questieDBModule.questTagIds.ELITE
-  end
-  function questieDBModule.GetQuest(id)
-    local quest = getEntity(libQuestieDB.Quest, id, {
-      "name", "startedBy", "requiredLevel", "questLevel", "objectivesText",
-    })
-    if type(quest) ~= "table" then return nil end
-    local starters = type(quest.startedBy) == "table" and quest.startedBy or {}
-    quest.Id = tonumber(quest.Id) or tonumber(id)
-    quest.isHidden = hiddenQuests[quest.Id] == true
-    quest.Starts = {
-      NPC = starters[1],
-      GameObject = starters[2],
-      Item = starters[3],
-    }
-    quest.level = tonumber(quest.questLevel)
-    return quest
-  end
-  function questieDBModule:GetNPC(id)
-    return getEntity(libQuestieDB.Npc, id, {
-      "name", "spawns", "friendlyToFaction",
-    })
-  end
-  function questieDBModule:GetObject(id)
-    return getEntity(libQuestieDB.Object, id, { "name", "spawns" })
-  end
-  function questieDBModule:GetItem(id)
-    local item = getEntity(libQuestieDB.Item, id, {
-      "name", "npcDrops", "objectDrops", "vendors",
-    })
-    if type(item) ~= "table" then return nil end
-    local sources = {}
-    for _, npcID in ipairs(type(item.vendors) == "table" and item.vendors or {}) do
-      sources[#sources + 1] = { Vendor = true, Id = npcID }
-    end
-    item.Sources = sources
-    return item
-  end
-  availableQuestsSet = {}
-  local questieModules = {
-    QuestieDB = questieDBModule,
-    AvailableQuests = { __availableQuests = availableQuestsSet },
-  }
-  local questieLoader = { API = { isReady = true } }
+  -- Like the live endpoint, flavor flags (IsForever, IsSoD) read through to Questie.
+  local questieLoader = setmetatable({ API = { isReady = true } },
+    { __index = questiePolicyEnvironment.Questie })
   function questieLoader:ImportModule(moduleName)
-    return questieModules[moduleName]
+    return questiePolicyModules[moduleName]
   end
   ToDo.Ports.Set("questie", questieLoader)
 
@@ -537,44 +489,6 @@ local function initializeMasterData()
   if not mapwiseReady then
     error(mapwiseError or "MapWise could not initialize its QuestieDB catalogue.", 0)
   end
-
-  local zoneSupport = libQuestieDB.Support.Get("ZoneDB")
-  local zonePrivate = type(zoneSupport) == "table" and zoneSupport.private or nil
-  if type(zonePrivate) ~= "table" or type(zonePrivate.dungeons) ~= "table" then
-    error("QuestieDB ZoneDB support data is unavailable to the offline planner.", 0)
-  end
-  local function decodeZoneMap(value)
-    if type(value) == "table" then return value end
-    if type(value) ~= "string" or type(loadstring) ~= "function" then return nil end
-    local chunk = loadstring(value, "@QuestieDB:subZoneToParentZone")
-    if not chunk then return nil end
-    setfenv(chunk, {})
-    local ok, result = pcall(chunk)
-    return ok and type(result) == "table" and result or nil
-  end
-  local subZoneToParentZone = decodeZoneMap(zonePrivate.subZoneToParentZone) or {}
-  local alternativeDungeonAreaIDToDungeonAreaID = {}
-  for areaID, dungeon in pairs(zonePrivate.dungeons) do
-    for _, alternativeAreaID in ipairs(type(dungeon) == "table" and dungeon[2] or {}) do
-      alternativeDungeonAreaIDToDungeonAreaID[alternativeAreaID] = tonumber(areaID)
-    end
-  end
-  questieModules.ZoneDB = {
-    GetUiMapIdByAreaId = function(_, areaID)
-      return mapwise.Provider:MapId(areaID)
-    end,
-    GetParentZoneId = function(_, areaID)
-      return alternativeDungeonAreaIDToDungeonAreaID[areaID]
-        or subZoneToParentZone[areaID]
-        or subZoneToParentZone[tostring(areaID)]
-    end,
-    GetDungeonLocation = function(_, areaID)
-      local primaryAreaID = alternativeDungeonAreaIDToDungeonAreaID[areaID] or areaID
-      local dungeon = zonePrivate.dungeons[primaryAreaID]
-        or zonePrivate.dungeons[tostring(primaryAreaID)]
-      return type(dungeon) == "table" and dungeon[4] or nil
-    end,
-  }
 
   local addonToc = ADDON_DIR .. "\\ToDoTracker.toc"
   local skippedAddonFiles = {
@@ -654,6 +568,9 @@ local function initializeMasterData()
   end
   ToDo.GoalPlanner.SearchRoute = function(route, plan, state, origin, travelTime, options)
     options = options or {}
+    if type(ROUTE_CANDIDATE_ORDER) == "string" then
+      options.candidateOrder = ROUTE_CANDIDATE_ORDER
+    end
     if options.requireAllTasks == true then
       if type(ROUTE_SEARCH_ALGORITHM) == "string" then
         options.searchAlgorithm = ROUTE_SEARCH_ALGORITHM
@@ -1124,17 +1041,6 @@ function runtime.SeedState(stateExport, settings)
   for nodeID in pairs(mapwiseRouteKnown) do mapwiseRouteKnown[nodeID] = nil end
   for nodeID, known in pairs(stateOptions.knownFlightPaths or {}) do
     if known == true then mapwiseRouteKnown[nodeID] = true end
-  end
-  for questID in pairs(availableQuestsSet) do availableQuestsSet[questID] = nil end
-  local _, _, initialAvailability, availabilityError =
-    ToDo.AvailableQuest.CaptureProjection()
-  if type(initialAvailability) ~= "table"
-    or type(initialAvailability.questIDs) ~= "table" then
-    error("Could not initialize offline Questie availability: "
-      .. tostring(availabilityError), 0)
-  end
-  for _, questID in ipairs(initialAvailability.questIDs) do
-    availableQuestsSet[questID] = true
   end
 
   local initialized, settingsError =

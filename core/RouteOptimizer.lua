@@ -256,7 +256,8 @@ local function ImproveOrder(stops, start, travelTime,
       if checkpoint then checkpoint("Checking route task dependencies...") end
       for _, key in ipairs(stop.requiredStopKeys or {}) do
         local requiredPosition = positions[key]
-        if not requiredPosition or requiredPosition >= position then return false end
+        -- Keys outside this route are satisfied by tasks discovered later.
+        if requiredPosition and requiredPosition >= position then return false end
       end
     end
     return true
@@ -411,6 +412,12 @@ function Optimizer.OrderStops(stops, current, options)
   local hasTurnIn, hasMobXPObjective, hasNoLocationStops = false, false, false
   local greedyDependencyScanBound, greedyPointScanBound = 0, 0
   local refinementPointCount, maxRefinementPoints = 0, 0
+  -- Prerequisites satisfied by stops outside this set (tasks the goal search
+  -- discovers later) do not constrain this ordering, matching the exact solver.
+  local localRouteKeys = {}
+  for _, stop in ipairs(stops) do
+    if stop.routeKey then localRouteKeys[stop.routeKey] = true end
+  end
   for _, stop in ipairs(stops) do
     greedyDependencyScanBound = greedyDependencyScanBound
       + #(stop.requiredStopKeys or {})
@@ -602,7 +609,7 @@ function Optimizer.OrderStops(stops, current, options)
       local ready = true
       for _, key in ipairs(stop.requiredStopKeys or {}) do
         OptimizerCheckpoint("Checking route task dependencies...")
-        if not orderedRouteKeys[key] then ready = false; break end
+        if localRouteKeys[key] and not orderedRouteKeys[key] then ready = false; break end
       end
       if ready then
         local point, estimate = ClosestPoint(

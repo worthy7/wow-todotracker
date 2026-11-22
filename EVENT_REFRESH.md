@@ -105,10 +105,13 @@ source evaluation.
   routeable future objectives and hand-in. Those stages are gated until the
   pickup is confirmed. Optional quest filtering selects the pickup as a chain:
   if it is retained, all of its planned stages are retained; if it is omitted,
-  its future stages are omitted too. Planning keeps route quests within the
-  40-quest log; when held quests outside the route would overflow it, the
-  build status names the first step that needs room and the quests easiest to
-  abandon and take again.
+  its future stages are omitted too. Goal planning counts every held quest
+  against the 40-quest log, so pickups wait until hand-ins free a slot. When
+  the log is full (or the no-goal route would overflow it), the task list
+  shows Recommended Abandons above the unmapped tasks, each with its reason:
+  first held quests without objective progress that the route only works on
+  later (latest first), then quests the route never works on, easiest to take
+  again first. Recommendations drop out once the quest leaves the log.
 - On confirmed acceptance, projected stages are matched to the live objective
   tasks by stable route keys and activated in their existing positions. The
   optimizer is skipped when the projected and live task sets reconcile
@@ -153,6 +156,13 @@ source evaluation.
 - If a route search is active, it stops because the character state changed.
   The previous route is kept unless reconciliation actually changed its steps;
   a quest event by itself does not clear the route.
+- **Hand-in-only quests:** a repeatable quest started and finished by the same
+  NPC/object, whose objectives are all items collectable beforehand (or none),
+  has no pickup step (for example Distracting Jarven, 308). The giver takes
+  the items in one dialog, so it never holds a quest-log slot and the hand-in
+  step is confirmed by `QUEST_TURNED_IN` alone. Observed on WoW Forever: 308
+  offers no accept step. Unverified: whether `QUEST_ACCEPTED` fires during that
+  dialog.
 
 ### A quest objective's progress changes
 
@@ -215,7 +225,18 @@ route hashing and UI work. Quest progress is handled through
   route task (item-objective source or book); that marks the route stale and
   schedules a normal refresh. During a goal search, the search is marked as
   having stale inputs instead. Other bank changes only re-render the item
-  source rows ("Or: Bank · N stored · last seen …").
+  source cards (Bank · N stored · last seen …).
+
+### Merchant open (quest item sale warning)
+
+- **Detect:** `MERCHANT_SHOW` records bag counts; `BAG_UPDATE_DELAYED` while the
+  merchant is open compares counts (100 ms debounce) and prints a chat warning
+  when an item needed by the loaded Target Goals (active or not-yet-accepted
+  quest items, including satisfied objectives from the master catalog, and
+  library books) leaves the bags. `MERCHANT_CLOSED` drops the baseline. The
+  same index adds a "Do not sell" section to bag item tooltips.
+- **Recollect:** Never. These events and the index read the loaded planner
+  input snapshot only; they do not evaluate, reorder, or rebuild the route.
 
 ### A library book is added
 
@@ -245,6 +266,14 @@ the source and route-input comparison detects a difference does the logger
 report that route ordering started. Events with no relevant state delta report
 zero route-ordering work. `/todotracker events` remains the separate raw payload
 logger.
+
+Each addon event renders open route windows at most once: in-place edits made
+while handling the event (for example several confirmed steps for one turn-in)
+are batched and drawn when the handler finishes. The trace reports that draw as
+`event=X (render=Y)`, where the render time is included in the event time.
+In-place route edits keep the cached travel legs for unchanged point pairs; the
+cache is replaced only by a rebuild. While Task Explorer is hidden, route
+updates store the planner snapshot and its rows are built when it is next shown.
 
 Automatic evaluations use a 3-second trailing debounce with no maximum window.
 Each later event resets the timer, so evaluation starts after 3 seconds without

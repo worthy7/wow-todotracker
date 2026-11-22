@@ -151,14 +151,7 @@ return function(Harness, fixtures, loadAddonChunk)
         end,
       },
     }
-    local questieDB = { GetQuest = function() return nil end }
-    local questie = {
-      ImportModule = function(_, moduleName)
-        Harness.assertEqual("QuestieDB", moduleName)
-        return questieDB
-      end,
-    }
-    ToDo.Ports.Set("questie", questie)
+    ToDo.Ports.Set("questie", { ImportModule = function() end })
     ToDo.Ports.Set("questieDB", libQuestieDB)
 
     local first = ToDo.QuestAvailability.FromPorts()
@@ -190,35 +183,41 @@ return function(Harness, fixtures, loadAddonChunk)
       "providers with different evaluation options share static records")
   end)
 
-  Harness.test("Questie objective data is read once per quest", function()
+  Harness.test("Questie objective data is read once per quest in quest-log order", function()
     local ToDo = {}
     loadAddonChunk("IntegrationPorts.lua", ToDo)
     loadAddonChunk("MasterDataCatalog.lua", ToDo)
 
-    local importCalls, questCalls = 0, 0
-    local objectiveData = { { id = 9001, type = "monster" } }
-    local questieDB = {
-      GetQuest = function(questID)
-        Harness.assertEqual(903, questID)
-        questCalls = questCalls + 1
-        return { ObjectiveData = objectiveData }
-      end,
-    }
-    local questie = {
-      ImportModule = function(_, moduleName)
-        Harness.assertEqual("QuestieDB", moduleName)
-        importCalls = importCalls + 1
-        return questieDB
-      end,
-    }
-    ToDo.Ports.Set("questie", questie)
+    local questCalls = 0
+    ToDo.Ports.Set("questie", { ImportModule = function() end })
+    ToDo.Ports.Set("questieDB", {
+      ObjectiveFirst = { itemObjectiveFirst = { [903] = true } },
+      Quest = {
+        GetAll = function(questID, fields)
+          Harness.assertEqual(903, questID)
+          questCalls = questCalls + 1
+          local record = {
+            objectives = {
+              [1] = { { 9001, "Wolf slain" } },
+              [3] = { { 7001, "Wolf Pelt" } },
+            },
+          }
+          local values = {}
+          for index, field in ipairs(fields) do values[index] = record[field] end
+          return values
+        end,
+      },
+    })
 
     local first = ToDo.MasterDataCatalog.GetQuestObjectiveData(903)
     local second = ToDo.MasterDataCatalog.GetQuestObjectiveData(903)
 
     Harness.assertEqual(first, second)
-    Harness.assertEqual(9001, second[1].id)
-    Harness.assertEqual(1, importCalls)
+    Harness.assertEqual(2, #second)
+    Harness.assertEqual("item", second[1].Type, "LibQuestieDB ObjectiveFirst ordering applies")
+    Harness.assertEqual(7001, second[1].Id)
+    Harness.assertEqual("monster", second[2].Type)
+    Harness.assertEqual(9001, second[2].Id)
     Harness.assertEqual(1, questCalls)
   end)
 

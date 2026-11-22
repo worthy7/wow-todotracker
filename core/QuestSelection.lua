@@ -36,15 +36,20 @@ function Selection.Select(rows, options)
       if type(options.pvpStatus) == "function" then
         isPvP = options.pvpStatus(quest.id)
       end
-      if isPvP == nil and options.pvpOnly ~= true then
+      local regularFilterID = quest.complete == false and "quests" or "turnIns"
+      local includeDisabled = options.includeDisabledSources == true
+      -- A missing tag only matters when PvP classification changes inclusion.
+      if isPvP == nil and options.pvpOnly ~= true
+        and (options.pvpOnly == false
+          or filterEnabled(goalFilters, "pvpQuests", includeDisabled)
+            ~= filterEnabled(goalFilters, regularFilterID, includeDisabled)) then
         stats.pvpUnclassified = stats.pvpUnclassified + 1
       end
 
       local groupMatches = options.pvpOnly == nil
         or options.pvpOnly == true and isPvP == true
         or options.pvpOnly == false and isPvP ~= true
-      local filterID = isPvP == true and "pvpQuests"
-        or quest.complete == false and "quests" or "turnIns"
+      local filterID = isPvP == true and "pvpQuests" or regularFilterID
       local bookQuestAllowed = true
       if options.bookQuests == false then
         local isBookQuest

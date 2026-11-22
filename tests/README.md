@@ -344,9 +344,11 @@ The browser, Lua runtime, and usage instructions live in
   appear first so missing locations are immediately visible.
 - The master catalog snapshots route-transport data without traversing the
   world-map hierarchy or querying global taxi-node maps.
-- Quest availability consumers share a session-cached Questie provider; its
-  quest ID list and individual master records are read once and reused.
-  Questie's `ObjectiveData` and QuestieDB task plan are cached once per quest
+- Quest availability consumers share a session-cached provider over the
+  `core/QuestieData.lua` adapter; its quest ID list and individual master
+  records are read once and reused. Adapter `ObjectiveData` (LibQuestieDB
+  objectives in quest-log order, honoring `ObjectiveFirst`) and the QuestieDB
+  task plan are cached once per quest
   and shared with Task Explorer and route collection. Quest objectives retain
   their indexed candidates, including trigger-end and hidden-objective locations;
   extra-objective mob references, NPC spawn records, and area mappings are also
@@ -379,8 +381,10 @@ The browser, Lua runtime, and usage instructions live in
   `TaxiNodePosition`) use taxi-map coordinates, separate from UI-map node
   positions. Redridge fixtures cover a direct link and a five-segment route,
   including duplicate node positions and small coordinate-rounding differences.
-- Questie available-quest changes after accepting/turning in a prerequisite
-  quest and after leveling up; category and blacklist filters. All mapped
+- Projected available-quest changes after accepting/turning in a prerequisite
+  quest and after leveling up; category and blacklist filters. Questie's
+  runtime available-quest cache and user settings do not change the tasks.
+  All mapped
   starter locations are passed to route ordering, independently of player or
   main-route location, so the optimizer can select the route's best location.
 - Shared pure player-action transitions used by both the fake WoW client and
@@ -435,7 +439,7 @@ The browser, Lua runtime, and usage instructions live in
   available-start/until gates, required level/max level, faction/race/class,
   spell, profession skill, and reputation fields. `FromPorts()` reads the
   replaceable Questie and QuestieDB ports; `Compare()` reports differences
-  against Questie's live available-ID set.
+  against a supplied live available-ID set.
 - Quest 78124's Questie item-starter coordinates survive task-plan collection,
   and the book-quest filter affects only quests started by NPC 211022 or 211033.
 - Quest objective completion and inventory-backed item progress; each objective's
@@ -465,8 +469,9 @@ The browser, Lua runtime, and usage instructions live in
   actionable warning naming the unplanned task. Newly captured taxi-node IDs
   add candidate tasks and travel hubs, so they trigger a route refresh;
   status-only flight-path discovery is reconciled without a catalog rebuild.
-  Route search ignores the quest-log limit and warns at the first step that
-  would exceed it. A future hand-in
+  The no-goal route ignores the quest-log limit and warns at the first step
+  that would exceed it; goal search counts every held quest and defers
+  pickups until a slot is free. A future hand-in
   with unresolved prerequisites stays visible as blocked instead of becoming
   navigable.
 - Quest-related task buttons resolve quest IDs for objective, available-quest,
@@ -557,8 +562,8 @@ client is strict: missing WoW APIs do not fall through to real client globals.
 | Port | Contract exercised by tests |
 |---|---|
 | `wow` | WoW API functions and tables, `On`/`Off` event subscriptions, `After` timers, player state, and UI APIs |
-| `questie` | `ImportModule(name)` plus the Questie `API` readiness surface |
-| `questieDB` | Quest/NPC/object/item master data and contract support |
+| `questie` | `ImportModule(name)` for static policy (QuestieQuestBlacklist, QuestieDB tag corrections, DropDB) and TrackerData/Phasing/QuestXP, plus the `API` readiness surface |
+| `questieDB` | LibQuestieDB quest/NPC/object/item master data, ZoneDB support data, and contract support |
 | `mapwise` | Transport data; experimental refinement uses MapWise movement and walk-plan results |
 | `oneForAll` | Book ownership and trainer/profession master data |
 
@@ -571,8 +576,9 @@ client is strict: missing WoW APIs do not fall through to real client globals.
   `moveToBank`, `levelUp`, `move`, `setCombat`, `train`, and `learnFlightPath`.
   The fake WoW client applies these same transitions before publishing
   events.
-- `ToDo.QuestAvailability.FromPorts(options)` reads QuestieDB master data
-  through the `questie` and `questieDB` ports. `Evaluate(state)` returns the
+- `ToDo.QuestAvailability.FromPorts(options)` reads master data through the
+  shared `core/QuestieData.lua` adapter (the `questieDB` port plus Questie's
+  static policy modules). `Evaluate(state)` returns the
   sorted eligible quest IDs, records, and exclusion reasons.
 - `ToDo.GoalActionModel` simulates task effects; `ToDo.GoalActionProvider`
   evaluates state-dependent action eligibility. `ToDo.GoalActionCost` keeps
@@ -608,9 +614,11 @@ These are component and integration-contract tests, not a full WoW UI runtime.
 In-game waypoint display, secure-frame behavior, live Questie refresh timing,
 and server-specific quest state still need later live verification. The local
 availability evaluator does not yet mirror every dynamic Questie rule (for
-example achievement checks, daily/reset policy, content-phase rules, manual
-hidden/auto-blacklist state, rank/specialization gates, and event-specific
-availability). Simulation inputs must explicitly seed faction/race/class,
+example achievement checks, daily/reset policy, content-phase rules,
+rank/specialization gates, and holiday availability). Questie's static
+quest blacklist and its inactive invasion/AQ War Effort event lists are
+applied; its user-hidden quests and display settings are
+ignored by design so in-game and offline planning match. Simulation inputs must explicitly seed faction/race/class,
 reputation, professions, known spells, inventory, and other relevant state.
 Use `Compare()` against the live set to surface parity gaps before treating
 projected availability as authoritative for those cases.

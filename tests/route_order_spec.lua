@@ -161,12 +161,12 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(task, mapWiseGoals[#mapWiseGoals], "after landing MapWise walks to the task")
   end)
 
-  Harness.test("route list creates widgets only for rows near the scroll viewport", function()
-    local game = fixtures.FakeWoWClient.new()
-    local widgets = {}
-    local methods = {}
-    local function newWidget()
-      local widget = setmetatable({ shown = true, hooks = {}, offset = 0 }, {
+  -- Minimal frame API for PlannerWindows: unknown capitalised methods no-op.
+  local function installFakeUI(game)
+    local widgets, methods = {}, {}
+    local function newWidget(parent)
+      local widget = setmetatable({ shown = true, hooks = {}, scripts = {}, offset = 0,
+        parent = parent }, {
         __index = function(_, key)
           if methods[key] then return methods[key] end
           if type(key) == "string" and key:match("^%u") then return function() end end
@@ -188,13 +188,22 @@ return function(Harness, fixtures, loadAddonChunk)
     methods.GetStringHeight = function() return 14 end
     methods.GetVerticalScroll = function(self) return self.offset end
     methods.HookScript = function(self, name, hook) self.hooks[name] = hook end
+    methods.SetScript = function(self, name, script) self.scripts[name] = script end
+    methods.GetParent = function(self) return self.parent end
+    methods.SetText = function(self, text) self.text = text end
     methods.SetVerticalScroll = function(self, offset)
       self.offset = offset
       if self.hooks.OnVerticalScroll then self.hooks.OnVerticalScroll(self, offset) end
     end
-    game.CreateFrame = function() return newWidget() end
+    game.CreateFrame = function(_, _, parent) return newWidget(parent) end
     game.UIParent = newWidget()
     game.GameTooltip = newWidget()
+    return widgets
+  end
+
+  Harness.test("route list creates widgets only for rows near the scroll viewport", function()
+    local game = fixtures.FakeWoWClient.new()
+    local widgets = installFakeUI(game)
 
     local routeSteps = {}
     for index = 1, 300 do
@@ -255,6 +264,128 @@ return function(Harness, fixtures, loadAddonChunk)
     end)
     ToDo.Ports.Set("wow", oldGame)
     Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("clicking an item source card navigates to that source instead of the planned one", function()
+    local game = fixtures.FakeWoWClient.new()
+    local widgets = installFakeUI(game)
+    local auctionHouse = { c = 0, x = 500, y = 0, itemSourceCategory = "auctionHouse" }
+    local vendor = { c = 0, x = 50, y = 0, itemSourceCategory = "vendor", targetName = "Thor" }
+    local itemTask = { kind = "objective", questID = 9, questTitle = "Linen", routeKey = "linen",
+      itemSourceItemID = 2589, itemSourceDetailsByCategory = {}, point = auctionHouse,
+      routeCandidates = { auctionHouse, vendor } }
+    local routeSteps = { { kind = "turnin", routeKey = "start", questTitle = "Start",
+      point = { c = 0, x = 0, y = 0 } }, itemTask }
+    local namespace = setmetatable({
+      Ports = ToDo.Ports,
+      QuestOpening = { QuestIDForStep = function() return nil end },
+      RouteAnalysis = { DescribeTaskLocation = function() return "Elwynn Forest" end },
+      RouteStartGapText = function() return nil end,
+      RouteGapText = function() return "200 yd", 1 end,
+      WorldContext = { Player = function() return nil end },
+      RouteOrdering = setmetatable({
+        TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(routeSteps,
+          function(from, to) return math.abs(to.x - from.x) end),
+      }, { __index = ToDo.RouteOrdering }),
+    }, { __index = ToDo })
+    local navigations = {}
+    local oldGame = ToDo.Ports.Get("wow")
+    ToDo.Ports.Set("wow", game)
+    local ok, failure = pcall(function()
+      loadAddonChunk("PlannerWindows.lua", namespace)
+      local windows = {}
+      namespace.AttachPlannerWindows(windows, {
+        Settings = function() return {} end,
+        Route = function() return routeSteps end,
+        ActiveStep = function() return 1 end,
+        Unmapped = function() return {} end,
+      }, {
+        Number = function(value) return type(value) == "number" and value == value end,
+        SelectedQuestIDs = function() return nil, nil, "" end,
+        StartSourceTaskCountRefresh = function() end,
+        StepLocation = function() return "Elwynn Forest" end,
+        HasWorldPoint = function() return true end,
+        CountUnmappedRows = function() return 0 end,
+        TaskSourceIcon = function() return nil end,
+        DurationText = function(seconds) return seconds .. "s" end,
+        SetStatus = function() end,
+        RouteToStep = function(index, point, title)
+          navigations[#navigations + 1] = { index = index, point = point, title = title }
+          return true, ""
+        end,
+      })
+      windows.CreateWindow()
+      local cards = {}
+      for _, widget in ipairs(widgets) do
+        if widget.shown and type(widget.entry) == "table" then cards[#cards + 1] = widget end
+      end
+      Harness.assertEqual(2, #cards, "the planned source and the alternative are both cards")
+      local vendorCard = cards[1].entry.title == "Vendor: Thor" and cards[1] or cards[2]
+      Harness.assertEqual("Vendor: Thor", vendorCard.entry.title)
+      vendorCard.scripts.OnClick(vendorCard, "LeftButton")
+      Harness.assertEqual(1, #navigations)
+      Harness.assertEqual(2, navigations[1].index, "the alternative belongs to the item task")
+      Harness.assertEqual(vendor, navigations[1].point)
+      Harness.assertEqual("Vendor: Thor", navigations[1].title)
+    end)
+    ToDo.Ports.Set("wow", oldGame)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("a quest event on a long route renders once and reuses unchanged travel legs", function()
+    local game = fixtures.FakeWoWClient.new()
+    installFakeUI(game)
+    local captured
+    local namespace = setmetatable({}, {
+      __newindex = function(target, key, value)
+        if key == "AttachPlannerWindows" then
+          local attach = value
+          value = function(windows, read, actions)
+            captured = { windows = windows, read = read }
+            return attach(windows, read, actions)
+          end
+        end
+        rawset(target, key, value)
+      end,
+    })
+    local planner = loadPlanner(game, namespace)
+    loadAddonChunk("RouteActionConfirmation.lua", planner)
+    planner.RouteAnalysis.InitializeSavedVariables({})
+    local pathSearches = 0
+    planner.RouteOrdering.TravelPath = function()
+      pathSearches = pathSearches + 1
+      return {}
+    end
+    game.worldPosition = { c = 0, x = 0, y = 0 }
+    local route = captured.read.Route()
+    route[1] = { kind = "availableQuest", questID = 101, questTitle = "Quest 101",
+      routeKey = "accept-101", point = { c = 0, x = 1, y = 1 } }
+    for index = 2, 200 do
+      route[index] = { kind = "objective", questID = 1000 + index,
+        questTitle = "Quest " .. index, routeKey = "objective-" .. index,
+        point = { c = 0, x = index * 10, y = 0 } }
+    end
+    planner.RouteOrdering.TaskEdges = planner.RouteOrdering.BuildTaskEdges(route)
+    captured.windows.CreateWindow()
+    local frame = captured.windows.frame
+    frame:Show()
+    local render, renders = frame.Render, 0
+    frame.Render = function(...)
+      renders = renders + 1
+      return render(...)
+    end
+    frame:Render()
+    Harness.assertTrue(pathSearches >= 199, "the first render resolves every leg")
+
+    renders, pathSearches = 0, 0
+    game:AcceptQuest(101, { title = "Quest 101" })
+    planner.HandleAddonEvent("QUEST_ACCEPTED", 101)
+
+    Harness.assertEqual("objective-2", captured.read.Route()[1].routeKey,
+      "the accepted quest's pickup task leaves the route")
+    Harness.assertEqual(1, renders, "the event renders the route once")
+    Harness.assertTrue(pathSearches <= 2,
+      "unchanged legs come from the cache: " .. pathSearches .. " path searches")
   end)
 
   Harness.test("quest blacklist removes planned tasks in place without a rebuild", function()
@@ -606,6 +737,27 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(objective, route[2])
     Harness.assertEqual(far, route[2].point)
     Harness.assertEqual(32, route.estimatedTravelSeconds)
+  end)
+
+  Harness.test("route ordering keeps prerequisites satisfied only by later-discovered tasks", function()
+    -- Bitter Rivals (310) hand-in needs child hand-ins (308, 403) that the
+    -- goal search discovers after accepting 310; they are not in this list.
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local accept = { kind = "availableQuest", routeKey = "quest-accept:310",
+      points = { { c = 0, x = 30, y = 0 } } }
+    local turnIn = { kind = "turnin", routeKey = "quest-turnin:310",
+      requiredStopKeys = { "quest-accept:310", "quest-turnin:308", "quest-turnin:403" },
+      points = { { c = 0, x = 1, y = 0 } } }
+    local route, _, _, reason = library.RouteOptimizer.OrderStops({ turnIn, accept },
+      { c = 0, x = 0, y = 0 }, {
+        travelTime = function(from, to) return math.abs(from.x - to.x) end,
+      })
+    Harness.assertNotNil(route, reason)
+    Harness.assertEqual(accept, route[1], "in-route prerequisites still apply")
+    Harness.assertEqual(turnIn, route[2])
   end)
 
   Harness.test("bounded exact route ordering finds the shortest stop sequence", function()
@@ -2803,16 +2955,23 @@ return function(Harness, fixtures, loadAddonChunk)
       end,
       GetVendorPriceByItemID = function(_, itemID) return itemID == 2589 and 25 or nil end,
     })
-    local lines = planner.RouteOrdering.ItemSourceOptionLines(
+    local cards = planner.RouteOrdering.ItemSourceOptionCards(
       edges.sourceOptions[2], itemTask.itemSourceItemID)
     planner.Ports.Set("auctionator", nil)
 
     Harness.assertFalse(edges.sourceOptions[1])
+    local text = {}
+    for _, card in ipairs(cards) do
+      text[#text + 1] = card.badge .. ": " .. card.title .. " | " .. card.detail
+    end
     Harness.assertEqual(table.concat({
-      "Planned: Auction House · 1g 20s 50c · ~8m 20s away",
-      "Or: Drop: Kobold Miner · 35% drop · ~30s away",
-      "Or: Vendor: Thor · 25c · ~50s away",
-    }, "\n"), table.concat(lines, "\n"))
+      "Planned: Auction House | 1g 20s 50c · ~8m 20s away",
+      "Or: Drop: Kobold Miner | 35% drop · ~30s away",
+      "Or: Vendor: Thor | 25c · ~50s away",
+    }, "\n"), table.concat(text, "\n"))
+    Harness.assertEqual(auctionHouse, cards[1].point)
+    Harness.assertEqual(30, cards[2].point.x, "each card navigates to its own source")
+    Harness.assertEqual("Thor", cards[3].point.targetName)
   end)
 
   Harness.test("bank contents seen at the banker stay listed as an item source after closing", function()
@@ -2823,8 +2982,9 @@ return function(Harness, fixtures, loadAddonChunk)
     ToDo.Ports.Set("wow", game)
     local itemTask = { kind = "objective", itemSourceItemID = 2589 }
     local function bankLine()
-      local lines = ToDo.RouteOrdering.ItemSourceOptionLines({}, 2589)
-      return lines[#lines]
+      local cards = ToDo.RouteOrdering.ItemSourceOptionCards({}, 2589)
+      local card = cards[#cards]
+      return card and (card.badge .. ": " .. card.title .. " · " .. card.detail)
     end
     local function drainTimers()
       while game:PendingTimerCount() > 0 do game:RunNextTimer() end
@@ -2833,12 +2993,12 @@ return function(Harness, fixtures, loadAddonChunk)
     local ok, failure = pcall(function()
       ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
       drainTimers()
-      Harness.assertFalse(ToDo.RouteOrdering.HasSourceOptionLines(itemTask),
+      Harness.assertFalse(ToDo.RouteOrdering.HasSourceOptions(itemTask),
         "the bank is unknown until the bank frame is opened")
 
       ToDo.HandleAddonEvent("BANKFRAME_OPENED")
       drainTimers()
-      Harness.assertTrue(ToDo.RouteOrdering.HasSourceOptionLines(itemTask))
+      Harness.assertTrue(ToDo.RouteOrdering.HasSourceOptions(itemTask))
       Harness.assertEqual("Or: Bank · 3 stored · last seen <1h ago", bankLine())
 
       game.bank[2589] = 5
@@ -3421,25 +3581,89 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(42, peak)
   end)
 
-  Harness.test("abandon advice ranks held quests that are easiest to take again", function()
+  Harness.test("recommended abandons put unprogressed quests the route needs later first", function()
     local state = {
       activeQuests = { [7] = { title = "Bag start" }, [8] = true, [9] = true,
-        [10] = true, [11] = true },
+        [10] = true, [20] = { title = "Late" }, [21] = true, [22] = true,
+        [23] = true, [24] = true },
       bagItems = { [700] = 1 },
-      questObjectives = { [9] = { { current = 2, required = 5 } } },
+      questObjectives = { [9] = { { current = 2, required = 5 } },
+        [22] = { { current = 1, required = 5 } } },
     }
     local route = {
-      { kind = "turnin", questID = 11,
+      { kind = "turnin", questID = 23,
         point = { recordID = 55, locationEntityType = "npc" } },
+      { kind = "objective", questID = 21 },
+      { kind = "objective", questID = 20 },
+      { kind = "objective", questID = 22 },
+      { kind = "objective", questID = 24 },
     }
-    local starters = { [7] = { items = { 700 } }, [8] = { npcs = { 55 } } }
+    local starters = { [7] = { items = { 700 } }, [8] = { npcs = { 55 } },
+      [20] = { npcs = { 60 } }, [21] = { objects = { 61 } },
+      [22] = { npcs = { 62 } }, [23] = { npcs = { 63 } } }
     local candidates = ToDo.ActionState.AbandonCandidates(state, route,
       function(questID) return starters[questID] end)
     local order = {}
     for index, candidate in ipairs(candidates) do order[index] = candidate.questID end
-    Harness.assertEqual("7,8,10,9", table.concat(order, ","))
-    Harness.assertEqual("Bag start", candidates[1].title)
-    Harness.assertEqual("its quest giver is on the route", candidates[2].reason)
+    -- 22 has progress, 23 is needed first, and 24 has no known quest giver.
+    Harness.assertEqual("20,21,7,8,10,9", table.concat(order, ","))
+    Harness.assertEqual("Late", candidates[1].title)
+    Harness.assertStringContains(candidates[1].reason, "step 3 of 5")
+    Harness.assertStringContains(candidates[4].reason, "its quest giver is on the route")
+    Harness.assertStringContains(candidates[6].reason, "Not part of the planned route")
+  end)
+
+  Harness.test("the task list shows recommended abandons for quests still in the log", function()
+    local game = fixtures.FakeWoWClient.new({ quests = { [20] = true } })
+    local widgets = installFakeUI(game)
+    local routeSteps = { { kind = "objective", questID = 30, routeKey = "objective:30",
+      questTitle = "Route quest" } }
+    routeSteps.recommendedAbandons = {
+      { questID = 20, title = "Held late quest", reason = "No objective progress yet." },
+      { questID = 21, title = "Already abandoned", reason = "Gone." },
+    }
+    local namespace = setmetatable({
+      Ports = ToDo.Ports,
+      RouteAnalysis = { DescribeTaskLocation = function() return "Elwynn Forest" end },
+      RouteStartGapText = function() return nil end,
+      RouteGapText = function() return "200 yd", 1 end,
+      WorldContext = { Player = function() return nil end },
+    }, { __index = ToDo })
+    local oldGame = ToDo.Ports.Get("wow")
+    ToDo.Ports.Set("wow", game)
+    local ok, failure = pcall(function()
+      loadAddonChunk("PlannerWindows.lua", namespace)
+      local windows = {}
+      namespace.AttachPlannerWindows(windows, {
+        Settings = function() return {} end,
+        Route = function() return routeSteps end,
+        ActiveStep = function() return 1 end,
+        Unmapped = function() return {} end,
+      }, {
+        Number = function(value) return type(value) == "number" and value == value end,
+        SelectedQuestIDs = function() return nil, nil, "" end,
+        StartSourceTaskCountRefresh = function() end,
+        StepLocation = function() return "Elwynn Forest" end,
+        HasWorldPoint = function() return false end,
+        CountUnmappedRows = function() return 0 end,
+        TaskSourceIcon = function() return nil end,
+        DurationText = function() return "1 min" end,
+      })
+      windows.CreateWindow()
+      local abandonRows = {}
+      for _, widget in ipairs(widgets) do
+        if widget.shown and type(widget.step) == "table" and widget.step.kind == "abandon" then
+          abandonRows[#abandonRows + 1] = widget
+        end
+      end
+      Harness.assertEqual(1, #abandonRows)
+      Harness.assertEqual("Held late quest", abandonRows[1].title.text)
+      Harness.assertEqual("Why: No objective progress yet.", abandonRows[1].detail.text)
+      Harness.assertEqual("[-] RECOMMENDED ABANDONS (1)",
+        windows.frame.abandonSection.header.label.text)
+    end)
+    ToDo.Ports.Set("wow", oldGame)
+    Harness.assertTrue(ok, tostring(failure))
   end)
 
   Harness.test("a planned book hand-in follows its pickup task", function()
@@ -3810,6 +4034,37 @@ return function(Harness, fixtures, loadAddonChunk)
       {},
     }, 1)
     Harness.assertEqual("ROUTE TASKS (1) - PARTIAL ROUTE (GOAL NOT REACHED)", heading)
+
+    local function outcome(search, building, route)
+      route = route or { {} }
+      route.goalSearch = search
+      return routeOrdering.SearchOutcome(route, building)
+    end
+    Harness.assertNil(routeOrdering.SearchOutcome({}, false))
+    Harness.assertEqual("Searching · showing best so far", outcome(nil, true).label)
+    Harness.assertEqual("Travel-time order · no goal search", outcome(nil).label)
+    local optimal = outcome({ status = "optimalWithinCandidates", exact = true,
+      candidateCount = 12, expandedStates = 340 })
+    Harness.assertEqual("Optimal route · search complete", optimal.label)
+    Harness.assertEqual("good", optimal.tone)
+    Harness.assertStringContains(optimal.detail, "12 candidate tasks, 340 states explored")
+    Harness.assertEqual("Best found · stopped: 5-min time limit", outcome({
+      status = "bestFound", timeBudgetMinutes = 5, terminationReason = "searchWorkStopped",
+      depthLimitReached = true, maxDepth = 50 }).label)
+    Harness.assertEqual("Best found · stopped: 50-action depth limit", outcome({
+      status = "bestFound", depthLimitReached = true, maxDepth = 50 }).label)
+    Harness.assertEqual("Best found · stopped: 2000-state search limit", outcome({
+      status = "bestFound", terminationReason = "maxExpansions", maxExpansions = 2000 }).label)
+    Harness.assertEqual("Best found · stopped: you stopped the search", outcome({
+      status = "bestFound", cancelled = true }).label)
+    Harness.assertEqual("Best found · search complete, task clustering on", outcome({
+      status = "bestFound", groupedCandidateSkips = 3 }).label)
+    Harness.assertEqual("Partial route · stopped: 50-action depth limit", outcome({
+      status = "partial", partial = true, depthLimitReached = true, maxDepth = 50 }).label)
+    Harness.assertEqual("Unverified preview · stopped: 5-min time limit", outcome({
+      status = "limit", unverified = true, timeBudgetMinutes = 5 }).label)
+    Harness.assertEqual("Outdated · progress changed during search", outcome({
+      status = "stale", snapshotChanged = true, exact = false }).label)
 
     local unavailableXP
     heading, unavailableXP = routeOrdering.FormatRouteHeader({

@@ -579,72 +579,97 @@ function ActionState.QuestLogOverflow(initialCount, stops)
         firstIndex = index
       end
       peak = math.max(peak, count)
-    elseif stop.kind == "turnin" then
+    elseif stop.kind == "turnin" and stop.handInOnly ~= true then
       count = math.max(0, count - 1)
     end
   end
   return firstIndex, peak
 end
 
--- Lists held quests that no route step works on, easiest to take again
--- first: started by an item in the bags, then by an NPC or object the route
--- already visits, then the rest. Within a rank, quests without objective
--- progress come first because abandoning them loses nothing.
+-- Recommends held quests to abandon when the quest log is full, each with the
+-- reason. First come quests without objective progress that the route only
+-- works on later (latest first): they can be taken again when the route gets
+-- there. Then come quests the route never works on, easiest to take again
+-- first (an item in the bags, then a quest giver the route visits), unprogressed
+-- before progressed. Progressed quests the route needs are never recommended.
 -- startersOf(questID) returns { npcs = {...}, objects = {...}, items = {...} }.
 function ActionState.AbandonCandidates(state, routeSteps, startersOf)
-  local routeQuests, visited = {}, { npc = {}, object = {} }
-  for _, step in ipairs(routeSteps or {}) do
+  local firstStep, visited = {}, { npc = {}, object = {} }
+  for index, step in ipairs(routeSteps or {}) do
     local questID = tonumber(step.questID)
-    if questID then routeQuests[questID] = true end
+    if questID and not firstStep[questID] then firstStep[questID] = index end
     local point = type(step.point) == "table" and step.point or nil
     local ids = point and visited[point.locationEntityType]
     if ids and tonumber(point.recordID) then ids[tonumber(point.recordID)] = true end
   end
+  local stepCount = #(routeSteps or {})
   local bags = type(state.bagItems) == "table" and state.bagItems or {}
   local objectives = type(state.questObjectives) == "table"
     and state.questObjectives or {}
   local candidates = {}
   for questID, quest in pairs(type(state.activeQuests) == "table"
     and state.activeQuests or {}) do
-    if not routeQuests[questID] then
-      local starters = type(startersOf) == "function" and startersOf(questID) or nil
-      starters = type(starters) == "table" and starters or {}
-      local rank, reason = 3, nil
-      for _, itemID in ipairs(starters.items or {}) do
-        if (tonumber(bags[itemID]) or 0) > 0 then
-          rank, reason = 1, "starts from an item in your bags"
-          break
-        end
+    local starters = type(startersOf) == "function" and startersOf(questID) or nil
+    starters = type(starters) == "table" and starters or {}
+    local fromBags, giverOnRoute, hasGiver = false, false, false
+    for _, itemID in ipairs(starters.items or {}) do
+      if (tonumber(bags[itemID]) or 0) > 0 then fromBags = true end
+    end
+    for kind, list in pairs({ npc = starters.npcs, object = starters.objects }) do
+      for _, id in ipairs(type(list) == "table" and list or {}) do
+        hasGiver = true
+        if visited[kind][id] then giverOnRoute = true end
       end
-      for kind, list in pairs({ npc = starters.npcs, object = starters.objects }) do
-        for _, id in ipairs(rank > 2 and list or {}) do
-          if visited[kind][id] then
-            rank, reason = 2, "its quest giver is on the route"
-            break
-          end
-        end
+    end
+    local progressed = false
+    for _, progress in pairs(type(objectives[questID]) == "table"
+      and objectives[questID] or {}) do
+      if type(progress) == "table" and (tonumber(progress.current) or 0) > 0 then
+        progressed = true
       end
-      local progressed = false
-      for _, progress in pairs(type(objectives[questID]) == "table"
-        and objectives[questID] or {}) do
-        if type(progress) == "table" and (tonumber(progress.current) or 0) > 0 then
-          progressed = true
-          break
-        end
+    end
+    local first = firstStep[questID]
+    local candidate = {
+      questID = questID,
+      title = type(quest) == "table" and quest.title or nil,
+      progressed = progressed,
+      firstStep = first,
+    }
+    if first then
+      if not progressed and first > 1 and (hasGiver or fromBags) then
+        candidate.rank = 1
+        candidate.reason = string.format(
+          "No objective progress yet, and the route first works on it at step %d of %d; take it again %s.",
+          first, stepCount, fromBags and "from the item in your bags then"
+            or "from its quest giver when the route gets there")
+        candidates[#candidates + 1] = candidate
       end
-      candidates[#candidates + 1] = {
-        questID = questID,
-        title = type(quest) == "table" and quest.title or nil,
-        rank = rank,
-        reason = reason,
-        progressed = progressed,
-      }
+    else
+      local details = {}
+      if fromBags then
+        candidate.rank = 2
+        details[#details + 1] = "it starts from an item in your bags"
+      elseif giverOnRoute then
+        candidate.rank = 3
+        details[#details + 1] = "its quest giver is on the route"
+      else
+        candidate.rank = 4
+      end
+      if not progressed then details[#details + 1] = "no objective progress to lose" end
+      candidate.reason = "Not part of the planned route"
+        .. (#details > 0 and ("; " .. table.concat(details, "; ")) or "") .. "."
+      candidates[#candidates + 1] = candidate
     end
   end
-  table.sort(candidates, function(first, second)
-    if first.rank ~= second.rank then return first.rank < second.rank end
-    if first.progressed ~= second.progressed then return not first.progressed end
-    return first.questID < second.questID
+  table.sort(candidates, function(a, b)
+    local aGroup, bGroup = a.rank == 1 and 1 or 2, b.rank == 1 and 1 or 2
+    if aGroup ~= bGroup then return aGroup < bGroup end
+    if aGroup == 1 and a.firstStep ~= b.firstStep then
+      return a.firstStep > b.firstStep
+    end
+    if a.rank ~= b.rank then return a.rank < b.rank end
+    if a.progressed ~= b.progressed then return not a.progressed end
+    return a.questID < b.questID
   end)
   return candidates
 end

@@ -26,7 +26,18 @@ local function resolveAddonPath(fileName)
   return ADDON_DIR .. "\\" .. fileName
 end
 
+local QUESTIE_DATA_CONSUMERS = {
+  ["FlowUpPlanner.lua"] = true,
+  ["QuestAvailability.lua"] = true,
+  ["MasterDataCatalog.lua"] = true,
+  ["TaskGoalCatalog.lua"] = true,
+  ["QuestieSources.lua"] = true,
+}
+
 local function loadAddonChunk(fileName, ToDo)
+  if QUESTIE_DATA_CONSUMERS[fileName] and type(ToDo.QuestieData) ~= "table" then
+    loadAddonChunk("QuestieData.lua", ToDo)
+  end
   if fileName == "GoalPlanner.lua" then
     if type(ToDo.GoalActionModel) ~= "table" then
       loadAddonChunk("GoalActionModel.lua", ToDo)
@@ -107,7 +118,7 @@ local function loadAddonChunk(fileName, ToDo)
   if fileName == "FlowUpPlanner.lua" then
     loadAddonChunk("RouteSettings.lua", ToDo)
     loadAddonChunk("PlannerWindows.lua", ToDo)
-    loadAddonChunk("FutureQuestItemTooltip.lua", ToDo)
+    loadAddonChunk("QuestItemKeep.lua", ToDo)
   end
   local path = resolveAddonPath(fileName)
   local chunk, loadError = loadfile(path)

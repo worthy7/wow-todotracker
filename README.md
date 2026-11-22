@@ -329,6 +329,12 @@ exploration does not mutate its source scenario. Full planning can take time;
 the result is an ordered plan with metadata. The action-provider query is a
 separate observation that can be run on any scenario state.
 
+The route window shows that metadata at the right of the "Quest log:" line:
+what the displayed list is (optimal route, best found, partial route,
+unverified preview, outdated, or still searching) and why the search stopped
+(time limit, depth limit, search/queue limit, stopped by you, or task
+clustering preventing a proof). Hover it for candidate and state counts.
+
 ### Inspecting a state from a plan
 
 The state viewer can start from a user-loaded or edited scenario, or from a
@@ -437,13 +443,28 @@ through explicit readers. The planner passes that capture into
 `core/PlayerStateProvider.lua` for normalization; `core/FakeWoWState.lua` only
 encodes and decodes exports. Character reads include quest-log snapshots through
 `C_QuestLog`, inventory through `C_Container` (bank containers are scanned only
-while the bank is open and saved per character as the last seen bank contents),
+while the bank is open and saved per character as the last seen bank contents;
+bag items needed by the loaded Target Goals get a "Do not sell" tooltip section
+and a chat warning if sold to a merchant, see `game/QuestItemKeep.lua`),
 level/class/XP and known-spell
 or profession APIs, position through `C_Map`, taxi data through `C_TaxiMap`,
 and the bind location through `GetBindLocation`. Other ports expose Questie
 and LibQuestieDB for quest data, MapWise for route data, OneForAll for
 class-trainer and reagent data, and (optionally) Auctionator for the Auction
-House and recorded vendor prices shown beside item tasks' source options. Polestar is optional: ToDoTracker never loads
+House and recorded vendor prices shown on item tasks' source option cards (each card is clickable to navigate to that source).
+
+Quest master data comes from `core/QuestieData.lua`, one adapter shared by the
+addon and the offline runner. It reads LibQuestieDB records plus Questie's
+static policy tables (quest blacklist, quest-tag corrections, and DropDB drop
+rates). Like `QuestieDB.IsDoable`, it also hides the Scourge Invasion and AQ
+War Effort event quests when Questie's content-phase flags mark those events
+inactive for the client flavor (both are inactive on Forever). Quest availability is ToDoTracker's own projection of the character
+snapshot (`ToDo.AvailableQuest.CaptureProjection`), not Questie's runtime
+available-quest cache, so Questie user settings (for example hiding low-level
+or repeatable quests) and manually hidden quests do not change planning. The
+remaining live-only inputs are the client's `C_QuestLog.GetQuestTagInfo`
+(dungeon classification for quests without a Questie tag correction) and
+Questie's TrackerData, Phasing, and QuestXP modules. Polestar is optional: ToDoTracker never loads
 or requires the Polestar addon. Only when Polestar is already loaded (its
 Polestar_QuestDB data loads on demand through Polestar's own loader) does it
 act as a fallback; otherwise those objectives stay on the sibling-objective

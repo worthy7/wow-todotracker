@@ -82,16 +82,16 @@ return function(Harness, ToDo, loadAddonChunk)
   Harness.test("Elite quest classification uses Questie tag metadata", function()
     local oldQuestieDB = ToDo.Ports.Get("questieDB")
     local oldQuestie = ToDo.Ports.Get("questie")
-    local database = {
-      questTagIds = { ELITE = 1 },
-      GetQuestTagInfo = function(questID)
-        if questID == 206 then return 1, "Elite" end
-        if questID == 207 then return 81, "Dungeon" end
-        return nil, nil
+    local tagCorrections = { [206] = { 1, "Elite" }, [207] = { 81, "Dungeon" } }
+    ToDo.Ports.Set("questie", {
+      ImportModule = function(_, name)
+        if name == "QuestieDB" then
+          return { private = { questTagCorrections = tagCorrections } }
+        end
       end,
-    }
-    ToDo.Ports.Set("questie", {})
-    ToDo.Ports.Set("questieDB", database)
+    })
+    ToDo.Ports.Set("questieDB", { Quest = {} })
+    local database = ToDo.QuestieData.Database()
 
     Harness.assertTrue(ToDo.TaskGoalCatalog.IsEliteQuest(206, database))
     Harness.assertFalse(ToDo.TaskGoalCatalog.IsEliteQuest(207, database))

@@ -8,7 +8,7 @@ local function stopCount(data)
 end
 
 local function futureStageSource(stop)
-  if stop.kind == "availableQuest" then return "availableQuests" end
+  if stop.kind == "availableQuest" or stop.handInOnly == true then return "availableQuests" end
   if stop.kind == "objective" or stop.kind == "dungeonEntry"
     or stop.futureTurnIn == true then
     return "quests"

@@ -174,13 +174,17 @@ function Diagnostics.Format(record)
   local requested = type(record.sources) == "table" and #record.sources > 0
     and table.concat(record.sources, ",") or "none"
   local timings = type(record.timings) == "table" and record.timings or {}
+  local eventText = string.format("%.1f", math.max(0, tonumber(timings.event) or 0))
+  if tonumber(timings.render) then
+    eventText = eventText .. string.format(" (render=%.1f)", math.max(0, timings.render))
+  end
   return string.format(
-    "Event=%s | Action=%s | Refresh=%s | Route=%s | Time(ms): event=%.1f wait=%.1f sources={%s} sourceTotal=%.1f compare=%.1f order=%.1f other=%.1f build=%.1f total=%.1f",
+    "Event=%s | Action=%s | Refresh=%s | Route=%s | Time(ms): event=%s wait=%.1f sources={%s} sourceTotal=%.1f compare=%.1f order=%.1f other=%.1f build=%.1f total=%.1f",
     tostring(record.event or "Unknown"),
     tostring(record.action or "Unknown"),
     requested,
     tostring(record.route or "unknown"),
-    math.max(0, tonumber(timings.event) or 0),
+    eventText,
     math.max(0, tonumber(timings.wait) or 0),
     sourceText,
     math.max(0, tonumber(timings.sourceTotal) or 0),

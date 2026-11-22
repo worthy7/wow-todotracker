@@ -760,17 +760,8 @@ Q.MobExperienceInfo = function(npcIDs, itemID)
   itemID = tonumber(itemID)
   local getDropRate
   if itemID then
-    local questie = port("questie")
-    local importModule = type(questie) == "table" and questie.ImportModule
-    if type(importModule) == "function" then
-      local importOK, questieDBModule = pcall(importModule, questie, "QuestieDB")
-      if importOK and type(questieDBModule) == "table" then
-        getDropRate = questieDBModule.GetItemDroprate
-      end
-    end
-    if type(getDropRate) ~= "function" then
-      getDropRate = lib.GetItemDroprate
-    end
+    local database = ToDo.QuestieData.Database()
+    getDropRate = type(database) == "table" and database.GetItemDroprate or nil
   end
 
   local targets, seen = {}, {}
@@ -798,9 +789,8 @@ Q.MobExperienceInfo = function(npcIDs, itemID)
         if type(getDropRate) == "function" then
           local dropOK, dropData = pcall(getDropRate, itemID, id)
           if dropOK and type(dropData) == "table" then
-            target.dropRatePercent = tonumber(
-              dropData.dropRatePercent or dropData[1])
-            target.dropRateSource = dropData.source or dropData[2]
+            target.dropRatePercent = tonumber(dropData[1])
+            target.dropRateSource = dropData[2]
           elseif not dropOK then
             target.dropRateReason = "Questie drop-rate lookup failed."
           end
@@ -1380,9 +1370,9 @@ local function trackerObjectivePoints(api, questID, objectiveIndex, label)
   local enrichment = type(objective.enrichment) == "table" and objective.enrichment or objective
   local spawnList = enrichment.spawnList or objective.spawnList
   if type(spawnList) ~= "table" then spawnList = {} end
-  local zoneDB = loader:ImportModule("ZoneDB")
+  local zoneDB = ToDo.QuestieData.ZoneDB()
   if type(zoneDB) ~= "table" or type(zoneDB.GetUiMapIdByAreaId) ~= "function" then
-    return {}, "Questie's area-to-map conversion is unavailable."
+    return {}, "QuestieDB area-to-map conversion is unavailable."
   end
   local game = wow()
   local phasing = loader:ImportModule("Phasing")

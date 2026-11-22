@@ -1543,6 +1543,74 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
   return stops, missing, nil, unmapped
 end
 
+-- A repeatable quest handed in at its own giver, whose objectives are all
+-- items that can be collected beforehand (or none), is never accepted into
+-- the quest log: the giver takes the items in one step. Its pickup is dropped
+-- and the hand-in carries the pickup's gates and item requirements. Returns
+-- the set of merged pickups.
+function Collector.MergeHandInOnlyQuests(pickups, futureStops, unmapped,
+    precollectRequirements, objectiveFreeQuestIDs, dungeonStarterPickups)
+  local merged, candidates = {}, {}
+  for _, stop in ipairs(dungeonStarterPickups or {}) do merged[stop] = false end
+  for _, stop in ipairs(pickups) do
+    local questID = tonumber(stop.questID)
+    if questID and stop.handInAtStarter == true and merged[stop] == nil
+      and (precollectRequirements[questID] or objectiveFreeQuestIDs[questID]) then
+      candidates[questID] = { pickup = stop }
+    end
+  end
+  for _, row in ipairs(unmapped or {}) do
+    local task = type(row) == "table" and row.task
+    local questID = type(task) == "table"
+      and tonumber(task.plannedForAvailableQuestID or task.questID)
+    if questID then candidates[questID] = nil end
+  end
+  for _, stop in ipairs(futureStops) do
+    local candidate = candidates[tonumber(stop.questID)]
+    if candidate then
+      if stop.kind == "turnin" and stop.futureUntilAccepted then
+        candidate.turnIn = stop
+      elseif not (stop.kind == "objective" and stop.preQuestCollectible)
+        and stop.kind ~= "dungeonEntry" then
+        candidates[tonumber(stop.questID)] = nil
+      end
+    end
+  end
+  for questID, candidate in pairs(candidates) do
+    local pickup, turnIn = candidate.pickup, candidate.turnIn
+    if turnIn then
+      merged[pickup] = true
+      local requiredStopKeys = {}
+      for _, key in ipairs(turnIn.requiredStopKeys or {}) do
+        if key ~= pickup.routeKey then requiredStopKeys[#requiredStopKeys + 1] = key end
+      end
+      for _, key in ipairs(pickup.requiredStopKeys or {}) do
+        requiredStopKeys[#requiredStopKeys + 1] = key
+      end
+      turnIn.requiredStopKeys = #requiredStopKeys > 0 and requiredStopKeys or nil
+      turnIn.handInOnly = true
+      turnIn.futureTurnIn = nil
+      turnIn.futureUntilAccepted = nil
+      turnIn.precollectItemRequirements = precollectRequirements[questID]
+      turnIn.objectiveFree = objectiveFreeQuestIDs[questID] or nil
+      turnIn.requiredPlayerLevel = turnIn.requiredPlayerLevel or pickup.requiredPlayerLevel
+      turnIn.isEliteQuest = turnIn.isEliteQuest or pickup.isEliteQuest
+      turnIn.objectiveText = "Hand in quest (no pickup needed)"
+      local details = { "The giver takes the quest items directly; the quest never enters the quest log." }
+      for _, detail in ipairs(turnIn.details or {}) do
+        if detail ~= "Future hand-in; navigate only after all quest objectives are complete." then
+          details[#details + 1] = detail
+        end
+      end
+      turnIn.details = details
+    end
+  end
+  for stop, value in pairs(merged) do
+    if value ~= true then merged[stop] = nil end
+  end
+  return merged
+end
+
 function Collector.AttachFutureStages(availableStops, projection, baseStops, sources)
   local questIDs, pickupRouteKeys, seen = {}, {}, {}
   local pickups, roots, rootSeen = {}, {}, {}
@@ -1751,6 +1819,9 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
   if type(futureStops) ~= "table" then
     return nil, missing, reason, unmapped
   end
+  local handInOnlyPickups = Collector.MergeHandInOnlyQuests(
+    pickups, futureStops, unmapped, precollectRequirements,
+    objectiveFreeQuestIDs, dungeonStarterPickups)
   local combined = {}
   for _, stop in ipairs(pickups) do
     local questID = stop.kind == "availableQuest" and tonumber(stop.questID)
@@ -1760,7 +1831,7 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
     if questID and precollectRequirements[questID] then
       stop.precollectItemRequirements = precollectRequirements[questID]
     end
-    combined[#combined + 1] = stop
+    if not handInOnlyPickups[stop] then combined[#combined + 1] = stop end
   end
   for _, stop in ipairs(futureStops) do combined[#combined + 1] = stop end
   return combined, missing, chainWarning, unmapped

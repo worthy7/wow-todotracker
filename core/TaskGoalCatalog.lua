@@ -22,30 +22,20 @@ local function integration(name)
 end
 
 local function questieDatabase()
-  local loader = integration("questie")
-  if type(loader) == "table" and type(loader.ImportModule) == "function" then
-    local ok, module = pcall(loader.ImportModule, loader, "QuestieDB")
-    if ok and type(module) == "table" then return module end
-  end
-  local database = integration("questieDB")
-  return type(database) == "table" and database or nil
+  return ToDo.QuestieData.Database()
 end
 
-local function tagStatus(database, questID, tagName, fallback)
-  if type(database) ~= "table" then return nil end
-  if type(database.GetQuestTagInfo) == "function" then
-    local ok, tagID, name = pcall(database.GetQuestTagInfo, questID)
-    if ok and (tagID ~= nil or name ~= nil) then
-      local tagIDs = type(database.questTagIds) == "table" and database.questTagIds or {}
-      local expectedID = tonumber(tagIDs[tagName])
-      local expectedName = tagName:lower()
-      return tonumber(tagID) == (expectedID or -1)
-        or type(name) == "string" and name:lower() == expectedName
-    end
+local function tagStatus(database, questID, tagName)
+  if type(database) ~= "table" or type(database.GetQuestTagInfo) ~= "function" then
+    return nil
   end
-  if type(fallback) == "string" and type(database[fallback]) == "function" then
-    local ok, result = pcall(database[fallback], questID)
-    if ok and type(result) == "boolean" then return result end
+  local ok, tagID, name = pcall(database.GetQuestTagInfo, questID)
+  if ok and (tagID ~= nil or name ~= nil) then
+    local tagIDs = type(database.questTagIds) == "table" and database.questTagIds or {}
+    local expectedID = tonumber(tagIDs[tagName])
+    local expectedName = tagName:lower()
+    return tonumber(tagID) == (expectedID or -1)
+      or type(name) == "string" and name:lower() == expectedName
   end
 end
 
@@ -200,15 +190,15 @@ local function hasQuestFilters(filters)
 end
 
 local function isPvPQuest(database, questID)
-  return tagStatus(database, questID, "PVP", "IsPvPQuest")
+  return tagStatus(database, questID, "PVP")
 end
 
 function Catalog.IsEliteQuest(questID, database)
-  return tagStatus(database or questieDatabase(), questID, "ELITE", "IsGroupQuest")
+  return tagStatus(database or questieDatabase(), questID, "ELITE")
 end
 
 local function isDungeonQuest(database, questID)
-  local tagged = tagStatus(database, questID, "DUNGEON", "IsDungeonQuest")
+  local tagged = tagStatus(database, questID, "DUNGEON")
   if tagged ~= nil then return tagged end
   local game = integration("wow")
   local questLog = type(game) == "table" and game.C_QuestLog

@@ -79,51 +79,74 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(false, reads[2].includeBank)
   end)
 
-  Harness.test("bag tooltips identify items used by future quest objectives", function()
-    local route = {
-      {
-        kind = "objective",
-        objectiveItemID = 6010,
-        objectiveText = "Collect three wolf pelts",
-        questID = 33,
-        questTitle = "The wolf hunt",
-        questObjectiveIndex = 1,
-        futureQuestStage = true,
-        preQuestCollectible = true,
+  Harness.test("loaded Target Goals flag bag items not to sell in tooltips and at merchants", function()
+    local previousCatalog, previousGame = ToDo.MasterDataCatalog, ToDo.Ports.Get("wow")
+    local game = fixtures.FakeWoWClient.new({ bags = { [6010] = 3, [6011] = 2, [7001] = 1 } })
+    local messages = {}
+    game.DEFAULT_CHAT_FRAME = { AddMessage = function(_, text) messages[#messages + 1] = text end }
+    game.GetItemInfo = function(itemID) return itemID == 6010 and "Wolf Pelt" or nil end
+    ToDo.Ports.Set("wow", game)
+    -- The active quest's pelt objective is already satisfied, so the snapshot
+    -- only has its hand-in; the item goal comes from the master catalog.
+    ToDo.MasterDataCatalog = { GetQuestTaskData = function(questID)
+      if questID == 33 then
+        return { goals = { { kind = "item", id = 6010, count = 3 }, { kind = "npc", id = 5 } } }
+      end
+    end }
+    ToDo.RoutePlannerInputSnapshot.Set({
+      tasks = {
+        { kind = "turnin", questID = 33, questTitle = "The wolf hunt" },
+        { kind = "availableQuest", questID = 34, questTitle = "Pelts for Paxton",
+          precollectItemRequirements = { { itemID = 6010, required = 5 } } },
+        { kind = "bookTurnIn", bookItemID = 7001, bookName = "Lore of the Wolf" },
       },
-      {
-        kind = "objective",
-        objectiveItemID = 6010,
-        questID = 34,
-        questTitle = "Another wolf hunt",
-        questObjectiveIndex = 1,
-        futureQuestStage = false,
-      },
-    }
-    local lines = {}
-    local tooltip = {
-      SetBagItem = function() end,
-      GetItem = function() return "Wolf Pelt", "|Hitem:6010:0|h[Wolf Pelt]|h" end,
-      AddLine = function(_, text) lines[#lines + 1] = text end,
-    }
-    local hookCallback
-    local initialized, reason = ToDo.FutureQuestItemTooltip.Initialize(
-      function() return route end,
-      tooltip,
-      function(target, method, callback)
-        Harness.assertEqual(tooltip, target)
-        Harness.assertEqual("SetBagItem", method)
-        hookCallback = callback
-      end)
+      conditionalTasks = {},
+    })
 
-    Harness.assertTrue(initialized, reason)
-    Harness.assertNotNil(hookCallback)
-    hookCallback(tooltip, 0, 1)
-    Harness.assertEqual("Future quest objective", lines[1])
-    Harness.assertEqual("The wolf hunt", lines[2])
-    Harness.assertEqual("Objective: Collect three wolf pelts", lines[3])
-    Harness.assertEqual("Can be collected before accepting the quest.", lines[4])
-    Harness.assertEqual(4, #lines)
+    local ok, failure = pcall(function()
+      local lines, hook = {}, nil
+      local tooltip = {
+        SetBagItem = function() end,
+        GetItem = function() return "Wolf Pelt", "|Hitem:6010:0|h[Wolf Pelt]|h" end,
+        AddLine = function(_, text) lines[#lines + 1] = text end,
+        Show = function() lines[#lines + 1] = "<resized>" end,
+      }
+      Harness.assertTrue(ToDo.QuestItemKeepGuard.InstallTooltip(tooltip,
+        function(_, method, callback)
+          Harness.assertEqual("SetBagItem", method)
+          hook = callback
+        end))
+      hook(tooltip, 0, 1)
+      Harness.assertEqual(table.concat({
+        "Do not sell: needed for a quest (ToDo Tracker)",
+        "The wolf hunt · need 3",
+        "Pelts for Paxton · need 5 (not yet accepted)",
+        "<resized>",
+      }, "\n"), table.concat(lines, "\n"))
+      Harness.assertTrue(ToDo.QuestItemKeepIndex()[7001][1].book)
+      Harness.assertNil(ToDo.QuestItemKeepIndex()[6011])
+
+      ToDo.HandleAddonEvent("MERCHANT_SHOW")
+      game.bags[6011] = 0
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      while game:PendingTimerCount() > 0 do game:RunNextTimer() end
+      Harness.assertEqual(0, #messages, "unneeded items sell silently")
+      game.bags[6010] = 1
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      while game:PendingTimerCount() > 0 do game:RunNextTimer() end
+      Harness.assertEqual(1, #messages)
+      Harness.assertTrue(messages[1]:find("Sold Wolf Pelt x2, needed for The wolf hunt", 1, true) ~= nil,
+        messages[1])
+      ToDo.HandleAddonEvent("MERCHANT_CLOSED")
+      game.bags[6010] = 0
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      while game:PendingTimerCount() > 0 do game:RunNextTimer() end
+      Harness.assertEqual(1, #messages, "only bag losses at a merchant warn")
+    end)
+
+    ToDo.MasterDataCatalog = previousCatalog
+    ToDo.Ports.Set("wow", previousGame)
+    Harness.assertTrue(ok, tostring(failure))
   end)
 
   Harness.test("shared quest collector links future objectives and hand-in without a client", function()

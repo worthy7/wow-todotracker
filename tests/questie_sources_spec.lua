@@ -80,6 +80,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     }
     local questieDB = {
       Enum = { npcFlags = { TRAINER = 16 } },
+      Quest = {},
       Npc = {},
       Item = {},
       Object = {},
@@ -576,11 +577,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       local context = makeContext()
       context.ToDo.Ports.Set("questie", {
         ImportModule = function(_, name)
-          if name == "QuestieDB" then
+          if name == "DropDB" then
             return {
               GetItemDroprate = function(itemID, npcID)
                 if itemID == 6011 and npcID == 303 then
-                  return { dropRatePercent = 25, source = "test" }
+                  return { 25, "test" }
                 end
               end,
             }

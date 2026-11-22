@@ -2543,7 +2543,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
   Harness.test("a full quest log defers pickups until hand-ins free a slot", function()
     local held, ready, completed = {}, {}, { [101] = false, [102] = false }
     -- With a 3-quest log, quests 1-2 are ready hand-ins on the route; quest 3
-    -- is held but has no route task, so it does not take a planner slot.
+    -- is held without a route task but still fills a slot.
     for questID = 1, 3 do
       held[questID] = { title = "Held " .. questID }
       ready[questID] = true
@@ -2588,9 +2588,9 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertTrue(ok, searched)
     Harness.assertNotNil(searched, searchError)
     Harness.assertEqual(4, #searched)
-    Harness.assertEqual("quest-accept:101", searched[1].routeKey)
-    Harness.assertEqual("turnin", searched[2].kind)
-    Harness.assertEqual("quest-accept:102", searched[4].routeKey)
+    Harness.assertEqual("turnin", searched[1].kind,
+      "the nearby pickup waits for a hand-in to free a slot")
+    Harness.assertEqual("availableQuest", searched[#searched].kind)
   end)
 
   Harness.test("all-task nearest-action ordering improves the early incumbent", function()

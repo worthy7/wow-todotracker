@@ -48,6 +48,8 @@ loadChunk(ADDON_DIR .. "\\WoW\\WoWClient.lua", "ToDoTracker", ToDo, _G)
 loadChunk(ADDON_DIR .. "\\core\\IntegrationPorts.lua", "ToDoTracker", ToDo, _G)
 loadChunk(ADDON_DIR .. "\\core\\WorldGeometry.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\WoW\\WorldContext.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\QuestieData.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\QuestAvailability.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\MasterDataCatalog.lua", "ToDoTracker", ToDo,
@@ -357,6 +359,7 @@ loadChunk(ADDON_DIR .. "\\WoW\\CharacterSnapshot.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\RouteSettings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerWindows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\QuestItemKeep.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerBindings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())

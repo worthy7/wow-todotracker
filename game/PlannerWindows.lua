@@ -27,6 +27,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local ACCENT = { 0.56, 0.74, 0.72 }
   local TEXT = { 0.93, 0.94, 0.95 }
   local MUTED = { 0.62, 0.67, 0.71 }
+  local OUTCOME_COLORS = {
+    good = { 0.45, 0.85, 0.45 },
+    warn = { 1, 0.78, 0.3 },
+    info = ACCENT,
+  }
 
   local RenderSettings
   local CreateSettingsWindow
@@ -39,7 +44,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local routeZoneRows = {}
   local routeSourceOptionRows = {}
 
-  local unmappedExpanded = false
+  -- Expansion state outlives window recreation; recommendations start open.
+  local sectionStates = { abandons = { expanded = true }, unmapped = { expanded = false } }
 
   local routeStartGapElapsed = 0
 
@@ -140,7 +146,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local objectiveIDs, turnInIDs, reason, partial, excluded, excludedDungeons, dungeonUnknown,
       pvpUnclassified = SelectedQuestIDs()
     windows.frame.progress:SetText(objectiveIDs
-      and string.format("%d objectives · %d turn-ins%s", #objectiveIDs, #turnInIDs,
+      and string.format("Quest log: %d in progress · %d ready to turn in%s", #objectiveIDs, #turnInIDs,
         (excluded > 0 and string.format(" · %d too high", excluded) or "")
           .. (excludedDungeons > 0 and string.format(" · %d dungeons excluded", excludedDungeons) or "")
           .. (dungeonUnknown > 0 and string.format(" · %d dungeon checks unavailable", dungeonUnknown) or "")
@@ -427,15 +433,88 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return row
   end
 
+  local SOURCE_CARD_HEIGHT, SOURCE_CARD_GAP, SOURCE_CARD_INDENT = 22, 2, 29
+
+  local function NavigateToSourceCard(card)
+    local entry = card.entry
+    if type(entry) ~= "table" or not entry.point then
+      SetStatus(type(entry) == "table" and entry.title == "Bank"
+        and "The bank has no saved location; visit any banker."
+        or "This item source has no location.")
+      return
+    end
+    local routed, message = RouteToStep(card:GetParent().stepIndex, entry.point, entry.title)
+    if not routed then
+      SetStatus(message)
+      return
+    end
+    SetStatus("Navigation target updated to " .. entry.title .. ". " .. tostring(message))
+  end
+
+  local function NewSourceOptionCard(parent)
+    local card = CreateFrame("Button", nil, parent)
+    card:SetHeight(SOURCE_CARD_HEIGHT)
+    card:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    card:SetScript("OnClick", function(self, button)
+      if button == "RightButton" then
+        ToDo.TaskContextMenu.Open(self, self:GetParent().step)
+      else
+        NavigateToSourceCard(self)
+      end
+    end)
+    card:SetScript("OnEnter", function(self)
+      self.hover:Show()
+      local entry = self.entry or {}
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine(entry.title or "Item source", 1, 1, 1)
+      if entry.detail and entry.detail ~= "" then
+        GameTooltip:AddLine(entry.detail, 0.75, 0.8, 0.82, true)
+      end
+      if entry.point then
+        GameTooltip:AddLine(StepLocation({ point = entry.point }),
+          ACCENT[1], ACCENT[2], ACCENT[3], true)
+        GameTooltip:AddLine("Click to navigate here instead of the planned source.",
+          0.75, 0.8, 0.82, true)
+      end
+      GameTooltip:Show()
+    end)
+    card:SetScript("OnLeave", function(self)
+      self.hover:Hide()
+      GameTooltip:Hide()
+    end)
+    card.bg = card:CreateTexture(nil, "BACKGROUND")
+    card.bg:SetAllPoints()
+    card.hover = card:CreateTexture(nil, "BACKGROUND", nil, 1)
+    card.hover:SetAllPoints()
+    card.hover:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.1)
+    card.hover:Hide()
+    card.stripe = card:CreateTexture(nil, "ARTWORK")
+    card.stripe:SetPoint("TOPLEFT", card, "TOPLEFT", 0, 0)
+    card.stripe:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 0, 0)
+    card.stripe:SetWidth(2)
+    card.icon = card:CreateTexture(nil, "ARTWORK")
+    card.icon:SetSize(14, 14)
+    card.icon:SetPoint("LEFT", card, "LEFT", 7, 0)
+    card.badge = card:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    card.badge:SetPoint("LEFT", card.icon, "RIGHT", 5, 0)
+    card.badge:SetJustifyH("LEFT")
+    card.detail = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    card.detail:SetPoint("RIGHT", card, "RIGHT", -7, 0)
+    card.detail:SetJustifyH("RIGHT")
+    card.detail:SetWordWrap(false)
+    SetColor(card.detail, MUTED)
+    card.title = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    card.title:SetPoint("LEFT", card.badge, "RIGHT", 5, 0)
+    card.title:SetPoint("RIGHT", card.detail, "LEFT", -6, 0)
+    card.title:SetJustifyH("LEFT")
+    card.title:SetWordWrap(false)
+    return card
+  end
+
+  -- Holds one mini card per item source option under its task row.
   local function NewSourceOptionRow(parent)
     local row = CreateFrame("Frame", nil, parent)
-    row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.label:SetPoint("TOPLEFT", row, "TOPLEFT", 29, 0)
-    row.label:SetPoint("RIGHT", row, "RIGHT", -8, 0)
-    row.label:SetJustifyH("LEFT")
-    row.label:SetJustifyV("TOP")
-    row.label:SetWordWrap(true)
-    SetColor(row.label, MUTED)
+    row.cards = {}
     return row
   end
 
@@ -891,19 +970,39 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function FillSourceOptionsRow(item, y, used)
     local edges = ToDo.RouteOrdering.TaskEdges
     local options = edges and edges.sourceOptions and edges.sourceOptions[item.index]
-    local lines = ToDo.RouteOrdering.ItemSourceOptionLines(
+    local entries = ToDo.RouteOrdering.ItemSourceOptionCards(
       options or {}, item.step.itemSourceItemID)
     used.sourceOptions = used.sourceOptions + 1
     local row = AcquireRow(routeSourceOptionRows, used.sourceOptions, NewSourceOptionRow)
+    row.step = item.step
+    row.stepIndex = item.index
     row:ClearAllPoints()
     row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
     row:SetWidth(routeLayout.width)
-    row.label:SetText(table.concat(lines, "\n"))
-    local height = #lines == 0 and 0 or math.max(#lines * 12,
-      Number(row.label:GetStringHeight()) and row.label:GetStringHeight() or 0)
-    row.label:SetHeight(math.max(1, height))
+    for index, entry in ipairs(entries) do
+      local card = row.cards[index] or NewSourceOptionCard(row)
+      row.cards[index] = card
+      card.entry = entry
+      card:ClearAllPoints()
+      card:SetPoint("TOPLEFT", row, "TOPLEFT", SOURCE_CARD_INDENT,
+        -(index - 1) * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP))
+      card:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+      card.icon:SetTexture(entry.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+      card.badge:SetText(entry.badge)
+      SetColor(card.badge, entry.planned and ACCENT or MUTED)
+      card.title:SetText(entry.title)
+      SetColor(card.title, entry.point and TEXT or MUTED)
+      card.detail:SetText(entry.detail)
+      card.bg:SetColorTexture(entry.planned and 0.08 or 0.06, entry.planned and 0.13 or 0.08,
+        entry.planned and 0.15 or 0.1, 0.8)
+      card.stripe:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], entry.planned and 0.9 or 0.3)
+      card:Show()
+    end
+    for index = #entries + 1, #row.cards do row.cards[index]:Hide() end
+    local height = #entries == 0 and 0
+      or #entries * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP) - SOURCE_CARD_GAP
     row:SetHeight(math.max(1, height))
-    row:SetShown(#lines > 0)
+    row:SetShown(#entries > 0)
     return height
   end
 
@@ -961,9 +1060,21 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
     if not windows.frame then return end
     local currentQuestMembership = {}
+    local outcome = windows.frame.routeOutcome
+    local outcomeInfo = ToDo.RouteOrdering.SearchOutcome(routeSteps, windows.frame.buildingRoute)
+    outcome.info = outcomeInfo
+    if outcomeInfo then
+      outcome.text:SetText(outcomeInfo.label)
+      SetColor(outcome.text, OUTCOME_COLORS[outcomeInfo.tone] or MUTED)
+      outcome:SetWidth(math.max(1, (tonumber((outcome.text:GetStringWidth())) or 0) + 2))
+      outcome:Show()
+    else
+      outcome:Hide()
+    end
     if windows.frame.pauseBuildButton then
       windows.frame.progress:ClearAllPoints()
       windows.frame.progress:SetPoint("TOPLEFT", windows.frame.header, "BOTTOMLEFT", 10, -6)
+      outcome:ClearAllPoints()
       if windows.frame.buildingRoute then
         windows.frame.pauseBuildButton:ClearAllPoints()
         windows.frame.pauseBuildButton:SetPoint(
@@ -978,9 +1089,16 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           windows.frame.pauseBuildButton:Enable()
         end
         windows.frame.pauseBuildButton:Show()
-        windows.frame.progress:SetPoint("RIGHT", windows.frame.pauseBuildButton, "LEFT", -8, -6)
+        outcome:SetPoint("TOPRIGHT", windows.frame.pauseBuildButton, "TOPLEFT", -8, -2)
       else
         windows.frame.pauseBuildButton:Hide()
+        outcome:SetPoint("TOPRIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
+      end
+      if outcomeInfo then
+        windows.frame.progress:SetPoint("RIGHT", outcome, "LEFT", -8, 0)
+      elseif windows.frame.buildingRoute then
+        windows.frame.progress:SetPoint("RIGHT", windows.frame.pauseBuildButton, "LEFT", -8, -6)
+      else
         windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
       end
     end
@@ -1045,7 +1163,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local width = math.max(180, windows.frame.scroll:GetWidth() - 24)
     windows.frame.content:SetWidth(width)
     local unmappedCount = CountUnmappedRows(unmappedGroups)
-    local visibleUnmappedCount = CountUnmappedRows(visibleUnmappedGroups)
     local visibleRouteTaskCount = 0
     for _, step in ipairs(routeSteps) do
       if step.objectiveSatisfied ~= true then
@@ -1065,39 +1182,49 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           or "Build a route to see its tasks here."))
       y = 42
     end
-    if visibleUnmappedCount > 0 then
-      windows.frame.unmappedHeader:ClearAllPoints()
-      windows.frame.unmappedHeader:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
-      windows.frame.unmappedHeader:SetSize(width, 24)
-      windows.frame.unmappedHeader.label:SetText(string.format("%s UNMAPPED TASKS (%d)",
-        unmappedExpanded and "[-]" or "[+]", visibleUnmappedCount))
-      windows.frame.unmappedHeader:Show()
+    local function RenderTaskSection(section, groups, label)
+      local count = 0
+      for _, group in ipairs(groups) do count = count + #group.items end
+      if count == 0 then
+        section.header:Hide()
+        for _, groupHeader in ipairs(section.groupHeaders) do groupHeader:Hide() end
+        for _, row in ipairs(section.rows) do row:Hide() end
+        return
+      end
+      section.header:ClearAllPoints()
+      section.header:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+      section.header:SetSize(width, 24)
+      section.header.label:SetText(string.format("%s %s (%d)",
+        section.state.expanded and "[-]" or "[+]", label, count))
+      section.header:Show()
       y = y + 28
-      if unmappedExpanded then
+      if section.state.expanded then
         local usedGroups, usedTasks = 0, 0
-        for _, group in ipairs(visibleUnmappedGroups) do
-          usedGroups = usedGroups + 1
-          local groupHeader = windows.frame.unmappedGroupHeaders[usedGroups]
-          if not groupHeader then
-            groupHeader = windows.frame.content:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            groupHeader:SetJustifyH("LEFT")
-            windows.frame.unmappedGroupHeaders[usedGroups] = groupHeader
+        for _, group in ipairs(groups) do
+          if group.title then
+            usedGroups = usedGroups + 1
+            local groupHeader = section.groupHeaders[usedGroups]
+            if not groupHeader then
+              groupHeader = windows.frame.content:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+              groupHeader:SetJustifyH("LEFT")
+              section.groupHeaders[usedGroups] = groupHeader
+            end
+            groupHeader:ClearAllPoints()
+            groupHeader:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -y)
+            groupHeader:SetPoint("RIGHT", windows.frame.content, "RIGHT", -8, 0)
+            groupHeader:SetHeight(18)
+            groupHeader:SetText(string.format("%s (%d)", string.upper(group.title), #group.items))
+            SetColor(groupHeader, ACCENT)
+            groupHeader:Show()
+            y = y + 20
           end
-          groupHeader:ClearAllPoints()
-          groupHeader:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -y)
-          groupHeader:SetPoint("RIGHT", windows.frame.content, "RIGHT", -8, 0)
-          groupHeader:SetHeight(18)
-          groupHeader:SetText(string.format("%s (%d)", string.upper(group.title), #group.items))
-          SetColor(groupHeader, ACCENT)
-          groupHeader:Show()
-          y = y + 20
 
           for _, item in ipairs(group.items) do
             usedTasks = usedTasks + 1
-            local row = windows.frame.unmappedTaskRows[usedTasks]
+            local row = section.rows[usedTasks]
             if not row then
               row = NewTaskRow(windows.frame.content)
-              windows.frame.unmappedTaskRows[usedTasks] = row
+              section.rows[usedTasks] = row
             end
             local step = {}
             for key, value in pairs(item.task or {}) do step[key] = value end
@@ -1132,7 +1259,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             local rightOffset = questButtonVisible and -32 or -8
             row.kindIcon:ClearAllPoints()
             row.kindIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -8)
-            row.kindIcon:SetTexture(TaskSourceIcon(step)
+            row.kindIcon:SetTexture(item.icon or TaskSourceIcon(step)
               or "Interface\\Icons\\INV_Misc_QuestionMark")
             row.kindIcon:Show()
             row.category:Hide()
@@ -1164,21 +1291,33 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             y = y + rowHeight + 4
           end
         end
-        for index = usedGroups + 1, #windows.frame.unmappedGroupHeaders do
-          windows.frame.unmappedGroupHeaders[index]:Hide()
+        for index = usedGroups + 1, #section.groupHeaders do
+          section.groupHeaders[index]:Hide()
         end
-        for index = usedTasks + 1, #windows.frame.unmappedTaskRows do
-          windows.frame.unmappedTaskRows[index]:Hide()
+        for index = usedTasks + 1, #section.rows do
+          section.rows[index]:Hide()
         end
       else
-        for _, groupHeader in ipairs(windows.frame.unmappedGroupHeaders) do groupHeader:Hide() end
-        for _, row in ipairs(windows.frame.unmappedTaskRows) do row:Hide() end
+        for _, groupHeader in ipairs(section.groupHeaders) do groupHeader:Hide() end
+        for _, row in ipairs(section.rows) do row:Hide() end
       end
-    else
-      windows.frame.unmappedHeader:Hide()
-      for _, groupHeader in ipairs(windows.frame.unmappedGroupHeaders) do groupHeader:Hide() end
-      for _, row in ipairs(windows.frame.unmappedTaskRows) do row:Hide() end
     end
+    local abandonItems = {}
+    for _, abandon in ipairs(type(routeSteps.recommendedAbandons) == "table"
+      and routeSteps.recommendedAbandons or {}) do
+      local task = { kind = "abandon", questID = abandon.questID,
+        questTitle = abandon.title }
+      -- Quests already abandoned or turned in drop out of the list.
+      if IsCurrentQuestTask(task, currentQuestMembership) then
+        abandonItems[#abandonItems + 1] = { title = abandon.title,
+          reason = abandon.reason, task = task,
+          icon = "Interface\\Buttons\\UI-GroupLoot-Pass-Up" }
+      end
+    end
+    RenderTaskSection(windows.frame.abandonSection, { { items = abandonItems } },
+      "RECOMMENDED ABANDONS")
+    RenderTaskSection(windows.frame.unmappedSection, visibleUnmappedGroups,
+      "UNMAPPED TASKS")
     local startGapText, startGapLines
     local startGapStepIndex = activeStepIndex
     if not startGapStepIndex
@@ -1259,9 +1398,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         addItem({ kind = "task", key = "task:" .. stepKey,
           step = taskDisplayStep.task, index = index }, 48)
         if ToDo.RouteOrdering.TaskEdges
-          and ToDo.RouteOrdering.HasSourceOptionLines(step) then
+          and ToDo.RouteOrdering.HasSourceOptions(step) then
           addItem({ kind = "sourceOptions", key = "sourceOptions:" .. stepKey,
-            step = step, index = index }, 36)
+            step = step, index = index }, 3 * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP))
         end
         local followUpCount = 0
         while displaySteps[displayStepIndex]
@@ -1423,6 +1562,22 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
     windows.frame.progress:SetJustifyH("LEFT")
     SetColor(windows.frame.progress, MUTED)
+    windows.frame.routeOutcome = CreateFrame("Frame", nil, windows.frame)
+    windows.frame.routeOutcome:SetSize(1, 14)
+    windows.frame.routeOutcome:EnableMouse(true)
+    windows.frame.routeOutcome.text = windows.frame.routeOutcome:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.frame.routeOutcome.text:SetPoint("RIGHT", windows.frame.routeOutcome, "RIGHT", 0, 0)
+    windows.frame.routeOutcome.text:SetJustifyH("RIGHT")
+    windows.frame.routeOutcome:SetScript("OnEnter", function(self)
+      if not self.info then return end
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:AddLine(self.info.label, 1, 1, 1, true)
+      GameTooltip:AddLine(self.info.detail, 0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    windows.frame.routeOutcome:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    windows.frame.routeOutcome:Hide()
     windows.frame.goalBranchLabel = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.goalBranchLabel:SetPoint("TOPLEFT", windows.frame.progress, "TOPLEFT", 0, 0)
     windows.frame.goalBranchLabel:SetPoint("RIGHT", windows.frame.progress, "RIGHT", 0, 0)
@@ -1461,8 +1616,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.content:SetSize(320, 1)
     windows.frame.scroll:SetScrollChild(windows.frame.content)
     windows.frame.scroll:HookScript("OnVerticalScroll", LayoutVisibleRouteItems)
-    windows.frame.unmappedGroupHeaders = {}
-    windows.frame.unmappedTaskRows = {}
     windows.frame.dungeonFollowUpRows = {}
     windows.frame.emptyTasks = windows.frame.content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.emptyTasks:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -10)
@@ -1470,24 +1623,29 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.emptyTasks:SetJustifyH("LEFT")
     windows.frame.emptyTasks:SetWordWrap(true)
     SetColor(windows.frame.emptyTasks, MUTED)
-    windows.frame.unmappedHeader = CreateFrame("Button", nil, windows.frame.content)
-    windows.frame.unmappedHeader:SetHeight(24)
-    windows.frame.unmappedHeader.bg = windows.frame.unmappedHeader:CreateTexture(nil, "BACKGROUND")
-    windows.frame.unmappedHeader.bg:SetAllPoints()
-    windows.frame.unmappedHeader.bg:SetColorTexture(0.1, 0.12, 0.15, 0.9)
-    windows.frame.unmappedHeader.highlight = windows.frame.unmappedHeader:CreateTexture(nil, "HIGHLIGHT")
-    windows.frame.unmappedHeader.highlight:SetAllPoints()
-    windows.frame.unmappedHeader.highlight:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.12)
-    windows.frame.unmappedHeader:SetHighlightTexture(windows.frame.unmappedHeader.highlight)
-    windows.frame.unmappedHeader.label = windows.frame.unmappedHeader:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    windows.frame.unmappedHeader.label:SetPoint("LEFT", windows.frame.unmappedHeader, "LEFT", 8, 0)
-    windows.frame.unmappedHeader.label:SetJustifyH("LEFT")
-    SetColor(windows.frame.unmappedHeader.label, ACCENT)
-    windows.frame.unmappedHeader:SetScript("OnClick", function()
-      unmappedExpanded = not unmappedExpanded
-      windows.frame:Render()
-    end)
-    windows.frame.unmappedHeader:Hide()
+    local function NewTaskSection(state)
+      local header = CreateFrame("Button", nil, windows.frame.content)
+      header:SetHeight(24)
+      header.bg = header:CreateTexture(nil, "BACKGROUND")
+      header.bg:SetAllPoints()
+      header.bg:SetColorTexture(0.1, 0.12, 0.15, 0.9)
+      header.highlight = header:CreateTexture(nil, "HIGHLIGHT")
+      header.highlight:SetAllPoints()
+      header.highlight:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.12)
+      header:SetHighlightTexture(header.highlight)
+      header.label = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      header.label:SetPoint("LEFT", header, "LEFT", 8, 0)
+      header.label:SetJustifyH("LEFT")
+      SetColor(header.label, ACCENT)
+      header:SetScript("OnClick", function()
+        state.expanded = not state.expanded
+        windows.frame:Render()
+      end)
+      header:Hide()
+      return { header = header, groupHeaders = {}, rows = {}, state = state }
+    end
+    windows.frame.abandonSection = NewTaskSection(sectionStates.abandons)
+    windows.frame.unmappedSection = NewTaskSection(sectionStates.unmapped)
     windows.frame.status = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.status:SetPoint("BOTTOMLEFT", windows.frame, "BOTTOMLEFT", 14, 10)
     windows.frame.status:SetPoint("RIGHT", windows.frame, "RIGHT", -14, 0)

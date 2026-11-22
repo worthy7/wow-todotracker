@@ -135,6 +135,17 @@ return function(Harness)
       end
     end)
 
+    Harness.test("required repeatable child quests keep their parent quest routeable", function()
+      -- Bitter Rivals (310) needs repeatable children 308 and 403 handed in;
+      -- Questie's IsRepeatable must not drop their goal-discovery starters.
+      local preview = runtime:get_candidates(service.LoadNamedStates()["310_311_unmapped"])
+      for _, group in ipairs(preview.unmapped or {}) do
+        for _, row in ipairs(group.items or {}) do
+          Harness.assertTrue(false, tostring(row.title) .. ": " .. tostring(row.reason))
+        end
+      end
+    end)
+
     Harness.test("replaying the first all-task candidate branch reaches completion", function()
       local state = service.LoadNamedStates().lvl1human
       local firstBranchRuntime = service.NewRuntime()
@@ -280,6 +291,40 @@ return function(Harness)
         if candidate.routeKey == "quest-turnin:5805" then turnIn = candidate end
       end
       Harness.assertNotNil(turnIn, "a logged quest does not depend on a mapped starter")
+    end)
+
+    Harness.test("Forever hides Questie's inactive invasion and AQ War Effort quests", function()
+      -- Lieutenant Nevell (NPC 16484) starts Scourge Invasion quest 9261;
+      -- QuestieDB.IsDoable hides InvasionQuests and AQWarEffortQuests on Forever.
+      local states = service.LoadNamedStates()
+      local names = {}
+      for name in pairs(states) do names[#names + 1] = name end
+      table.sort(names)
+      local blacklist
+      local function inactiveEvent(questID)
+        return blacklist.InvasionQuests[questID] or blacklist.AQWarEffortQuests[questID]
+      end
+      for _, name in ipairs(names) do
+        local snapshot = runtime:get_tasks(states[name])
+        blacklist = blacklist or runtime._runtime.Addon().Ports.Get("questie")
+          :ImportModule("QuestieQuestBlacklist")
+        local questTasks = 0
+        for _, task in ipairs(snapshot.tasks or snapshot) do
+          if task.questID then
+            questTasks = questTasks + 1
+            Harness.assertNil(inactiveEvent(task.questID), name .. " task #" .. task.questID)
+          end
+        end
+        Harness.assertTrue(questTasks > 0, name .. " should still offer quest tasks")
+        for _, goal in ipairs(runtime:get_goals(states[name]).goals) do
+          Harness.assertNil(goal.questID and inactiveEvent(goal.questID),
+            name .. " goal #" .. tostring(goal.questID))
+        end
+      end
+      local database = runtime._runtime.Addon().QuestieData.Database()
+      for _, questID in ipairs({ 9260, 9261, 9262, 8811 }) do
+        Harness.assertTrue(database.IsHidden(questID), "inactive event quest #" .. questID)
+      end
     end)
 
     Harness.test("quest blacklist excludes pickup and active quest route tasks", function()

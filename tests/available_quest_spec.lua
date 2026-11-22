@@ -21,62 +21,14 @@ return function(Harness, fixtures, loadAddonChunk)
     local player = fixtures.FakeWoWClient.new({
       level = 20,
       faction = "Alliance",
+      class = "WARRIOR",
+      race = "Human",
       position = { mapID = 101, x = 0.1, y = 0.1, zone = "Test Zone" },
     })
     player.C_Map.GetWorldPosFromMapPos = function(_, point)
       return 0, { x = point.x * 10000, y = point.y * 10000 }
     end
     player.SlashCmdList = {}
-
-    local questDefinitions = {
-      [7001] = {
-        id = 7001,
-        name = "First quest",
-        minLevel = 1,
-        starts = { NPC = { 801 } },
-      },
-      [7002] = {
-        id = 7002,
-        name = "Chained quest",
-        minLevel = 1,
-        requires = { 7001 },
-        preQuestSingle = { 7001 },
-        starts = { NPC = { 802 } },
-      },
-      [7003] = {
-        id = 7003,
-        name = "Level-gated quest",
-        minLevel = 25,
-        requiredLevel = 25,
-        starts = { NPC = { 803 } },
-      },
-      [7004] = {
-        id = 7004,
-        name = "Opposing faction quest",
-        minLevel = 1,
-        starts = { NPC = { 804 } },
-      },
-      [7005] = {
-        id = 7005,
-        name = "High-level available quest",
-        minLevel = 1,
-        starts = { NPC = { 805 } },
-      },
-      [7006] = {
-        id = 7006,
-        name = "Profession-gated quest",
-        minLevel = 1,
-        requiredSkill = { 185, 100 },
-        starts = { NPC = { 806 } },
-      },
-      [7007] = {
-        id = 7007,
-        name = "Spell-gated quest",
-        minLevel = 1,
-        requiredSpell = 9999,
-        starts = { NPC = { 807 } },
-      },
-    }
 
     local questRows = {
       [7001] = {
@@ -142,41 +94,23 @@ return function(Harness, fixtures, loadAddonChunk)
       },
     }
 
-    local availableModule = { __availableQuests = {} }
-    function availableModule.__getPassState()
-      return false
-    end
-    local zoneDB = {}
-    function zoneDB:GetUiMapIdByAreaId(areaID)
-      return areaID == 100 and 101 or nil
-    end
-    local questieDB = {}
-    function questieDB.GetQuest(id)
-      return questRows[id]
-    end
-    function questieDB:GetNPC(id)
-      return npcRows[id]
-    end
-    function questieDB:GetObject()
-      return nil
-    end
-    function questieDB:GetItem()
-      return nil
-    end
-
+    local questTagCorrections = {}
+    local questiePolicyModules = {
+      QuestieDB = { private = { questTagCorrections = questTagCorrections } },
+    }
     local questieLoader = {}
     function questieLoader:ImportModule(name)
-      if name == "AvailableQuests" then return availableModule end
-      if name == "ZoneDB" then return zoneDB end
-      if name == "QuestieDB" then return questieDB end
+      return questiePolicyModules[name]
     end
 
-    local libNpcRows = {}
-    for npcID, row in pairs(npcRows) do
-      libNpcRows[npcID] = row
-    end
+    local libNpcRows = npcRows
     local libQuestieDB = {
-      Enum = { npcFlags = { TRAINER = 16 } },
+      flavor = { expansion = "Era" },
+      Enum = {
+        npcFlags = { TRAINER = 16 },
+        classKeys = { WARRIOR = 1 },
+        byExpansion = { Era = { raceKeys = { HUMAN = 1 } } },
+      },
       Npc = {},
       Item = {},
       Quest = {},
@@ -208,11 +142,42 @@ return function(Harness, fixtures, loadAddonChunk)
     function libQuestieDB.Item.GetAll()
       return nil
     end
-    function libQuestieDB.Quest.GetAllIds()
-      return {}
+    -- LibQuestieDB-shaped quest records; ToDo Tracker projects availability.
+    local function libQuestRecord(questID)
+      local row = questRows[questID]
+      if type(row) ~= "table" then return nil end
+      local starts = row.Starts or {}
+      return {
+        name = row.name,
+        startedBy = { starts.NPC, starts.GameObject, starts.Item },
+        requiredLevel = row.requiredLevel,
+        questLevel = row.level,
+        preQuestSingle = row.preQuestSingle,
+        requiredSkill = row.requiredSkill,
+        requiredSpell = row.requiredSpell,
+        specialFlags = row.IsRepeatable and 1 or 0,
+        finishedBy = row.finishedBy,
+        objectives = row.objectives,
+        objectivesText = row.objectivesText,
+        triggerEnd = row.triggerEnd,
+      }
     end
-    function libQuestieDB.Quest.GetAll()
-      return nil
+    function libQuestieDB.Quest.GetAllIds()
+      local ids = {}
+      for questID in pairs(questRows) do ids[#ids + 1] = questID end
+      table.sort(ids)
+      return ids
+    end
+    function libQuestieDB.Quest.Get(questID, field)
+      local record = libQuestRecord(questID)
+      return record and record[field] or nil
+    end
+    function libQuestieDB.Quest.GetAll(questID, fields)
+      local record = libQuestRecord(questID)
+      if not record then return nil end
+      local values = {}
+      for index, fieldName in ipairs(fields) do values[index] = record[fieldName] end
+      return values
     end
     function libQuestieDB.Support.Get(name)
       if name == "ZoneDB" then
@@ -256,25 +221,6 @@ return function(Harness, fixtures, loadAddonChunk)
     function oneForAll:FindMapID(zone)
       return self.MAP_IDS[zone]
     end
-
-    local function refreshAvailable()
-      local available = {}
-      for questID, definition in pairs(questDefinitions) do
-        local eligible = not player.quests[questID]
-          and not player.completedQuests[questID]
-          and player.level >= definition.minLevel
-        for _, requiredQuestID in ipairs(definition.requires or {}) do
-          if not player.completedQuests[requiredQuestID] then eligible = false end
-        end
-        if definition.requiredSkill or definition.requiredSpell then eligible = false end
-        if eligible then available[questID] = true end
-      end
-      availableModule.__availableQuests = available
-    end
-    player:On("QUEST_ACCEPTED", refreshAvailable)
-    player:On("QUEST_TURNED_IN", refreshAvailable)
-    player:On("PLAYER_LEVEL_UP", refreshAvailable)
-    refreshAvailable()
 
     local mapwise = {}
     function mapwise:World(mapID, x, y, name)
@@ -320,26 +266,32 @@ return function(Harness, fixtures, loadAddonChunk)
     return {
       ToDo = ToDo,
       api = endpoints.mapwise,
-      available = availableModule,
-      questieDB = questieDB,
+      questieDB = ToDo.QuestieData.Database(),
+      questTagCorrections = questTagCorrections,
+      questiePolicyModules = questiePolicyModules,
       masterQuestRows = questRows,
       questRows = questRows,
       npcRows = npcRows,
       oneForAll = oneForAll,
       player = player,
       libQuestieDB = libQuestieDB,
-      refreshAvailable = refreshAvailable,
     }
   end
 
-  local function collect(context, settings)
+  -- An explicit candidate set, for specs about collection rather than eligibility.
+  local function candidates(questIDs)
+    return { state = { faction = "Alliance" }, availability = { questIDs = questIDs } }
+  end
+
+  local function collect(context, settings, projection)
     return context.ToDo.AvailableQuest.CollectStops(
       context.api,
       function() end,
       false,
       { npc = true, mobDrops = false, other = false },
       nil,
-      settings
+      settings,
+      projection
     )
   end
 
@@ -398,22 +350,18 @@ return function(Harness, fixtures, loadAddonChunk)
     name = "PvP filter excludes available PvP quests",
     callback = function()
       local context = makeContext()
-      context.available.__availableQuests = { [7001] = true, [7002] = true }
-      context.questieDB.questTagIds = { PVP = 41 }
-      context.questieDB.GetQuestTagInfo = function(questID)
-        if questID == 7001 then return 41, "PvP" end
-      end
+      context.questTagCorrections[7001] = { 41, "PvP" }
       local settings = {
         availableQuestBlacklist = {},
         goalFilters = { pvpQuests = false },
       }
 
-      local stops = collect(context, settings)
+      local stops = collect(context, settings, candidates({ 7001, 7002 }))
       Harness.assertEqual(1, #stops)
       Harness.assertEqual(7002, stops[1].questID)
 
       settings.goalFilters.pvpQuests = true
-      stops = collect(context, settings)
+      stops = collect(context, settings, candidates({ 7001, 7002 }))
       Harness.assertEqual(2, #stops)
 
       local initialized, initializeError =
@@ -433,7 +381,8 @@ return function(Harness, fixtures, loadAddonChunk)
     name = "available quests follow accept, turn-in chain, and level changes",
     callback = function()
       local context = makeContext()
-      local _, _, loadedQuestieDB = context.ToDo.AvailableQuest.QuestieModules()
+      local loadedZoneDB, loadedQuestieDB = context.ToDo.AvailableQuest.QuestieModules()
+      Harness.assertNotNil(loadedZoneDB, "QuestieDB zone lookup")
       Harness.assertNotNil(loadedQuestieDB.GetQuest(7001), "QuestieDB port lookup")
       local settings = {
         availableQuestBlacklist = {},
@@ -495,18 +444,9 @@ return function(Harness, fixtures, loadAddonChunk)
       context.npcRows[801].spawns = { [100] = { { 80, 80 } } }
       context.libQuestieDB.Enum.itemClasses = { QUEST = 12 }
       context.libQuestieDB.Enum.itemFlags = { QUEST_ITEM = 1 }
-      context.libQuestieDB.Quest.Get = function(requestedQuestID, field)
-        if requestedQuestID ~= 7001 then return nil end
-        if field == "objectives" then
-          return { [3] = { { itemID, "Wolf Pelt" } } }
-        elseif field == "objectivesText" then
-          return { "Collect 2 Wolf Pelts." }
-        elseif field == "startedBy" or field == "finishedBy" then
-          return { { 801 }, {}, {} }
-        elseif field == "name" then
-          return "First quest"
-        end
-      end
+      context.questRows[7001].objectives = { [3] = { { itemID, "Wolf Pelt" } } }
+      context.questRows[7001].objectivesText = { "Collect 2 Wolf Pelts." }
+      context.questRows[7001].finishedBy = { { 801 }, {} }
       context.libQuestieDB.Item.GetAll = function(requestedItemID, fields)
         if requestedItemID ~= itemID then return nil end
         local values = {}
@@ -705,6 +645,21 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
+    name = "Questie runtime availability and settings do not change available tasks",
+    callback = function()
+      local context = makeContext()
+      -- What Questie exposes after the user hides low-level quests.
+      context.questiePolicyModules.AvailableQuests = { __availableQuests = { [7005] = true } }
+      _G.Questie = { db = { profile = { lowLevelStyle = 3, showRepeatableQuests = false } } }
+      local stops = collect(context, { availableQuestBlacklist = {} })
+      _G.Questie = nil
+      local ids = questIDs(stops)
+      Harness.assertTrue(ids[7001], "a low-level quest Questie hides is still a task")
+      Harness.assertTrue(ids[7005])
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "available quest eligibility does not depend on player location",
     callback = function()
       local context = makeContext()
@@ -745,7 +700,6 @@ return function(Harness, fixtures, loadAddonChunk)
         name = "Arena Master", level = 55, requiredLevel = 1,
         Starts = { Item = { 18706 } },
       }
-      context.available.__availableQuests = { [questID] = true, [7001] = true }
       local classified, itemLookups = {}, 0
       context.ToDo.TaskGoalCatalog = {
         IsBookQuest = function(id)
@@ -760,7 +714,7 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       local stops, stats = context.ToDo.AvailableQuest.CollectStops(
         context.api, function() end, true, { npc = true, other = true }, nil,
-        { availableQuestBlacklist = {} }, nil, 5)
+        { availableQuestBlacklist = {} }, candidates({ questID, 7001 }), 5)
       Harness.assertEqual(1, #stops)
       Harness.assertEqual(7001, stops[1].questID)
       Harness.assertTrue(classified[7001])
@@ -794,7 +748,6 @@ return function(Harness, fixtures, loadAddonChunk)
         level = 20,
         Starts = { NPC = starterIDs },
       }
-      context.available.__availableQuests = { [questID] = true }
 
       local stops, stats = context.ToDo.AvailableQuest.CollectStops(
         context.api,
@@ -804,7 +757,8 @@ return function(Harness, fixtures, loadAddonChunk)
         "Starter-location collection test",
         {
           availableQuestBlacklist = {},
-        }
+        },
+        candidates({ questID })
       )
 
       Harness.assertEqual(1, #stops)
@@ -823,10 +777,9 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
-    name = "live Questie pickups exclude repeatable quests",
+    name = "projected pickups exclude repeatable quests",
     callback = function()
       local context = makeContext()
-      context.available.__availableQuests = { [8863] = true }
       context.questRows[8863] = {
         name = "Repeatable quest",
         requiredLevel = 1,
@@ -839,16 +792,13 @@ return function(Harness, fixtures, loadAddonChunk)
         friendlyToFaction = "AH",
         spawns = { [100] = { { 10, 10 } } },
       }
-      function context.questieDB.IsRepeatable(questID)
-        return questID == 8863
-      end
-
-      local stops, stats = collect(context, {
+      local stops = collect(context, {
         availableQuestBlacklist = {},
       })
 
-      Harness.assertEqual(0, #stops)
-      Harness.assertEqual(0, stats.candidateCount)
+      for _, stop in ipairs(stops) do
+        Harness.assertTrue(stop.questID ~= 8863, "repeatable quests are not pickup tasks")
+      end
     end,
   }
 
@@ -1151,7 +1101,7 @@ return function(Harness, fixtures, loadAddonChunk)
                 values[index] = "Repeatable quest " .. tostring(questID)
               elseif field == "requiredLevel" then
                 values[index] = 1
-              elseif field == "specialFlags" and questID == 8864 then
+              elseif field == "specialFlags" then
                 values[index] = 1
               end
             end
@@ -1159,13 +1109,7 @@ return function(Harness, fixtures, loadAddonChunk)
           end,
         },
       }
-      local questieDB = {
-        GetQuest = function(questID)
-          return questID == 8863 and { IsRepeatable = true } or {}
-        end,
-      }
-      local provider = ToDo.QuestAvailability.FromQuestie(
-        questieDB, libQuestieDB)
+      local provider = ToDo.QuestAvailability.FromQuestie(nil, libQuestieDB)
       local state = {
         level = 60,
         faction = "Alliance",

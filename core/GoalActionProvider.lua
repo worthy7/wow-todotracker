@@ -8,8 +8,8 @@ local function addObjectiveCatalogEntry(catalog, stop)
   local questID = tonumber(stop.questID)
   local objectiveID = tonumber(stop.questObjectiveIndex)
   local required = tonumber(stop.objectiveRequired)
-  if stop.kind == "availableQuest" and stop.objectiveFree == true
-    and questID and questID > 0 then
+  if (stop.kind == "availableQuest" or stop.handInOnly == true)
+    and stop.objectiveFree == true and questID and questID > 0 then
     catalog[questID] = catalog[questID] or {}
   elseif stop.kind == "objective" and questID and objectiveID and required
     and questID > 0 and objectiveID > 0 and required > 0 then
@@ -61,20 +61,16 @@ local function addDependents(context, stop, index)
     context.dependents[key] = list
     list[#list + 1] = index
   end
-  local questID = tonumber(stop.questID)
-  if questID then context.routeQuestIDs[questID] = true end
 end
 
--- Only quests the route works on occupy the planner's quest log; other held
--- quests are reported as abandon candidates instead of blocking pickups.
--- States copy activeQuests on write, so the table identifies the count.
-local function routeQuestLogCount(context, activeQuests)
+-- Every held quest occupies a log slot, so pickups wait until hand-ins (or
+-- the player's abandons) free one. States copy activeQuests on write, so the
+-- table identifies the count.
+local function questLogCount(context, activeQuests)
   local count = context.questLogCounts[activeQuests]
   if count then return count end
   count = 0
-  for questID in pairs(activeQuests) do
-    if context.routeQuestIDs[questID] then count = count + 1 end
-  end
+  for _ in pairs(activeQuests) do count = count + 1 end
   context.questLogCounts[activeQuests] = count
   return count
 end
@@ -128,7 +124,6 @@ function GoalActionProvider.CreateContext(route)
     routeKeyIndices = {},
     actions = {},
     dependents = {},
-    routeQuestIDs = {},
     questLogCounts = setmetatable({}, { __mode = "k" }),
     catalog = objectiveCatalog(route),
   }
@@ -187,7 +182,7 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   if not isEntry and actionIsDone(options, index) then return nil end
   if stop.kind == "availableQuest" and context and context.questLogCounts
     and type(node.state.activeQuests) == "table"
-    and routeQuestLogCount(context, node.state.activeQuests)
+    and questLogCount(context, node.state.activeQuests)
       >= ToDo.ActionState.MAX_QUEST_LOG_SIZE then
     return nil
   end

@@ -42,7 +42,14 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(3, objectives[2])
     Harness.assertEqual(4, objectives[3])
     Harness.assertEqual(0, #turnIns)
-    Harness.assertEqual(1, stats.pvpUnclassified)
+    Harness.assertEqual(0, stats.pvpUnclassified,
+      "a missing tag does not matter when PvP and regular quests are both included")
+
+    options.goalFilters.pvpQuests = false
+    local _, _, excludedStats = select(rows, options)
+    Harness.assertEqual(1, excludedStats.pvpUnclassified,
+      "a missing tag matters when PvP quests are excluded")
+    options.goalFilters.pvpQuests = true
 
     options.goalFilters.turnIns = true
     objectives, turnIns = select(rows, options)

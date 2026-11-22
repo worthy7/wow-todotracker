@@ -1250,6 +1250,95 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     return task + travel
   end
+  -- Opt-in "questCompletion" ranking adds the rest of the stop's quest after
+  -- it: a greedy standalone route from the stop's location through the
+  -- quest's pending objectives (one stop per objective) to its hand-in. A
+  -- pickup then carries the work it commits to. The tail depends only on the
+  -- quest's pending stops, so it is cached and keeps the lazy ranking exact.
+  local questCompletionOrder = options.candidateOrder == "questCompletion"
+  local questStopIndices, questStopsScanned = {}, 0
+  local questTailCache, questTailCacheSize = {}, 0
+  local function representativePoint(stop)
+    if hasRoutePoint(stop.point) then return stop.point end
+    for _, point in ipairs(type(stop.points) == "table" and stop.points or {}) do
+      if hasRoutePoint(point) then return point end
+    end
+  end
+  local function questTailSeconds(stop, index, node)
+    if not questCompletionOrder
+      or (stop.kind ~= "availableQuest" and stop.kind ~= "objective") then
+      return 0
+    end
+    local questID = tonumber(stop.questID)
+    if not questID then return 0 end
+    for scanned = questStopsScanned + 1, #route do
+      local candidate = route[scanned]
+      local candidateQuestID = tonumber(candidate.questID)
+      if candidateQuestID
+        and (candidate.kind == "objective" or candidate.kind == "turnin") then
+        local list = questStopIndices[candidateQuestID] or {}
+        questStopIndices[candidateQuestID] = list
+        list[#list + 1] = scanned
+      end
+    end
+    questStopsScanned = #route
+    local pending, keyParts = {}, { index }
+    for _, stopIndex in ipairs(questStopIndices[questID] or {}) do
+      if stopIndex ~= index and not isDone(node.done, stopIndex) then
+        pending[#pending + 1] = stopIndex
+        keyParts[#keyParts + 1] = stopIndex
+      end
+    end
+    if #pending == 0 then return 0 end
+    local cacheKey = table.concat(keyParts, ",")
+    local cached = questTailCache[cacheKey]
+    if cached then return cached end
+
+    local costOptions = estimateOptions(node, false)
+    local from = representativePoint(stop)
+    local function legSeconds(target)
+      if from then
+        local estimate = GoalActionCost.Estimate(target, from, travelTime, costOptions)
+        local travel = fastestTravelSeconds(estimate)
+        if travel and number(estimate.taskSeconds) then
+          return travel + math.max(0, estimate.taskSeconds),
+            estimate.point or representativePoint(target)
+        end
+      end
+      local task = actionEligibilityOptions.taskDurationEstimator.forState(
+        target, tonumber(node.state.level))
+      return number(task) and task > 0 and task or 0, representativePoint(target)
+    end
+    local total, coveredObjectives = 0, {}
+    if stop.kind == "objective" then
+      coveredObjectives[tonumber(stop.questObjectiveIndex) or -1] = true
+    end
+    local turnIn
+    while true do
+      local bestSeconds, bestPoint, bestIndex
+      for _, stopIndex in ipairs(pending) do
+        local candidate = route[stopIndex]
+        if candidate.kind == "turnin" then
+          turnIn = candidate
+        elseif not coveredObjectives[tonumber(candidate.questObjectiveIndex) or -1] then
+          local seconds, point = legSeconds(candidate)
+          if not bestSeconds or seconds < bestSeconds then
+            bestSeconds, bestPoint, bestIndex = seconds, point, stopIndex
+          end
+        end
+      end
+      if not bestIndex then break end
+      total = total + bestSeconds
+      coveredObjectives[tonumber(route[bestIndex].questObjectiveIndex) or -1] = true
+      from = bestPoint or from
+    end
+    if turnIn then total = total + legSeconds(turnIn) end
+    if questTailCacheSize < maxMemoizedStates then
+      questTailCache[cacheKey] = total
+      questTailCacheSize = questTailCacheSize + 1
+    end
+    return total
+  end
   -- Ranks a node's candidates lazily: done or inapplicable stops sort last
   -- without a travel estimate. Eligible stops are taken in lower-bound order
   -- and a stop's exact estimate is emitted once it beats every remaining
@@ -1286,9 +1375,10 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           entry.eligible = true
           local share = entryRankShare(stop, node)
           entry.share = share
+          entry.tail = questTailSeconds(stop, index, node)
           pending[#pending + 1] = {
             index = index,
-            bound = lowerBoundActionSeconds(stop, node) / share,
+            bound = (lowerBoundActionSeconds(stop, node) + entry.tail) / share,
           }
         else
           unranked[#unranked + 1] = index
@@ -1316,7 +1406,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       if travelSeconds and number(entry.estimate.taskSeconds)
         and entry.estimate.taskSeconds >= 0 then
         priority = GoalSearchOrder.Priority(route, rankingPlan, index,
-          (travelSeconds + entry.estimate.taskSeconds) / entry.share)
+          (travelSeconds + entry.estimate.taskSeconds + entry.tail) / entry.share)
       end
       if priority then
         estimated[#estimated + 1] = priority

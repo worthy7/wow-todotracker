@@ -65,6 +65,33 @@ function QuestAvailability.IsRepeatableQuest(quest, repeatableFlag)
     or bitContains(tonumber(quest.specialFlags), repeatableFlag)
 end
 
+-- True when Questie's starters and finishers are the same NPCs/objects (and no
+-- item starts the quest): startedBy = { npcs, objects, items },
+-- finishedBy = { npcs, objects }.
+function QuestAvailability.StartsAndEndsAtSameGiver(quest)
+  local starters = type(quest) == "table" and quest.startedBy
+  local finishers = type(quest) == "table" and quest.finishedBy
+  if type(starters) ~= "table" or type(finishers) ~= "table" then return false end
+  if type(starters[3]) == "table" and next(starters[3]) ~= nil then return false end
+  local any = false
+  for index = 1, 2 do
+    local started, finished = {}, {}
+    for _, id in ipairs(type(starters[index]) == "table" and starters[index] or {}) do
+      started[tonumber(id) or id] = true
+    end
+    for _, id in ipairs(type(finishers[index]) == "table" and finishers[index] or {}) do
+      id = tonumber(id) or id
+      if not started[id] then return false end
+      finished[id] = true
+      any = true
+    end
+    for id in pairs(started) do
+      if not finished[id] then return false end
+    end
+  end
+  return any
+end
+
 local function repeatable(provider, quest)
   return QuestAvailability.IsRepeatableQuest(quest, provider.options.repeatableFlag)
 end
@@ -373,14 +400,8 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
             and type(objectives) == "table" and next(objectives) == nil or nil
         end
       end
-      if type(questieDB) == "table" and type(questieDB.GetQuest) == "function" then
-        local ok, enriched = pcall(questieDB.GetQuest, id)
-        if ok and type(enriched) == "table" then
-          quest.name = enriched.name or quest.name
-          quest.hidden = enriched.isHidden == true
-          quest.repeatable = enriched.repeatable == true
-            or enriched.IsRepeatable == true
-        end
+      if type(questieDB) == "table" and type(questieDB.IsHidden) == "function" then
+        quest.hidden = questieDB.IsHidden(id) == true
       end
       cachedQuestRecords[id] = quest
       return quest
@@ -415,16 +436,9 @@ function QuestAvailability.FromPorts(options)
   if type(ports) ~= "table" or type(ports.Get) ~= "function" then
     error("Quest availability integration ports are unavailable", 2)
   end
-  local questie = ports.Get("questie")
-  local libQuestieDB = ports.Get("questieDB")
-  if type(questie) ~= "table" or type(questie.ImportModule) ~= "function" then
-    error("Questie does not expose ImportModule for master-data access", 2)
-  end
-  local ok, questieDB = pcall(questie.ImportModule, questie, "QuestieDB")
-  if not ok or type(questieDB) ~= "table" then
-    error("Questie QuestieDB module is unavailable: " .. tostring(questieDB), 2)
-  end
-  return QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
+  local questieDB, databaseError = ToDo.QuestieData.Database()
+  if not questieDB then error(databaseError, 2) end
+  return QuestAvailability.FromQuestie(questieDB, ports.Get("questieDB"), options)
 end
 
 function QuestAvailability:GetQuest(questID)

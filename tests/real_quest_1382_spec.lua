@@ -382,6 +382,106 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
       end,
     },
     {
+      name = "Quest 308 is handed in at its giver without a pickup or quest-log slot",
+      callback = function()
+        local function record(questID)
+          return {
+            specialFlags = questieDB.Quest.Get(questID, "specialFlags"),
+            startedBy = questieDB.Quest.Get(questID, "startedBy"),
+            finishedBy = questieDB.Quest.Get(questID, "finishedBy"),
+          }
+        end
+        Harness.assertTrue(ToDo.QuestAvailability.IsRepeatableQuest(record(308)))
+        Harness.assertTrue(ToDo.QuestAvailability.StartsAndEndsAtSameGiver(record(308)),
+          "Distracting Jarven starts and ends at Jarven Thunderbrew")
+        Harness.assertTrue(ToDo.QuestAvailability.StartsAndEndsAtSameGiver(record(403)),
+          "Guarded Thunderbrew Barrel starts and ends at the same barrel")
+        Harness.assertFalse(ToDo.QuestAvailability.StartsAndEndsAtSameGiver(record(310)),
+          "Bitter Rivals is handed in elsewhere")
+
+        local wow = ToDo.Ports.Get("wow")
+        local originalGetItemInfo = wow.GetItemInfo
+        wow.GetItemInfo = function(itemID)
+          if itemID == 2686 then
+            return "Thunder Ale", nil, nil, nil, nil, nil, nil, nil, nil, nil,
+              nil, 0, 0, 1, 0
+          end
+        end
+        local pickup = {
+          kind = "availableQuest",
+          questID = 308,
+          routeKey = "quest-accept:308",
+          handInAtStarter = true,
+        }
+        local ok, stops, missing, collectionError, unmapped = pcall(
+          ToDo.AvailableQuest.AttachFutureStages,
+          mapwise, { pickup }, function() end)
+        wow.GetItemInfo = originalGetItemInfo
+        Harness.assertTrue(ok, stops)
+        Harness.assertNil(collectionError)
+        Harness.assertEqual(0, missing)
+        Harness.assertEqual(0, #unmapped)
+
+        local itemStop, turnInStop
+        for _, stop in ipairs(stops) do
+          Harness.assertTrue(stop.kind ~= "availableQuest", "no pickup step for quest 308")
+          for _, key in ipairs(stop.requiredStopKeys or {}) do
+            Harness.assertTrue(key ~= "quest-accept:308", "no stop waits for a pickup")
+          end
+          if stop.kind == "objective" and stop.questID == 308 then itemStop = stop end
+          if stop.kind == "turnin" and stop.questID == 308 then turnInStop = stop end
+        end
+        Harness.assertTrue(type(itemStop) == "table", "Thunder Ale collection task")
+        Harness.assertEqual(2686, itemStop.objectiveItemID)
+        Harness.assertTrue(itemStop.preQuestCollectible)
+        Harness.assertTrue(type(turnInStop) == "table", "quest 308 hand-in task")
+        Harness.assertTrue(turnInStop.handInOnly)
+        Harness.assertNil(turnInStop.futureTurnIn, "the hand-in is navigable")
+        Harness.assertEqual(itemStop.routeKey, turnInStop.requiredStopKeys[1])
+
+        local state = testStates.load_default_human_paladin_state({ level = 10 }).plannerState
+        state.activeQuests = {}
+        for questID = 90001, 90000 + ToDo.ActionState.MAX_QUEST_LOG_SIZE do
+          state.activeQuests[questID] = true
+        end
+        local catalog = ToDo.GoalActionProvider.CreateContext(stops).catalog
+        local _, _, _, emptyBagsError =
+          ToDo.GoalPlanner.ApplyStop(state, turnInStop, nil, catalog)
+        Harness.assertNotNil(emptyBagsError, "the hand-in needs the Thunder Ale first")
+        local collected, _, _, collectError =
+          ToDo.GoalPlanner.ApplyStop(state, itemStop, nil, catalog)
+        Harness.assertNil(collectError)
+        local handedIn, _, _, handInError =
+          ToDo.GoalPlanner.ApplyStop(collected, turnInStop, nil, catalog)
+        Harness.assertNil(handInError, "a full quest log does not block the hand-in")
+        Harness.assertTrue(handedIn.completedQuests[308])
+        Harness.assertNil(handedIn.activeQuests[308])
+        local overflowIndex = ToDo.ActionState.QuestLogOverflow(
+          ToDo.ActionState.MAX_QUEST_LOG_SIZE,
+          { turnInStop, { kind = "availableQuest", questID = 90100 } })
+        Harness.assertEqual(2, overflowIndex,
+          "the hand-in frees no quest-log slot for a later pickup")
+
+        local barrelPickup = {
+          kind = "availableQuest",
+          questID = 403,
+          routeKey = "quest-accept:403",
+          handInAtStarter = true,
+        }
+        local barrelStops = ToDo.AvailableQuest.AttachFutureStages(
+          mapwise, { barrelPickup }, function() end)
+        Harness.assertEqual(1, #barrelStops, "quest 403 is a single hand-in step")
+        local barrelTurnIn = barrelStops[1]
+        Harness.assertEqual("turnin", barrelTurnIn.kind)
+        Harness.assertTrue(barrelTurnIn.handInOnly)
+        local barrelCatalog = ToDo.GoalActionProvider.CreateContext(barrelStops).catalog
+        local barrelDone, _, _, barrelError =
+          ToDo.GoalPlanner.ApplyStop(state, barrelTurnIn, nil, barrelCatalog)
+        Harness.assertNil(barrelError, "an objective-free hand-in is immediately ready")
+        Harness.assertTrue(barrelDone.completedQuests[403])
+      end,
+    },
+    {
       name = "QuestieDB extra-objective mob references resolve to Questie NPC spawns",
       callback = function()
         Harness.assertTrue(questieDB.Quest.Exists(1382), "QuestieDB quest 1382")
