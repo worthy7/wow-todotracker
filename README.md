@@ -436,11 +436,14 @@ flowchart TB
 through explicit readers. The planner passes that capture into
 `core/PlayerStateProvider.lua` for normalization; `core/FakeWoWState.lua` only
 encodes and decodes exports. Character reads include quest-log snapshots through
-`C_QuestLog`, inventory through `C_Container`, level/class/XP and known-spell
+`C_QuestLog`, inventory through `C_Container` (bank containers are scanned only
+while the bank is open and saved per character as the last seen bank contents),
+level/class/XP and known-spell
 or profession APIs, position through `C_Map`, taxi data through `C_TaxiMap`,
 and the bind location through `GetBindLocation`. Other ports expose Questie
-and LibQuestieDB for quest data, MapWise for route data, and OneForAll for
-class-trainer and reagent data. Polestar is optional: ToDoTracker never loads
+and LibQuestieDB for quest data, MapWise for route data, OneForAll for
+class-trainer and reagent data, and (optionally) Auctionator for the Auction
+House and recorded vendor prices shown beside item tasks' source options. Polestar is optional: ToDoTracker never loads
 or requires the Polestar addon. Only when Polestar is already loaded (its
 Polestar_QuestDB data loads on demand through Polestar's own loader) does it
 act as a fallback; otherwise those objectives stay on the sibling-objective

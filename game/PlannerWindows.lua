@@ -37,6 +37,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local routeStartGapRow
   local routeTravelRows = {}
   local routeZoneRows = {}
+  local routeSourceOptionRows = {}
 
   local unmappedExpanded = false
 
@@ -423,6 +424,18 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.line:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 0)
     row.line:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", 0, 0)
     row.line:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.45)
+    return row
+  end
+
+  local function NewSourceOptionRow(parent)
+    local row = CreateFrame("Frame", nil, parent)
+    row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.label:SetPoint("TOPLEFT", row, "TOPLEFT", 29, 0)
+    row.label:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    row.label:SetJustifyH("LEFT")
+    row.label:SetJustifyV("TOP")
+    row.label:SetWordWrap(true)
+    SetColor(row.label, MUTED)
     return row
   end
 
@@ -875,10 +888,30 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return 18
   end
 
+  local function FillSourceOptionsRow(item, y, used)
+    local edges = ToDo.RouteOrdering.TaskEdges
+    local options = edges and edges.sourceOptions and edges.sourceOptions[item.index]
+    local lines = ToDo.RouteOrdering.ItemSourceOptionLines(
+      options or {}, item.step.itemSourceItemID)
+    used.sourceOptions = used.sourceOptions + 1
+    local row = AcquireRow(routeSourceOptionRows, used.sourceOptions, NewSourceOptionRow)
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+    row:SetWidth(routeLayout.width)
+    row.label:SetText(table.concat(lines, "\n"))
+    local height = #lines == 0 and 0 or math.max(#lines * 12,
+      Number(row.label:GetStringHeight()) and row.label:GetStringHeight() or 0)
+    row.label:SetHeight(math.max(1, height))
+    row:SetHeight(math.max(1, height))
+    row:SetShown(#lines > 0)
+    return height
+  end
+
   local routeItemFillers = {
     travel = FillTravelRow,
     zone = FillZoneRow,
     task = FillTaskRow,
+    sourceOptions = FillSourceOptionsRow,
     followUp = FillFollowUpRow,
     gap = FillGapRow,
   }
@@ -891,7 +924,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local top = (Number(offset) and offset or 0) - ROUTE_VIEWPORT_MARGIN
     local bottom = top + (Number(viewHeight) and viewHeight or 0)
       + 2 * ROUTE_VIEWPORT_MARGIN
-    local used = { travel = 0, zone = 0, task = 0, followUp = 0, gap = 0 }
+    local used = { travel = 0, zone = 0, task = 0, sourceOptions = 0, followUp = 0, gap = 0 }
     -- Visible items are stacked by their measured heights so an estimate
     -- never makes neighbouring rows overlap.
     local cursor
@@ -906,6 +939,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
     for index = used.travel + 1, #routeTravelRows do routeTravelRows[index]:Hide() end
     for index = used.zone + 1, #routeZoneRows do routeZoneRows[index]:Hide() end
+    for index = used.sourceOptions + 1, #routeSourceOptionRows do
+      routeSourceOptionRows[index]:Hide()
+    end
     for index = used.task + 1, #rows do rows[index]:Hide() end
     for index = used.followUp + 1, #windows.frame.dungeonFollowUpRows do
       windows.frame.dungeonFollowUpRows[index]:Hide()
@@ -1222,6 +1258,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         local stepKey = tostring(step.routeKey or index)
         addItem({ kind = "task", key = "task:" .. stepKey,
           step = taskDisplayStep.task, index = index }, 48)
+        if ToDo.RouteOrdering.TaskEdges
+          and ToDo.RouteOrdering.HasSourceOptionLines(step) then
+          addItem({ kind = "sourceOptions", key = "sourceOptions:" .. stepKey,
+            step = step, index = index }, 36)
+        end
         local followUpCount = 0
         while displaySteps[displayStepIndex]
           and displaySteps[displayStepIndex].type == "unmappedTask"

@@ -136,7 +136,21 @@ function WoWClient.CreateLive(api)
     error("WoW profiling and game-time APIs are unavailable", 2)
   end
 
-  function client:GetBagItemCounts()
+  local function bagIndexEnum(self)
+    local enums = self.Enum
+    return type(enums) == "table" and type(enums.BagIndex) == "table"
+      and enums.BagIndex or {}
+  end
+
+  local function addBagID(bagIDs, seen, bagID)
+    bagID = tonumber(bagID)
+    if bagID and not seen[bagID] then
+      bagIDs[#bagIDs + 1] = bagID
+      seen[bagID] = true
+    end
+  end
+
+  local function countContainerItems(self, bagIDs)
     local container = self.C_Container
     local getSlots = type(container) == "table" and container.GetContainerNumSlots
       or self.GetContainerNumSlots
@@ -146,20 +160,6 @@ function WoWClient.CreateLive(api)
       or self.GetContainerItemID
     if type(getSlots) ~= "function" or type(getInfo) ~= "function" then
       return nil, "WoW bag container APIs are unavailable."
-    end
-
-    local bagIDs, seenBagIDs = {}, {}
-    local lastBagID = tonumber(self.NUM_BAG_SLOTS) or 4
-    for bagID = 0, lastBagID do
-      bagIDs[#bagIDs + 1] = bagID
-      seenBagIDs[bagID] = true
-    end
-    local enums = self.Enum
-    local bagIndex = type(enums) == "table" and enums.BagIndex
-    local reagentBagID = type(bagIndex) == "table"
-      and tonumber(bagIndex.ReagentBag)
-    if reagentBagID and not seenBagIDs[reagentBagID] then
-      bagIDs[#bagIDs + 1] = reagentBagID
     end
 
     local counts = {}
@@ -195,6 +195,42 @@ function WoWClient.CreateLive(api)
       end
     end
     return counts
+  end
+
+  function client:GetBagItemCounts()
+    local bagIDs, seen = {}, {}
+    for bagID = 0, tonumber(self.NUM_BAG_SLOTS) or 4 do
+      addBagID(bagIDs, seen, bagID)
+    end
+    addBagID(bagIDs, seen, bagIndexEnum(self).ReagentBag)
+    return countContainerItems(self, bagIDs)
+  end
+
+  -- Bank containers are only readable while the bank frame is open. WoW Forever
+  -- exposes the character bank as CharacterBankTab_N (tab 1 is container 6; a bag
+  -- in bank bag slot N appears as tab N+1) and uses -1 for the keyring; account
+  -- (Warband) tabs are not character state.
+  function client:GetBankItemCounts()
+    local bagIndex = bagIndexEnum(self)
+    local bagIDs, seen = {}, {}
+    local names = {}
+    for name in pairs(bagIndex) do
+      if type(name) == "string" and (name:match("^CharacterBankTab_%d+$")
+        or name:match("^BankBag_%d+$") or name == "Bank" or name == "Reagentbank") then
+        names[#names + 1] = name
+      end
+    end
+    table.sort(names)
+    for _, name in ipairs(names) do addBagID(bagIDs, seen, bagIndex[name]) end
+    if #bagIDs == 0 then
+      -- Legacy clients without bank enums: -1 is the bank, bags follow the player bags.
+      addBagID(bagIDs, seen, -1)
+      local firstBankBag = (tonumber(self.NUM_BAG_SLOTS) or 4) + 1
+      for offset = 0, (tonumber(self.NUM_BANKBAGSLOTS) or 6) - 1 do
+        addBagID(bagIDs, seen, firstBankBag + offset)
+      end
+    end
+    return countContainerItems(self, bagIDs)
   end
 
   return client

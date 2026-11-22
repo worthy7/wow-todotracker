@@ -4,7 +4,7 @@
 ## Author: FlowUp
 ## Version: 0.1.0
 ## SavedVariables: FlowUpPlannerDB
-## OptionalDeps: Blizzard_SharedXML, MapWise, QuestieDB, OneForAll, Polestar, Questie, TomTom
+## OptionalDeps: Auctionator, Blizzard_SharedXML, MapWise, QuestieDB, OneForAll, Polestar, Questie, TomTom
 ## X-WoW-Flavor: Forever
 
 WoW\WoWClient.lua

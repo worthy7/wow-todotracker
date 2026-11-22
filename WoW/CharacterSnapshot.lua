@@ -145,6 +145,12 @@ function Snapshot.Capture(game, readers)
     if xpState then state.xpState = xpState
     elseif type(xpError) == "string" then state.xpCaptureWarning = xpError end
   end
+  -- The bank is only present once it has been seen; absence means unknown, not empty.
+  local bank = readers.bank and readers.bank()
+  if type(bank) == "table" then
+    state.bank = {}
+    for itemID, count in pairs(bank) do state.bank[itemID] = count end
+  end
   if type(game.InCombat) == "function" then
     local combatOK, inCombat = pcall(game.InCombat, game)
     if not combatOK then return nil, "Could not read combat state: " .. tostring(inCombat) end

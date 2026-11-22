@@ -273,6 +273,41 @@ Harness.test("live WoW client snapshots stack counts across player bags", functi
   Harness.assertEqual(1, counts[7002])
 end)
 
+Harness.test("live WoW client reads the character bank tabs, not the keyring or account bank", function()
+  local namespace = {}
+  loadAddonChunk("WoW\\WoWClient.lua", namespace)
+  -- Container layout reported by the WoW Forever client with the bank open and
+  -- one bag placed in the first bank bag slot (it appears as tab 2, container 7).
+  local slots = { [-1] = 32, [0] = 20, [5] = 4, [6] = 48, [7] = 14, [15] = 1 }
+  local items = {
+    [-1] = { [1] = { itemID = 9001, stackCount = 1 } },
+    [0] = { [1] = { itemID = 9002, stackCount = 1 } },
+    [6] = { [1] = { itemID = 2589, stackCount = 3 }, [48] = { itemID = 2589, stackCount = 2 } },
+    [7] = { [14] = { itemID = 2589, stackCount = 4 } },
+    [15] = { [1] = { itemID = 9003, stackCount = 1 } },
+  }
+  local client = namespace.WoWClient.CreateLive({
+    NUM_BAG_SLOTS = 4,
+    Enum = { BagIndex = {
+      Keyring = -1, Characterbanktab = -2, Accountbanktab = -3, Backpack = 0,
+      ReagentBag = 5, CharacterBankTab_1 = 6, CharacterBankTab_2 = 7,
+      AccountBankTab_1 = 15,
+    } },
+    C_Container = {
+      GetContainerNumSlots = function(bagID) return slots[bagID] or 0 end,
+      GetContainerItemInfo = function(bagID, slot)
+        return items[bagID] and items[bagID][slot]
+      end,
+    },
+  })
+
+  local counts = client:GetBankItemCounts()
+  Harness.assertEqual(9, counts[2589])
+  Harness.assertNil(counts[9001], "the keyring is not the bank")
+  Harness.assertNil(counts[9002], "player bags are not the bank")
+  Harness.assertNil(counts[9003], "account bank tabs are not character state")
+end)
+
 Harness.test("FakeWoWClient uses shared action transitions and event delivery", function()
   local actionState = ToDo.ActionState
   local initialState = actionState.Create({

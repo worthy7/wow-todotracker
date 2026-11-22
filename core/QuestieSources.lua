@@ -1841,6 +1841,8 @@ local function itemDropSources(lib, itemID, areaMap)
           for _, point in ipairs(mobPoints) do
             point.locationEntityType = "enemy"
             point.locationSource = "QuestieDB"
+            -- Display-only: recordID would change XP projection target matching.
+            point.dropNPCID = numericNPCID
             addUniquePoint(result.questieMobDropPoints, questieDropSeen, point)
           end
         end

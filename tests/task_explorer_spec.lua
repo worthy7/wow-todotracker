@@ -1411,8 +1411,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       flightNodes = function()
         return { [2] = { status = "discovered" }, [3] = { status = "notDiscovered" } }
       end,
+      bank = function() return { [2589] = 3 } end,
     })
     Harness.assertTrue(type(snapshot) == "table", captureError)
+    Harness.assertEqual(3, snapshot.bank[2589])
     Harness.assertEqual(101, snapshot.mapPosition.mapID)
     Harness.assertEqual(0.25, snapshot.mapPosition.x)
     Harness.assertEqual(0, snapshot.worldPosition.c)

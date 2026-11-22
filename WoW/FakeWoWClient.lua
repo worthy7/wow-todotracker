@@ -140,6 +140,9 @@ function FakeWoWClient.new(options)
   client.GetBagItemCounts = function()
     return copyMap(client.bags)
   end
+  client.GetBankItemCounts = function()
+    return copyMap(client.bank)
+  end
   client.UnitFactionGroup = function() return client.faction end
   client.UnitLevel = function() return client.level end
   client.UnitClassBase = function() return client.class end

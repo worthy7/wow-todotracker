@@ -837,6 +837,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               itemSourceBaseDetails = itemSourceDetailsByCategory
                 and objectiveDetails or nil,
               itemSourceDetailsByCategory = itemSourceDetailsByCategory,
+              itemSourceItemID = itemSourceDetailsByCategory and tonumber(goal.id) or nil,
               requiredStopKeys = dungeonEntry.routeKey and { dungeonEntry.routeKey } or nil,
               routeCandidates = points,
               points = cluster(points),

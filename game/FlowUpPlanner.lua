@@ -1328,7 +1328,7 @@ local function TaxiFactionAllowed(nodeFaction, playerFaction, isPvPRealm)
   return isPvPRealm == false, true, true
 end
 
-local function FlightPathCharacterKey()
+local function CharacterKey()
   local game = ToDo.Ports.Get("wow")
   if type(game) == "table" and type(game.UnitGUID) == "function" then
     local ok, guid = pcall(game.UnitGUID, "player")
@@ -1341,11 +1341,20 @@ local function FlightPathCharacterKey()
   return tostring(realm) .. ":" .. tostring(name)
 end
 
+-- Last bank contents seen by this character (nil until the bank is opened).
+local function BankSnapshot()
+  local snapshots = type(db) == "table" and type(db.bankSnapshots) == "table"
+    and db.bankSnapshots
+  local snapshot = snapshots and snapshots[CharacterKey()]
+  if type(snapshot) == "table" and type(snapshot.items) == "table" then return snapshot end
+end
+ToDo.BankSnapshot = BankSnapshot
+
 local function FlightPathProfile()
   local profileDB = type(db) == "table" and db or {}
   profileDB.flightPathKnowledge = type(profileDB.flightPathKnowledge) == "table"
     and profileDB.flightPathKnowledge or {}
-  local key = FlightPathCharacterKey()
+  local key = CharacterKey()
   local profile = profileDB.flightPathKnowledge[key]
   if type(profile) ~= "table" then
     profile = { nodes = {}, continents = {} }
@@ -4434,7 +4443,94 @@ ToDo.RouteOrdering.BuildTaskEdges = function(stops, travelTime, bindPoint)
     }
     setmetatable(edges[index], lazyTaskEdgeLegs)
   end
+  -- Item source alternatives cost a travel estimate per candidate, so they are
+  -- resolved only for rows that are drawn. `false` means no alternatives.
+  edges.sourceOptions = setmetatable({}, {
+    __index = function(options, index)
+      local step = type(index) == "number" and stops and stops[index]
+      if not step then return nil end
+      local origin = edges[index] and edges[index].from
+      local value = ToDo.QuestObjectiveRules.ItemSourceOptions(step, origin, travelTime)
+      value = #value > 0 and value or false
+      rawset(options, index, value)
+      return value
+    end,
+  })
   return edges
+end
+
+local SOURCE_OPTION_LABELS = {
+  auctionHouse = "Auction House",
+  vendor = "Vendor",
+  farming = "Farm",
+  crafting = "Craft",
+}
+
+local function MoneyText(copper)
+  copper = math.floor(copper + 0.5)
+  local parts = {}
+  local gold, silver = math.floor(copper / 10000), math.floor(copper / 100) % 100
+  if gold > 0 then parts[#parts + 1] = gold .. "g" end
+  if silver > 0 then parts[#parts + 1] = silver .. "s" end
+  if copper % 100 > 0 or #parts == 0 then parts[#parts + 1] = copper % 100 .. "c" end
+  return table.concat(parts, " ")
+end
+
+local function AgeText(seconds)
+  if not Number(seconds) or seconds < 3600 then return "<1h" end
+  if seconds < 86400 then return math.floor(seconds / 3600) .. "h" end
+  return math.floor(seconds / 86400) .. "d"
+end
+
+local function BankItemCount(itemID)
+  local snapshot = Number(itemID) and BankSnapshot()
+  return snapshot and (tonumber(snapshot.items[itemID]) or 0) or 0, snapshot
+end
+
+ToDo.RouteOrdering.HasSourceOptionLines = function(step)
+  return type(step) == "table" and (ToDo.QuestObjectiveRules.HasItemSourceOptions(step)
+    or BankItemCount(tonumber(step.itemSourceItemID)) > 0)
+end
+
+-- One line per item source option: where, price (Auctionator) or drop chance,
+-- and travel time from the previous task. Banked copies are listed last.
+ToDo.RouteOrdering.ItemSourceOptionLines = function(options, itemID)
+  local auctionator = ToDo.Ports.Get("auctionator")
+  local function price(method)
+    local lookup = type(auctionator) == "table" and auctionator[method]
+    if type(lookup) ~= "function" or not Number(itemID) then return nil end
+    local ok, value = pcall(lookup, "ToDoTracker", itemID)
+    return ok and Number(value) and value > 0 and value or nil
+  end
+  local lines = {}
+  for _, option in ipairs(options or {}) do
+    local point = option.point
+    local label = SOURCE_OPTION_LABELS[option.category] or tostring(option.category)
+    if option.category == "farming" and point.dropNPCID then label = "Drop" end
+    local name = point.targetName
+    if option.category ~= "auctionHouse" and type(name) == "string" and name ~= "" then
+      label = label .. ": " .. name
+    end
+    local parts = { label }
+    local cost = option.category == "auctionHouse" and price("GetAuctionPriceByItemID")
+      or option.category == "vendor" and price("GetVendorPriceByItemID")
+    if cost then parts[#parts + 1] = MoneyText(cost) end
+    if option.dropRatePercent then
+      parts[#parts + 1] = (string.format("%.1f", option.dropRatePercent)
+        :gsub("%.0$", "")) .. "% drop"
+    end
+    local duration = Number(option.seconds) and DurationText(option.seconds)
+    if duration then parts[#parts + 1] = "~" .. duration .. " away" end
+    lines[#lines + 1] = (option.planned and "Planned: " or "Or: ")
+      .. table.concat(parts, " · ")
+  end
+  local banked, snapshot = BankItemCount(itemID)
+  if banked > 0 then
+    local now = type(time) == "function" and time() or 0
+    lines[#lines + 1] = "Or: Bank · " .. banked .. " stored · last seen "
+      .. AgeText(now - (tonumber(snapshot.scannedAt) or 0)) .. " ago"
+  end
+  return lines
 end
 
 local function ForgetOwnedMapWiseRoute()
@@ -5994,6 +6090,83 @@ local function ScheduleBagItemProgressReconciliation(receivedAt)
   end
 end
 
+-- Bank contents are character state captured while the bank frame is open.
+local BANK_SCAN_DEBOUNCE_SECONDS = 0.2
+local bankFrameOpen, bankScanPending = false, false
+
+local function RouteReferencesItem(changedItems)
+  for _, step in ipairs(routeSteps) do
+    if changedItems[tonumber(step.itemSourceItemID)]
+      or changedItems[tonumber(step.bookItemID)] then
+      return true
+    end
+    for _, book in ipairs(type(step.bookTasks) == "table" and step.bookTasks or {}) do
+      if type(book) == "table" and changedItems[tonumber(book.itemID)] then return true end
+    end
+  end
+  return false
+end
+
+local function SaveBankSnapshot(trigger)
+  local game = ToDo.Ports.Get("wow")
+  if type(db) ~= "table" or type(game) ~= "table"
+    or type(game.GetBankItemCounts) ~= "function" then
+    return false
+  end
+  local ok, items, reason = pcall(game.GetBankItemCounts, game)
+  if not ok or type(items) ~= "table" then
+    ToDo.LogDiagnostic("Bank snapshot", "Scan failed after " .. tostring(trigger)
+      .. ": " .. tostring(ok and reason or items))
+    return false
+  end
+  local previous = BankSnapshot()
+  local previousItems = previous and previous.items or {}
+  local changedItems, changedCount = {}, 0
+  for itemID, count in pairs(items) do
+    if previousItems[itemID] ~= count then changedItems[itemID] = true end
+  end
+  for itemID in pairs(previousItems) do
+    if items[itemID] == nil then changedItems[itemID] = true end
+  end
+  for _ in pairs(changedItems) do changedCount = changedCount + 1 end
+  db.bankSnapshots = type(db.bankSnapshots) == "table" and db.bankSnapshots or {}
+  db.bankSnapshots[CharacterKey()] = {
+    items = items,
+    scannedAt = type(time) == "function" and time() or 0,
+  }
+  if previous and changedCount == 0 then return false end
+
+  local routeChanged = RouteReferencesItem(changedItems)
+  ToDo.LogDiagnostic("Bank snapshot", tostring(changedCount)
+    .. " item type(s) changed after " .. tostring(trigger)
+    .. (routeChanged and "; route inputs changed" or "; route unchanged"))
+  local frame = windows.frame
+  if frame and frame.buildingRoute and frame.goalSearchActive then
+    frame.goalSearchSnapshotChanged = true
+  elseif routeChanged then
+    ScheduleRouteRefresh(false, "Bank contents changed")
+  else
+    RenderOpenWindows()
+  end
+  return true
+end
+ToDo.SaveBankSnapshot = SaveBankSnapshot
+
+local function HandleBankEvent(event)
+  if event == "BANKFRAME_CLOSED" then
+    bankFrameOpen = false
+    return
+  end
+  if event == "BANKFRAME_OPENED" then bankFrameOpen = true end
+  if not bankFrameOpen or bankScanPending then return end
+  bankScanPending = true
+  local function scan()
+    bankScanPending = false
+    if bankFrameOpen then SaveBankSnapshot(event) end
+  end
+  if not ToDo.Ports.After(BANK_SCAN_DEBOUNCE_SECONDS, scan) then scan() end
+end
+
 function ToDo.RouteActionIntegration.ReconcileClassSkillObjectives(event)
   local confirmation = ToDo.RouteActionConfirmation
   if type(confirmation) ~= "table"
@@ -6499,6 +6672,10 @@ local function CaptureCharacterSnapshot()
     questLog = ToDo.RouteEventPolicy.ReadQuestLogSnapshot,
     flightNodes = function() return FlightPathProfile().nodes end,
     xpState = projection and projection.FromClient,
+    bank = function()
+      local snapshot = BankSnapshot()
+      return snapshot and snapshot.items
+    end,
   })
 end
 
@@ -9796,7 +9973,13 @@ ToDo.HandleAddonEvent = function(event, ...)
     RefreshWalkNavigation(event)
     if event == "PLAYER_CONTROL_GAINED" then return end
   end
+  if event == "BANKFRAME_OPENED" or event == "BANKFRAME_CLOSED"
+    or event == "PLAYERBANKSLOTS_CHANGED" then
+    HandleBankEvent(event)
+    return
+  end
   if event == "BAG_UPDATE_DELAYED" then
+    HandleBankEvent(event)
     if windows.frame and windows.frame.buildingRoute and windows.frame.goalSearchActive then
       windows.frame.goalSearchSnapshotChanged = true
     end

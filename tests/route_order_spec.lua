@@ -2772,6 +2772,94 @@ return function(Harness, fixtures, loadAddonChunk)
       table.concat(headers, ","))
   end)
 
+  Harness.test("item task lists the nearest vendor and mob drop beside the planned Auction House", function()
+    local planner = loadPlanner(fixtures.FakeWoWClient.new())
+    local function at(x, category, fields)
+      local point = { c = 0, x = x, y = 0, itemSourceCategory = category }
+      for key, value in pairs(fields or {}) do point[key] = value end
+      return point
+    end
+    local auctionHouse = at(500, "auctionHouse", { targetName = "Auctioneer" })
+    local itemTask = {
+      kind = "objective",
+      itemSourceItemID = 2589,
+      itemSourceDetailsByCategory = {},
+      point = auctionHouse,
+      routeCandidates = {
+        auctionHouse, at(900, "auctionHouse"),
+        at(200, "vendor", { targetName = "Far Vendor" }),
+        at(50, "vendor", { targetName = "Thor" }),
+        at(100, "farming", { targetName = "Defias Thug", dropNPCID = 7 }),
+        at(30, "farming", { targetName = "Kobold Miner", dropNPCID = 8 }),
+      },
+      mobXPTargets = { { npcID = 7, dropRatePercent = 80 }, { npcID = 8, dropRatePercent = 35 } },
+    }
+    local edges = planner.RouteOrdering.BuildTaskEdges(
+      { { kind = "turnin", point = { c = 0, x = 0, y = 0 } }, itemTask },
+      function(from, to) return math.abs(to.x - from.x) end)
+    planner.Ports.Set("auctionator", {
+      GetAuctionPriceByItemID = function(caller, itemID)
+        return caller == "ToDoTracker" and itemID == 2589 and 12050 or nil
+      end,
+      GetVendorPriceByItemID = function(_, itemID) return itemID == 2589 and 25 or nil end,
+    })
+    local lines = planner.RouteOrdering.ItemSourceOptionLines(
+      edges.sourceOptions[2], itemTask.itemSourceItemID)
+    planner.Ports.Set("auctionator", nil)
+
+    Harness.assertFalse(edges.sourceOptions[1])
+    Harness.assertEqual(table.concat({
+      "Planned: Auction House · 1g 20s 50c · ~8m 20s away",
+      "Or: Drop: Kobold Miner · 35% drop · ~30s away",
+      "Or: Vendor: Thor · 25c · ~50s away",
+    }, "\n"), table.concat(lines, "\n"))
+  end)
+
+  Harness.test("bank contents seen at the banker stay listed as an item source after closing", function()
+    local previousSettings = ToDo.RouteAnalysis.InitializeSavedVariables()
+    ToDo.RouteAnalysis.InitializeSavedVariables({})
+    local previousWow = ToDo.Ports.Get("wow")
+    local game = fixtures.FakeWoWClient.new({ bank = { [2589] = 3 } })
+    ToDo.Ports.Set("wow", game)
+    local itemTask = { kind = "objective", itemSourceItemID = 2589 }
+    local function bankLine()
+      local lines = ToDo.RouteOrdering.ItemSourceOptionLines({}, 2589)
+      return lines[#lines]
+    end
+    local function drainTimers()
+      while game:PendingTimerCount() > 0 do game:RunNextTimer() end
+    end
+
+    local ok, failure = pcall(function()
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      drainTimers()
+      Harness.assertFalse(ToDo.RouteOrdering.HasSourceOptionLines(itemTask),
+        "the bank is unknown until the bank frame is opened")
+
+      ToDo.HandleAddonEvent("BANKFRAME_OPENED")
+      drainTimers()
+      Harness.assertTrue(ToDo.RouteOrdering.HasSourceOptionLines(itemTask))
+      Harness.assertEqual("Or: Bank · 3 stored · last seen <1h ago", bankLine())
+
+      game.bank[2589] = 5
+      ToDo.HandleAddonEvent("PLAYERBANKSLOTS_CHANGED")
+      drainTimers()
+      Harness.assertEqual("Or: Bank · 5 stored · last seen <1h ago", bankLine())
+
+      ToDo.HandleAddonEvent("BANKFRAME_CLOSED")
+      game.bank[2589] = nil
+      ToDo.HandleAddonEvent("BAG_UPDATE_DELAYED")
+      drainTimers()
+      Harness.assertEqual("Or: Bank · 5 stored · last seen <1h ago", bankLine(),
+        "a closed bank keeps its last seen contents")
+    end)
+
+    drainTimers()
+    ToDo.Ports.Set("wow", previousWow)
+    ToDo.RouteAnalysis.InitializeSavedVariables(previousSettings)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
   Harness.test("objective route selects the closest real point to the previous task", function()
     local previousPoint = { c = 0, x = 100, y = 0, name = "previous task" }
     local closestPoint = { c = 0, x = 120, y = 0, name = "closest objective point" }

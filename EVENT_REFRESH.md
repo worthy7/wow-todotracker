@@ -200,6 +200,23 @@ route hashing and UI work. Quest progress is handled through
 `QUEST_LOG_UPDATE`; possible library books are checked through `ITEM_PUSH`.
 - **Recollect:** No. Bag updates alone do not trigger route-source recollection.
 
+### Bank contents change
+
+- **Detect:** `BANKFRAME_OPENED`, then `PLAYERBANKSLOTS_CHANGED` or
+  `BAG_UPDATE_DELAYED` while the bank frame is open, schedule one bank scan per
+  200 ms burst. Bank containers (the `CharacterBankTab_N` containers; on WoW
+  Forever tab 1 is container 6 and bank bags appear as later tabs, while -1 is
+  the keyring) are
+  readable only while the bank is open, so `BANKFRAME_CLOSED` stops scanning
+  and keeps the saved per-character snapshot (`bankSnapshots`, last seen at the
+  bank). The snapshot is character state; captures include it as `bank` only
+  once the bank has been seen, otherwise bank contents are unknown.
+- **Recollect:** Only when a changed item ID is referenced by an installed
+  route task (item-objective source or book); that marks the route stale and
+  schedules a normal refresh. During a goal search, the search is marked as
+  having stale inputs instead. Other bank changes only re-render the item
+  source rows ("Or: Bank · N stored · last seen …").
+
 ### A library book is added
 
 - **Detect:** `ITEM_PUSH` supplies the receiving bag ID. Inspect only that

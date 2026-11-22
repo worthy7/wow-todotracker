@@ -207,6 +207,80 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
   return candidates, detailsByCategory
 end
 
+-- Mob drops and other farming markers are one choice for the player.
+local function sourceOptionCategory(point)
+  local category = type(point) == "table" and point.itemSourceCategory
+  if category == "questData" then return "farming" end
+  return category
+end
+
+-- Item tasks with more than one way to get the item (Auction House, mob drop,
+-- vendor, crafting) can show the nearest of each next to the planned source.
+function Rules.HasItemSourceOptions(stop)
+  if type(stop) ~= "table" or type(stop.itemSourceDetailsByCategory) ~= "table" then
+    return false
+  end
+  local first
+  for _, point in ipairs(stop.routeCandidates or {}) do
+    local category = sourceOptionCategory(point)
+    if category then
+      if first and category ~= first then return true end
+      first = first or category
+    end
+  end
+  return false
+end
+
+-- The nearest candidate per source category from `origin` (the previous
+-- task's location when the plan was made). The planned source comes first,
+-- then the alternatives by travel time.
+function Rules.ItemSourceOptions(stop, origin, travelTime)
+  if not Rules.HasItemSourceOptions(stop) or type(travelTime) ~= "function" then
+    return {}
+  end
+  origin = origin or stop.point
+  local plannedCategory = sourceOptionCategory(stop.point)
+  local function seconds(point)
+    local ok, value = pcall(travelTime, origin, point)
+    return ok and Number(value) and value >= 0 and value or nil
+  end
+  local best = {}
+  if plannedCategory then
+    best[plannedCategory] = { category = plannedCategory, point = stop.point,
+      seconds = seconds(stop.point), planned = true }
+  end
+  for _, point in ipairs(stop.routeCandidates) do
+    local category = sourceOptionCategory(point)
+    if category and category ~= plannedCategory then
+      local value = seconds(point)
+      local current = best[category]
+      if value and (not current or value < current.seconds) then
+        best[category] = { category = category, point = point, seconds = value }
+      end
+    end
+  end
+  local options = {}
+  for _, option in pairs(best) do
+    local npcID = tonumber(option.point.dropNPCID)
+    for _, target in ipairs(npcID and stop.mobXPTargets or {}) do
+      if tonumber(target.npcID) == npcID then
+        local rate = tonumber(target.dropRatePercent)
+        if Number(rate) and rate > 0 and rate <= 100 then option.dropRatePercent = rate end
+        break
+      end
+    end
+    options[#options + 1] = option
+  end
+  if #options < 2 then return {} end
+  table.sort(options, function(left, right)
+    if left.planned ~= right.planned then return left.planned == true end
+    local leftSeconds, rightSeconds = left.seconds or math.huge, right.seconds or math.huge
+    if leftSeconds ~= rightSeconds then return leftSeconds < rightSeconds end
+    return left.category < right.category
+  end)
+  return options
+end
+
 function Rules.ItemProgress(goal, objective, count)
   if type(goal) ~= "table" or goal.kind ~= "item" or not Number(goal.id) then
     return nil, nil, false

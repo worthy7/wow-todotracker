@@ -12,6 +12,7 @@ local validNames = {
   mapwise = true,
   oneForAll = true,
   polestar = true,
+  auctionator = true,
 }
 
 local liveWoWClient = ToDo.WoWClient.CreateLive()
@@ -137,6 +138,10 @@ local function liveEndpoint(name)
   if name == "oneForAll" then return _G.OneForAll end
   if name == "polestar" then
     return type(_G.Polestar) == "table" and _G.Polestar.QuestDB or nil
+  end
+  if name == "auctionator" then
+    local addon = _G.Auctionator
+    return type(addon) == "table" and type(addon.API) == "table" and addon.API.v1 or nil
   end
 end
 
