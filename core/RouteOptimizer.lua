@@ -517,7 +517,7 @@ function Optimizer.OrderStops(stops, current, options)
   end
   local travelTime, modelError, walkingTime, travelPath, closestStopPoint,
     travelTimeForState, closestStopPointForState, distanceSpeedCeiling,
-    fastestCrossContinentTransitSeconds
+    fastestCrossContinentTransitSeconds, walkTravelBound
   local travelTimeOverride = options.travelTime
   if travelTimeOverride ~= nil then
     if type(travelTimeOverride) ~= "function" then
@@ -527,7 +527,8 @@ function Optimizer.OrderStops(stops, current, options)
   elseif options.buildTravelModel then
     travelTime, modelError, walkingTime, travelPath, hubMatrixMs,
       closestStopPoint, travelTimeForState, closestStopPointForState,
-      distanceSpeedCeiling, fastestCrossContinentTransitSeconds =
+      distanceSpeedCeiling, fastestCrossContinentTransitSeconds,
+      walkTravelBound =
       options.buildTravelModel()
   else
     return nil, false, nil, "A travel-time model is required for route ordering."
@@ -821,7 +822,7 @@ function Optimizer.OrderStops(stops, current, options)
   if not options.readHearthstone then
     return ordered, improved, travelTime, nil, walkingTime, travelPath,
       travelTimeForState, closestStopPointForState,
-      distanceSpeedCeiling, fastestCrossContinentTransitSeconds
+      distanceSpeedCeiling, fastestCrossContinentTransitSeconds, walkTravelBound
   end
   local hearthstoneStartedAt = timingEnabled and timingNow()
   local bindPoint, hearthstoneReady, hearthstoneReason = options.readHearthstone()
@@ -871,7 +872,7 @@ function Optimizer.OrderStops(stops, current, options)
   end
   return ordered, improved, travelTime, nil, walkingTime, travelPath,
     travelTimeForState, closestStopPointForState, distanceSpeedCeiling,
-    fastestCrossContinentTransitSeconds
+    fastestCrossContinentTransitSeconds, walkTravelBound
 end
 
 function Optimizer.PruneBlockedPrerequisiteStops(stops)

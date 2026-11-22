@@ -255,6 +255,50 @@ function TravelTimeModel.Build(options)
     and maximumTravelSpeed * 1.01 or nil
   if not transitDataSafe then fastestCrossContinentTransitSeconds = nil end
 
+  -- Walking yards never fall below the straight line, and every transit trip
+  -- starts and ends with a walk to a transport node, so the straight line to
+  -- the nearest node at the fastest movement speed bounds that walk.
+  local walkSpeedCeiling, castsSafe = 0, true
+  for _, option in ipairs(movement) do
+    if type(option) == "table" and Number(option.speed) and option.speed > 0 then
+      walkSpeedCeiling = math.max(walkSpeedCeiling, option.speed)
+      if option.cast ~= nil and not (Number(option.cast) and option.cast >= 0) then
+        castsSafe = false
+      end
+    end
+  end
+  walkSpeedCeiling = castsSafe and walkSpeedCeiling > 0
+    and walkSpeedCeiling * 1.01 or nil
+  local transportNodesByContinent = {}
+  local function addTransportNode(point)
+    if not HasWorldPoint(point) then return end
+    local nodes = transportNodesByContinent[point.c]
+    if not nodes then
+      nodes = {}
+      transportNodesByContinent[point.c] = nodes
+    end
+    nodes[#nodes + 1] = point
+  end
+  for _, hub in ipairs(hubs) do addTransportNode(hub) end
+  for _, point in pairs(taxiPointsByID) do addTransportNode(point) end
+  local transportAccessCache = setmetatable({}, { __mode = "k" })
+  -- Seconds to walk from a point to its nearest transport node, or nil when
+  -- its continent has none or the bound is unsafe.
+  local function TransportAccessSeconds(point)
+    if not walkSpeedCeiling or not HasWorldPoint(point) then return nil end
+    local cached = transportAccessCache[point]
+    if cached ~= nil then return cached or nil end
+    local best
+    for _, node in ipairs(transportNodesByContinent[point.c] or {}) do
+      local dx, dy = point.x - node.x, point.y - node.y
+      local distanceSquared = dx * dx + dy * dy
+      if not best or distanceSquared < best then best = distanceSquared end
+    end
+    local seconds = best and math.sqrt(best) / walkSpeedCeiling or false
+    transportAccessCache[point] = seconds
+    return seconds or nil
+  end
+
   local hubCount = #hubs
   local modelProgressTotal = hubCount * (hubCount - 1) + #transitEdges + hubCount ^ 3
   local modelProgressCompleted, workSinceClockCheck = 0, 0
@@ -298,12 +342,12 @@ function TravelTimeModel.Build(options)
   end
   local walkCache = {}
   local function WalkTimeBetween(a, b, deferCheckpoint)
+    -- Only validated pairs are cached, so a hit needs no point checks.
+    local row = a ~= nil and walkCache[a]
+    local cached = row and b ~= nil and row[b]
+    if cached then return cached end
+    if cached == false then return nil end
     if not HasWorldPoint(a) or not HasWorldPoint(b) or a.c ~= b.c then return nil end
-    local row = walkCache[a]
-    if row and row[b] ~= nil then
-      if row[b] == false then return nil end
-      return row[b]
-    end
 
     local seconds
     local distance = walkingDistance(a, b)
@@ -442,20 +486,40 @@ function TravelTimeModel.Build(options)
   end
 
   local accessCache, profileCache, routeCostCache = {}, {}, {}
+  -- Planner points are often equal-coordinate copies, so identity-cache misses
+  -- fall back to a coordinate key before rebuilding hub access.
+  local accessByCoordinate, profileByCoordinate = {}, {}
+  local function CoordinateKey(point)
+    if not HasWorldPoint(point) then return nil end
+    return string.format("%.17g:%.17g:%.17g", point.c, point.x, point.y)
+  end
   local function AccessCosts(point)
     local cached = accessCache[point]
     if cached then return cached end
+    local key = CoordinateKey(point)
+    cached = key and accessByCoordinate[key]
+    if cached then
+      accessCache[point] = cached
+      return cached
+    end
     local access = {}
     for index, hub in ipairs(hubs) do
       access[index] = WalkTimeBetween(point, hub, true)
     end
     if #hubs > 0 then CheckpointWork(#hubs) end
     accessCache[point] = access
+    if key then accessByCoordinate[key] = access end
     return access
   end
   local function TravelProfile(point)
     local cached = profileCache[point]
     if cached then return cached end
+    local key = CoordinateKey(point)
+    cached = key and profileByCoordinate[key]
+    if cached then
+      profileCache[point] = cached
+      return cached
+    end
     local access, profile = AccessCosts(point), {}
     for destination = 1, #hubs do
       local best
@@ -471,6 +535,7 @@ function TravelTimeModel.Build(options)
       profile[destination] = best
     end
     profileCache[point] = profile
+    if key then profileByCoordinate[key] = profile end
     return profile
   end
   local stopAccessCache, directPointTreeCache = {}, {}
@@ -931,5 +996,9 @@ function TravelTimeModel.Build(options)
     closestStopPointForState = ClosestStopPointForState,
     distanceSpeedCeiling = distanceSpeedCeiling,
     fastestCrossContinentTransitSeconds = fastestCrossContinentTransitSeconds,
+    walkTravelBound = walkSpeedCeiling and {
+      speed = walkSpeedCeiling,
+      access = TransportAccessSeconds,
+    } or nil,
   }
 end

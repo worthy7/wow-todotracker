@@ -13,8 +13,14 @@ local function validPoint(point)
 end
 
 function Geometry.DistanceSquared(first, second)
-  if not validPoint(first) or not validPoint(second) then return nil end
-  local dx, dy = first.x - second.x, first.y - second.y
+  if type(first) ~= "table" or type(second) ~= "table" then return nil end
+  local fx, fy, sx, sy = first.x, first.y, second.x, second.y
+  if type(fx) ~= "number" or fx - fx ~= 0 or type(fy) ~= "number" or fy - fy ~= 0
+    or type(sx) ~= "number" or sx - sx ~= 0 or type(sy) ~= "number" or sy - sy ~= 0
+    or not number(first.c) or not number(second.c) then
+    return nil
+  end
+  local dx, dy = fx - sx, fy - sy
   return dx * dx + dy * dy
 end
 

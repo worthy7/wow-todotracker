@@ -298,18 +298,42 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     return ids
   end
 
+  -- Routeable quests whose eligibility reads each quest ID's status.
+  local stateDependents
+  local function dependentsOf(questID)
+    if not stateDependents then
+      stateDependents = {}
+      for _, quest in ipairs(routeableQuests) do
+        for _, inputID in ipairs(provider:StateInputIDs(quest.id)) do
+          local list = stateDependents[inputID]
+          if not list then
+            list = {}
+            stateDependents[inputID] = list
+          end
+          list[#list + 1] = quest.id
+        end
+      end
+    end
+    return stateDependents[questID]
+  end
+
+  -- Returns the cache key, the key of the non-quest inputs, and the active
+  -- and completed quest ID sets.
   local function availabilityStateKey(state)
     local function ids(values)
-      local result = {}
+      local result, set = {}, {}
       for key, value in pairs(type(values) == "table" and values or {}) do
         if value == true or value == 1 or type(value) == "table" then
           local id = tonumber(key)
-          if id then result[#result + 1] = id end
+          if id then
+            result[#result + 1] = id
+            set[id] = true
+          end
         end
       end
       table.sort(result)
       for index, id in ipairs(result) do result[index] = tostring(id) end
-      return table.concat(result, ",")
+      return table.concat(result, ","), set
     end
     local skillStates = {}
     for skillID, skill in pairs(type(state.skills) == "table" and state.skills or {}) do
@@ -330,15 +354,24 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
       end
     end
     table.sort(skillStates)
+    local activeKey, activeSet = ids(state.activeQuests)
+    local completedKey, completedSet = ids(state.completedQuests)
+    local contextKey = table.concat({
+      tostring(state.level),
+      tostring(state.faction),
+      tostring(state.classMask),
+      tostring(state.raceMask),
+      table.concat(skillStates, ","),
+    }, "|")
     return table.concat({
       tostring(state.level),
       tostring(state.faction),
       tostring(state.classMask),
       tostring(state.raceMask),
-      ids(state.activeQuests),
-      ids(state.completedQuests),
+      activeKey,
+      completedKey,
       table.concat(skillStates, ","),
-    }, "|")
+    }, "|"), contextKey, activeSet, completedSet
   end
 
   local function addRequiredStopKey(stop, routeKey)
@@ -396,25 +429,92 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     local availabilityCache = {
       [availabilityStateKey(goalState)] = initialSnapshot,
     }
+    local incremental = type(provider.EvaluateQuestIDs) == "function"
+      and type(provider.StateInputIDs) == "function"
+    -- The last full or incremental evaluation and the inputs it used.
+    local base
+    local function changedIDs(previous, current, into)
+      for id in pairs(previous) do
+        if not current[id] then into[id] = true end
+      end
+      for id in pairs(current) do
+        if not previous[id] then into[id] = true end
+      end
+    end
+    local function evaluateIncrementally(state, contextKey, activeSet, completedSet)
+      if not base or base.contextKey ~= contextKey
+        or not rawequal(base.knownSpells, state.knownSpells)
+        or not rawequal(base.knownRecipes, state.knownRecipes)
+        or not rawequal(base.reputation, state.reputation) then
+        return nil
+      end
+      local changed = {}
+      changedIDs(base.activeSet, activeSet, changed)
+      changedIDs(base.completedSet, completedSet, changed)
+      local levelIDs = discoveryIDsAtLevel(state.level)
+      local affected, seen = {}, {}
+      for id in pairs(changed) do
+        for _, questID in ipairs(dependentsOf(id) or {}) do
+          if not seen[questID] and base.available[questID] ~= nil then
+            seen[questID] = true
+            affected[#affected + 1] = questID
+          end
+        end
+      end
+      local evaluated = provider:EvaluateQuestIDs(state, affected, {
+        allowRepeatableQuestIDs = requiredChildQuestIDs,
+      })
+      local available = {}
+      for questID, value in pairs(base.available) do available[questID] = value end
+      for _, questID in ipairs(affected) do
+        available[questID] = evaluated.available[questID] == true
+      end
+      local questIDs = {}
+      for _, questID in ipairs(levelIDs) do
+        if available[questID] then questIDs[#questIDs + 1] = questID end
+      end
+      return { questIDs = questIDs, available = available }
+    end
     return function(state)
-      local key = availabilityStateKey(state)
+      local key, contextKey, activeSet, completedSet = availabilityStateKey(state)
       local availability = availabilityCache[key]
       if not availability then
         local evaluateIDs = provider.EvaluateQuestIDs
         local ok, evaluated
-        if type(evaluateIDs) == "function" then
-          ok, evaluated = pcall(evaluateIDs, provider, state,
-            discoveryIDsAtLevel(state.level), {
+        if incremental then
+          ok, evaluated = pcall(evaluateIncrementally, state, contextKey,
+            activeSet, completedSet)
+        end
+        if not ok or not evaluated then
+          if type(evaluateIDs) == "function" then
+            ok, evaluated = pcall(evaluateIDs, provider, state,
+              discoveryIDsAtLevel(state.level), {
+                allowRepeatableQuestIDs = requiredChildQuestIDs,
+              })
+          else
+            ok, evaluated = pcall(provider.Evaluate, provider, state, {
               allowRepeatableQuestIDs = requiredChildQuestIDs,
             })
-        else
-          ok, evaluated = pcall(provider.Evaluate, provider, state, {
-            allowRepeatableQuestIDs = requiredChildQuestIDs,
-          })
+          end
         end
         if not ok or type(evaluated) ~= "table" then
           return nil, nil, "Could not evaluate projected Questie availability: "
             .. tostring(evaluated)
+        end
+        if incremental then
+          local levelAvailable = {}
+          for _, questID in ipairs(discoveryIDsAtLevel(state.level)) do
+            levelAvailable[questID] = evaluated.available[questID] == true
+          end
+          base = {
+            contextKey = contextKey,
+            activeSet = activeSet,
+            completedSet = completedSet,
+            knownSpells = state.knownSpells,
+            knownRecipes = state.knownRecipes,
+            reputation = state.reputation,
+            available = levelAvailable,
+          }
         end
         availability = compactAvailability(evaluated)
         availabilityCache[key] = availability

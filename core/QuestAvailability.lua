@@ -234,6 +234,47 @@ local function eligible(provider, state, quest, options)
   return true
 end
 
+-- Quest IDs whose active or completed status eligible() reads for a quest,
+-- including the quest itself. Its other inputs are the player's level,
+-- identity, skills, spells, and reputation.
+function QuestAvailability:StateInputIDs(questID)
+  self.stateInputs = self.stateInputs or {}
+  local cached = self.stateInputs[questID]
+  if cached then return cached end
+  local ids, seen = {}, {}
+  local function add(id)
+    id = tonumber(id)
+    if not number(id) or id == 0 then return end
+    id = math.abs(id)
+    if not seen[id] then
+      seen[id] = true
+      ids[#ids + 1] = id
+    end
+  end
+  local function addAll(values)
+    for _, id in ipairs(type(values) == "table" and values or {}) do add(id) end
+  end
+  add(questID)
+  local quest = self:GetQuest(questID)
+  if type(quest) == "table" then
+    addAll(quest.preQuestSingle)
+    for _, id in ipairs(type(quest.preQuestGroup) == "table"
+        and quest.preQuestGroup or {}) do
+      add(id)
+      local prerequisite = tonumber(id) and self:GetQuest(math.abs(tonumber(id)))
+      addAll(prerequisite and prerequisite.exclusiveTo)
+    end
+    addAll(quest.exclusiveTo)
+    add(quest.parentQuest)
+    add(quest.nextQuestInChain)
+    add(quest.availableStartingWith)
+    add(quest.availableUntilCompleted)
+    add(quest.disabledByQuest)
+  end
+  self.stateInputs[questID] = ids
+  return ids
+end
+
 function QuestAvailability.New(masterData, options)
   if type(masterData) ~= "table"
     or type(masterData.GetQuestIDs) ~= "function"

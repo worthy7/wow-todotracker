@@ -3581,7 +3581,7 @@ local function BuildRouteTravelTimeModel(flightPathProfile)
   return model.travelTime, nil, model.walkingTime, model.travelPath,
     model.hubMatrixMs, model.closestStopPoint, model.travelTimeForState,
     model.closestStopPointForState, model.distanceSpeedCeiling,
-    model.fastestCrossContinentTransitSeconds
+    model.fastestCrossContinentTransitSeconds, model.walkTravelBound
 end
 
 -- The third, fifth, and eighth arguments are retired slots kept for positional callers.
@@ -7217,7 +7217,8 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         local previewTravelTime, travelError, unusedWalkingTime,
           unusedTravelPath, unusedHubMatrixMs, closestStopPoint,
           travelTimeForState, closestStopPointForState,
-          distanceSpeedCeiling, fastestCrossContinentTransitSeconds =
+          distanceSpeedCeiling, fastestCrossContinentTransitSeconds,
+          walkTravelBound =
           BuildRouteTravelTimeModel(type(goalState) == "table" and {
             nodes = goalState.flightPathStatuses,
             knownFlightPaths = goalState.knownFlightPaths,
@@ -7252,6 +7253,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
             distanceSpeedCeiling = distanceSpeedCeiling,
             fastestCrossContinentTransitSeconds =
               fastestCrossContinentTransitSeconds,
+            walkTravelBound = walkTravelBound,
             requireAllTasks = allTasksTarget,
             getXPGrindAction = provideXPGrind
               and ToDo.GoalXPGrind and ToDo.QuestRoute.XPGrindAction or nil,
@@ -7467,10 +7469,12 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   local orderedRoute
   local routeDistanceSpeedCeiling
   local routeFastestCrossContinentTransitSeconds
+  local routeWalkTravelBound
   local routeTravelTimeForState, routeClosestStopPointForState
   orderedRoute, usedTwoOpt, routeTravelTime, orderingError, routeWalkingTime, localTravelPath,
     routeTravelTimeForState, routeClosestStopPointForState,
-    routeDistanceSpeedCeiling, routeFastestCrossContinentTransitSeconds =
+    routeDistanceSpeedCeiling, routeFastestCrossContinentTransitSeconds,
+    routeWalkTravelBound =
     OrderStops(stops, playerPoint, nil, nil, nil, nil, nil, nil,
       effectiveRouteObjective, initialXPState,
     not headless and publishRouteIncumbent or nil,
@@ -7711,6 +7715,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         distanceSpeedCeiling = routeDistanceSpeedCeiling,
         fastestCrossContinentTransitSeconds =
           routeFastestCrossContinentTransitSeconds,
+        walkTravelBound = routeWalkTravelBound,
         initialAvailability = goalQuestDiscovery
           and goalQuestDiscovery.initialAvailability,
         createDiscoverStops = goalQuestDiscovery

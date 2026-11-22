@@ -65,15 +65,19 @@ local function number(value)
   return type(value) == "number" and value - value == 0
 end
 
-local function isInsideDungeon(route, stop)
-  local dungeonEntryKeys = {}
-  for _, candidate in ipairs(route) do
-    if candidate.kind == "dungeonEntry" and type(candidate.routeKey) == "string" then
-      dungeonEntryKeys[candidate.routeKey] = true
+local function isInsideDungeon(context, stop)
+  local route = context.route
+  if context.entryKeysScanned ~= #route then
+    local dungeonEntryKeys = {}
+    for _, candidate in ipairs(route) do
+      if candidate.kind == "dungeonEntry" and type(candidate.routeKey) == "string" then
+        dungeonEntryKeys[candidate.routeKey] = true
+      end
     end
+    context.entryKeys, context.entryKeysScanned = dungeonEntryKeys, #route
   end
   for _, key in ipairs(stop.requiredStopKeys or {}) do
-    if dungeonEntryKeys[key] then return true end
+    if context.entryKeys[key] then return true end
   end
   return false
 end
@@ -81,6 +85,7 @@ end
 local function taskDurationCurve(context, stop)
   local curve = context.curves[stop]
   if curve then return curve end
+  if curve == false then return nil, context.curveErrors[stop] end
   local projection = ToDo.QuestXPProjection
   if type(projection) ~= "table"
     or type(projection.EstimateTaskSecondsByPlayerLevel) ~= "function" then
@@ -89,16 +94,20 @@ local function taskDurationCurve(context, stop)
   local estimateError
   curve, estimateError =
     projection.EstimateTaskSecondsByPlayerLevel(stop,
-      isInsideDungeon(context.route, stop))
-  if type(curve) ~= "table" then return nil, estimateError end
+      isInsideDungeon(context, stop))
   local minimum = math.huge
-  for _, seconds in pairs(curve) do
+  for _, seconds in pairs(type(curve) == "table" and curve or {}) do
     if number(seconds) and seconds >= 0 then
       minimum = math.min(minimum, seconds)
     end
   end
-  if minimum == math.huge then
-    return nil, "The task-duration curve contains no usable level estimates."
+  if type(curve) == "table" and minimum == math.huge then
+    estimateError = "The task-duration curve contains no usable level estimates."
+  end
+  if type(curve) ~= "table" or minimum == math.huge then
+    context.curves[stop] = false
+    context.curveErrors[stop] = estimateError
+    return nil, estimateError
   end
   context.curves[stop] = curve
   context.minimums[stop] = minimum
@@ -146,6 +155,7 @@ local function createTaskDurationEstimator(route)
   local context = {
     route = route,
     curves = setmetatable({}, { __mode = "k" }),
+    curveErrors = setmetatable({}, { __mode = "k" }),
     minimums = setmetatable({}, { __mode = "k" }),
   }
   context.forState = function(stop, playerLevel)
@@ -713,6 +723,10 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     or fastestCrossContinentTransitSeconds < 0 then
     fastestCrossContinentTransitSeconds = nil
   end
+  local walkTravelBound = type(options.walkTravelBound) == "table"
+    and number(options.walkTravelBound.speed) and options.walkTravelBound.speed > 0
+    and type(options.walkTravelBound.access) == "function"
+    and options.walkTravelBound or nil
   local function lowerBoundTravelEdge(from, to)
     if not hasRoutePoint(from) or not hasRoutePoint(to) then return 0 end
     local seconds
@@ -1128,40 +1142,58 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       if hasRoutePoint(point) then
         local box = boxes[point.c]
         if not box then
-          boxes[point.c] = { point.x, point.x, point.y, point.y }
+          box = { point.x, point.x, point.y, point.y }
+          boxes[point.c] = box
         else
           if point.x < box[1] then box[1] = point.x end
           if point.x > box[2] then box[2] = point.x end
           if point.y < box[3] then box[3] = point.y end
           if point.y > box[4] then box[4] = point.y end
         end
+        -- box[5]: the walk from the stop's nearest point to transport.
+        local access = walkTravelBound and walkTravelBound.access(point)
+        if not number(access) or access < 0 then
+          box.noAccess = true
+        elseif not box[5] or access < box[5] then
+          box[5] = access
+        end
       end
+    end
+    for _, box in pairs(boxes) do
+      if box.noAccess then box[5] = nil end
     end
     stopBoxes[stop] = boxes
     return boxes
   end
+  -- Admissible on two counts: no trip beats the fastest transport over the
+  -- straight line, and a trip either walks there directly or walks to and
+  -- from transport nodes.
   local function lowerBoundTravelToStop(from, stop)
     -- Candidate preview is a one-off diagnostic that does no geometry work.
     if candidatePreview or not hasRoutePoint(from) then return 0 end
+    local fromAccess = walkTravelBound and walkTravelBound.access(from)
+    if not number(fromAccess) or fromAccess < 0 then fromAccess = nil end
     local best
     for c, box in pairs(stopBoxesFor(stop)) do
-      local seconds
+      local seconds = 0
+      local access = fromAccess and box[5] and fromAccess + box[5]
       if c ~= from.c then
-        seconds = fastestCrossContinentTransitSeconds or 0
-      elseif distanceSpeedCeiling
-        and type(geometry) == "table" and type(geometry.Distance) == "function" then
-        local distance = geometry.Distance(from, {
-          c = c,
-          x = math.min(math.max(from.x, box[1]), box[2]),
-          y = math.min(math.max(from.y, box[3]), box[4]),
-        })
-        seconds = number(distance) and distance >= 0
-          and distance / distanceSpeedCeiling or 0
-        if fastestCrossContinentTransitSeconds then
-          seconds = math.min(seconds, 2 * fastestCrossContinentTransitSeconds)
-        end
+        seconds = (fastestCrossContinentTransitSeconds or 0) + (access or 0)
       else
-        seconds = 0
+        local dx = from.x - math.min(math.max(from.x, box[1]), box[2])
+        local dy = from.y - math.min(math.max(from.y, box[3]), box[4])
+        local distance = math.sqrt(dx * dx + dy * dy)
+        if distanceSpeedCeiling then
+          seconds = distance / distanceSpeedCeiling
+          if fastestCrossContinentTransitSeconds then
+            seconds = math.min(seconds, 2 * fastestCrossContinentTransitSeconds)
+          end
+        end
+        if walkTravelBound then
+          local walk = distance / walkTravelBound.speed
+          if access and access < walk then walk = access end
+          if walk > seconds then seconds = walk end
+        end
       end
       if not best or seconds < best then best = seconds end
     end
@@ -1662,23 +1694,40 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return bounds
   end
 
-  local function bundleDistance(stop, point)
-    local box = stopBounds(stop)[point.c]
-    local radius = BUNDLE_RADIUS_YARDS
-    if not box or point.x < box[1] - radius or point.x > box[2] + radius
-      or point.y < box[3] - radius or point.y > box[4] + radius then
-      return nil
-    end
-    local best
-    for _, candidate in ipairs(stopPoints(stop)) do
-      if hasRoutePoint(candidate) and candidate.c == point.c then
-        local distanceSquared = ToDo.WorldGeometry.DistanceSquared(point, candidate)
-        if distanceSquared and (not best or distanceSquared < best) then
-          best = distanceSquared
+  -- Stops of each bundle kind by grid cell of their points; a cell spans the
+  -- bundle radius, so any stop within it of a point has a point in one of the
+  -- 3x3 cells around that point. Extended as discovery appends stops.
+  local bundleGrid, bundleGridScanned = { hub = {}, area = {} }, 0
+  local function bundleCellKey(c, x, y)
+    return c .. ":" .. math.floor(x / BUNDLE_RADIUS_YARDS) .. ":"
+      .. math.floor(y / BUNDLE_RADIUS_YARDS)
+  end
+  local function extendBundleGrid()
+    for index = bundleGridScanned + 1, #route do
+      local stop = route[index]
+      local cells = bundleGrid[bundleKind(stop)]
+      if cells then
+        local entries = {}
+        for _, point in ipairs(stopPoints(stop)) do
+          if hasRoutePoint(point) then
+            local key = bundleCellKey(point.c, point.x, point.y)
+            local cellEntry = entries[key]
+            if not cellEntry then
+              cellEntry = { index = index }
+              entries[key] = cellEntry
+              local list = cells[key]
+              if not list then
+                list = {}
+                cells[key] = list
+              end
+              list[#list + 1] = cellEntry
+            end
+            cellEntry[#cellEntry + 1] = point
+          end
         end
       end
     end
-    return best and best <= radius * radius and math.sqrt(best) or nil
+    bundleGridScanned = #route
   end
 
   -- Nearest-first same-kind stops near a point; extended as discovery appends stops.
@@ -1691,14 +1740,37 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       bundleNeighbourCache[pointKey] = entry
     end
     if entry.scanned < #route then
-      for index = entry.scanned + 1, #route do
-        local stop = route[index]
-        if bundleKind(stop) == kind
-          and not (requireAllTasks and stop.goalOptional == true) then
-          local distance = bundleDistance(stop, point)
-          if distance then
-            entry.list[#entry.list + 1] = { index = index, distance = distance }
+      if bundleGridScanned < #route then extendBundleGrid() end
+      local cells = bundleGrid[kind]
+      local cellX = math.floor(point.x / BUNDLE_RADIUS_YARDS)
+      local cellY = math.floor(point.y / BUNDLE_RADIUS_YARDS)
+      local nearest, found = {}, {}
+      for dx = -1, 1 do
+        for dy = -1, 1 do
+          for _, cellEntry in ipairs(cells[point.c .. ":" .. (cellX + dx) .. ":"
+            .. (cellY + dy)] or {}) do
+            local index = cellEntry.index
+            if index > entry.scanned
+              and not (requireAllTasks and route[index].goalOptional == true) then
+              local best = nearest[index]
+              for _, candidate in ipairs(cellEntry) do
+                local px, py = point.x - candidate.x, point.y - candidate.y
+                local distanceSquared = px * px + py * py
+                if not best or distanceSquared < best then best = distanceSquared end
+              end
+              if not nearest[index] then found[#found + 1] = index end
+              nearest[index] = best
+            end
           end
+        end
+      end
+      local radiusSquared = BUNDLE_RADIUS_YARDS * BUNDLE_RADIUS_YARDS
+      for _, index in ipairs(found) do
+        if nearest[index] <= radiusSquared then
+          entry.list[#entry.list + 1] = {
+            index = index,
+            distance = math.sqrt(nearest[index]),
+          }
         end
       end
       entry.scanned = #route

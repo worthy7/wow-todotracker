@@ -1262,6 +1262,9 @@ return function(Harness, fixtures, loadAddonChunk)
       questIDs[#questIDs + 1] = id
       records[id] = { id = id, questLevel = 4, requiredLevel = 4 }
     end
+    -- Unrelated to quest 10, so completing 10 must not re-evaluate it.
+    questIDs[#questIDs + 1] = 113
+    records[113] = { id = 113, questLevel = 4, requiredLevel = 1, preQuestSingle = { 999 } }
     local provider = library.QuestAvailability.New({
       GetQuest = function(_, id) return records[id] end,
       GetQuestIDs = function() return questIDs end,
@@ -1302,8 +1305,11 @@ return function(Harness, fixtures, loadAddonChunk)
     stops, unlocked = discover({ level = 1, completedQuests = completed }, accepted)
     Harness.assertEqual(1, #stops)
     Harness.assertEqual(11, stops[1].questID)
-    Harness.assertEqual(2, #evaluatedIDs[1], "Above-level quests must not reach eligibility evaluation.")
-    Harness.assertEqual(evaluatedIDs[1], evaluatedIDs[2], "Same-level branches should reuse the shortlist.")
+    Harness.assertEqual(3, #evaluatedIDs[1], "Above-level quests must not reach eligibility evaluation.")
+    local reevaluated = {}
+    for _, id in ipairs(evaluatedIDs[2]) do reevaluated[id] = true end
+    Harness.assertTrue(reevaluated[10] and reevaluated[11] and not reevaluated[113],
+      "Same-level branches should re-evaluate only quests that read the changed quest.")
 
     -- A different branch reaches level 3 without satisfying the prerequisite.
     stops = discover({ level = 3 }, build.initialAvailability)
@@ -1320,7 +1326,7 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual(1, #freshStops, "each route build gets a fresh discovery session")
       Harness.assertEqual(11, freshStops[1].questID)
     end
-    Harness.assertEqual(3, #evaluatedIDs[4])
+    Harness.assertEqual(3, #evaluatedIDs[5], "a fresh session evaluates its full shortlist")
   end)
 
   Harness.test("headless route snapshot restores addon state after building", function()
