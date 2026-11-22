@@ -643,6 +643,252 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     ToDo.AvailableQuest.UpdateDiagnosticsWindow(initialText)
   end
 
+  -- Long routes have hundreds of rows. Render lays every item out with cached
+  -- or estimated heights; widgets are filled only near the scroll viewport.
+  local ROUTE_VIEWPORT_MARGIN = 240
+  local routeLayout = { items = {} }
+  local measuredRouteItemHeights = {}
+
+  local function AcquireRow(pool, used, create)
+    local row = pool[used]
+    if not row then
+      row = create(windows.frame.content)
+      pool[used] = row
+    end
+    return row
+  end
+
+  local function FillTravelRow(item, y, used)
+    local layout = routeLayout
+    local displayStep = item.displayStep
+    local travel = displayStep.leg
+    used.travel = used.travel + 1
+    local travelRow = AcquireRow(routeTravelRows, used.travel, NewTravelTaskRow)
+    local isBoat = travel.k == "boat" or travel.k == "zeppelin"
+    travelRow.stepIndex = displayStep.stepIndex
+    travelRow.leg = travel
+    travelRow.kindIcon:SetTexture(isBoat and "Interface\\Icons\\INV_Misc_Boat_01"
+      or "Interface\\MINIMAP\\TRACKING\\FlightMaster")
+    travelRow.navButton:SetEnabled(true)
+    travelRow:ClearAllPoints()
+    travelRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+    travelRow:SetSize(layout.width, 38)
+    travelRow.category:SetText(isBoat and "BOAT TASK"
+      or travel.k == "tram" and "TRAM TASK" or "TRAVEL TASK")
+    SetColor(travelRow.category, ACCENT)
+    local transitVerb = travel.k == "boat" and "Take boat to "
+      or travel.k == "zeppelin" and "Take zeppelin to "
+      or travel.k == "tram" and "Take tram to " or "Take flight to "
+    travelRow.title:SetText(transitVerb .. StepLocation({ point = travel.b }))
+    local travelDetails = { "Board at " .. StepLocation({ point = travel.a }) }
+    local travelDuration = DurationText(Number(travel.ride) and travel.ride or travel.s)
+    if travelDuration then travelDetails[#travelDetails + 1] = "~" .. travelDuration end
+    if Number(travel.wait) and travel.wait > 0 then
+      local waitDuration = DurationText(travel.wait)
+      if waitDuration then travelDetails[#travelDetails + 1] = "wait " .. waitDuration end
+    end
+    travelRow.detail:SetText(table.concat(travelDetails, " · "))
+    travelRow:Show()
+    return 38
+  end
+
+  local function FillTaskRow(item, y, used)
+    local layout = routeLayout
+    local step, index, width = item.step, item.index, layout.width
+    used.task = used.task + 1
+    local row = AcquireRow(rows, used.task, NewTaskRow)
+    row.step = step
+    row.stepIndex = index
+    local questButtonVisible =
+      IsCurrentQuestTask(step, layout.currentQuestMembership)
+    row.questButton:SetEnabled(true)
+    if questButtonVisible then
+      row.questButton:ClearAllPoints()
+      row.questButton:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -5)
+      row.questButton:Show()
+    else
+      row.questButton:Hide()
+    end
+    local actionButtonTextOffset = questButtonVisible and -32 or -8
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+    local active = index == layout.activeStepIndex
+    row.activeMarker:SetShown(active)
+    local icon = TaskSourceIcon(step)
+    row.title:ClearAllPoints()
+    local rowHeight = 48
+    row.category:Hide()
+    row.kindIcon:SetSize(14, 14)
+    row.kindIcon:ClearAllPoints()
+    row.kindIcon:SetPoint("LEFT", row, "LEFT", 8, 0)
+    row.kindIcon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+    row.kindIcon:Show()
+    row.estimate:ClearAllPoints()
+    row.estimate:SetPoint("RIGHT", row, "RIGHT", actionButtonTextOffset, 0)
+    row.estimate:SetHeight(18)
+    row.estimate:SetText(RouteTaskEstimate(step))
+    SetColor(row.estimate, MUTED)
+    row.estimate:Show()
+    row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 29, -5)
+    row.title:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
+    row.title:SetWordWrap(false)
+    row.title:SetHeight(18)
+    local title, subtitle = RouteTaskLabels(step)
+    row.title:SetText(title)
+    SetColor(row.title, active and ACCENT or TEXT)
+    row.detail:ClearAllPoints()
+    row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
+    row.detail:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
+    row.detail:SetText(subtitle)
+    SetColor(row.detail, MUTED)
+    local detailHeight = math.max(14, Number(row.detail:GetStringHeight())
+      and row.detail:GetStringHeight() or 0)
+    row.detail:SetHeight(detailHeight)
+    row.detail:Show()
+    rowHeight = math.max(rowHeight, 27 + detailHeight)
+    row:SetSize(width, rowHeight)
+    row.bg:SetColorTexture(active and 0.09 or 0.07, active and 0.15 or 0.09,
+      active and 0.17 or 0.12, active and 0.9 or 0.72)
+    row:Show()
+    return rowHeight
+  end
+
+  local function FillFollowUpRow(item, y, used)
+    local layout = routeLayout
+    local unmapped = item.item or {}
+    local followUp = {}
+    for key, value in pairs(type(unmapped.task) == "table" and unmapped.task or {}) do
+      followUp[key] = value
+    end
+    followUp.unmappedReason = unmapped.reason
+    followUp.unmappedSource = unmapped.source
+    followUp.unmappedTitle = unmapped.title
+    used.followUp = used.followUp + 1
+    local followUpRow = AcquireRow(windows.frame.dungeonFollowUpRows,
+      used.followUp, NewTaskRow)
+    followUpRow.step = followUp
+    followUpRow.stepIndex = nil
+    followUpRow.estimate:Hide()
+    local questButtonVisible =
+      IsCurrentQuestTask(followUp, layout.currentQuestMembership)
+    followUpRow.questButton:SetEnabled(true)
+    followUpRow.questButton:ClearAllPoints()
+    if questButtonVisible then
+      followUpRow.questButton:SetPoint("TOPRIGHT", followUpRow, "TOPRIGHT", -6, -5)
+      followUpRow.questButton:Show()
+    else
+      followUpRow.questButton:Hide()
+    end
+    followUpRow:ClearAllPoints()
+    followUpRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -y)
+    local followUpWidth = math.max(160, layout.width - 8)
+    followUpRow:SetWidth(followUpWidth)
+    local rightOffset = questButtonVisible and -32 or -8
+    followUpRow.kindIcon:ClearAllPoints()
+    followUpRow.kindIcon:SetPoint("LEFT", followUpRow, "LEFT", 8, 0)
+    followUpRow.kindIcon:SetTexture(TaskSourceIcon(followUp)
+      or "Interface\\Icons\\INV_Misc_QuestionMark")
+    followUpRow.kindIcon:Show()
+    followUpRow.category:Hide()
+    followUpRow.title:ClearAllPoints()
+    followUpRow.title:SetPoint("TOPLEFT", followUpRow, "TOPLEFT", 29, -6)
+    followUpRow.title:SetPoint("RIGHT", followUpRow, "RIGHT", rightOffset, 0)
+    followUpRow.title:SetWordWrap(false)
+    followUpRow.title:SetHeight(18)
+    local followUpTitle, followUpSubtitle = RouteTaskLabels(followUp)
+    followUpRow.title:SetText(followUpTitle)
+    SetColor(followUpRow.title, TEXT)
+    local titleHeight = math.max(18, Number(followUpRow.title:GetStringHeight())
+      and followUpRow.title:GetStringHeight() or 0)
+    followUpRow.title:Show()
+    followUpRow.detail:ClearAllPoints()
+    followUpRow.detail:SetPoint("TOPLEFT", followUpRow.title, "BOTTOMLEFT", 0, -3)
+    followUpRow.detail:SetPoint("RIGHT", followUpRow, "RIGHT", -8, 0)
+    SetColor(followUpRow.detail, MUTED)
+    local detailLines = {}
+    detailLines[#detailLines + 1] = followUpSubtitle
+    detailLines[#detailLines + 1] = "Why: " .. tostring(unmapped.reason or "No location was resolved.")
+    followUpRow.detail:SetHeight(math.max(14, #detailLines * 14))
+    followUpRow.detail:SetText(table.concat(detailLines, "\n"))
+    local detailHeight = math.max(14, Number(followUpRow.detail:GetStringHeight())
+      and followUpRow.detail:GetStringHeight() or 0)
+    followUpRow.detail:SetHeight(detailHeight)
+    followUpRow.detail:Show()
+    local followUpHeight = math.max(52, 31 + titleHeight + detailHeight)
+    followUpRow:SetSize(followUpWidth, followUpHeight)
+    followUpRow.bg:SetColorTexture(0.07, 0.09, 0.12, 0.72)
+    followUpRow:Show()
+    return followUpHeight
+  end
+
+  local function FillGapRow(item, y, used)
+    local layout = routeLayout
+    local nextStep = item.nextStep
+    used.gap = used.gap + 1
+    local gap = AcquireRow(routeGapRows, used.gap, NewRouteGapRow)
+    local edge = ToDo.RouteOrdering.TaskEdges
+      and ToDo.RouteOrdering.TaskEdges[item.nextIndex]
+    local text, lineCount = ToDo.RouteGapText(item.step, nextStep, edge)
+    local gapHeight = math.max(20, lineCount * 14 + 6)
+    gap:ClearAllPoints()
+    gap:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+    gap:SetSize(layout.width, gapHeight)
+    gap.label:SetText(text)
+    if not ToDo.Ports.InCombat() then
+      local useHearthstone = nextStep.hearthstoneBefore and not layout.buildingRoute
+      local button = gap.useHearthstone
+      if not button.hearthstoneAction then
+        button:SetAttribute("type", "item")
+        button:SetAttribute("item", "item:6948")
+        button.hearthstoneAction = true
+      end
+      gap.label:ClearAllPoints()
+      gap.label:SetPoint("TOPLEFT", gap, "TOPLEFT", 12, -3)
+      gap.label:SetPoint("RIGHT", useHearthstone and button or gap,
+        useHearthstone and "LEFT" or "RIGHT", useHearthstone and -6 or -8, 0)
+      if useHearthstone then button:Show() else button:Hide() end
+    end
+    gap:Show()
+    return gapHeight
+  end
+
+  local routeItemFillers = {
+    travel = FillTravelRow,
+    task = FillTaskRow,
+    followUp = FillFollowUpRow,
+    gap = FillGapRow,
+  }
+
+  local function LayoutVisibleRouteItems()
+    if not windows.frame then return end
+    local scroll = windows.frame.scroll
+    local offset = scroll.GetVerticalScroll and scroll:GetVerticalScroll()
+    local viewHeight = scroll:GetHeight()
+    local top = (Number(offset) and offset or 0) - ROUTE_VIEWPORT_MARGIN
+    local bottom = top + (Number(viewHeight) and viewHeight or 0)
+      + 2 * ROUTE_VIEWPORT_MARGIN
+    local used = { travel = 0, task = 0, followUp = 0, gap = 0 }
+    -- Visible items are stacked by their measured heights so an estimate
+    -- never makes neighbouring rows overlap.
+    local cursor
+    for _, item in ipairs(routeLayout.items) do
+      if item.y > bottom then break end
+      if item.y + item.height >= top then
+        cursor = cursor or item.y
+        local height = routeItemFillers[item.kind](item, cursor, used)
+        if item.key then measuredRouteItemHeights[item.key] = height end
+        cursor = cursor + height + 4
+      end
+    end
+    for index = used.travel + 1, #routeTravelRows do routeTravelRows[index]:Hide() end
+    for index = used.task + 1, #rows do rows[index]:Hide() end
+    for index = used.followUp + 1, #windows.frame.dungeonFollowUpRows do
+      windows.frame.dungeonFollowUpRows[index]:Hide()
+    end
+    for index = used.gap + 1, #routeGapRows do routeGapRows[index]:Hide() end
+    return used
+  end
+
   local function Render()
     local db = read.Settings()
     local routeSteps = read.Route()
@@ -911,10 +1157,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     elseif routeStartGapRow then
       routeStartGapRow:Hide()
     end
-    for index = 1, #routeSteps do
-      if not rows[index] then rows[index] = NewTaskRow(windows.frame.content) end
-    end
-    local usedTravelRows, usedAfterEntryRows, displayStepIndex, usedGapRows = 0, 0, 1, 0
+    local items = {}
+    local displayStepIndex = 1
     local nextVisibleStepIndex, nextVisibleIndex = {}, nil
     for index = #routeSteps, 1, -1 do
       nextVisibleStepIndex[index] = nextVisibleIndex
@@ -922,259 +1166,68 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         nextVisibleIndex = index
       end
     end
+    local function addItem(item, defaultHeight)
+      item.y = y
+      item.height = item.key and measuredRouteItemHeights[item.key] or defaultHeight
+      items[#items + 1] = item
+      y = y + item.height + 4
+    end
     for index, step in ipairs(routeSteps) do
-      if step.objectiveSatisfied == true then
-        if rows[index] then rows[index]:Hide() end
-      else
-      while displaySteps[displayStepIndex]
-        and displaySteps[displayStepIndex].type == "travel" do
-        local displayStep = displaySteps[displayStepIndex]
-        local travel = displayStep.leg
-        usedTravelRows = usedTravelRows + 1
-        local travelRow = routeTravelRows[usedTravelRows]
-        if not travelRow then
-          travelRow = NewTravelTaskRow(windows.frame.content)
-          routeTravelRows[usedTravelRows] = travelRow
+      if step.objectiveSatisfied ~= true then
+        while displaySteps[displayStepIndex]
+          and displaySteps[displayStepIndex].type == "travel" do
+          addItem({ kind = "travel", displayStep = displaySteps[displayStepIndex] }, 38)
+          displayStepIndex = displayStepIndex + 1
         end
-        local isBoat = travel.k == "boat" or travel.k == "zeppelin"
-        travelRow.stepIndex = displayStep.stepIndex
-        travelRow.leg = travel
-        travelRow.kindIcon:SetTexture(isBoat and "Interface\\Icons\\INV_Misc_Boat_01"
-          or "Interface\\MINIMAP\\TRACKING\\FlightMaster")
-        travelRow.navButton:SetEnabled(true)
-        travelRow:ClearAllPoints()
-        travelRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
-        travelRow:SetSize(width, 38)
-        travelRow.category:SetText(isBoat and "BOAT TASK"
-          or travel.k == "tram" and "TRAM TASK" or "TRAVEL TASK")
-        SetColor(travelRow.category, ACCENT)
-        local transitVerb = travel.k == "boat" and "Take boat to "
-          or travel.k == "zeppelin" and "Take zeppelin to "
-          or travel.k == "tram" and "Take tram to " or "Take flight to "
-        travelRow.title:SetText(transitVerb .. StepLocation({ point = travel.b }))
-        local travelDetails = { "Board at " .. StepLocation({ point = travel.a }) }
-        local travelDuration = DurationText(Number(travel.ride) and travel.ride or travel.s)
-        if travelDuration then travelDetails[#travelDetails + 1] = "~" .. travelDuration end
-        if Number(travel.wait) and travel.wait > 0 then
-          local waitDuration = DurationText(travel.wait)
-          if waitDuration then travelDetails[#travelDetails + 1] = "wait " .. waitDuration end
+        local taskDisplayStep = displaySteps[displayStepIndex]
+        if type(taskDisplayStep) ~= "table" or taskDisplayStep.type ~= "task"
+          or taskDisplayStep.stepIndex ~= index then
+          error("The typed route display is out of sync with route tasks.")
         end
-        travelRow.detail:SetText(table.concat(travelDetails, " · "))
-        travelRow:Show()
-        y = y + 42
         displayStepIndex = displayStepIndex + 1
-      end
-      local taskDisplayStep = displaySteps[displayStepIndex]
-      if type(taskDisplayStep) ~= "table" or taskDisplayStep.type ~= "task"
-        or taskDisplayStep.stepIndex ~= index then
-        error("The typed route display is out of sync with route tasks.")
-      end
-      step = taskDisplayStep.task
-      displayStepIndex = displayStepIndex + 1
-      local row = rows[index]
-      row.step = step
-      row.stepIndex = index
-      local questButtonVisible =
-        IsCurrentQuestTask(step, currentQuestMembership)
-      row.questButton:SetEnabled(true)
-      if questButtonVisible then
-        row.questButton:ClearAllPoints()
-        row.questButton:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -5)
-        row.questButton:Show()
-      else
-        row.questButton:Hide()
-      end
-      local actionButtonTextOffset = questButtonVisible and -32 or -8
-      row:ClearAllPoints()
-      row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
-      local active = index == activeStepIndex
-      row.activeMarker:SetShown(active)
-      local icon = TaskSourceIcon(step)
-      if icon then
-        row.kindIcon:SetTexture(icon)
-        row.kindIcon:ClearAllPoints()
-        row.kindIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -5)
-        row.kindIcon:Show()
-      else
-        row.kindIcon:Hide()
-      end
-      row.title:ClearAllPoints()
-      local rowHeight = 48
-      row.category:Hide()
-      row.kindIcon:SetSize(14, 14)
-      row.kindIcon:ClearAllPoints()
-      row.kindIcon:SetPoint("LEFT", row, "LEFT", 8, 0)
-      row.kindIcon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
-      row.kindIcon:Show()
-      row.estimate:ClearAllPoints()
-      row.estimate:SetPoint("RIGHT", row, "RIGHT", actionButtonTextOffset, 0)
-      row.estimate:SetHeight(18)
-      row.estimate:SetText(RouteTaskEstimate(step))
-      SetColor(row.estimate, MUTED)
-      row.estimate:Show()
-      row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 29, -5)
-      row.title:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
-      row.title:SetWordWrap(false)
-      row.title:SetHeight(18)
-      local title, subtitle = RouteTaskLabels(step)
-      row.title:SetText(title)
-      SetColor(row.title, active and ACCENT or TEXT)
-      row.detail:ClearAllPoints()
-      row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
-      row.detail:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
-      row.detail:SetText(subtitle)
-      SetColor(row.detail, MUTED)
-      local detailHeight = math.max(14, Number(row.detail:GetStringHeight())
-        and row.detail:GetStringHeight() or 0)
-      row.detail:SetHeight(detailHeight)
-      row.detail:Show()
-      rowHeight = math.max(rowHeight, 27 + detailHeight)
-      row:SetSize(width, rowHeight)
-      row.bg:SetColorTexture(active and 0.09 or 0.07, active and 0.15 or 0.09,
-        active and 0.17 or 0.12, active and 0.9 or 0.72)
-      row:Show()
-      y = y + rowHeight + 4
-      while displaySteps[displayStepIndex]
-        and displaySteps[displayStepIndex].type == "unmappedTask"
-        and displaySteps[displayStepIndex].stepIndex == index do
-        local displayStep = displaySteps[displayStepIndex]
-        displayStepIndex = displayStepIndex + 1
-        local item = displayStep.item or {}
-        local followUp = {}
-        for key, value in pairs(type(item.task) == "table" and item.task or {}) do
-          followUp[key] = value
+        local stepKey = tostring(step.routeKey or index)
+        addItem({ kind = "task", key = "task:" .. stepKey,
+          step = taskDisplayStep.task, index = index }, 48)
+        local followUpCount = 0
+        while displaySteps[displayStepIndex]
+          and displaySteps[displayStepIndex].type == "unmappedTask"
+          and displaySteps[displayStepIndex].stepIndex == index do
+          followUpCount = followUpCount + 1
+          addItem({ kind = "followUp",
+            key = "followUp:" .. stepKey .. ":" .. followUpCount,
+            item = displaySteps[displayStepIndex].item }, 52)
+          displayStepIndex = displayStepIndex + 1
         end
-        followUp.unmappedReason = item.reason
-        followUp.unmappedSource = item.source
-        followUp.unmappedTitle = item.title
-        usedAfterEntryRows = usedAfterEntryRows + 1
-        local followUpRow = windows.frame.dungeonFollowUpRows[usedAfterEntryRows]
-        if not followUpRow then
-          followUpRow = NewTaskRow(windows.frame.content)
-          windows.frame.dungeonFollowUpRows[usedAfterEntryRows] = followUpRow
+        local nextIndex = nextVisibleStepIndex[index]
+        if nextIndex then
+          local nextStep = routeSteps[nextIndex]
+          addItem({ kind = "gap", key = "gap:" .. stepKey, step = step,
+            nextStep = nextStep, nextIndex = nextIndex },
+            nextStep.hearthstoneBefore and 34 or 20)
         end
-        followUpRow.step = followUp
-        followUpRow.stepIndex = nil
-        followUpRow.estimate:Hide()
-        local questButtonVisible =
-          IsCurrentQuestTask(followUp, currentQuestMembership)
-        followUpRow.questButton:SetEnabled(true)
-        followUpRow.questButton:ClearAllPoints()
-        if questButtonVisible then
-          followUpRow.questButton:SetPoint("TOPRIGHT", followUpRow, "TOPRIGHT", -6, -5)
-          followUpRow.questButton:Show()
-        else
-          followUpRow.questButton:Hide()
-        end
-        followUpRow:ClearAllPoints()
-        followUpRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -y)
-        local followUpWidth = math.max(160, width - 8)
-        followUpRow:SetWidth(followUpWidth)
-        local rightOffset = questButtonVisible and -32 or -8
-        followUpRow.kindIcon:ClearAllPoints()
-        followUpRow.kindIcon:SetPoint("LEFT", followUpRow, "LEFT", 8, 0)
-        followUpRow.kindIcon:SetTexture(TaskSourceIcon(followUp)
-          or "Interface\\Icons\\INV_Misc_QuestionMark")
-        followUpRow.kindIcon:Show()
-        followUpRow.category:Hide()
-        followUpRow.title:ClearAllPoints()
-        followUpRow.title:SetPoint("TOPLEFT", followUpRow, "TOPLEFT", 29, -6)
-        followUpRow.title:SetPoint("RIGHT", followUpRow, "RIGHT", rightOffset, 0)
-        followUpRow.title:SetWordWrap(false)
-        followUpRow.title:SetHeight(18)
-        local followUpTitle, followUpSubtitle = RouteTaskLabels(followUp)
-        followUpRow.title:SetText(followUpTitle)
-        SetColor(followUpRow.title, TEXT)
-        local titleHeight = math.max(18, Number(followUpRow.title:GetStringHeight())
-          and followUpRow.title:GetStringHeight() or 0)
-        followUpRow.title:Show()
-        followUpRow.detail:ClearAllPoints()
-        followUpRow.detail:SetPoint("TOPLEFT", followUpRow.title, "BOTTOMLEFT", 0, -3)
-        followUpRow.detail:SetPoint("RIGHT", followUpRow, "RIGHT", -8, 0)
-        SetColor(followUpRow.detail, MUTED)
-        local detailLines = {}
-        detailLines[#detailLines + 1] = followUpSubtitle
-        detailLines[#detailLines + 1] = "Why: " .. tostring(item.reason or "No location was resolved.")
-        followUpRow.detail:SetHeight(math.max(14, #detailLines * 14))
-        followUpRow.detail:SetText(table.concat(detailLines, "\n"))
-        local detailHeight = math.max(14, Number(followUpRow.detail:GetStringHeight())
-          and followUpRow.detail:GetStringHeight() or 0)
-        followUpRow.detail:SetHeight(detailHeight)
-        followUpRow.detail:Show()
-        local followUpHeight = math.max(52, 31 + titleHeight + detailHeight)
-        followUpRow:SetSize(followUpWidth, followUpHeight)
-        followUpRow.bg:SetColorTexture(0.07, 0.09, 0.12, 0.72)
-        followUpRow:Show()
-        y = y + followUpHeight + 4
-      end
-      local nextIndex = nextVisibleStepIndex[index]
-      if nextIndex then
-        usedGapRows = usedGapRows + 1
-        local gap = routeGapRows[usedGapRows]
-        if not gap then
-          gap = NewRouteGapRow(windows.frame.content)
-          routeGapRows[usedGapRows] = gap
-        end
-        local nextStep = routeSteps[nextIndex]
-        local edge = ToDo.RouteOrdering.TaskEdges
-          and ToDo.RouteOrdering.TaskEdges[nextIndex]
-        local text, lineCount = ToDo.RouteGapText(step, nextStep, edge)
-        local gapHeight = math.max(20, lineCount * 14 + 6)
-        gap:ClearAllPoints()
-        gap:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
-        gap:SetSize(width, gapHeight)
-        gap.label:SetText(text)
-        if not ToDo.Ports.InCombat() then
-          local useHearthstone = nextStep.hearthstoneBefore
-            and not windows.frame.buildingRoute
-          local button = gap.useHearthstone
-          if not button.hearthstoneAction then
-            button:SetAttribute("type", "item")
-            button:SetAttribute("item", "item:6948")
-            button.hearthstoneAction = true
-          end
-          gap.label:ClearAllPoints()
-          gap.label:SetPoint("TOPLEFT", gap, "TOPLEFT", 12, -3)
-          gap.label:SetPoint("RIGHT", useHearthstone and button or gap,
-            useHearthstone and "LEFT" or "RIGHT", useHearthstone and -6 or -8, 0)
-          if useHearthstone then button:Show() else button:Hide() end
-        end
-        gap:Show()
-        y = y + gapHeight + 4
-      end
       end
     end
-    for index = usedTravelRows + 1, #routeTravelRows do routeTravelRows[index]:Hide() end
-    for index = usedAfterEntryRows + 1, #windows.frame.dungeonFollowUpRows do
-      windows.frame.dungeonFollowUpRows[index]:Hide()
-    end
-    for index = #routeSteps + 1, #rows do rows[index]:Hide() end
-    for index = usedGapRows + 1, #routeGapRows do routeGapRows[index]:Hide() end
+    routeLayout = {
+      items = items,
+      width = width,
+      activeStepIndex = activeStepIndex,
+      currentQuestMembership = currentQuestMembership,
+      buildingRoute = windows.frame.buildingRoute,
+    }
     windows.frame.content:SetWidth(width)
     windows.frame.content:SetHeight(math.max(y, windows.frame.scroll:GetHeight()))
     if windows.frame.scroll.UpdateScrollChildRect then windows.frame.scroll:UpdateScrollChildRect() end
+    LayoutVisibleRouteItems()
   end
 
-  local function UpdateItemProgress(routeSteps)
+  -- Item progress changes the visible row text only, so the layout is kept.
+  local function UpdateItemProgress()
     if not windows.frame or not windows.frame:IsShown() then return 0 end
+    LayoutVisibleRouteItems()
     local updated = 0
-    for index, step in ipairs(routeSteps or {}) do
-      local row = rows[index]
-      if row and row:IsShown() and type(step) == "table"
-        and step.inventoryTracked == true then
-        row.step = step
-        local objective = tostring(step.objectiveText)
-        if step.progressText then
-          objective = objective .. " (" .. step.progressText .. ")"
-        end
-        local detailLines = { string.format("%02d. %s", index, objective) }
-        AppendVisibleTaskDetails(detailLines, step.details)
-        detailLines[#detailLines + 1] =
-          ToDo.RouteOrdering.TaskEstimateDescription(step)
-        detailLines[#detailLines + 1] = "Location: "
-          .. (ToDo.RouteAnalysis.DescribeTaskLocation(step, step.point)
-            or StepLocation(step))
-        row.detail:SetText(table.concat(detailLines, "\n"))
+    for _, row in ipairs(rows) do
+      if row:IsShown() and type(row.step) == "table"
+        and row.step.inventoryTracked == true then
         updated = updated + 1
       end
     end
@@ -1332,6 +1385,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.content = CreateFrame("Frame", nil, windows.frame.scroll)
     windows.frame.content:SetSize(320, 1)
     windows.frame.scroll:SetScrollChild(windows.frame.content)
+    windows.frame.scroll:HookScript("OnVerticalScroll", LayoutVisibleRouteItems)
     windows.frame.unmappedGroupHeaders = {}
     windows.frame.unmappedTaskRows = {}
     windows.frame.dungeonFollowUpRows = {}

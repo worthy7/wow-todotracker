@@ -68,6 +68,102 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(ok, tostring(failure))
   end)
 
+  Harness.test("route list creates widgets only for rows near the scroll viewport", function()
+    local game = fixtures.FakeWoWClient.new()
+    local widgets = {}
+    local methods = {}
+    local function newWidget()
+      local widget = setmetatable({ shown = true, hooks = {}, offset = 0 }, {
+        __index = function(_, key)
+          if methods[key] then return methods[key] end
+          if type(key) == "string" and key:match("^%u") then return function() end end
+        end,
+      })
+      widgets[#widgets + 1] = widget
+      return widget
+    end
+    methods.CreateTexture = function() return newWidget() end
+    methods.CreateFontString = function() return newWidget() end
+    methods.Show = function(self) self.shown = true end
+    methods.Hide = function(self) self.shown = false end
+    methods.SetShown = function(self, shown) self.shown = shown and true or false end
+    methods.IsShown = function(self) return self.shown end
+    methods.SetHeight = function(self, height) self.height = height end
+    methods.SetSize = function(self, _, height) self.height = height end
+    methods.GetHeight = function(self) return self.height or 400 end
+    methods.GetWidth = function() return 300 end
+    methods.GetStringHeight = function() return 14 end
+    methods.GetVerticalScroll = function(self) return self.offset end
+    methods.HookScript = function(self, name, hook) self.hooks[name] = hook end
+    methods.SetVerticalScroll = function(self, offset)
+      self.offset = offset
+      if self.hooks.OnVerticalScroll then self.hooks.OnVerticalScroll(self, offset) end
+    end
+    game.CreateFrame = function() return newWidget() end
+    game.UIParent = newWidget()
+    game.GameTooltip = newWidget()
+
+    local routeSteps = {}
+    for index = 1, 300 do
+      routeSteps[index] = { kind = "objective", questID = index,
+        routeKey = "objective:" .. index, questTitle = "Quest " .. index }
+    end
+    local namespace = setmetatable({
+      Ports = ToDo.Ports,
+      QuestOpening = { QuestIDForStep = function() return nil end },
+      RouteAnalysis = { DescribeTaskLocation = function() return "Elwynn Forest" end },
+      RouteStartGapText = function() return nil end,
+      RouteGapText = function() return "200 yd", 1 end,
+      WorldContext = { Player = function() return nil end },
+    }, { __index = ToDo })
+    local oldGame = ToDo.Ports.Get("wow")
+    ToDo.Ports.Set("wow", game)
+    local ok, failure = pcall(function()
+      loadAddonChunk("PlannerWindows.lua", namespace)
+      local windows = {}
+      namespace.AttachPlannerWindows(windows, {
+        Settings = function() return {} end,
+        Route = function() return routeSteps end,
+        ActiveStep = function() return 1 end,
+        Unmapped = function() return {} end,
+      }, {
+        Number = function(value) return type(value) == "number" and value == value end,
+        SelectedQuestIDs = function() return nil, nil, "" end,
+        StartSourceTaskCountRefresh = function() end,
+        StepLocation = function() return "Elwynn Forest" end,
+        HasWorldPoint = function() return false end,
+        CountUnmappedRows = function() return 0 end,
+        TaskSourceIcon = function() return nil end,
+        DurationText = function() return "1 min" end,
+      })
+      windows.CreateWindow()
+      local function shownStepIndexes()
+        local shown = {}
+        for _, widget in ipairs(widgets) do
+          if widget.shown and widget.stepIndex and widget.step then
+            shown[#shown + 1] = widget.stepIndex
+          end
+        end
+        table.sort(shown)
+        return shown
+      end
+      local shown = shownStepIndexes()
+      Harness.assertEqual(1, shown[1])
+      Harness.assertTrue(#shown > 5 and #shown < 30,
+        "only rows near the viewport are filled: " .. #shown)
+      Harness.assertTrue(windows.frame.content.height > 300 * 48,
+        "the content height covers every route row")
+
+      windows.frame.scroll:SetVerticalScroll(10000)
+      shown = shownStepIndexes()
+      Harness.assertTrue(#shown > 5 and #shown < 30, "rows after scrolling: " .. #shown)
+      Harness.assertTrue(shown[1] > 100 and shown[#shown] < 200,
+        "scrolling fills the rows under the viewport: " .. shown[1] .. "-" .. shown[#shown])
+    end)
+    ToDo.Ports.Set("wow", oldGame)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
   Harness.test("quest blacklist removes planned tasks in place without a rebuild", function()
     loadAddonChunk("RouteActionConfirmation.lua", ToDo)
     local settings = ToDo.RouteAnalysis.InitializeSavedVariables({})

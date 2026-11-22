@@ -4365,6 +4365,16 @@ ToDo.RouteOrdering.BuildDisplaySteps = function(routeStops, travelLegsByStep,
   return displaySteps
 end
 
+-- Travel legs need a full path search per edge, so resolve them on first read.
+local lazyTaskEdgeLegs = {
+  __index = function(edge, key)
+    if key ~= "legs" then return nil end
+    local legs = ToDo.RouteOrdering.GetTravelLegs(edge.from, edge.to)
+    rawset(edge, "legs", legs)
+    return legs
+  end,
+}
+
 ToDo.RouteOrdering.BuildTaskEdges = function(stops, travelTime, bindPoint)
   local edges = {}
   for index = 2, #(stops or {}) do
@@ -4387,8 +4397,8 @@ ToDo.RouteOrdering.BuildTaskEdges = function(stops, travelTime, bindPoint)
       seconds = seconds,
       distance = distance,
       hearthstone = step.hearthstoneBefore == true and from == bindPoint,
-      legs = ToDo.RouteOrdering.GetTravelLegs(from, to),
     }
+    setmetatable(edges[index], lazyTaskEdgeLegs)
   end
   return edges
 end
@@ -7483,9 +7493,17 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       if type(step.routeKey) == "string" then return step.routeKey end
       return ToDo.RouteEventTraceState.RouteItemKey(step)
     end
+    -- Publishing clones and re-renders the whole route, so improvements found
+    -- mid-search are shown at most once per interval. The first route, the
+    -- first goal-complete route and the final route are shown immediately.
+    local GOAL_PUBLISH_INTERVAL_MS = 5000
+    local goalPublishedAt, goalPublishedPartial, pendingGoalCandidate
     local function publishGoalCandidate(candidate, searchInfo, final)
+      pendingGoalCandidate = nil
       if headless or windows.frame.goalSearchSnapshotChanged then return end
+      goalPublishedAt = ToDo.Ports.NowMilliseconds()
       local isPartial = searchInfo and searchInfo.partial == true
+      goalPublishedPartial = isPartial
       local estimatedSeconds = tonumber(searchInfo
         and searchInfo.bestEstimatedSeconds)
 
@@ -7622,6 +7640,22 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     local goalSearchYieldAt = goalSearchStartedAt
     local headlessSearchWork = 0
     local goalSearchProgressMessage = "Searching for a goal-complete route..."
+    local function offerGoalCandidate(candidate, searchInfo)
+      if headless then return end
+      local reachesGoal = goalPublishedPartial
+        and not (searchInfo and searchInfo.partial == true)
+      if goalPublishedAt and not reachesGoal
+        and ToDo.Ports.NowMilliseconds() - goalPublishedAt
+          < GOAL_PUBLISH_INTERVAL_MS then
+        pendingGoalCandidate = { candidate, searchInfo }
+        return
+      end
+      publishGoalCandidate(candidate, searchInfo, false)
+    end
+    local function flushGoalCandidate()
+      local pending = pendingGoalCandidate
+      if pending then publishGoalCandidate(pending[1], pending[2], false) end
+    end
     local searched, searchInfo, searchError = ToDo.GoalPlanner.SearchRouteWithExclusions(
       searchRoute, goalPlan, goalState, playerPoint, routeTravelTime,
       {
@@ -7653,6 +7687,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         onExclusionRestart = function()
           goalSearchStartedAt = not headless and ToDo.Ports.NowMilliseconds() or 0
           goalSearchBestEstimatedSeconds = nil
+          goalPublishedAt, pendingGoalCandidate = nil, nil
           goalSearchProgressMessage =
             "Blacklist changed; searching again without the blacklisted tasks..."
           if not headless then SetStatus(goalSearchProgressMessage) end
@@ -7689,14 +7724,18 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
             goalSearchBudgetMinutes = budgetMinutes
             return true
           end
+          if pendingGoalCandidate
+            and now - goalPublishedAt >= GOAL_PUBLISH_INTERVAL_MS then
+            flushGoalCandidate()
+          end
           if now - goalSearchYieldAt >= 5 then
             YieldRouteBuild(goalSearchProgressMessage)
             goalSearchYieldAt = ToDo.Ports.NowMilliseconds()
           end
           return false
         end,
-        onSolution = publishGoalCandidate,
-        onPartialSolution = publishGoalCandidate,
+        onSolution = offerGoalCandidate,
+        onPartialSolution = offerGoalCandidate,
         shouldCancel = function()
           return not headless and windows.frame
             and (windows.frame.goalSearchCancelRequested == true
@@ -7704,6 +7743,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
               or windows.frame.routeBuildCancelRequested == true)
         end,
       })
+    if not (searched and not (searchInfo and searchInfo.cancelled)) then
+      flushGoalCandidate()
+    end
     if searchInfo and searchInfo.cancelled then
       if headless then error(ToDo._routeBuildCancelledToken, 0) end
       if windows.frame.goalSearchRestartTrigger then return "cancelled" end

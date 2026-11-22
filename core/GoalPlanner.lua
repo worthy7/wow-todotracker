@@ -679,6 +679,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     return GoalSearchOrder.Order(route, plan, score)
   end
+  -- Lets an in-game client draw frames during long single-node computations.
+  local searchPace = type(options.onSearchWork) == "function"
+    and options.onSearchWork or nil
   local function remainingTaskSeconds(done)
     local remaining = 0
     for index = 1, requiredTaskCount do
@@ -960,7 +963,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     local completed = type(state.completedQuests) == "table"
       and state.completedQuests or {}
     local turnInXP, questCost, groups, groupList = {}, {}, {}, {}
-    for _, entry in ipairs(xpBoundEntries) do
+    for position, entry in ipairs(xpBoundEntries) do
+      if searchPace and position % 64 == 0 then searchPace() end
       local questID = entry.questID
       if not completed[questID] and not xpBoundEntryDone(node, entry) then
         if entry.stop.kind == "turnin" then
@@ -1201,10 +1205,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   local function getNodeCandidateOrder(node)
     local count = #route
     if not nearestActionFirst and requireAllTasks then
-      return orderCandidates(), nil, count
+      local order = orderCandidates()
+      return order, nil, count, function(position) return order[position] end
     end
     local memo, pending, unranked = {}, {}, {}
     for index = 1, count do
+      if searchPace and index % 64 == 0 then searchPace() end
       local stop = route[index]
       if isDone(node.done, index) then
         unranked[#unranked + 1] = index
@@ -1244,6 +1250,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     local unrankedSorted = false
     local order = {}
     local function evaluate(index)
+      -- Ranking can estimate many siblings at once; let the client draw a frame.
+      if searchPace then searchPace() end
       local stop, entry = route[index], memo[index]
       entry.estimate, entry.costError, entry.availableTaskSeconds,
         entry.resolvedPoint = GoalActionCost.Estimate(stop, node.point,
@@ -1283,19 +1291,18 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       end
       return unranked[emitted - (count - #unranked)]
     end
-    setmetatable(order, { __index = function(_, position)
-      if type(position) ~= "number" or position > count then return nil end
+    -- A plain function rather than an __index metamethod, so the ranking can
+    -- yield to the client between estimates.
+    local function candidateAt(position)
+      if position > count then return nil end
       while emitted < position do
         emitted = emitted + 1
-        rawset(order, emitted, nextIndex())
+        order[emitted] = nextIndex()
       end
-      return rawget(order, position)
-    end })
-    if captureSearchTree then
-      local _ = order[count]
-      setmetatable(order, nil)
+      return order[position]
     end
-    return order, memo, count
+    if captureSearchTree then candidateAt(count) end
+    return order, memo, count, candidateAt
   end
   local xpProjectionCache = {}
   -- Memoized so the XP projection cache, keyed by stop, sees one table per point.
@@ -1523,8 +1530,6 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       metrics.currentBranchTaskCount = #route
       metrics.completedGoals = completedGoals
       metrics.goalCount = #plan.goals
-      metrics.lowerBoundSeconds, metrics.remainingTaskLowerBoundSeconds,
-        metrics.remainingTravelLowerBoundSeconds = lowerBoundSeconds(node)
       if searchEventCallback then
         metrics.currentPath = {}
         for _, step in ipairs(previewPath(node)) do
@@ -2243,8 +2248,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     local forcedChoice = candidatePreview
       and candidatePreviewPrefix[node.depth + 1] or nil
-    local nodeCandidateOrder, nodeCandidateMemo, nodeCandidateCount =
-      getNodeCandidateOrder(node)
+    local nodeCandidateOrder, nodeCandidateMemo, nodeCandidateCount,
+      nodeCandidateAt = getNodeCandidateOrder(node)
     if captureCandidates then nodeCandidateMemo = nil end
     if node.depth == 0 and not node.bestFirstSearch then
       rootBranchCount = nodeCandidateCount
@@ -2278,7 +2283,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           break
         end
       end
-      local index = nodeCandidateOrder[orderPosition]
+      local index = nodeCandidateAt(orderPosition)
       local stop = route[index]
       local cursor = captureSearchTree and {
         phase = "candidateCheck",
