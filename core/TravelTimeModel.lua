@@ -270,6 +270,12 @@ function TravelTimeModel.Build(options)
     if workSinceClockCheck < 64 then return end
     workSinceClockCheck = 0
     if nowMilliseconds() - workSliceStartedAt < 5 then return end
+    -- The model outlives its build and may later be queried from an event
+    -- handler, where yielding would raise an error.
+    if coroutine.running() == nil then
+      workSliceStartedAt = nowMilliseconds()
+      return
+    end
     if modelProgressActive and buildingHubMatrix then
       setProgress(modelProgressCompleted, modelProgressTotal)
     end

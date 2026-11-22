@@ -67,6 +67,12 @@ per-item activity time. Because candidate locations are chosen by travel, the
 planner also checks each Auction House candidate against the closest farm's
 travel plus farming time and buys when that is faster.
 
+Items that QuestieDB lists as sold by friendly vendors are always offered as a
+vendor source, whatever item-source setting is selected, and buying them also
+costs travel only. For example, the Dry Times (116) drinks route to their
+barkeeps instead of the quest's hand-in NPC. Vendor-sold quest-class items
+remain unavailable before the quest is accepted.
+
 Planning consumes already-resolved world points (`c`, `x`, `y`), not UI-map
 coordinates or client map APIs. `WoW/WorldContext.lua` owns map-to-world
 conversion, current-character location reads, and movement capability capture.

@@ -474,6 +474,10 @@ The browser, Lua runtime, and usage instructions live in
 - Buying a collect objective from the Auction House costs no activity time, and
   the goal action cost picks an Auction House candidate over the travel-closest
   farm when its travel beats the farm's travel plus farming time.
+- Quest items sold only by vendors (Dry Times, 116) get vendor-category
+  objective stops with no activity time, not the quest hand-in fallback.
+- A travel model built inside the route-build coroutine skips work-slice yields
+  when it is later reused from a quest event handler outside a coroutine.
 - The walking network's turn points (`WalkNetwork.Path`) route the same
   Wetlands-to-Ironforge walk through Dun Algaz with a polyline close to the
   walking estimate; short straight walks have no turns, and different

@@ -456,7 +456,8 @@ local function levelTimeDetail(stop, playerLevel)
 end
 
 function Projection.IsInstantItemSource(point)
-  return type(point) == "table" and point.itemSourceCategory == "auctionHouse"
+  return type(point) == "table" and (point.itemSourceCategory == "auctionHouse"
+    or point.itemSourceCategory == "vendor")
 end
 
 function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
@@ -553,7 +554,9 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       if annotate then
         stop.estimatedTaskSeconds = duration
         if instantPurchase then
-          addDetail(stop, "Estimated activity time: none (bought from the Auction House).")
+          addDetail(stop, stop.point.itemSourceCategory == "vendor"
+            and "Estimated activity time: none (bought from a vendor)."
+            or "Estimated activity time: none (bought from the Auction House).")
         elseif not insideDungeon then
           if missingCount then
             addDetail(stop,

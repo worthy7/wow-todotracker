@@ -1691,7 +1691,7 @@ local function reagentSummary(lib, reagents)
     #missing > 0 and table.concat(missing, ", ") or nil, allOwned
 end
 
-local function recipeVendorPoints(api, lib, areaMap, itemID)
+local function itemVendorPoints(lib, areaMap, itemID)
   local points, seen = {}, {}
   if type(lib.Item.GetAll) ~= "function" then return points end
   local packed = lib.Item.GetAll(itemID, { "vendors" })
@@ -1871,6 +1871,23 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
   result.precollectable = false
   if not number(itemID) then return result end
   result.precollectable = itemCanBePrecollected(lib, itemID)
+  -- Friendly vendors (e.g. the Dry Times (116) drinks) are always a source.
+  result.vendorPoints = lib and areaMap and itemVendorPoints(lib, areaMap, itemID) or {}
+  local vendorNames, vendorNameSeen = {}, {}
+  for _, point in ipairs(result.vendorPoints) do
+    point.locationSource = "QuestieDB vendor"
+    local name = point.targetName
+    if type(name) == "string" and not vendorNameSeen[name] then
+      vendorNameSeen[name] = true
+      vendorNames[#vendorNames + 1] = name
+    end
+  end
+  table.sort(vendorNames)
+  if #vendorNames > 0 then
+    result.fallbackDetails.vendor = {
+      "Vendor: buy it from " .. table.concat(vendorNames, ", ") .. ".",
+    }
+  end
   local pointSeen, farmingMobIDSeen = {}, {}
   local categorySeen = { auctionHouse = {}, farming = {}, crafting = {} }
   local function addPoint(category, point)
@@ -2001,7 +2018,7 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
         local recipeItemID = craft.recipeItemID
         local recipePoints = {}
         if lib and areaMap and recipeItemID then
-          recipePoints = recipeVendorPoints(api, lib, areaMap, recipeItemID)
+          recipePoints = itemVendorPoints(lib, areaMap, recipeItemID)
         end
         if #recipePoints == 0 and lib and areaMap then
           recipePoints = professionTrainerPoints(api, lib, areaMap, craft.profession, craft.state, progress)
@@ -2445,7 +2462,10 @@ local function questTaskPlan(questID)
         goal.points = itemSources.farmingPoints or {}
       end
     end
-    if #goal.points == 0 then plan.missing = plan.missing + 1 end
+    local vendorPoints = goal.itemSources and goal.itemSources.vendorPoints
+    if #goal.points == 0 and not (type(vendorPoints) == "table" and #vendorPoints > 0) then
+      plan.missing = plan.missing + 1
+    end
     plan.goals[#plan.goals + 1] = goal
   end
 

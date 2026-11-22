@@ -2569,6 +2569,41 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertStringContains(reason, "captured movement snapshot")
   end)
 
+  Harness.test("travel-time model built in a build coroutine does not yield from event handlers", function()
+    local clock = 0
+    local options = {
+      mapWiseData = {
+        nodes = {
+          [101] = { c = 0, x = 0, y = 0, z = 1, f = "A" },
+          [102] = { c = 0, x = 700, y = 0, z = 1, f = "A" },
+        },
+        flights = { [101] = { [102] = { s = 10 } } },
+      },
+      geometry = ToDo.WorldGeometry,
+      movement = { { name = "Walk", speed = 7, cast = 0 } },
+      playerFaction = "Alliance",
+      flightPathProfile = { knownFlightPaths = { [101] = true, [102] = true } },
+      nowMilliseconds = function() clock = clock + 10; return clock end,
+      eventNowMilliseconds = function() return clock end,
+      yield = function() coroutine.yield() end,
+    }
+    local builder = coroutine.create(function() return ToDo.TravelTimeModel.Build(options) end)
+    local model, modelError
+    repeat
+      local resumed, built, reason = coroutine.resume(builder)
+      Harness.assertTrue(resumed, built)
+      model, modelError = built, reason
+    until coroutine.status(builder) == "dead"
+    Harness.assertNotNil(model, modelError)
+
+    -- A quest event later estimates new legs outside any coroutine.
+    for index = 1, 200 do
+      local seconds = model.travelTime({ c = 0, x = index, y = 3 },
+        { c = 0, x = 700 - index, y = 5 })
+      Harness.assertTrue(seconds > 0)
+    end
+  end)
+
   Harness.test("travel models isolate explicit character snapshots without client globals", function()
     local function ambientRead()
       error("The travel library must not read client, catalog, or UI state")

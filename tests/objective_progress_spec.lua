@@ -170,6 +170,53 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(snapshot.onQuest)
   end)
 
+  Harness.test("vendor-sold quest items route to the vendor, not the hand-in", function()
+    -- Dry Times (116) drinks have no drops; Questie lists only vendors.
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    loadAddonChunk("QuestXPProjection.lua", library)
+    local rules = library.QuestObjectiveRules
+    local vendor = { c = 0, x = 300, y = 300, targetName = "Barkeep Dobbins",
+      locationSource = "QuestieDB vendor" }
+    local handIn = { c = 0, x = 900, y = 900 }
+    local stops, missing, err = library.QuestStopCollector.Collect({ 116 }, {}, {
+      getQuestTaskData = function()
+        return { goals = { { kind = "item", id = 1939, count = 1,
+          label = "Skin of Sweet Rum", points = {} } },
+          turnIns = { { name = "Barkeep Daniels", points = { handIn } } } }
+      end,
+      getQuestSnapshot = function()
+        return { onQuest = true, objectives = { { index = 1, key = "a",
+          kind = "item", text = "Skin of Sweet Rum: 0/1", current = 0,
+          required = 1, numFulfilled = 0, numRequired = 1 } } }
+      end,
+      displayTitle = function() return "Dry Times" end,
+      candidatePoint = function(point) return point end,
+      getObjectiveData = function() return nil end,
+      questXPReward = function() return 100, 8 end,
+      questXPDetail = function() return "100 XP" end,
+      pvpQuestStatus = function() return false end,
+      itemFallback = { id = "none", categories = {} },
+      itemFallbackIncludes = function() return false end,
+      itemSources = function()
+        return { precollectable = false, vendorPoints = { vendor },
+          fallbackDetails = { vendor = { "Vendor: buy it from Barkeep Dobbins." } } }
+      end,
+      itemCandidates = rules.ItemSourceCandidates,
+    })
+    Harness.assertNotNil(stops, err)
+    Harness.assertEqual(0, missing)
+    local objective
+    for _, stop in ipairs(stops) do
+      if stop.kind == "objective" then objective = stop end
+    end
+    Harness.assertNotNil(objective)
+    Harness.assertEqual("Barkeep Dobbins", objective.points[1].targetName)
+    Harness.assertEqual("vendor", objective.points[1].itemSourceCategory)
+    Harness.assertTrue(library.QuestXPProjection.IsInstantItemSource(objective.points[1]))
+  end)
+
   Harness.test("pickup started by an in-dungeon drop waits for the dungeon entry", function()
     -- The Unsent Letter (373) starts from an item VanCleef drops inside The
     -- Deadmines; its starter location is only the dungeon entrance.

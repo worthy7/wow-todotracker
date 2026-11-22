@@ -115,6 +115,7 @@ function Rules.SiblingObjectivePoints(locations, objectiveIndex)
         if type(source) == "table" and Number(source.x) and Number(source.y)
           and source.itemSourceCategory ~= "auctionHouse"
           and source.itemSourceCategory ~= "crafting"
+          and source.itemSourceCategory ~= "vendor"
           and (Number(source.c) or Number(source.mapID) or Number(source.zone)) then
           local key = table.concat({
             tostring(source.c), tostring(source.mapID or source.zone),
@@ -182,6 +183,11 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
     addCandidates("questData", itemSources and itemSources.questieObjectDropPoints)
     addCandidates("questData", extraFarmingPoints)
   end
+  -- Vendor purchases are part of the quest's own data, not a sourcing choice.
+  addCandidates("vendor", itemSources and itemSources.vendorPoints)
+  local vendorDetails = itemSources and itemSources.fallbackDetails
+    and itemSources.fallbackDetails.vendor
+  if type(vendorDetails) == "table" then detailsByCategory.vendor = vendorDetails end
   return candidates, detailsByCategory
 end
 
