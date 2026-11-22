@@ -57,6 +57,15 @@ function Settings.NormalizeTaskGrouping(value)
   return TASK_GROUPING_MODES[1].id
 end
 
+Settings.MAX_AREA_SWEEP_YARDS = 1000
+
+-- Whole yards from 1 to the maximum; nil leaves the planner's default.
+function Settings.NormalizeAreaSweepYards(value)
+  value = tonumber(value)
+  if not value or value ~= value or value < 1 then return nil end
+  return math.min(Settings.MAX_AREA_SWEEP_YARDS, math.floor(value))
+end
+
 Settings.DEFAULT_GOAL_SEARCH_MINUTES = 10
 Settings.MAX_GOAL_SEARCH_MINUTES = 999
 
@@ -185,6 +194,7 @@ function Settings.NormalizeInPlace(db)
   if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
   db.questObjectiveFallback = Settings.NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
   db.taskGrouping = Settings.NormalizeTaskGrouping(db.taskGrouping)
+  db.areaSweepYards = Settings.NormalizeAreaSweepYards(db.areaSweepYards)
   db.goalSearchMinutes = Settings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
   db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
   return db, planTargetWarning

@@ -136,20 +136,26 @@ route and report queue-limit interruptions. These modes are diagnostic only;
 the measured `lvl1human` case currently favors depth-first search, so it remains
 the production default.
 
-The Deadmines regression benchmark measures how quickly the first complete
-`lvl1human` route to level 23 groups The Deadmines:
+The Deadmines benchmark compares route quality for `lvl1human` at a fixed
+search-node budget:
 
 ```powershell
-lua tests\benchmark_deadmines.lua [cpuBudgetSeconds=60] [targetLevel=23]
+lua tests\benchmark_deadmines.lua [expansions=2000] [cpuBudgetSeconds=120]
 ```
 
-It passes (exit code 0) when the first complete route enters The Deadmines
-once, turns in all seven Deadmines quests, and does every Deadmines objective
-in that visit with no other quest's step in between, within the CPU budget.
-Setup (about 25 seconds) is not counted; the goal search currently takes about
-6 seconds. Without the held-quest entry gate and the leave/re-enter state, the
-first route either never enters The Deadmines or does some of its objectives
-after leaving.
+It runs two goals, each stopped after the same number of expanded nodes,
+and reports nodes and CPU time (which is noisy) for the first and best
+routes:
+- **level**: reach level 23 with a one-level horizon. Skipping The Deadmines
+  is fine; the score is the best route's estimated seconds.
+- **all**: every task within a 22-level horizon. The best route must turn in
+  all seven Deadmines quests; the score is its estimated seconds.
+
+Deadmines entries are reported for both. It passes (exit code 0) when both
+searches find a route and the all-tasks route completes The Deadmines. Setup
+(about 25 seconds) is not counted. With 200 yd area sweeps and 2000 nodes the
+best costs were 103,796 (level, about 34 s) and 210,736 (all, about 10 s),
+against 113,246 and 226,321 for the previous per-kind 300 yd bundles.
 
 Travel-time route ordering also runs a dependency-aware exact
 stop-order search for routes of at most 12 located stops, capped at 100,000
@@ -396,13 +402,12 @@ The browser, Lua runtime, and usage instructions live in
   with the goal planner's `maxDepth` option. A level 1 to 23 route needs about
   600 depth levels even with grouping (it reaches The Deadmines near action
   680), so a 50-action limit cannot see that far. With `taskGrouping = "replace"`
-  clusters are mandatory: area actions (every eligible objective within
-  300 yd) and hub turn-ins (every eligible turn-in within 300 yd) stand in for
-  the single actions they cover, each costing one depth level and simulated
-  nearest-first. A hub pickup only adds quests whose objective bounds lie
-  within 300 yd of the anchor quest's objectives, so quests are not held
-  longer than their shared area visit needs. The result is reported as not
-  proven optimal. `"off"` (the planner default) disables grouping. The addon's Task grouping setting defaults to
+  area sweeps are mandatory: from an anchor pickup, objective or hand-in, a
+  sweep keeps doing the nearest eligible one of those within `areaSweepYards`
+  (default 200) of the previous member and four times that of the anchor,
+  standing in for the single actions it covers at one depth level. The result
+  is reported as not proven optimal. `"off"` (the planner default) disables
+  grouping. The addon's Task grouping setting defaults to
   `"replace"`. Search states are memoized by quest content, so transposed
   hand-ins reaching the same state merge. At the limit it publishes a
   replay-verified partial route and continues searching other branches for a

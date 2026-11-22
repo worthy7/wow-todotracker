@@ -2442,7 +2442,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertTrue(info.exact)
   end)
 
-  Harness.test("task grouping plans hub and area stops as single search actions", function()
+  Harness.test("task grouping sweeps chained nearby pickups, objectives and hand-ins", function()
     local quests = { 201, 202, 203 }
     local completed = {}
     for _, questID in ipairs(quests) do completed[questID] = false end
@@ -2460,8 +2460,9 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
       knownFlightPaths = {},
       flightPathStatuses = {},
     }, { level = 10, completedQuests = completed })
-    -- Objective 203 is 350 yd from the 201 objective, outside the 300 yd area.
-    local objectiveX = { [201] = 500, [202] = 505, [203] = 850 }
+    -- Objectives 201 and 202 are within the 200 yd sweep of the pickups;
+    -- 203's is 775 yd beyond them.
+    local objectiveX = { [201] = 120, [202] = 125, [203] = 900 }
     local route = {}
     for offset, questID in ipairs(quests) do
       route[#route + 1] = {
@@ -2484,37 +2485,46 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
       }
     end
     local plan = Goals.NormalizePlan()
-    local function search(grouping)
+    local function search(grouping, maxDepth, areaSweepYards)
       return Planner.SearchRoute(route, plan, state, { c = 0, x = 0, y = 0 },
         function(from, to) return math.abs(to.x - from.x) end, {
           requireAllTasks = true,
-          maxDepth = 5,
+          maxDepth = maxDepth,
           taskGrouping = grouping,
+          areaSweepYards = areaSweepYards,
         })
     end
 
-    -- 201 and 202 share an objective area, so they are picked up together;
-    -- 203 is a separate pickup. Then the two near objectives, the far one, and
-    -- the hand-ins together.
-    local searched, info, searchError = search("replace")
+    -- One sweep picks up all three quests, does the two near objectives and
+    -- hands both in; the far objective and its hand-in are separate actions.
+    local searched, info, searchError = search("replace", 3)
     Harness.assertNotNil(searched, searchError)
     Harness.assertEqual(9, #searched)
     Harness.assertTrue(searched.goalSearch.partial ~= true)
     Harness.assertEqual("replace", info.taskGrouping)
+    Harness.assertEqual(200, info.areaSweepYards)
     local keys = {}
     for index, stop in ipairs(searched) do keys[index] = stop.routeKey end
-    Harness.assertEqual("quest-objective:203:1", keys[6])
+    Harness.assertEqual("quest-objective:203:1", keys[8])
+    Harness.assertEqual("quest-turnin:203", keys[9])
     Harness.assertTrue(info.groupedCandidateSkips > 0)
     Harness.assertFalse(info.exact)
 
-    local partial, offInfo = search("off")
+    -- A 1000 yd sweep reaches the far objective too: one action does it all.
+    local wide = search("replace", 1, 1000)
+    Harness.assertNotNil(wide)
+    Harness.assertEqual(9, #wide)
+
+    local partial, offInfo = search("off", 5)
     Harness.assertTrue(offInfo.depthLimitReached)
     Harness.assertTrue(partial == nil or #partial < 9)
 
-    local invalid, invalidInfo, invalidError = search("sometimes")
+    local invalid, invalidInfo, invalidError = search("sometimes", 5)
     Harness.assertNil(invalid)
     Harness.assertEqual("invalidInput", invalidInfo.status)
     Harness.assertNotNil(invalidError)
+    local _, zeroInfo = search("replace", 5, 0)
+    Harness.assertEqual("invalidBounds", zeroInfo.status)
   end)
 
   Harness.test("all-task nearest-action ordering improves the early incumbent", function()

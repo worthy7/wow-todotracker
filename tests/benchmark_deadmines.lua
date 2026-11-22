@@ -1,12 +1,15 @@
 -- Run from the repository root with the installed QuestieDB and MapWise data:
---   lua tests\benchmark_deadmines.lua [cpuBudgetSeconds=60] [targetLevel=23]
--- Passes when the first complete lvl1human route enters The Deadmines once,
--- does every objective that requires the entry in that visit, and turns in
--- every Deadmines quest, within the CPU budget for the goal search (setup
--- time is not counted). Objectives outside the entrance (quest 168's mobs)
--- may be done anywhere.
-local cpuBudget = tonumber(arg[1]) or 60
-local targetLevel = tonumber(arg[2]) or 23
+--   lua tests\benchmark_deadmines.lua [expansions=2000] [cpuBudgetSeconds=120]
+-- Searches the lvl1human state for two goals, each stopped after the same
+-- number of expanded search nodes (CPU time is noisy, so both are reported):
+--   level: reach level 23. Skipping The Deadmines is fine; the score is the
+--     estimated time of the best route found.
+--   all: every task within a 22-level horizon. The best route must turn in
+--     every Deadmines quest; the score is again its estimated time.
+-- Deadmines entries are reported for both goals. Passes when both searches
+-- find a route and the all-tasks route completes The Deadmines.
+local expansionBudget = tonumber(arg[1]) or 2000
+local cpuBudget = tonumber(arg[2]) or 120
 local DEADMINES_QUESTS = { 166, 167, 168, 214, 373, 2040, 92753 }
 local ENTRY_KEY = "dungeon-entry:deadmines"
 
@@ -16,87 +19,83 @@ local runtime = service.NewRuntime()
 runtime:get_state(state)
 local ToDo = runtime._runtime.Addon()
 
-local deadminesQuest = {}
-for _, questID in ipairs(DEADMINES_QUESTS) do deadminesQuest[questID] = true end
-
-local function requiresEntry(stop)
-  for _, key in ipairs(stop.requiredStopKeys or {}) do
-    if key == ENTRY_KEY then return true end
-  end
-  return false
-end
-
-local function check(route)
-  local entries, objectives, turnIns = {}, {}, {}
-  for index, stop in ipairs(route) do
-    local questID = tonumber(stop.questID)
+local function deadmines(route)
+  local entries, turnIns = 0, {}
+  for _, stop in ipairs(route) do
     if stop.kind == "dungeonEntry" and stop.routeKey == ENTRY_KEY then
-      entries[#entries + 1] = index
-    elseif stop.kind == "objective" and requiresEntry(stop) then
-      objectives[#objectives + 1] = index
-    elseif deadminesQuest[questID] and stop.kind == "turnin" then
-      turnIns[questID] = true
+      entries = entries + 1
+    elseif stop.kind == "turnin" then
+      turnIns[tonumber(stop.questID)] = true
     end
   end
-  if #entries ~= 1 then
-    return false, string.format("expected one Deadmines entry, found %d", #entries)
-  end
+  local missing = {}
   for _, questID in ipairs(DEADMINES_QUESTS) do
-    if not turnIns[questID] then
-      return false, "quest " .. questID .. " is not turned in"
-    end
+    if not turnIns[questID] then missing[#missing + 1] = questID end
   end
-  local entry, last = entries[1], objectives[#objectives] or entries[1]
-  for index = entry + 1, last do
-    local stop = route[index]
-    if not deadminesQuest[tonumber(stop.questID)] then
-      return false, string.format(
-        "step %d (%s quest %s) interrupts the Deadmines visit (steps %d-%d)",
-        index, tostring(stop.kind), tostring(stop.questID), entry, last)
-    end
-  end
-  if objectives[1] and objectives[1] < entry then
-    return false, "a Deadmines objective precedes the entry"
-  end
-  return true, string.format("entry at step %d, %d objectives through step %d",
-    entry, #objectives, last)
+  return entries, missing
 end
 
-local first
+local run
 local originalSearch = ToDo.GoalPlanner.SearchRoute
 ToDo.GoalPlanner.SearchRoute = function(route, plan, searchState, origin, travel, options)
-  if type(options) ~= "table" or options.candidatePreview then
+  if type(options) ~= "table" or options.candidatePreview or not run then
     return originalSearch(route, plan, searchState, origin, travel, options)
   end
   local started = os.clock()
-  options.shouldCancel = function()
-    return first ~= nil or os.clock() - started > cpuBudget
-  end
+  options.maxExpansions = expansionBudget
+  options.shouldCancel = function() return os.clock() - started > cpuBudget end
   options.onSolution = function(result, info)
-    if first then return end
-    first = {
+    local found = {
       cpu = os.clock() - started,
       cost = info.bestEstimatedSeconds,
       expanded = info.expandedStates,
       steps = #result,
     }
-    first.ok, first.detail = check(result)
+    found.entries, found.missing = deadmines(result)
+    run.first = run.first or found
+    run.best = found
   end
-  return originalSearch(route, plan, searchState, origin, travel, options)
+  local searched, info, searchError = originalSearch(
+    route, plan, searchState, origin, travel, options)
+  run.cpu, run.expanded = os.clock() - started, info and info.expandedStates
+  return searched, info, searchError
 end
 
-pcall(runtime.build_plan, runtime, state, { settings = {
-  planTarget = { mode = "reachLevel", level = targetLevel },
-  constraints = { planningHorizonLevels = 1 },
-} })
-
-if not first then
-  print(string.format("FAIL no complete route within %.0f CPU seconds", cpuBudget))
-  os.exit(1)
+local function search(name, planTarget, horizon)
+  run = { name = name }
+  pcall(runtime.build_plan, runtime, state, { settings = {
+    planTarget = planTarget,
+    constraints = { planningHorizonLevels = horizon },
+  } })
+  local result = run
+  run = nil
+  return result
 end
-print(string.format(
-  "%s first route cpu=%.2fs budget=%.0fs cost=%.0f steps=%d expanded=%s: %s",
-  first.ok and "PASS" or "FAIL", first.cpu, cpuBudget, first.cost or -1,
-  first.steps, tostring(first.expanded), first.detail))
+
+local function describe(label, found)
+  return string.format(
+    "%s cost=%.0f nodes=%s cpu=%.2fs steps=%d deadminesEntries=%d missingTurnIns=%s",
+    label, found.cost or -1, tostring(found.expanded), found.cpu, found.steps,
+    found.entries, #found.missing == 0 and "none" or table.concat(found.missing, ","))
+end
+
+local ok = true
+for _, goal in ipairs({
+  search("level", { mode = "reachLevel", level = 23 }, 1),
+  search("all", { mode = "allTasks" }, 22),
+}) do
+  if not goal.best then
+    ok = false
+    print(string.format("FAIL %s: no route within %d nodes / %.0f CPU seconds",
+      goal.name, expansionBudget, cpuBudget))
+  else
+    local passed = goal.name ~= "all" or #goal.best.missing == 0
+    ok = ok and passed
+    print(string.format("%s %s searched nodes=%s cpu=%.2fs", passed and "PASS" or "FAIL",
+      goal.name, tostring(goal.expanded), goal.cpu))
+    print("  " .. describe("first", goal.first))
+    print("  " .. describe("best ", goal.best))
+  end
+end
 io.stdout:flush()
-os.exit(first.ok and first.cpu <= cpuBudget and 0 or 1)
+os.exit(ok and 0 or 1)

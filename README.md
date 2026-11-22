@@ -159,14 +159,17 @@ running search). If the limit is reached before any route is verified, the
 ordering preview stays in the list, marked unverified.
 Complete its steps and rebuild to plan the remaining work.
 
-The **Task grouping** button in Target Goals controls area clustering:
-- **Clustered** (default): every eligible objective within 300 yards is done
-  in one visit (for example, all Deadmines objectives at once), completed
-  quests at one hub are handed in together, and a pickup also takes the other
-  quests whose objectives share an area with it. Clusters replace the
-  individual choices, which makes the search much faster; optimality is not
-  proven. Completed quests can be held safely because reward XP is fixed at
-  turn-in by the level difference, not by when the objectives finished.
+The **Task grouping** button in Target Goals controls area sweeps:
+- **Clustered** (default): from any pickup, objective or hand-in, the route
+  keeps doing the nearest eligible one within the **Area sweep size** (in
+  Settings; default 200 yards) of the previous, up to four times that from
+  where the sweep started. It picks up every nearby quest, does nearby
+  objectives (for example, all Deadmines objectives at once) and hands in
+  completed quests together. The order inside an area is a short walk the
+  search does not branch on; it only decides which area to visit next, which
+  makes it much faster. Optimality is not proven. Completed quests can be held
+  safely because reward XP is fixed at turn-in by the level difference, not by
+  when the objectives finished.
 - **Off**: every task is planned individually.
 
 Planning ignores the 25-quest log limit. If the route would exceed it, the

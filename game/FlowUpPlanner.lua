@@ -7677,6 +7677,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         maxMemoizedStates = 50000,
         requireAllTasks = allTasksTarget,
         taskGrouping = ToDo.RouteSettings.NormalizeTaskGrouping(db.taskGrouping),
+        areaSweepYards = ToDo.RouteSettings.NormalizeAreaSweepYards(db.areaSweepYards),
         getXPGrindAction = provideXPGrind
           and ToDo.GoalXPGrind and ToDo.QuestRoute.XPGrindAction or nil,
         initialDiscoveryWarning = goalQuestDiscovery

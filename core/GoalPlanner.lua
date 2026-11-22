@@ -3,6 +3,8 @@ ToDo = ToDo or {}
 
 local GoalPlanner = {}
 ToDo.GoalPlanner = GoalPlanner
+-- Task grouping chains stops this close together into one area sweep.
+GoalPlanner.DEFAULT_AREA_SWEEP_YARDS = 200
 local GoalActionModel = ToDo.GoalActionModel
 local GoalActionProvider = ToDo.GoalActionProvider
 local GoalActionCost = ToDo.GoalActionCost
@@ -509,6 +511,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   -- actions they cover; "off": every task is its own action. Callers opt in;
   -- the addon setting defaults to "replace".
   local taskGrouping = options.taskGrouping == nil and "off" or options.taskGrouping
+  local areaSweepYards = options.areaSweepYards == nil
+    and GoalPlanner.DEFAULT_AREA_SWEEP_YARDS or tonumber(options.areaSweepYards)
   local levelEvaluations = #plan.goals == 1
     and plan.goals[1].type == ToDo.GoalModel.TYPE_LEVEL and {} or nil
   local function evaluateNode(state)
@@ -559,6 +563,10 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   if taskGrouping ~= "replace" and taskGrouping ~= "off" then
     return nil, { status = "invalidInput" },
       "Task grouping must be replace or off."
+  end
+  if not number(areaSweepYards) or areaSweepYards <= 0 then
+    return nil, { status = "invalidBounds" },
+      "The area sweep size must be a positive number of yards."
   end
   if options.maxMemoizedStates ~= nil and (not number(maxMemoizedStates)
       or maxMemoizedStates < 1 or maxMemoizedStates ~= math.floor(maxMemoizedStates)) then
@@ -1533,6 +1541,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       maxExpansions = maxExpansions,
       maxDepth = maxDepth,
       taskGrouping = taskGrouping,
+      areaSweepYards = areaSweepYards,
       groupedCandidateSkips = groupedCandidateSkips,
       maxMemoizedStates = maxMemoizedStates,
       maxQueuedStates = maxQueuedStates,
@@ -1656,18 +1665,16 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return nodeEvaluation.complete
   end
 
-  -- Area (objective) bundles: one search action that greedily performs every
-  -- eligible objective near the anchor, replacing the anchor-only branch.
-  -- Hub bundles hand in every eligible quest nearby, but only pick up quests
-  -- whose objectives share an area with the anchor pickup's objectives, so
-  -- quests bound for other areas are not held early.
-  local BUNDLE_RADIUS_YARDS = 300
-  local bundleNeighbourCache, bundleBoundsCache = {}, {}
+  -- Area sweeps: one search action that, from the anchor task, keeps doing
+  -- the nearest eligible pickup, objective or hand-in within the sweep size of
+  -- the previous one (and within four sweep sizes of the anchor), replacing
+  -- the anchor-only branch. Order inside an area is a short walk that the
+  -- search need not branch on; it branches only between areas.
+  local sweepNeighbourCache = {}
 
-  local function bundleKind(stop)
-    if stop.noLocation then return nil end
-    if stop.kind == "availableQuest" or stop.kind == "turnin" then return "hub" end
-    if stop.kind == "objective" then return "area" end
+  local function sweepable(stop)
+    return not stop.noLocation and (stop.kind == "availableQuest"
+      or stop.kind == "turnin" or stop.kind == "objective")
   end
 
   local function stopPoints(stop)
@@ -1675,50 +1682,30 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return hasRoutePoint(stop.point) and { stop.point } or {}
   end
 
-  local function stopBounds(stop)
-    local bounds = bundleBoundsCache[stop]
-    if bounds then return bounds end
-    bounds = {}
-    for _, point in ipairs(stopPoints(stop)) do
-      if hasRoutePoint(point) then
-        local box = bounds[point.c]
-        if not box then
-          bounds[point.c] = { point.x, point.x, point.y, point.y }
-        else
-          box[1], box[2] = math.min(box[1], point.x), math.max(box[2], point.x)
-          box[3], box[4] = math.min(box[3], point.y), math.max(box[4], point.y)
-        end
-      end
-    end
-    bundleBoundsCache[stop] = bounds
-    return bounds
+  -- Sweepable stops by grid cell of their points; a cell spans the sweep
+  -- size, so any stop within it of a point has a point in one of the 3x3
+  -- cells around that point. Extended as discovery appends stops.
+  local sweepGrid, sweepGridScanned = {}, 0
+  local function sweepCellKey(c, x, y)
+    return c .. ":" .. math.floor(x / areaSweepYards) .. ":"
+      .. math.floor(y / areaSweepYards)
   end
-
-  -- Stops of each bundle kind by grid cell of their points; a cell spans the
-  -- bundle radius, so any stop within it of a point has a point in one of the
-  -- 3x3 cells around that point. Extended as discovery appends stops.
-  local bundleGrid, bundleGridScanned = { hub = {}, area = {} }, 0
-  local function bundleCellKey(c, x, y)
-    return c .. ":" .. math.floor(x / BUNDLE_RADIUS_YARDS) .. ":"
-      .. math.floor(y / BUNDLE_RADIUS_YARDS)
-  end
-  local function extendBundleGrid()
-    for index = bundleGridScanned + 1, #route do
+  local function extendSweepGrid()
+    for index = sweepGridScanned + 1, #route do
       local stop = route[index]
-      local cells = bundleGrid[bundleKind(stop)]
-      if cells then
+      if sweepable(stop) then
         local entries = {}
         for _, point in ipairs(stopPoints(stop)) do
           if hasRoutePoint(point) then
-            local key = bundleCellKey(point.c, point.x, point.y)
+            local key = sweepCellKey(point.c, point.x, point.y)
             local cellEntry = entries[key]
             if not cellEntry then
               cellEntry = { index = index }
               entries[key] = cellEntry
-              local list = cells[key]
+              local list = sweepGrid[key]
               if not list then
                 list = {}
-                cells[key] = list
+                sweepGrid[key] = list
               end
               list[#list + 1] = cellEntry
             end
@@ -1727,27 +1714,27 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         end
       end
     end
-    bundleGridScanned = #route
+    sweepGridScanned = #route
   end
 
-  -- Nearest-first same-kind stops near a point; extended as discovery appends stops.
-  local function bundleNeighbours(point, kind)
-    local pointKey = string.format("%s:%d:%d:%s", tostring(point.c),
-      math.floor(point.x), math.floor(point.y), kind)
-    local entry = bundleNeighbourCache[pointKey]
+  -- Sweepable stops within the sweep size of a point; extended as discovery
+  -- appends stops.
+  local function sweepNeighbours(point)
+    local pointKey = string.format("%s:%d:%d", tostring(point.c),
+      math.floor(point.x), math.floor(point.y))
+    local entry = sweepNeighbourCache[pointKey]
     if not entry then
       entry = { scanned = 0, list = {} }
-      bundleNeighbourCache[pointKey] = entry
+      sweepNeighbourCache[pointKey] = entry
     end
     if entry.scanned < #route then
-      if bundleGridScanned < #route then extendBundleGrid() end
-      local cells = bundleGrid[kind]
-      local cellX = math.floor(point.x / BUNDLE_RADIUS_YARDS)
-      local cellY = math.floor(point.y / BUNDLE_RADIUS_YARDS)
+      if sweepGridScanned < #route then extendSweepGrid() end
+      local cellX = math.floor(point.x / areaSweepYards)
+      local cellY = math.floor(point.y / areaSweepYards)
       local nearest, found = {}, {}
       for dx = -1, 1 do
         for dy = -1, 1 do
-          for _, cellEntry in ipairs(cells[point.c .. ":" .. (cellX + dx) .. ":"
+          for _, cellEntry in ipairs(sweepGrid[point.c .. ":" .. (cellX + dx) .. ":"
             .. (cellY + dy)] or {}) do
             local index = cellEntry.index
             if index > entry.scanned
@@ -1764,22 +1751,13 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           end
         end
       end
-      local radiusSquared = BUNDLE_RADIUS_YARDS * BUNDLE_RADIUS_YARDS
+      local radiusSquared = areaSweepYards * areaSweepYards
       for _, index in ipairs(found) do
         if nearest[index] <= radiusSquared then
-          entry.list[#entry.list + 1] = {
-            index = index,
-            distance = math.sqrt(nearest[index]),
-          }
+          entry.list[#entry.list + 1] = index
         end
       end
       entry.scanned = #route
-      table.sort(entry.list, function(first, second)
-        if first.distance ~= second.distance then
-          return first.distance < second.distance
-        end
-        return first.index < second.index
-      end)
     end
     return entry.list
   end
@@ -1795,67 +1773,14 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return best
   end
 
-  local questObjectiveBounds, objectiveBoundsScanned = {}, 0
-  local coClusterCache = {}
-  local function objectiveBoundsForQuest(questID)
-    if objectiveBoundsScanned < #route then
-      for index = objectiveBoundsScanned + 1, #route do
-        local stop = route[index]
-        local id = tonumber(stop.questID)
-        if id and stop.kind == "objective" and not stop.noLocation then
-          local list = questObjectiveBounds[id] or {}
-          questObjectiveBounds[id] = list
-          list[#list + 1] = stopBounds(stop)
-        end
-      end
-      objectiveBoundsScanned = #route
-      coClusterCache = {}
-    end
-    return questObjectiveBounds[tonumber(questID)]
-  end
-  local function coClustered(firstQuestID, secondQuestID)
-    local key = tostring(firstQuestID) .. ":" .. tostring(secondQuestID)
-    local cached = coClusterCache[key]
-    if cached ~= nil then return cached end
-    local result = false
-    local radius = BUNDLE_RADIUS_YARDS
-    for _, firstBounds in ipairs(objectiveBoundsForQuest(firstQuestID) or {}) do
-      for _, secondBounds in ipairs(objectiveBoundsForQuest(secondQuestID) or {}) do
-        for continent, a in pairs(firstBounds) do
-          local b = secondBounds[continent]
-          if b then
-            local gapX = math.max(0, a[1] - b[2], b[1] - a[2])
-            local gapY = math.max(0, a[3] - b[4], b[3] - a[4])
-            if gapX * gapX + gapY * gapY <= radius * radius then
-              result = true
-              break
-            end
-          end
-        end
-        if result then break end
-      end
-      if result then break end
-    end
-    coClusterCache[key] = result
-    return result
-  end
-  local function bundleMemberAllowed(anchorStop, stop)
-    if stop.kind ~= "availableQuest" then return true end
-    return anchorStop.kind == "availableQuest"
-      and coClustered(anchorStop.questID, stop.questID)
-  end
-
-  -- Returns the bundle child, or nil plus whether members were eligible (a
-  -- bundle that formed but was pruned still replaces the anchor-only branch).
-  local function buildBundleChild(base, anchorStop)
-    local kind = bundleKind(anchorStop)
+  -- Returns the sweep child, or nil plus whether members were eligible (a
+  -- sweep that formed but was pruned still replaces the anchor-only branch).
+  local function buildSweepChild(base, anchorStop)
     local anchorPoint = base.point
-    if candidatePreview or taskGrouping == "off" or not kind
+    if candidatePreview or taskGrouping == "off" or not sweepable(anchorStop)
       or not hasRoutePoint(anchorPoint) then
       return nil
     end
-    local neighbours = bundleNeighbours(anchorPoint, kind)
-    if #neighbours == 0 then return nil end
     local current = {
       state = base.state,
       xpState = base.xpState,
@@ -1875,11 +1800,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       -- that order, so each step costs one travel estimate instead of one per
       -- neighbour.
       local eligible = {}
-      for _, neighbour in ipairs(neighbours) do
-        local index = neighbour.index
+      for _, index in ipairs(sweepNeighbours(current.point)) do
         local stop = route[index]
-        if not isDone(current.done, index)
-          and bundleMemberAllowed(anchorStop, stop) then
+        if not isDone(current.done, index) then
           actionEligibilityOptions.done = current.done
           actionEligibilityOptions.captureActions = false
           local candidate = GoalActionProvider.GetApplicableAction(stop, index,
@@ -1906,10 +1829,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           travelTime, estimateOptions(current, false))
         local travelSeconds = fastestTravelSeconds(estimate)
         local point = estimate and estimate.point
-        local distance = travelSeconds and hasRoutePoint(point)
-          and point.c == anchorPoint.c
-          and ToDo.WorldGeometry.Distance(point, anchorPoint)
-        if distance and distance <= BUNDLE_RADIUS_YARDS
+        if travelSeconds and hasRoutePoint(point) and point.c == anchorPoint.c
+          and ToDo.WorldGeometry.Distance(point, anchorPoint) <= areaSweepYards * 4
+          and ToDo.WorldGeometry.Distance(point, current.point) <= areaSweepYards
           and number(estimate.taskSeconds) then
           member.point = point
           member.travelSeconds = travelSeconds
@@ -1970,7 +1892,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       availabilityDirty = availabilityDirty,
       lastStop = lastStop,
       parentSearchTreeID = base.parentSearchTreeID,
-      bundleMembers = members,
+      sweepMembers = members,
     }
   end
   local function materialize(node, searchInfo, partial)
@@ -2317,7 +2239,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       end
     end
     local hasActionCandidate, levelBlocked = false, false
-    local bundledIndices = {}
+    local sweptIndices = {}
     local applicableActionCount, generatedBranchCount, incumbentPruneCount = 0, 0, 0
     local rootXPGrindBranchPending = false
     local lastCheckedBestCost = bestCost
@@ -2353,7 +2275,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       if searchCheckpoint(false, node, cursor) then break end
       local selectedCandidate = not candidatePreview or captureCandidates
         or forcedChoice and stop.routeKey == forcedChoice.routeKey
-      if bundledIndices[index] and not candidateDone(node.done, route, index) then
+      if sweptIndices[index] and not candidateDone(node.done, route, index) then
         groupedCandidateSkips = groupedCandidateSkips + 1
       elseif selectedCandidate and not candidateDone(node.done, route, index) then
         local memo = nodeCandidateMemo and nodeCandidateMemo[index]
@@ -2546,15 +2468,15 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
                     estimatedTravelSeconds = travelChoice.seconds,
                   }
                 else
-                  local bundle, bundleFormed = buildBundleChild(child, stop)
-                  if bundle then
+                  local sweep, sweepFormed = buildSweepChild(child, stop)
+                  if sweep then
                     generatedBranchCount = generatedBranchCount + 1
-                    bundle.searchCursor = child.searchCursor
-                    for _, member in ipairs(bundle.bundleMembers) do
-                      bundledIndices[member] = true
+                    sweep.searchCursor = child.searchCursor
+                    for _, member in ipairs(sweep.sweepMembers) do
+                      sweptIndices[member] = true
                     end
-                    scheduleChild(bundle)
-                  elseif not bundleFormed and child.cost < bestCost then
+                    scheduleChild(sweep)
+                  elseif not sweepFormed and child.cost < bestCost then
                     scheduleChild(child)
                   end
                 end

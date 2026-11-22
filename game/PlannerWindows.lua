@@ -507,26 +507,30 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       windows.settingsFrame.searchMinutesInput:SetText(tostring(
         ToDo.RouteSettings.NormalizeGoalSearchMinutes(db and db.goalSearchMinutes)))
     end
+    if not windows.settingsFrame.areaSweepInput:HasFocus() then
+      windows.settingsFrame.areaSweepInput:SetText(tostring(db and db.areaSweepYards
+        or ToDo.GoalPlanner.DEFAULT_AREA_SWEEP_YARDS))
+    end
 
     local sourceWidth = math.max(160, windows.settingsFrame:GetWidth() - 52)
     windows.settingsFrame.fakeWoWStateHeading:ClearAllPoints()
-    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -194)
+    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -218)
     windows.settingsFrame.fakeWoWStateHeading:SetText("FAKEWOW TEST STATE")
     windows.settingsFrame.fakeWoWStateDescription:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateDescription:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -214)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -238)
     windows.settingsFrame.fakeWoWStateDescription:SetWidth(sourceWidth)
     windows.settingsFrame.fakeWoWStateDescription:SetHeight(54)
     windows.settingsFrame.fakeWoWStateDescription:SetText(
       "Exports character state and XP, not planner settings, so the same start can be tested with different settings. Character name, realm, and GUID are excluded. Copy to offline/states.json or paste into the web simulator (lua offline\\fakewow_web.lua).")
     windows.settingsFrame.fakeWoWStateButton:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateButton:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -273)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -297)
     windows.settingsFrame.fakeWoWStateButton:SetSize(sourceWidth, 24)
     windows.settingsFrame.fakeWoWStateButton:Enable()
     windows.settingsFrame.fakeWoWStateEditBox:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateEditBox:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -302)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -326)
     windows.settingsFrame.fakeWoWStateEditBox:SetSize(sourceWidth, 104)
 
     windows.settingsFrame.sourceHeading:Hide()
@@ -1652,6 +1656,55 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       "LEFT", windows.settingsFrame.searchMinutesInput, "RIGHT", 6, 0)
     windows.settingsFrame.searchMinutesSuffix:SetText("minutes (0 = no limit)")
     SetColor(windows.settingsFrame.searchMinutesSuffix, MUTED)
+
+    local function areaSweepText()
+      return tostring(read.Settings().areaSweepYards
+        or ToDo.GoalPlanner.DEFAULT_AREA_SWEEP_YARDS)
+    end
+    local function applyAreaSweep(edit)
+      local db = read.Settings()
+      local value = ToDo.RouteSettings.NormalizeAreaSweepYards(edit:GetText())
+      if value then db.areaSweepYards = value end
+      edit:SetText(areaSweepText())
+      edit:ClearFocus()
+    end
+    windows.settingsFrame.areaSweepLabel =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.settingsFrame.areaSweepLabel:SetPoint(
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 16, -188)
+    windows.settingsFrame.areaSweepLabel:SetText("Area sweep size")
+    SetColor(windows.settingsFrame.areaSweepLabel, TEXT)
+    windows.settingsFrame.areaSweepInput = CreateFrame("EditBox", nil,
+      windows.settingsFrame, "InputBoxTemplate")
+    windows.settingsFrame.areaSweepInput:SetSize(42, 18)
+    windows.settingsFrame.areaSweepInput:SetPoint(
+      "LEFT", windows.settingsFrame.areaSweepLabel, "RIGHT", 10, 0)
+    windows.settingsFrame.areaSweepInput:SetAutoFocus(false)
+    windows.settingsFrame.areaSweepInput:SetNumeric(true)
+    windows.settingsFrame.areaSweepInput:SetMaxLetters(4)
+    windows.settingsFrame.areaSweepInput:SetScript("OnEnterPressed", applyAreaSweep)
+    windows.settingsFrame.areaSweepInput:SetScript("OnEditFocusLost", applyAreaSweep)
+    windows.settingsFrame.areaSweepInput:SetScript("OnEscapePressed", function(edit)
+      edit:SetText(areaSweepText())
+      edit:ClearFocus()
+    end)
+    windows.settingsFrame.areaSweepInput:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Area sweep size", 1, 1, 1)
+      GameTooltip:AddLine(string.format(
+        "With task grouping on, the route treats pickups, objectives and hand-ins chained within this distance of each other (up to four times it from the first) as one area, done nearest-first. The search then only decides the order of areas. Applies to the next route build. Range: 1-%d yd. Default: %d.",
+        ToDo.RouteSettings.MAX_AREA_SWEEP_YARDS, ToDo.GoalPlanner.DEFAULT_AREA_SWEEP_YARDS),
+        0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    windows.settingsFrame.areaSweepInput:SetScript(
+      "OnLeave", function() GameTooltip:Hide() end)
+    windows.settingsFrame.areaSweepSuffix =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.settingsFrame.areaSweepSuffix:SetPoint(
+      "LEFT", windows.settingsFrame.areaSweepInput, "RIGHT", 6, 0)
+    windows.settingsFrame.areaSweepSuffix:SetText("yards")
+    SetColor(windows.settingsFrame.areaSweepSuffix, MUTED)
 
     windows.settingsFrame.sourceHeading = windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     windows.settingsFrame.sourceHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -132)
