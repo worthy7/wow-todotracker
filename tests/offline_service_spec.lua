@@ -710,13 +710,43 @@ return function(Harness)
     Harness.test("Lua route service builds a level-two plan from lvl1human", function()
       collectgarbage("collect")
       local state = stateNearLevelTwo()
-      local result = service.RunRouteAnalysis(state, { settings = {
+      local settings = {
         planTarget = { mode = "reachLevel", level = 2 },
         constraints = { planningHorizonLevels = 1 },
-      } })
-      Harness.assertEqual("rebuilt", result.summary.status)
-      Harness.assertTrue(#result.tasks > 0)
-      Harness.assertEqual(0, result.summary.unmappedTaskCount)
+      }
+      local runtime = service.NewRuntime()
+      runtime:_ensureEnvironment()
+      -- Addon code writes globals through the client; a route build must not
+      -- leak locals into the game's global table.
+      local harness = runtime._runtime
+      local buildSnapshot = harness.BuildSnapshot
+      local leaked = {}
+      harness.BuildSnapshot = function(...)
+        local clientMeta = getmetatable(harness.Addon().Ports.Get("wow"))
+        local originalNewIndex = clientMeta.__newindex
+        local writeGlobal = originalNewIndex or rawset
+        clientMeta.__newindex = function(client, key, value)
+          leaked[#leaked + 1] = tostring(key)
+          writeGlobal(client, key, value)
+        end
+        local results = { pcall(buildSnapshot, ...) }
+        clientMeta.__newindex = originalNewIndex
+        if not results[1] then error(results[2], 0) end
+        return unpack(results, 2)
+      end
+      local ok, result = pcall(runtime.build_plan, runtime, state,
+        { settings = settings })
+      harness.BuildSnapshot = buildSnapshot
+      if not ok then error(result, 0) end
+      Harness.assertEqual("rebuilt", result.status)
+      Harness.assertTrue(#result.route > 0)
+      for _, group in ipairs(result.unmapped or {}) do
+        for _, item in ipairs(group.items or {}) do
+          Harness.assertTrue(item.task == nil, "unexpected unmapped task")
+        end
+      end
+      table.sort(leaked)
+      Harness.assertEqual("", table.concat(leaked, ","))
     end)
   else
     Harness.skip("Lua planner service QuestieDB integration",

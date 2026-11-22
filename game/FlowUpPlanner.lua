@@ -6718,7 +6718,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   if HasQuestSources() then
     local reason, pvpReason
     local regularPartial, regularExcluded, regularExcludedDungeons, regularDungeonUnknown
-    local regularBookQuestUnclassified, pvpBookQuestUnclassified
+    local regularBookQuestUnclassified, pvpBookQuestUnclassified, _
     objectiveIDs, turnInIDs, reason, regularPartial, regularExcluded,
       regularExcludedDungeons, regularDungeonUnknown, pvpUnclassified,
       regularBookQuestUnclassified = SelectedQuestIDs(false, false)
@@ -7422,10 +7422,11 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   local orderedRoute
   local routeDistanceSpeedCeiling
   local routeFastestCrossContinentTransitSeconds
+  local routeTravelTimeForState, routeClosestStopPointForState
   orderedRoute, usedTwoOpt, routeTravelTime, orderingError, routeWalkingTime, localTravelPath,
     routeTravelTimeForState, routeClosestStopPointForState,
     routeDistanceSpeedCeiling, routeFastestCrossContinentTransitSeconds =
-    OrderStops(stops, playerPoint, planner, nil, nil, nil, nil, nil,
+    OrderStops(stops, playerPoint, nil, nil, nil, nil, nil, nil,
       effectiveRouteObjective, initialXPState,
     not headless and publishRouteIncumbent or nil,
     type(goalState) == "table" and {
@@ -7774,8 +7775,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       return "failed"
     end
   end
-  if goalSearchEnabled and not goalRoutePublished
-    and not (goalSearchInfo and goalSearchInfo.unverified) then
+  -- Published search routes are trimmed too: publishing does not re-evaluate
+  -- the goal, so this supplies the final goal evaluation.
+  if goalSearchEnabled and not (goalSearchInfo and goalSearchInfo.unverified) then
     if allTasksTarget then
       routeSteps.goalReached = not (goalSearchInfo and goalSearchInfo.partial)
       routeSteps.goalSearch = goalSearchInfo or routeSteps.goalSearch
