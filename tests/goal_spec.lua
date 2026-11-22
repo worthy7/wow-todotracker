@@ -184,6 +184,19 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertStringContains(excluded[1].reason, "beyond the planning window")
     Harness.assertStringContains(excluded[2].reason, "quest level is unavailable")
 
+    local chained = Planner.FilterStopsByPlanningHorizon({
+      { kind = "availableQuest", questID = 20, questLevel = 9, routeKey = "quest-accept:20" },
+      { kind = "turnin", questID = 20, questLevel = 9, routeKey = "quest-turnin:20",
+        requiredStopKeys = { "quest-accept:20" } },
+      { kind = "availableQuest", questID = 21, questLevel = 4, routeKey = "quest-accept:21",
+        requiredStopKeys = { "quest-turnin:20" } },
+      { kind = "availableQuest", questID = 22, questLevel = 9, routeKey = "quest-accept:22" },
+    }, plan, { level = 1, captureAvailability = { level = true } })
+    local chainedIDs = {}
+    for _, stop in ipairs(chained) do chainedIDs[#chainedIDs + 1] = stop.questID end
+    Harness.assertEqual("20,20,21", table.concat(chainedIDs, ","),
+      "a high-level predecessor of an in-window quest stays; unrelated ones do not")
+
     local realPlayerState = {
       level = 1,
       captureAvailability = { level = true },

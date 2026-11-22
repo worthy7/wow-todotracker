@@ -271,28 +271,56 @@ function GoalPlanner.FilterStopsByPlanningHorizon(stops, plan, realPlayerLevel)
   if not maximumQuestLevel then return nil, nil, levelError end
 
   local filtered, excluded = {}, {}
+  local outsideByQuest, kept, reasons = {}, {}, {}
   for _, stop in ipairs(stops or {}) do
     local questStage = stop.kind == "availableQuest"
       or stop.kind == "objective" or stop.kind == "turnin"
     if not questStage and stop.questLevel == nil then
-      filtered[#filtered + 1] = stop
+      kept[stop] = true
     else
       local questLevel = tonumber(stop.questLevel)
       local withinWindow = ToDo.RouteConstraints.WithinPlanningWindow(questLevel, maximumQuestLevel)
       if withinWindow == nil then
-        excluded[#excluded + 1] = {
-          stop = stop,
-          reason = "The quest level is unavailable for the planning window.",
-        }
+        reasons[stop] = "The quest level is unavailable for the planning window."
       elseif not withinWindow then
-        excluded[#excluded + 1] = {
-          stop = stop,
-          reason = string.format("Quest level %d is beyond the planning window (through %d).",
-            questLevel, maximumQuestLevel),
-        }
+        reasons[stop] = string.format(
+          "Quest level %d is beyond the planning window (through %d).",
+          questLevel, maximumQuestLevel)
+        local questKey = tostring(stop.questID or stop)
+        outsideByQuest[questKey] = outsideByQuest[questKey] or {}
+        table.insert(outsideByQuest[questKey], stop)
       else
-        filtered[#filtered + 1] = stop
+        kept[stop] = true
       end
+    end
+  end
+  -- A quest beyond the window stays when a kept stop requires one of its
+  -- stops, e.g. a high-level chain predecessor of an in-window quest.
+  local outsideByKey = {}
+  for _, group in pairs(outsideByQuest) do
+    for _, stop in ipairs(group) do
+      if stop.routeKey then outsideByKey[stop.routeKey] = group end
+    end
+  end
+  local pending = {}
+  for stop in pairs(kept) do pending[#pending + 1] = stop end
+  while #pending > 0 do
+    local stop = table.remove(pending)
+    for _, key in ipairs(stop.requiredStopKeys or {}) do
+      local group = outsideByKey[key]
+      if group and not kept[group[1]] then
+        for _, member in ipairs(group) do
+          kept[member] = true
+          pending[#pending + 1] = member
+        end
+      end
+    end
+  end
+  for _, stop in ipairs(stops or {}) do
+    if kept[stop] then
+      filtered[#filtered + 1] = stop
+    elseif reasons[stop] then
+      excluded[#excluded + 1] = { stop = stop, reason = reasons[stop] }
     end
   end
   return filtered, excluded, maximumQuestLevel

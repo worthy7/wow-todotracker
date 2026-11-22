@@ -87,7 +87,8 @@ planning-horizon input, task-source choices, search text, and search
 diagnostics. It does not reload a character or restore route history.
 **Complete all tasks** makes every task from the selected sources required;
 the planning horizon caps quest levels from the starting player level, and the
-cap does not grow during search. Known out-of-range quests are filtered before
+cap does not grow during search. A quest above the cap is kept when an
+in-window quest's chain depends on it. Known out-of-range quests are filtered before
 starter classification and location lookup. **Reach level** considers every
 task source, makes eligible tasks optional, and stops at the selected level;
 quest data loads automatically through that level, without manual source

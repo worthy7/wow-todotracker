@@ -1620,6 +1620,18 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
       local currentQuestID = rootQuestID
       local currentQuest = getQuest(currentQuestID)
       local pathSeen = { [currentQuestID] = true }
+      -- Out-of-window chain quests are collected only when a later chain
+      -- quest depends on them.
+      local pendingOutside = {}
+      local function collectPending()
+        for _, chainQuestID in ipairs(pendingOutside) do
+          if not chainQuestSeen[chainQuestID] then
+            chainQuestIDs[#chainQuestIDs + 1] = chainQuestID
+            chainQuestSeen[chainQuestID] = true
+          end
+        end
+        pendingOutside = {}
+      end
       while currentQuest do
         local nextQuestID = tonumber(currentQuest.nextQuestInChain)
         if not Number(nextQuestID) or nextQuestID <= 0
@@ -1633,11 +1645,14 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
         end
         if stateHasQuest(projectedState, "completedQuests", nextQuestID) then
           plannedTurnIns[nextQuestID] = false
+          pendingOutside = {}
         elseif stateHasQuest(projectedState, "activeQuests", nextQuestID) then
           plannedTurnIns[nextQuestID] = routeableTurnIns[nextQuestID] == true
+          pendingOutside = {}
         elseif existingPickups[nextQuestID] then
           plannedTurnIns[nextQuestID] = routeableTurnIns[nextQuestID] == true
             or seen[nextQuestID] == true
+          collectPending()
         else
           local outsideWindow = false
           if sources.maximumQuestLevel then
@@ -1648,10 +1663,8 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
           end
           -- Keep the dependency even when its pickup is outside the window.
           plannedTurnIns[nextQuestID] = true
-          if not outsideWindow and not chainQuestSeen[nextQuestID] then
-            chainQuestIDs[#chainQuestIDs + 1] = nextQuestID
-            chainQuestSeen[nextQuestID] = true
-          end
+          pendingOutside[#pendingOutside + 1] = nextQuestID
+          if not outsideWindow then collectPending() end
         end
         currentQuestID = nextQuestID
         currentQuest = getQuest(currentQuestID)

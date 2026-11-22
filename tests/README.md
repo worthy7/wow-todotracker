@@ -584,7 +584,8 @@ client is strict: missing WoW APIs do not fall through to real client globals.
   previews.
 - Quest candidates use a fixed planning window through the real player's build-time
   level plus four levels by default. Newly discovered Questie quests use that same
-  ceiling even after simulated level-ups. Quest difficulty affects estimated task
+  ceiling even after simulated level-ups. A quest above the window is kept when
+  an in-window quest's chain depends on it. Quest difficulty affects estimated task
   duration rather than action eligibility; a real level-up rebuilds the plan with
   a new window.
 - `ToDo.RouteSimulation.Run(initialState, actions, availabilityProvider,
