@@ -61,6 +61,22 @@ local function addDependents(context, stop, index)
     context.dependents[key] = list
     list[#list + 1] = index
   end
+  local questID = tonumber(stop.questID)
+  if questID then context.routeQuestIDs[questID] = true end
+end
+
+-- Only quests the route works on occupy the planner's quest log; other held
+-- quests are reported as abandon candidates instead of blocking pickups.
+-- States copy activeQuests on write, so the table identifies the count.
+local function routeQuestLogCount(context, activeQuests)
+  local count = context.questLogCounts[activeQuests]
+  if count then return count end
+  count = 0
+  for questID in pairs(activeQuests) do
+    if context.routeQuestIDs[questID] then count = count + 1 end
+  end
+  context.questLogCounts[activeQuests] = count
+  return count
 end
 
 -- Counts the pending work of held quests that needs this dungeon entry:
@@ -112,6 +128,8 @@ function GoalActionProvider.CreateContext(route)
     routeKeyIndices = {},
     actions = {},
     dependents = {},
+    routeQuestIDs = {},
+    questLogCounts = setmetatable({}, { __mode = "k" }),
     catalog = objectiveCatalog(route),
   }
   for index, stop in ipairs(route or {}) do
@@ -167,6 +185,12 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   -- that it was used.
   local isEntry = stop.kind == "dungeonEntry"
   if not isEntry and actionIsDone(options, index) then return nil end
+  if stop.kind == "availableQuest" and context and context.questLogCounts
+    and type(node.state.activeQuests) == "table"
+    and routeQuestLogCount(context, node.state.activeQuests)
+      >= ToDo.ActionState.MAX_QUEST_LOG_SIZE then
+    return nil
+  end
 
   local availabilityQuestID = action.availabilityQuestID
   if availabilityQuestID

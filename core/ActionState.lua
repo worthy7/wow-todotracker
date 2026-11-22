@@ -586,6 +586,69 @@ function ActionState.QuestLogOverflow(initialCount, stops)
   return firstIndex, peak
 end
 
+-- Lists held quests that no route step works on, easiest to take again
+-- first: started by an item in the bags, then by an NPC or object the route
+-- already visits, then the rest. Within a rank, quests without objective
+-- progress come first because abandoning them loses nothing.
+-- startersOf(questID) returns { npcs = {...}, objects = {...}, items = {...} }.
+function ActionState.AbandonCandidates(state, routeSteps, startersOf)
+  local routeQuests, visited = {}, { npc = {}, object = {} }
+  for _, step in ipairs(routeSteps or {}) do
+    local questID = tonumber(step.questID)
+    if questID then routeQuests[questID] = true end
+    local point = type(step.point) == "table" and step.point or nil
+    local ids = point and visited[point.locationEntityType]
+    if ids and tonumber(point.recordID) then ids[tonumber(point.recordID)] = true end
+  end
+  local bags = type(state.bagItems) == "table" and state.bagItems or {}
+  local objectives = type(state.questObjectives) == "table"
+    and state.questObjectives or {}
+  local candidates = {}
+  for questID, quest in pairs(type(state.activeQuests) == "table"
+    and state.activeQuests or {}) do
+    if not routeQuests[questID] then
+      local starters = type(startersOf) == "function" and startersOf(questID) or nil
+      starters = type(starters) == "table" and starters or {}
+      local rank, reason = 3, nil
+      for _, itemID in ipairs(starters.items or {}) do
+        if (tonumber(bags[itemID]) or 0) > 0 then
+          rank, reason = 1, "starts from an item in your bags"
+          break
+        end
+      end
+      for kind, list in pairs({ npc = starters.npcs, object = starters.objects }) do
+        for _, id in ipairs(rank > 2 and list or {}) do
+          if visited[kind][id] then
+            rank, reason = 2, "its quest giver is on the route"
+            break
+          end
+        end
+      end
+      local progressed = false
+      for _, progress in pairs(type(objectives[questID]) == "table"
+        and objectives[questID] or {}) do
+        if type(progress) == "table" and (tonumber(progress.current) or 0) > 0 then
+          progressed = true
+          break
+        end
+      end
+      candidates[#candidates + 1] = {
+        questID = questID,
+        title = type(quest) == "table" and quest.title or nil,
+        rank = rank,
+        reason = reason,
+        progressed = progressed,
+      }
+    end
+  end
+  table.sort(candidates, function(first, second)
+    if first.rank ~= second.rank then return first.rank < second.rank end
+    if first.progressed ~= second.progressed then return not first.progressed end
+    return first.questID < second.questID
+  end)
+  return candidates
+end
+
 function ActionState.Emit(events, eventBus)
   if eventBus == nil then return end
   if type(eventBus) ~= "table" or type(eventBus.Emit) ~= "function" then

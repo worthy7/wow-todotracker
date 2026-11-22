@@ -2527,6 +2527,59 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual("invalidBounds", zeroInfo.status)
   end)
 
+  Harness.test("a full quest log defers pickups until hand-ins free a slot", function()
+    local held, ready, completed = {}, {}, { [101] = false, [102] = false }
+    -- With a 3-quest log, quests 1-2 are ready hand-ins on the route; quest 3
+    -- is held but has no route task, so it does not take a planner slot.
+    for questID = 1, 3 do
+      held[questID] = { title = "Held " .. questID }
+      ready[questID] = true
+      completed[questID] = false
+    end
+    local state = PlayerState.FromSnapshot({
+      level = 10,
+      faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = held,
+      completedQuests = completed,
+      questObjectives = {},
+      questReadyToTurnIn = ready,
+      bags = {},
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+    }, { level = 10, completedQuests = completed })
+    local route = {}
+    for _, questID in ipairs({ 101, 102 }) do
+      route[#route + 1] = {
+        kind = "availableQuest", questID = questID, questLevel = 10,
+        routeKey = "quest-accept:" .. questID,
+        point = { c = 0, x = questID - 100, y = 0 },
+      }
+    end
+    for questID = 1, 2 do
+      route[#route + 1] = {
+        kind = "turnin", questID = questID, questLevel = 10,
+        routeKey = "quest-turnin:" .. questID,
+        point = { c = 0, x = 500, y = 0 },
+      }
+    end
+    local logSize = ToDo.ActionState.MAX_QUEST_LOG_SIZE
+    ToDo.ActionState.MAX_QUEST_LOG_SIZE = 3
+    local ok, searched, _, searchError = pcall(Planner.SearchRoute, route,
+      Goals.NormalizePlan(), state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end,
+      { requireAllTasks = true })
+    ToDo.ActionState.MAX_QUEST_LOG_SIZE = logSize
+    Harness.assertTrue(ok, searched)
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(4, #searched)
+    Harness.assertEqual("quest-accept:101", searched[1].routeKey)
+    Harness.assertEqual("turnin", searched[2].kind)
+    Harness.assertEqual("quest-accept:102", searched[4].routeKey)
+  end)
+
   Harness.test("all-task nearest-action ordering improves the early incumbent", function()
     local state = PlayerState.FromSnapshot({
       level = 10,

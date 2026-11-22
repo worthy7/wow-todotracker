@@ -875,16 +875,22 @@ function Optimizer.OrderStops(stops, current, options)
     fastestCrossContinentTransitSeconds, walkTravelBound
 end
 
-function Optimizer.PruneBlockedPrerequisiteStops(stops)
+-- conditionalStops are discovered later in the search; they can satisfy
+-- prerequisites but are not returned.
+function Optimizer.PruneBlockedPrerequisiteStops(stops, conditionalStops)
   local resolvedStops, resolvedKeys, availableKeys = {}, {}, {}
-  for _, stop in ipairs(stops or {}) do
-    if type(stop.routeKey) == "string" then availableKeys[stop.routeKey] = true end
+  local candidates = {}
+  for _, list in ipairs({ stops or {}, conditionalStops or {} }) do
+    for _, stop in ipairs(list) do
+      candidates[#candidates + 1] = stop
+      if type(stop.routeKey) == "string" then availableKeys[stop.routeKey] = true end
+    end
   end
 
   local changed = true
   while changed do
     changed = false
-    for _, stop in ipairs(stops or {}) do
+    for _, stop in ipairs(candidates) do
       if not resolvedStops[stop] then
         local ready = true
         for _, key in ipairs(stop.requiredStopKeys or {}) do

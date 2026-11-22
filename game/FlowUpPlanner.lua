@@ -866,6 +866,19 @@ local function IsGenericPointLabel(label)
     or prefix == "kartenpunkt" or prefix == "kartenmarker" or prefix == "ort"
 end
 
+local function MapName(zone)
+  local zoneID = tonumber(zone)
+  local game = ToDo.Ports.Get("wow")
+  if zoneID and type(game) == "table" and type(game.C_Map) == "table"
+    and type(game.C_Map.GetMapInfo) == "function" then
+    local ok, info = pcall(game.C_Map.GetMapInfo, zoneID)
+    if ok and type(info) == "table" and type(info.name) == "string" and info.name ~= "" then
+      return info.name
+    end
+  end
+  return nil
+end
+
 local function StepLocation(step)
   local point = step.point
   local api = ToDo.Ports.Get("mapwise")
@@ -875,17 +888,12 @@ local function StepLocation(step)
     if not IsGenericPointLabel(label) then return label end
   end
   if not IsGenericPointLabel(point.n) then return point.n end
-  local zoneID = tonumber(point.zone)
-  local game = ToDo.Ports.Get("wow")
-  if zoneID and type(game) == "table" and type(game.C_Map) == "table"
-    and type(game.C_Map.GetMapInfo) == "function" then
-    local ok, info = pcall(game.C_Map.GetMapInfo, zoneID)
-    if ok and type(info) == "table" and type(info.name) == "string" and info.name ~= "" then
-      if Number(point.mx) and Number(point.my) then
-        return string.format("%s (%.1f%%, %.1f%%)", info.name, point.mx * 100, point.my * 100)
-      end
-      return info.name
+  local mapName = MapName(point.zone)
+  if mapName then
+    if Number(point.mx) and Number(point.my) then
+      return string.format("%s (%.1f%%, %.1f%%)", mapName, point.mx * 100, point.my * 100)
     end
+    return mapName
   end
   if Number(point.mx) and Number(point.my) then
     return string.format("Map point (%.1f%%, %.1f%%)", point.mx * 100, point.my * 100)
@@ -4270,12 +4278,18 @@ ToDo.RouteOrdering.GetTravelLegs = function(origin, destination)
   return legs
 end
 
-local BOARDING_LABELS = {
-  flight = "Flight master",
-  boat = "Boat dock",
-  zeppelin = "Zeppelin dock",
-  tram = "Tram station",
+local TRAVEL_VERBS = {
+  flight = "Fly",
+  boat = "Boat",
+  zeppelin = "Zeppelin",
+  tram = "Tram",
 }
+
+-- One label per transport leg, shared by travel rows and waypoint titles.
+ToDo.RouteOrdering.TravelLegLabel = function(leg)
+  return string.format("%s: %s -> %s", TRAVEL_VERBS[leg.k] or "Travel",
+    StepLocation({ point = leg.a }), StepLocation({ point = leg.b }))
+end
 
 -- The place to walk to right now: the boarding point of the first flight,
 -- boat, zeppelin, or tram on the way to the task, else the task itself.
@@ -4289,8 +4303,7 @@ ToDo.RouteOrdering.WalkTarget = function(step)
       local legsOK, legs = pcall(travelPath, player, step.point)
       local first = legsOK and type(legs) == "table" and legs[1]
       if type(first) == "table" and HasWorldPoint(first.a) then
-        return first.a, string.format("ToDo Tracker: %s for %s",
-          BOARDING_LABELS[first.k] or "Transport", tostring(step.questTitle or "the next task"))
+        return first.a, "ToDo Tracker: " .. ToDo.RouteOrdering.TravelLegLabel(first)
       end
     end
   end
@@ -4327,9 +4340,34 @@ ToDo.RouteOrdering.GetTravelLegsForStops = function(origin, stops, firstIndex, b
   return legsByStep, legCount
 end
 
+-- The zone a task is in, for list headers: dungeon tasks use the dungeon name
+-- (entrance stops stay in the outdoor zone), others the UI map name.
+local function StepZoneName(step, dungeonNames)
+  if step.kind ~= "dungeonEntry" then
+    for _, key in ipairs(step.requiredStopKeys or {}) do
+      if dungeonNames[key] then return dungeonNames[key] end
+    end
+    if step.requiredZoneName then return step.requiredZoneName end
+  end
+  local point = step.point
+  if type(point) ~= "table" then return nil end
+  if step.kind ~= "dungeonEntry" then
+    local dungeon = point.dungeonName or point.questieDungeonName
+    if dungeon then return dungeon end
+  end
+  return MapName(point.zone)
+end
+
 ToDo.RouteOrdering.BuildDisplaySteps = function(routeStops, travelLegsByStep,
   unmappedAfterRouteKey)
   local displaySteps = {}
+  local dungeonNames = {}
+  for _, step in ipairs(routeStops or {}) do
+    if step.kind == "dungeonEntry" and step.routeKey and step.dungeonName then
+      dungeonNames[step.routeKey] = step.dungeonName
+    end
+  end
+  local currentZone
   for index, step in ipairs(routeStops or {}) do
     if step.objectiveSatisfied ~= true then
       for _, travel in ipairs(travelLegsByStep[index] or {}) do
@@ -4338,6 +4376,11 @@ ToDo.RouteOrdering.BuildDisplaySteps = function(routeStops, travelLegsByStep,
           stepIndex = index,
           leg = travel.leg or travel,
         }
+      end
+      local zone = StepZoneName(step, dungeonNames)
+      if zone and zone ~= currentZone then
+        displaySteps[#displaySteps + 1] = { type = "zone", stepIndex = index, name = zone }
+        currentZone = zone
       end
       displaySteps[#displaySteps + 1] = {
         type = "task",
@@ -7002,7 +7045,8 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     stops, goalEvaluation = ToDo.GoalPlanner.FilterStops(stops, goalPlan,
       goalState, goalQuestDiscovery and goalQuestDiscovery.relevantQuestIDs)
   end
-  stops, optionalStops = ToDo.RouteInputs.ResolvePrerequisites(stops, unmappedRows, missing)
+  stops, optionalStops = ToDo.RouteInputs.ResolvePrerequisites(stops, unmappedRows, missing,
+    goalQuestDiscovery and goalQuestDiscovery.conditionalStops)
   end
   if type(playerPoint) == "table" and type(playerPoint.dungeonKey) == "string"
     and playerPoint.dungeonKey ~= "" then
@@ -7862,10 +7906,38 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   local overflowIndex, peakQuestCount = ToDo.ActionState.QuestLogOverflow(
     readQuestLogCount and readQuestLogCount(ToDo.Ports.Get("wow")), routeSteps)
   if overflowIndex then
+    local lib = ToDo.Ports.Get("questieDB")
+    local function questField(questID, field)
+      if type(lib) ~= "table" or type(lib.Quest) ~= "table"
+        or type(lib.Quest.Get) ~= "function" then
+        return nil
+      end
+      local ok, value = pcall(lib.Quest.Get, questID, field)
+      return ok and value or nil
+    end
+    local candidates = ToDo.ActionState.AbandonCandidates(goalState, routeSteps,
+      function(questID)
+        local relation = questField(questID, "startedBy")
+        return type(relation) == "table"
+          and { npcs = relation[1], objects = relation[2], items = relation[3] } or nil
+      end)
+    local advice = {}
+    for index = 1, math.min(#candidates, peakQuestCount - ToDo.ActionState.MAX_QUEST_LOG_SIZE) do
+      local candidate = candidates[index]
+      local title = candidate.title or questField(candidate.questID, "name")
+        or ("quest " .. candidate.questID)
+      advice[#advice + 1] = candidate.reason
+        and string.format("%s (%s)", title, candidate.reason) or title
+    end
     questCapacityWarning = string.format(
       "The route holds up to %d quests at once (log limit %d), first at step %d (%s). Abandon or turn in quests before then.",
       peakQuestCount, ToDo.ActionState.MAX_QUEST_LOG_SIZE, overflowIndex,
       tostring(routeSteps[overflowIndex].questTitle or "quest pickup"))
+    if #advice > 0 then
+      questCapacityWarning = questCapacityWarning
+        .. " Quests not on the route, easiest to take again first: "
+        .. table.concat(advice, ", ") .. "."
+    end
   end
   if #routeSteps == 0 then
     routeTravelTime = nil

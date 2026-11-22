@@ -36,6 +36,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local routeGapRows = {}
   local routeStartGapRow
   local routeTravelRows = {}
+  local routeZoneRows = {}
 
   local unmappedExpanded = false
 
@@ -409,6 +410,22 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return row
   end
 
+  local function NewZoneHeaderRow(parent)
+    local row = CreateFrame("Frame", nil, parent)
+    row:SetHeight(18)
+    row.label = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.label:SetPoint("LEFT", row, "LEFT", 4, 0)
+    row.label:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    row.label:SetJustifyH("LEFT")
+    SetColor(row.label, ACCENT)
+    row.line = row:CreateTexture(nil, "BACKGROUND")
+    row.line:SetHeight(1)
+    row.line:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 0)
+    row.line:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", 0, 0)
+    row.line:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.45)
+    return row
+  end
+
   local function NewTravelTaskRow(parent)
     local row = CreateFrame("Frame", nil, parent)
     row:SetHeight(38)
@@ -420,7 +437,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.kindIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -6)
     row.category = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     row.category:SetPoint("TOPLEFT", row.kindIcon, "TOPRIGHT", 5, -1)
-    row.category:SetText("TRAVEL TASK")
+    row.category:SetText("TRAVEL")
     SetColor(row.category, ACCENT)
     row.navButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
     row.navButton:SetSize(42, 18)
@@ -433,11 +450,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         SetStatus("This travel instruction has no usable boarding point.")
         return
       end
-      local boardingName = StepLocation({ point = leg.a })
-      local boardingKind = leg.k == "boat" and "Boat dock"
-        or leg.k == "zeppelin" and "Zeppelin dock"
-        or leg.k == "tram" and "Tram station" or "Flight master"
-      local title = boardingKind .. " at " .. boardingName
+      local title = ToDo.RouteOrdering.TravelLegLabel(leg)
       local routed, message = RouteToStep(travelRow.stepIndex, leg.a, title)
       if not routed then
         SetStatus(message)
@@ -677,14 +690,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     travelRow:ClearAllPoints()
     travelRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
     travelRow:SetSize(layout.width, 38)
-    travelRow.category:SetText(isBoat and "BOAT TASK"
-      or travel.k == "tram" and "TRAM TASK" or "TRAVEL TASK")
     SetColor(travelRow.category, ACCENT)
-    local transitVerb = travel.k == "boat" and "Take boat to "
-      or travel.k == "zeppelin" and "Take zeppelin to "
-      or travel.k == "tram" and "Take tram to " or "Take flight to "
-    travelRow.title:SetText(transitVerb .. StepLocation({ point = travel.b }))
-    local travelDetails = { "Board at " .. StepLocation({ point = travel.a }) }
+    travelRow.title:SetText(ToDo.RouteOrdering.TravelLegLabel(travel))
+    local travelDetails = {}
     local travelDuration = DurationText(Number(travel.ride) and travel.ride or travel.s)
     if travelDuration then travelDetails[#travelDetails + 1] = "~" .. travelDuration end
     if Number(travel.wait) and travel.wait > 0 then
@@ -856,8 +864,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return gapHeight
   end
 
+  local function FillZoneRow(item, y, used)
+    used.zone = used.zone + 1
+    local zoneRow = AcquireRow(routeZoneRows, used.zone, NewZoneHeaderRow)
+    zoneRow:ClearAllPoints()
+    zoneRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+    zoneRow:SetSize(routeLayout.width, 18)
+    zoneRow.label:SetText(item.displayStep.name)
+    zoneRow:Show()
+    return 18
+  end
+
   local routeItemFillers = {
     travel = FillTravelRow,
+    zone = FillZoneRow,
     task = FillTaskRow,
     followUp = FillFollowUpRow,
     gap = FillGapRow,
@@ -871,7 +891,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local top = (Number(offset) and offset or 0) - ROUTE_VIEWPORT_MARGIN
     local bottom = top + (Number(viewHeight) and viewHeight or 0)
       + 2 * ROUTE_VIEWPORT_MARGIN
-    local used = { travel = 0, task = 0, followUp = 0, gap = 0 }
+    local used = { travel = 0, zone = 0, task = 0, followUp = 0, gap = 0 }
     -- Visible items are stacked by their measured heights so an estimate
     -- never makes neighbouring rows overlap.
     local cursor
@@ -885,6 +905,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     for index = used.travel + 1, #routeTravelRows do routeTravelRows[index]:Hide() end
+    for index = used.zone + 1, #routeZoneRows do routeZoneRows[index]:Hide() end
     for index = used.task + 1, #rows do rows[index]:Hide() end
     for index = used.followUp + 1, #windows.frame.dungeonFollowUpRows do
       windows.frame.dungeonFollowUpRows[index]:Hide()
@@ -957,8 +978,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       ToDo.RouteOrdering.PartitionUnmappedRows(unmappedGroups, routeSteps)
     local displaySteps = ToDo.RouteOrdering.BuildDisplaySteps(routeSteps,
       routeTravelLegsByStep, unmappedAfterRouteKey)
+    local displayTaskCount = 0
+    for _, displayStep in ipairs(displaySteps) do
+      if displayStep.type ~= "zone" then displayTaskCount = displayTaskCount + 1 end
+    end
     local routeHeadingText, routeEstimateText =
-      ToDo.RouteOrdering.FormatRouteHeader(routeSteps, #displaySteps)
+      ToDo.RouteOrdering.FormatRouteHeader(routeSteps, displayTaskCount)
     windows.frame.routeEstimate:ClearAllPoints()
     local routeHeaderOffset = ToDo.RouteProgress.goalSearchActive and -104 or -78
     local routeListOffset = ToDo.RouteProgress.goalSearchActive and -122 or -96
@@ -1181,6 +1206,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         while displaySteps[displayStepIndex]
           and displaySteps[displayStepIndex].type == "travel" do
           addItem({ kind = "travel", displayStep = displaySteps[displayStepIndex] }, 38)
+          displayStepIndex = displayStepIndex + 1
+        end
+        if displaySteps[displayStepIndex]
+          and displaySteps[displayStepIndex].type == "zone" then
+          addItem({ kind = "zone", displayStep = displaySteps[displayStepIndex] }, 18)
           displayStepIndex = displayStepIndex + 1
         end
         local taskDisplayStep = displaySteps[displayStepIndex]

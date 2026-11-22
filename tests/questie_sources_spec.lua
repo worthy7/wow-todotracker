@@ -428,7 +428,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
               areaIdToUiMapId = { [100] = 101 },
               areaIdToUiMapIdOverride = {},
               dungeons = {
-                [100] = { "Test Dungeon", nil, 101, { { 101, 50, 50 } } },
+                [100] = { "Test Dungeon", nil, 100, { { 100, 50, 50 } } },
               },
             },
           }

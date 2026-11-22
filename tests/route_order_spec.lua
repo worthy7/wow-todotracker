@@ -126,10 +126,14 @@ return function(Harness, fixtures, loadAddonChunk)
     settings.routeDisplays = {
       blizzardWaypoint = false, mapWiseRoute = true, tomTomArrow = true,
     }
-    local flightMaster = { c = 0, x = 10, y = 10, zone = "1429", mx = 0.4, my = 0.6 }
+    local flightMaster = { c = 0, x = 10, y = 10, zone = "1429", mx = 0.4, my = 0.6,
+      n = "Stormwind" }
     local task = { c = 0, x = 1000, y = 1000, zone = "1436", mx = 0.5, my = 0.5 }
     planner.RouteOrdering.TravelPath = function(from)
-      if from.x < 500 then return { { k = "flight", a = flightMaster, b = { c = 0, x = 990, y = 990 } } } end
+      if from.x < 500 then
+        return { { k = "flight", a = flightMaster,
+          b = { c = 0, x = 990, y = 990, n = "Sentinel Hill" } } }
+      end
       return {}
     end
     table.insert(captured.read.Route(), {
@@ -141,7 +145,8 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(routed, message)
     Harness.assertEqual(1429, waypoints[#waypoints].map, "the arrow points at the flight master")
     Harness.assertEqual(0.4, waypoints[#waypoints].x)
-    Harness.assertStringContains(waypoints[#waypoints].title, "Flight master for Red Silk Bandanas")
+    Harness.assertEqual("ToDo Tracker: Fly: Stormwind -> Sentinel Hill",
+      waypoints[#waypoints].title)
     Harness.assertEqual(flightMaster, mapWiseGoals[#mapWiseGoals], "MapWise walks only to the flight master")
 
     local shown, routed = #waypoints, #mapWiseGoals
@@ -2741,6 +2746,32 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(generalUnmapped, visibleGroups[1].items[1])
   end)
 
+  Harness.test("route list inserts a header where the zone or dungeon changes", function()
+    local game = fixtures.FakeWoWClient.new()
+    local planner = loadPlanner(game)
+    local names = { [1429] = "Elwynn Forest", [1436] = "Westfall" }
+    game.C_Map.GetMapInfo = function(mapID) return { name = names[mapID] } end
+    local entry = { kind = "dungeonEntry", routeKey = "dungeon-entry:vc",
+      dungeonName = "The Deadmines", point = { c = 0, x = 3, y = 0, zone = "1436" } }
+    local stops = {
+      { kind = "turnin", point = { c = 0, x = 0, y = 0, zone = "1429" } },
+      { kind = "objective", point = { c = 0, x = 1, y = 0, zone = "1429" } },
+      { kind = "objective", point = { c = 0, x = 2, y = 0, zone = "1436" } },
+      entry,
+      { kind = "objective", requiredStopKeys = { entry.routeKey },
+        point = { c = 0, x = 3, y = 0, zone = "1436" } },
+      { kind = "turnin", point = { c = 0, x = 4, y = 0, zone = "1436" } },
+    }
+    local headers = {}
+    for _, displayStep in ipairs(planner.RouteOrdering.BuildDisplaySteps(stops, {})) do
+      if displayStep.type == "zone" then
+        headers[#headers + 1] = displayStep.stepIndex .. ":" .. displayStep.name
+      end
+    end
+    Harness.assertEqual("1:Elwynn Forest,3:Westfall,5:The Deadmines,6:Westfall",
+      table.concat(headers, ","))
+  end)
+
   Harness.test("objective route selects the closest real point to the previous task", function()
     local previousPoint = { c = 0, x = 100, y = 0, name = "previous task" }
     local closestPoint = { c = 0, x = 120, y = 0, name = "closest objective point" }
@@ -3300,6 +3331,27 @@ return function(Harness, fixtures, loadAddonChunk)
       ToDo.RouteEventPolicy.ReadQuestLogEntryCount(ToDo.Ports.Get("wow")), route)
     Harness.assertEqual(1, overflowIndex)
     Harness.assertEqual(42, peak)
+  end)
+
+  Harness.test("abandon advice ranks held quests that are easiest to take again", function()
+    local state = {
+      activeQuests = { [7] = { title = "Bag start" }, [8] = true, [9] = true,
+        [10] = true, [11] = true },
+      bagItems = { [700] = 1 },
+      questObjectives = { [9] = { { current = 2, required = 5 } } },
+    }
+    local route = {
+      { kind = "turnin", questID = 11,
+        point = { recordID = 55, locationEntityType = "npc" } },
+    }
+    local starters = { [7] = { items = { 700 } }, [8] = { npcs = { 55 } } }
+    local candidates = ToDo.ActionState.AbandonCandidates(state, route,
+      function(questID) return starters[questID] end)
+    local order = {}
+    for index, candidate in ipairs(candidates) do order[index] = candidate.questID end
+    Harness.assertEqual("7,8,10,9", table.concat(order, ","))
+    Harness.assertEqual("Bag start", candidates[1].title)
+    Harness.assertEqual("its quest giver is on the route", candidates[2].reason)
   end)
 
   Harness.test("a planned book hand-in follows its pickup task", function()

@@ -105,9 +105,10 @@ source evaluation.
   routeable future objectives and hand-in. Those stages are gated until the
   pickup is confirmed. Optional quest filtering selects the pickup as a chain:
   if it is retained, all of its planned stages are retained; if it is omitted,
-  its future stages are omitted too. Planning ignores the 25-quest log limit;
-  when the route would exceed it, the build status names the first step where
-  quests must be abandoned or turned in first.
+  its future stages are omitted too. Planning keeps route quests within the
+  40-quest log; when held quests outside the route would overflow it, the
+  build status names the first step that needs room and the quests easiest to
+  abandon and take again.
 - On confirmed acceptance, projected stages are matched to the live objective
   tasks by stable route keys and activated in their existing positions. The
   optimizer is skipped when the projected and live task sets reconcile

@@ -124,6 +124,23 @@ return function(Harness)
       Harness.assertEqual(-129.85125732421875, preview.stateSnapshot.state.worldPosition.y)
     end)
 
+    Harness.test("lvl48 unmapped tasks are limited to chains beyond the planning window", function()
+      local preview = runtime:get_candidates(service.LoadNamedStates().lvl48)
+      -- 3372/3566 follow level-55 Dwarven Justice; 97029 follows level-60
+      -- The Ancient Hilt; both predecessors are outside the window.
+      local expected = { [3372] = true, [3566] = true, [97029] = true }
+      local rows = 0
+      for _, group in ipairs(preview.unmapped or {}) do
+        for _, row in ipairs(group.items or {}) do
+          rows = rows + 1
+          local questID = type(row.task) == "table" and tonumber(row.task.questID)
+          Harness.assertTrue(questID and expected[questID],
+            tostring(row.title) .. ": " .. tostring(row.reason))
+        end
+      end
+      Harness.assertEqual(10, rows)
+    end)
+
     Harness.test("replaying the first all-task candidate branch reaches completion", function()
       local state = service.LoadNamedStates().lvl1human
       local firstBranchRuntime = service.NewRuntime()

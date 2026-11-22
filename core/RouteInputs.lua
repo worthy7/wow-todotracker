@@ -54,15 +54,21 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
           if source.filter then filter = source.filter(stop) end
           if filter and isEnabled(filter) then stops[#stops + 1] = stop end
         end
-        missing = missing + data.missing
+        local filteredRows = 0
         for _, row in ipairs(data.unmapped) do
           local filter = source.id
           if source.filter and source.filterUnmapped == true
             and type(row.task) == "table" then
             filter = source.filter(row.task)
           end
-          if filter and isEnabled(filter) then unmapped[#unmapped + 1] = row end
+          if filter and isEnabled(filter) then
+            unmapped[#unmapped + 1] = row
+          else
+            filteredRows = filteredRows + 1
+          end
         end
+        -- Filtered-out unmapped tasks are excluded, not missing.
+        missing = missing + math.max(0, data.missing - filteredRows)
         warnings[source.id] = data.warning
         if data.warning and source.warningLabel
           and (not source.warnOnlyWithoutRows or #data.unmapped == 0) then
@@ -80,8 +86,16 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
   end
   local stages, _, warning, stageUnmapped = attachFutureStages(pickups, stops)
   if type(stages) == "table" then
+    local entryKeys = {}
+    for _, stop in ipairs(stops) do
+      if stop.kind == "dungeonEntry" then entryKeys[stop.routeKey] = true end
+    end
     for _, stop in ipairs(stages) do
-      if stop.futureQuestStage then
+      -- Shared dungeon entries are not quest stages, but future stages inside
+      -- the dungeon still require them.
+      local newEntry = stop.kind == "dungeonEntry" and not entryKeys[stop.routeKey]
+      if newEntry then entryKeys[stop.routeKey] = true end
+      if stop.futureQuestStage or newEntry then
         local filter = futureStageSource(stop)
         if not filter or isEnabled(filter) then stops[#stops + 1] = stop end
       end
@@ -119,13 +133,14 @@ function Inputs.ApplyPlanningWindow(stops, unmapped, plan, player)
   return filtered, maximum, outsideCount, missingCount
 end
 
-function Inputs.ResolvePrerequisites(stops, unmapped, missing)
+function Inputs.ResolvePrerequisites(stops, unmapped, missing, conditionalStops)
   local addUnmapped = ToDo.QuestStopCollector.AddUnmapped
   for _ = #unmapped + 1, missing do
     addUnmapped(unmapped, "Other tasks", "Unmapped source task",
       "The source returned no more specific task name or mapping reason.")
   end
-  local retained, blocked = ToDo.RouteOptimizer.PruneBlockedPrerequisiteStops(stops)
+  local retained, blocked = ToDo.RouteOptimizer.PruneBlockedPrerequisiteStops(
+    stops, conditionalStops)
   for _, row in ipairs(blocked) do
     local stop = row.stop
     addUnmapped(unmapped, "Ordering prerequisites",

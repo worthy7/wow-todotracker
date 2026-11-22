@@ -101,6 +101,24 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     Discovery.RelevantQuestIDs(
       goalPlan, goalState, initialAvailability, provider,
       includeAllNewQuestsForAllTasks)
+  -- Routed parents gain child hand-in prerequisites below, so their child
+  -- quests (often repeatable) must be discoverable too.
+  local childSeenParents = {}
+  for _, stop in ipairs(routeStops or {}) do
+    local parentQuestID = tonumber(stop.questID)
+    if parentQuestID and not childSeenParents[parentQuestID] then
+      childSeenParents[parentQuestID] = true
+      local parent = provider:GetQuest(parentQuestID)
+      for _, childQuestID in ipairs(type(parent) == "table"
+          and type(parent.childQuests) == "table" and parent.childQuests or {}) do
+        childQuestID = tonumber(childQuestID)
+        if childQuestID and childQuestID > 0 then
+          requiredChildQuestIDs[childQuestID] = true
+          relevantQuestIDs[childQuestID] = true
+        end
+      end
+    end
+  end
   if not Number(tonumber(planningMaxQuestLevel)) then
     local levelError
     planningMaxQuestLevel, levelError =

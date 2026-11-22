@@ -922,6 +922,18 @@ local function markDungeonEntrance(point, dungeonID, dungeonName)
   return point
 end
 
+-- ZoneDB entrances are { areaID, x, y }; the area must map to a UI map.
+local function dungeonEntrancePoint(areaMap, entrance, name)
+  if type(entrance) ~= "table" then return nil end
+  local areaID, x, y = tonumber(entrance[1]), tonumber(entrance[2]), tonumber(entrance[3])
+  local mapID = areaID and tonumber(areaMap[areaID] or areaMap[tostring(areaID)])
+  if not number(mapID) or not number(x) or not number(y)
+    or x < 0 or x > 100 or y < 0 or y > 100 then
+    return nil
+  end
+  return worldPoint(mapID, x / 100, y / 100, name)
+end
+
 local function npcPoints(lib, areaMap, info, includeHostile, projectedState,
     includeDungeonEntrances, cachedDungeons)
   if not info or (not includeHostile and not friendlyToPlayer(info, projectedState))
@@ -937,24 +949,18 @@ local function npcPoints(lib, areaMap, info, includeHostile, projectedState,
           local entrances, dungeonID, dungeonName =
             dungeonLocations(lib, areaID, cachedDungeons)
           for _, entrance in ipairs(entrances) do
-            local entranceMap = type(entrance) == "table" and tonumber(entrance[1])
-            local entranceX = type(entrance) == "table" and tonumber(entrance[2])
-            local entranceY = type(entrance) == "table" and tonumber(entrance[3])
-            if number(entranceMap) and number(entranceX) and number(entranceY) then
-              local point = worldPoint(entranceMap,
-                entranceX / 100, entranceY / 100, info.name)
-              if point then
-                markDungeonEntrance(point, dungeonID, dungeonName)
-                point.targetName = info.name
-                point.recordID = info.id
-                point.locationEntityType = "npc"
-                local key = pointKey(point)
-                if not seen[key] then
-                  seen[key] = true
-                  points[#points + 1] = point
-                end
-                usedDungeonEntrance = true
+            local point = dungeonEntrancePoint(areaMap, entrance, info.name)
+            if point then
+              markDungeonEntrance(point, dungeonID, dungeonName)
+              point.targetName = info.name
+              point.recordID = info.id
+              point.locationEntityType = "npc"
+              local key = pointKey(point)
+              if not seen[key] then
+                seen[key] = true
+                points[#points + 1] = point
               end
+              usedDungeonEntrance = true
             end
           end
         elseif number(mapID) and mapID > 0
@@ -2254,20 +2260,14 @@ questEntityPoints = function(kind, ids, label)
               if (x == -1 or y == -1) and number(areaID) then
                 local entrances, dungeonID, dungeonName = dungeonLocations(lib, areaID)
                 for _, entrance in ipairs(entrances) do
-                  local entranceMap = type(entrance) == "table" and tonumber(entrance[1])
-                  local entranceX = type(entrance) == "table" and tonumber(entrance[2])
-                  local entranceY = type(entrance) == "table" and tonumber(entrance[3])
-                  if number(entranceMap) and number(entranceX) and number(entranceY) then
-                    local point = worldPoint(entranceMap,
-                      entranceX / 100, entranceY / 100, name or label)
-                    if point then
-                      point.recordID = id
-                      point.targetName = name
-                      point.locationEntityType = "object"
-                      markDungeonEntrance(point, dungeonID, dungeonName)
-                      entityPoints[#entityPoints + 1] = point
-                      usedDungeonEntrance = true
-                    end
+                  local point = dungeonEntrancePoint(areaMap, entrance, name or label)
+                  if point then
+                    point.recordID = id
+                    point.targetName = name
+                    point.locationEntityType = "object"
+                    markDungeonEntrance(point, dungeonID, dungeonName)
+                    entityPoints[#entityPoints + 1] = point
+                    usedDungeonEntrance = true
                   end
                 end
               elseif number(mapID) and mapID > 0 and number(x) and number(y)
@@ -2319,9 +2319,11 @@ local function questRelationPoints(api, questID, relationName)
     for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
     for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
   end
-  local objectPoints, _, objectNames = questEntityPoints("object", relation[2])
+  local objectPoints, _, objectNames, objectEntrance =
+    questEntityPoints("object", relation[2])
   for _, point in ipairs(objectPoints or {}) do points[#points + 1] = point end
   for _, name in ipairs(objectNames or {}) do names[#names + 1] = name end
+  usedDungeonEntrance = usedDungeonEntrance or objectEntrance == true
 
   if relationName == "startedBy" then
     for _, itemID in ipairs(type(relation[3]) == "table" and relation[3] or {}) do

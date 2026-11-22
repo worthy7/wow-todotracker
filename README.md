@@ -172,8 +172,12 @@ The **Task grouping** button in Target Goals controls area sweeps:
   when the objectives finished.
 - **Off**: every task is planned individually.
 
-Planning ignores the 25-quest log limit. If the route would exceed it, the
-build status names the first step where you need to abandon or turn in quests.
+Planning enforces the 40-quest log: a pickup waits until hand-ins free a slot.
+Held quests that the route never works on do not take planner slots. If they
+would overflow the real log, the build status names the first step where you
+need room and lists those quests easiest to take again first: started by an
+item in your bags, then by a quest giver the route visits, then quests without
+objective progress.
 
 When a quest objective has no known location, the planner can use locations
 from its other objectives as an approximate search area. This is an assumption,
