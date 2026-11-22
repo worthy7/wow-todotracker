@@ -239,7 +239,12 @@ function GoalPlanner.FilterStops(stops, plan, state, relevantQuestIDs)
     end
   end
 
-  for stop in pairs(selected) do addDependencies(selected, stopsByKey, stop) end
+  -- addDependencies inserts into selected, so expand from a fixed root list.
+  local roots = {}
+  for _, stop in ipairs(stops or {}) do
+    if selected[stop] then roots[#roots + 1] = stop end
+  end
+  for _, stop in ipairs(roots) do addDependencies(selected, stopsByKey, stop) end
   local filtered = {}
   for _, stop in ipairs(stops or {}) do
     if selected[stop] then filtered[#filtered + 1] = stop end

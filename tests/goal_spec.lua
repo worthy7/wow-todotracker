@@ -1935,6 +1935,29 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(handIn, filtered[2])
   end)
 
+  Harness.test("level goal filtering keeps every hand-in's collect objective", function()
+    local stops = {}
+    for questID = 1, 300 do
+      stops[#stops + 1] = {
+        kind = "objective",
+        questID = questID,
+        routeKey = "quest-objective:" .. questID,
+      }
+      stops[#stops + 1] = {
+        kind = "turnin",
+        questID = questID,
+        routeKey = "quest-turnin:" .. questID,
+        requiredStopKeys = { "quest-objective:" .. questID },
+      }
+    end
+
+    local filtered = Planner.FilterStops(stops, {
+      goals = { { id = 1, type = Goals.TYPE_LEVEL, target = 10 } },
+    }, { level = 1, completedQuests = {} })
+
+    Harness.assertEqual(#stops, #filtered)
+  end)
+
   Harness.test("candidate preview recognizes a quest already accepted in the selected state", function()
     local state = ToDo.ActionState.Create({
       level = 1,
