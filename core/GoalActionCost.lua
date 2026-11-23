@@ -57,7 +57,6 @@ function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
     return nil, "The estimated task duration is invalid for "
       .. tostring(stop.questTitle or stop.kind) .. ".", nil
   end
-
   local destination = stop.point
   if stop.noLocation ~= true and not hasWorldPoint(destination)
     and (type(options.closestStopPointForState) == "function"
@@ -70,6 +69,19 @@ function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
       resolvedPoint = options.closestStopPoint(stop, fromPoint)
     end
     destination = resolvedPoint
+  end
+  if stop.noLocation ~= true and not hasWorldPoint(destination)
+    and stop.dungeonRegionKey then
+    local bestSeconds
+    for _, point in ipairs(stop.points or {}) do
+      if hasWorldPoint(point) then
+        local seconds = estimateTravel(travelTime, fromPoint, point,
+          stop.questTitle or stop.kind, options)
+        if seconds and (not bestSeconds or seconds < bestSeconds) then
+          destination, bestSeconds = point, seconds
+        end
+      end
+    end
   end
   local projection = ToDo.QuestXPProjection
   local isInstant = stop.objectiveTaskType == "collect"

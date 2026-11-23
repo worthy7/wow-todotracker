@@ -55,14 +55,6 @@ local function actionIsDone(options, index)
   return options.isDone(index)
 end
 
-local function addDependents(context, stop, index)
-  for _, key in ipairs(stop.requiredStopKeys or {}) do
-    local list = context.dependents[key] or {}
-    context.dependents[key] = list
-    list[#list + 1] = index
-  end
-end
-
 -- Every held quest occupies a log slot, so pickups wait until hand-ins (or
 -- the player's abandons) free one. States copy activeQuests on write, so the
 -- table identifies the count.
@@ -72,23 +64,6 @@ local function questLogCount(context, activeQuests)
   count = 0
   for _ in pairs(activeQuests) do count = count + 1 end
   context.questLogCounts[activeQuests] = count
-  return count
-end
-
--- Counts the pending work of held quests that needs this dungeon entry:
--- not-done stops (other than pickups) requiring it whose quest is active.
-function GoalActionProvider.PendingEntryDependents(stop, node, context, options)
-  local active = type(node.state) == "table"
-    and type(node.state.activeQuests) == "table" and node.state.activeQuests
-    or {}
-  local count = 0
-  for _, index in ipairs(context.dependents[stop.routeKey] or {}) do
-    local dependent = context.actions[index].stop
-    if dependent.kind ~= "availableQuest" and not actionIsDone(options, index)
-      and active[tonumber(dependent.questID)] then
-      count = count + 1
-    end
-  end
   return count
 end
 
@@ -123,7 +98,7 @@ function GoalActionProvider.CreateContext(route)
   local context = {
     routeKeyIndices = {},
     actions = {},
-    dependents = {},
+    blockedDependencies = {},
     questLogCounts = setmetatable({}, { __mode = "k" }),
     catalog = objectiveCatalog(route),
   }
@@ -135,7 +110,6 @@ function GoalActionProvider.CreateContext(route)
   end
   for index, stop in ipairs(route or {}) do
     context.actions[index] = actionDefinition(stop, index)
-    addDependents(context, stop, index)
   end
   return context
 end
@@ -162,9 +136,26 @@ function GoalActionProvider.AppendDiscoveredStops(route, context, stops)
   end
   for _, index in ipairs(addedIndices) do
     context.actions[index] = actionDefinition(route[index], index)
-    addDependents(context, route[index], index)
   end
   return appended, nil, discoveredQuestIDs
+end
+
+-- A blocked prerequisite remains blocked while its done bit and the relevant
+-- quest snapshot are unchanged. Reducer transitions copy quest snapshots.
+function GoalActionProvider.HasUnchangedBlockedDependency(index, node, context, options)
+  local blocked = context.blockedDependencies[index]
+  if not blocked then return false end
+  local dependencyIndex = context.routeKeyIndices[blocked.key]
+  if blocked.missing then return dependencyIndex == nil end
+  if dependencyIndex ~= blocked.index then return false end
+  if actionIsDone(options, dependencyIndex) then return false end
+  local state, questID = node.state, blocked.questID
+  return type(state.activeQuests) == "table"
+    and type(state.completedQuests) == "table"
+    and type(state.questObjectives) == "table"
+    and state.activeQuests[questID] == blocked.active
+    and state.completedQuests[questID] == blocked.completed
+    and state.questObjectives[questID] == blocked.objectives
 end
 
 function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, context, options)
@@ -176,10 +167,7 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   if type(action) ~= "table" or action.stop ~= stop then
     action = actionDefinition(stop, index)
   end
-  -- A dungeon entry can be repeated after leaving; its done bit only records
-  -- that it was used.
-  local isEntry = stop.kind == "dungeonEntry"
-  if not isEntry and actionIsDone(options, index) then return nil end
+  if actionIsDone(options, index) then return nil end
   if stop.kind == "availableQuest" and context and context.questLogCounts
     and type(node.state.activeQuests) == "table"
     and questLogCount(context, node.state.activeQuests)
@@ -197,23 +185,31 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
   for _, key in ipairs(action.requiredStopKeys) do
     local dependencyIndex = context.routeKeyIndices[key]
     local dependency = dependencyIndex and context.actions[dependencyIndex]
-    if type(dependency) ~= "table" then return nil end
-    if dependency.stop.kind == "dungeonEntry" then
-      if node.state.insideDungeon ~= key then return nil end
-    elseif not actionIsDone(options, dependencyIndex)
+    if type(dependency) ~= "table" then
+      context.blockedDependencies[index] = { key = key, missing = true }
+      return nil
+    end
+    if not actionIsDone(options, dependencyIndex)
       and not stopSatisfiedByState(dependency.stop, node.state) then
+      local questID = tonumber(dependency.stop.questID)
+      if questID and type(node.state.activeQuests) == "table"
+        and type(node.state.completedQuests) == "table"
+        and type(node.state.questObjectives) == "table" then
+        context.blockedDependencies[index] = {
+          key = key, index = dependencyIndex, questID = questID,
+          active = node.state.activeQuests[questID],
+          completed = node.state.completedQuests[questID],
+          objectives = node.state.questObjectives[questID],
+        }
+      end
       return nil
     end
   end
+  context.blockedDependencies[index] = nil
 
   local requiredLevel = action.requiredPlayerLevel
   if requiredLevel and (tonumber(node.state.level) or 0) < requiredLevel then
     return nil, nil, "levelBlocked"
-  end
-  -- Entering a dungeon is only useful for held quests' work inside it.
-  if isEntry and (node.state.insideDungeon == stop.routeKey
-    or GoalActionProvider.PendingEntryDependents(stop, node, context, options) == 0) then
-    return nil
   end
   -- Candidate ranking only needs the gates; the chosen action is simulated
   -- when it is expanded.
@@ -224,7 +220,7 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
     return nil, "The goal action simulation module is unavailable."
   end
   local actions = options.captureActions == true and {} or nil
-  local nextState, nextXPState, _, transitionError =
+  local nextState, nextXPState, projectedXP, transitionError =
     actionModel.ApplyStop(node.state, stop, node.xpState, context.catalog, true,
       options.xpProjectionCache, actions, {
         copyOnWrite = true,
@@ -238,6 +234,7 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
     stop = stop,
     state = nextState,
     xpState = nextXPState,
+    projectedXP = projectedXP,
     actions = actions,
     noLocation = action.noLocation,
   }

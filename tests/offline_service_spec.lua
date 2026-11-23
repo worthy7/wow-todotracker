@@ -97,6 +97,114 @@ return function(Harness)
   if RUN_REAL_DATA_TESTS == true then
     local runtime = service.NewRuntime()
 
+    Harness.test("saved library quests collect books without misidentifying starters or purchases", function()
+      local state = service.LoadNamedStates()
+        .should_not_plan_to_buy_unique_item_objectives_in_AH_and_book_is_not_quest_start
+      Harness.assertNotNil(state)
+      local preview = runtime:get_candidates(state)
+      local pickup, otherPickup, objective
+      for _, candidate in ipairs(preview.candidates or {}) do
+        if candidate.routeKey == "quest-accept:79951" then pickup = candidate
+        elseif candidate.routeKey == "quest-accept:79953" then otherPickup = candidate
+        elseif candidate.routeKey == "quest-objective:79953:goal:1:1" then objective = candidate end
+      end
+      Harness.assertNotNil(pickup)
+      Harness.assertNotNil(otherPickup)
+      Harness.assertEqual("Garion Wendell", pickup.point.targetName)
+      Harness.assertEqual("Garion Wendell", otherPickup.point.targetName)
+      local taskSnapshot = runtime:get_tasks(state)
+      local foundTasks = {}
+      for _, task in ipairs(taskSnapshot.tasks) do
+        if task.questID == 79951 or task.questID == 79953 then
+          Harness.assertEqual("Garion Wendell", task.locationName)
+          foundTasks[task.questID] = true
+        end
+      end
+      Harness.assertTrue(foundTasks[79951] and foundTasks[79953])
+      Harness.assertNotNil(objective, "the book can be collected before accepting its quest")
+      Harness.assertEqual("lootItem", objective.actions[1].type)
+      Harness.assertEqual(215824, objective.actions[1].itemID)
+      Harness.assertEqual("farming", objective.point.itemSourceCategory)
+      Harness.assertEqual("1435", tostring(objective.point.zone))
+      Harness.assertTrue(math.abs(objective.point.mx - 0.614) < 0.0001)
+      Harness.assertTrue(math.abs(objective.point.my - 0.224) < 0.0001)
+      local prefix = { { routeKey = objective.routeKey, hearthstone = false } }
+      local afterCollection = runtime:get_candidates(state, { prefix = prefix })
+      local accept
+      for _, candidate in ipairs(afterCollection.candidates or {}) do
+        if candidate.routeKey == "quest-accept:79953" then accept = candidate end
+      end
+      Harness.assertNotNil(accept)
+      Harness.assertEqual("Garion Wendell", accept.point.targetName)
+      prefix[2] = { routeKey = accept.routeKey, hearthstone = false }
+      local afterAcceptance = runtime:get_candidates(state, { prefix = prefix })
+      local turnIn
+      for _, candidate in ipairs(afterAcceptance.candidates or {}) do
+        if candidate.routeKey == "quest-turnin:79953" then turnIn = candidate end
+      end
+      Harness.assertNotNil(turnIn, "the precollected book should make the quest ready")
+      Harness.assertEqual("Garion Wendell", turnIn.point.targetName)
+    end)
+
+    Harness.test("saved library book objective is a future objective rather than a quest pickup", function()
+      local saved = service.LoadNamedStates()
+        .should_not_plan_to_buy_unique_item_objectives_in_AH_and_book_is_not_quest_start
+      runtime:get_state(saved)
+      local addon = runtime._runtime.Addon()
+      local codec = addon.FakeWoWState
+      local decoded = assert(codec.Decode(saved))
+      Harness.assertEqual(1, decoded.bags[215820], "saved state already has the book")
+      decoded.bags[215820] = nil
+      local state = assert(codec.Encode(decoded))
+      local preview = runtime:get_candidates(state)
+      local book, pickup
+      for _, candidate in ipairs(preview.candidates or {}) do
+        if candidate.routeKey == "quest-objective:79951:goal:1:1" then book = candidate
+        elseif candidate.routeKey == "quest-accept:79951" then
+          Harness.assertEqual("Garion Wendell", candidate.point.targetName)
+          pickup = candidate
+        end
+      end
+      Harness.assertNotNil(book, "the unowned book must be available before quest acceptance")
+      Harness.assertEqual("objective", book.stop.kind)
+      Harness.assertEqual(215820, book.stop.objectiveItemID)
+      Harness.assertTrue(book.stop.futureQuestStage)
+      Harness.assertEqual("lootItem", book.actions[1].type)
+      Harness.assertEqual(215820, book.actions[1].itemID)
+      Harness.assertEqual("Scrolls", book.point.targetName)
+      Harness.assertEqual(423899, book.point.recordID)
+      local _, label = addon.RouteOrdering.TaskLabels(book.stop)
+      Harness.assertStringContains(label, "Future:")
+      Harness.assertFalse(label:find("Pick up quest", 1, true) ~= nil)
+      local wow = addon.Ports.Get("wow")
+      local previousTooltip = wow.GameTooltip
+      local tooltip = { lines = {} }
+      function tooltip:SetOwner() end
+      function tooltip:AddLine(text) self.lines[#self.lines + 1] = text end
+      function tooltip:Show() end
+      wow.GameTooltip = tooltip
+      local ok, shown = pcall(addon.QuestOpening.ShowStepTooltip, {}, book.stop)
+      wow.GameTooltip = previousTooltip
+      Harness.assertTrue(ok, shown)
+      Harness.assertTrue(shown)
+      Harness.assertEqual("Task: Objective (future)", tooltip.lines[2])
+      Harness.assertNotNil(pickup)
+      Harness.assertEqual("availableQuest", pickup.stop.kind)
+      Harness.assertEqual("Garion Wendell", pickup.point.targetName)
+      local _, pickupLabel = addon.RouteOrdering.TaskLabels(pickup.stop)
+      Harness.assertEqual("Pick up quest", pickupLabel)
+      local afterCollection = runtime:get_candidates(state, {
+        prefix = { { routeKey = book.routeKey, hearthstone = false } },
+      })
+      for _, candidate in ipairs(afterCollection.candidates or {}) do
+        if candidate.routeKey == "quest-accept:79951" then
+          Harness.assertEqual("Garion Wendell", candidate.point.targetName)
+          return
+        end
+      end
+      error("the quest pickup should remain available after collecting the book")
+    end)
+
     Harness.test("Lua candidate distances match live Forever world coordinates", function()
       local preview = runtime:get_candidates(service.LoadNamedStates().lvl1human)
       local willem, distant, nearest

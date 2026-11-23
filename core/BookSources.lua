@@ -9,6 +9,7 @@ local BookSources = {}
 ToDo.BookSources = BookSources
 local catalogProvider
 local catalogDefinitions
+local catalogByQuest, catalogByItem
 
 -- OneForAll documents the faction librarians but does not expose a runtime location API.
 local defaultLibrarians = {
@@ -72,11 +73,17 @@ local function bookDefinitions(oneForAll)
   if catalogProvider ~= oneForAll then
     catalogProvider = oneForAll
     catalogDefinitions = {}
+    catalogByQuest, catalogByItem = {}, {}
     for _, book in ipairs(oneForAll.BOOKS) do
       if type(book) == "table" then
         local definition = {}
         for key, value in pairs(book) do definition[key] = value end
         catalogDefinitions[#catalogDefinitions + 1] = definition
+        if definition.status ~= "not-in-forever" then
+          local questID, itemID = tonumber(definition.questId), tonumber(definition.itemId)
+          if questID then catalogByQuest[questID] = definition end
+          if itemID then catalogByItem[itemID] = definition end
+        end
       end
     end
   end
@@ -97,6 +104,16 @@ local function runtimeBookDefinitions(oneForAll)
     end
   end
   return bookDefinitions(oneForAll)
+end
+
+function BookSources.FindByQuest(questID)
+  local books = bookDefinitions(integration("oneForAll"))
+  return books and catalogByQuest[tonumber(questID)] or nil
+end
+
+function BookSources.FindByItem(itemID)
+  local books = bookDefinitions(integration("oneForAll"))
+  return books and catalogByItem[tonumber(itemID)] or nil
 end
 
 function BookSources.GetCatalog()
@@ -373,6 +390,16 @@ local function makePoint(oneForAll, zone, x, y, name, explicitMapID)
     return nil, "ToDo Tracker could not resolve the book location to a world point."
   end
   return point
+end
+
+function BookSources.GetBookPoint(book)
+  if type(book) ~= "table" then return nil, "A book definition is required." end
+  local oneForAll = integration("oneForAll")
+  if type(oneForAll) ~= "table" then return nil, "OneForAll book data is unavailable." end
+  local point, reason = makePoint(oneForAll, book.zone, book.x, book.y,
+    book.container or book.subzone or book.zone or book.name)
+  if point then point.locationSource = "OneForAll book catalog" end
+  return point, reason
 end
 
 function BookSources.CollectStops(api, includePickups, includeTurnIns, projection,

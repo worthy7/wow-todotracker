@@ -74,10 +74,10 @@ explicit projected flight profile. Cross-continent transport coverage remains.
 World-context tests also cover a clearly marked approximate dungeon-entrance
 route origin when the client cannot provide an in-instance player position.
 The real quest 2398 test checks that a hand-in whose finisher is inside a
-dungeon gets an "Enter <dungeon>" step (with the dungeon time estimate) that
-the hand-in requires. OneForAll's quest mapping is preferred; otherwise the
-step uses QuestieDB's entrance under a `questie:<dungeonID>` key, which the
-already-inside-dungeon removal does not match. Pickups work the same way when
+dungeon gets an "Enter <dungeon>" step that the hand-in requires. Dungeon
+traversal is charged on an explicit exit, not the entry. OneForAll's quest
+mapping is preferred; otherwise the step uses QuestieDB's entrance under a
+`questie:<dungeonID>` key. Pickups work the same way when
 the starter, or the mob dropping the starter item, is inside a dungeon (for
 example The Unsent Letter, 373, from VanCleef): the pickup requires the
 dungeon's entry step, so it is planned during the dungeon visit.
@@ -415,8 +415,19 @@ The browser, Lua runtime, and usage instructions live in
   `"replace"`. Search states are memoized by quest content, so transposed
   hand-ins reaching the same state merge. At the limit it publishes a
   replay-verified partial route and continues searching other branches for a
-  faster partial route or a complete solution. Partial routes remain labeled
+  deeper (then faster) partial route or a complete solution. A dead end, where
+  no remaining task can be done before the limit, is published the same way
+  and labeled "no further task can be done". Partial routes remain labeled
   incomplete. Complete their steps and rebuild to plan the remaining work.
+  Route replay simulates a located-elsewhere (`noLocation`) objective with its
+  own targets before borrowing the previous stop's point for display, so mob
+  XP matches the search. The task-to-task travel bounds behind the remaining-
+  travel lower bound are built lazily, a row per task on first use, so the
+  first dive does not wait on the quadratic table.
+  Blocked prerequisite checks reuse unchanged per-quest snapshots, while
+  completion bits and newly discovered prerequisites
+  invalidate the relevant checks. `incrementalEligibility = false` disables
+  this optimization for comparison; ranking still uses the current position.
   It memoizes up to 50,000 states before
   clearing the cache, which affects pruning efficiency but not completeness.
   The offline route runner uses a 10,000-expansion diagnostic
@@ -498,6 +509,13 @@ The browser, Lua runtime, and usage instructions live in
   vendors, such as quest 719's Ryedol's Lucky Pick and Shadow Hunter Knife)
   have no Auction House option and are not precollectable; vendor-sold
   MULTI_DROP items and crafted objective gear stay precollectable.
+- Localized unique-item tooltips suppress vendor, Auction House and crafting
+  alternatives without blocking farming or precollection. A saved-state
+  candidate sweep checks library books 79951 and 79953: the librarian starts
+  the quests, the latter book is collected at its catalogued location before
+  acceptance, and the precollected book enables its hand-in. A copy of the
+  saved state with book 215820 removed verifies that its Scrolls location is
+  a future objective, including the route label and tooltip, not a quest pickup.
 - Buying a collect objective from the Auction House costs no activity time, and
   the goal action cost picks an Auction House candidate over the travel-closest
   farm when its travel beats the farm's travel plus farming time.
@@ -505,10 +523,11 @@ The browser, Lua runtime, and usage instructions live in
   match (ignoring a leading "The"), so a quest mapped only by QuestieDB and one
   mapped by OneForAll share a single `dungeon-entry:<key>` step. Wing-split
   instances such as Scarlet Monastery keep separate QuestieDB keys.
-- A dungeon entry applies only while a held quest has unfinished work inside
-  (not for the quest that creates it or a pickup inside). In-dungeon work
-  requires being inside; any outside step leaves, and the entry can then be
-  applied again.
+- Dungeon work uses travel regions rather than selectable entry/exit actions.
+  Entering costs 40 minutes, leaving adds no traversal cost, and a later
+  re-entry costs another 40 minutes. Tests cover interior pickups, starting
+  and finishing inside, repeat visits, dynamic discovery, hearthstone, replay,
+  and displayed entry/exit travel guidance.
 - Quest items sold only by vendors (Dry Times, 116) get vendor-category
   objective stops with no activity time, not the quest hand-in fallback.
 - A travel model built inside the route-build coroutine skips work-slice yields

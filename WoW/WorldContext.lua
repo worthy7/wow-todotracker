@@ -139,17 +139,21 @@ local function dungeonEntranceAnchor(game)
   end
 
   local function normalizedName(value)
-    return type(value) == "string" and value:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    return type(value) == "string" and value:lower():gsub("^%s+", "")
+      :gsub("%s+$", ""):gsub("^the%s+", "")
   end
-  local exactMatch, idMatch
+  local nameMatch, idMatch
   for _, dungeon in ipairs(dungeons) do
     if type(dungeon) == "table" then
       if instanceName and normalizedName(dungeon.name) == normalizedName(instanceName) then
-        exactMatch = dungeon
-        break
+        if nameMatch ~= nil then
+          nameMatch = false
+        else
+          nameMatch = dungeon
+        end
       end
       if instanceID and tonumber(dungeon.instanceID) == instanceID then
-        if idMatch then
+        if idMatch ~= nil then
           idMatch = false
         else
           idMatch = dungeon
@@ -157,7 +161,7 @@ local function dungeonEntranceAnchor(game)
       end
     end
   end
-  local dungeon = exactMatch or (idMatch ~= false and idMatch)
+  local dungeon = (nameMatch ~= false and nameMatch) or (idMatch ~= false and idMatch)
   if type(dungeon) ~= "table" then
     return nil, "No known dungeon entrance matches " .. tostring(instanceName or instanceID) .. "."
   end
@@ -187,9 +191,17 @@ local function dungeonEntranceAnchor(game)
 end
 
 function Context.RouteOrigin()
+  local game = worldAPI()
+  if type(game) == "table" and type(game.IsInInstance) == "function" then
+    local ok, inside = pcall(game.IsInInstance)
+    if not ok then
+      return nil, "Could not read the current instance state: " .. tostring(inside)
+    end
+    if inside == true then return dungeonEntranceAnchor(game) end
+  end
   local point, playerError = Context.Player()
   if point then return point end
-  local anchor, anchorError = dungeonEntranceAnchor(worldAPI())
+  local anchor, anchorError = dungeonEntranceAnchor(game)
   if anchor then return anchor end
   return nil, anchorError or playerError
 end

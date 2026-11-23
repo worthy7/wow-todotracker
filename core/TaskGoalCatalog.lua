@@ -65,7 +65,7 @@ function Catalog.IsBookQuest(questID, record, database)
   end
 
   questID = tonumber(questID)
-  database = database or questieDatabase()
+  database = database or integration("questieDB")
   local quest = type(database) == "table" and database.Quest
   if not questID or type(quest) ~= "table" or type(quest.Get) ~= "function" then
     return nil, "QuestieDB quest starter data is unavailable."

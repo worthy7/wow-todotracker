@@ -609,7 +609,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
       local boardingText = leg and leg.k == "boat" and "boat dock"
         or leg and leg.k == "zeppelin" and "zeppelin dock"
-        or leg and leg.k == "tram" and "tram station" or "boarding flight master"
+        or leg and leg.k == "tram" and "tram station"
+        or leg and leg.k == "dungeonEntry" and "dungeon entrance"
+        or "boarding flight master"
       GameTooltip:AddLine("Navigate to the " .. boardingText, 1, 1, 1)
       if type(leg) == "table" and type(leg.a) == "table" then
         GameTooltip:AddLine(StepLocation({ point = leg.a }), ACCENT[1], ACCENT[2], ACCENT[3], true)
@@ -829,9 +831,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local isBoat = travel.k == "boat" or travel.k == "zeppelin"
     travelRow.stepIndex = displayStep.stepIndex
     travelRow.leg = travel
-    travelRow.kindIcon:SetTexture(isBoat and "Interface\\Icons\\INV_Misc_Boat_01"
+    local isDungeon = travel.k == "dungeonEntry" or travel.k == "dungeonExit"
+    travelRow.kindIcon:SetTexture(isDungeon and "Interface\\Icons\\Achievement_Dungeon_ClassicDungeonMaster"
+      or isBoat and "Interface\\Icons\\INV_Misc_Boat_01"
       or "Interface\\MINIMAP\\TRACKING\\FlightMaster")
-    travelRow.navButton:SetEnabled(true)
+    travelRow.navButton:SetEnabled(travel.k ~= "dungeonExit")
     travelRow:ClearAllPoints()
     travelRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
     travelRow:SetSize(layout.width, 38)
@@ -1166,8 +1170,10 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
       local firstStep = routeSteps[firstIndex]
       if firstStep then
-        local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
+        local playerOK, playerPoint = pcall(ToDo.WorldContext.RouteOrigin
+          or ToDo.WorldContext.Player)
         if playerOK and HasWorldPoint(playerPoint) then
+          playerPoint = ToDo.DungeonTravel.Origin(playerPoint, nil, routeSteps)
           if firstStep.hearthstoneBefore and HasWorldPoint(db and db.hearthstoneDestination) then
             playerPoint = db.hearthstoneDestination
           end

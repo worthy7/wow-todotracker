@@ -368,7 +368,6 @@ function Confirmation.ApplyToRoute(steps, index, result, replacements)
     local questTaskKinds = {
       availableQuest = true,
       objective = true,
-      dungeonEntry = true,
       turnin = true,
     }
     local nextSteps, removed = {}, false
@@ -607,6 +606,41 @@ function Confirmation.PinQuestSteps(steps, questIDs)
   end
   for index, step in ipairs(steps) do
     if questIDs[tonumber(step.questID)] then pin(index) end
+  end
+  local hasDungeonTransitions = false
+  for _, step in ipairs(steps) do
+    if step.kind == "dungeonExit" then hasDungeonTransitions = true; break end
+  end
+  if hasDungeonTransitions then
+    local reordered, changed, segment = {}, false, {}
+    local function flush()
+      local first, rest = {}, {}
+      for _, index in ipairs(segment) do
+        if pinned[index] then
+          first[#first + 1] = steps[index]
+          if #rest > 0 then changed = true end
+        else
+          rest[#rest + 1] = steps[index]
+        end
+      end
+      for _, step in ipairs(first) do reordered[#reordered + 1] = step end
+      for _, step in ipairs(rest) do reordered[#reordered + 1] = step end
+      segment = {}
+    end
+    for index, step in ipairs(steps) do
+      if step.kind == "dungeonEntry" or step.kind == "dungeonExit" then
+        flush()
+        reordered[#reordered + 1] = step
+      else
+        segment[#segment + 1] = index
+      end
+    end
+    flush()
+    if not changed then return steps, false end
+    for key, value in pairs(steps) do
+      if type(key) ~= "number" then reordered[key] = value end
+    end
+    return reordered, true
   end
   local front, back, changed = {}, {}, false
   for index, step in ipairs(steps) do

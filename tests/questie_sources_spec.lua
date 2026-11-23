@@ -669,6 +669,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         return "Craftable Quest Item", nil, nil, nil, nil, nil, nil, nil, nil, nil,
           nil, 15, 1, itemBindType, 10
       end
+      context.player.ITEM_UNIQUE = "Unique"
+      context.player.ITEM_UNIQUE_MULTIPLE = "Unique (%d)"
+      context.player.C_TooltipInfo = { GetItemByID = function()
+        return { lines = { { leftText = "Craftable Quest Item" },
+          { leftText = "Non-unique item" } } }
+      end }
       context.ToDo.Ports.Set("oneForAll", {
         REAGENT_SOURCES = { [6011] = { d = { 303 } } },
         REAGENT_MOBS = { [303] = { "Sand Crawler", 100, 60, 60 } },
@@ -682,10 +688,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       context.player.GetProfessions = function() return nil end
       local withoutProfession = context.sources.ItemObjectiveSources(
         context.api, 6011, function() end)
-      Harness.assertTrue(#withoutProfession.auctionHousePoints > 0,
-        "non-PvP quest items preserve the existing unknown-binding fallback")
-      Harness.assertFalse(table.concat(
-        withoutProfession.fallbackDetails.auctionHouse, " "):find("binding data", 1, true) ~= nil)
+      Harness.assertEqual(0, #withoutProfession.auctionHousePoints,
+        "unknown uniqueness excludes Auction House options")
 
       local unknownPvPItem = context.sources.ItemObjectiveSources(
         context.api, 6011, function() end, nil, true)
@@ -729,6 +733,81 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertTrue(#withProfession.auctionHousePoints > 0)
       Harness.assertTrue(#withProfession.farmingPoints > 0)
       Harness.assertTrue(#withProfession.craftingPoints > 0)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "unique objective items do not offer purchase or crafting sources",
+    callback = function()
+      local context = makeContext()
+      local npcGetAll = context.questieDB.Npc.GetAll
+      context.questieDB.Enum.npcFlags.AUCTIONEER = 4096
+      context.questieDB.Npc.GetAllIds = function() return { 301, 305 } end
+      context.questieDB.Npc.GetAll = function(id, fields)
+        if tonumber(id) == 305 then
+          return { "Auctioneer", "", "AH", 4096, { [100] = { { 25, 25 } } } }
+        end
+        return npcGetAll(id, fields)
+      end
+      context.questieDB.Item.GetAll = function(id, fields)
+        local result = {}
+        for index, field in ipairs(fields) do
+          if field == "name" then result[index] = "Item " .. id
+          elseif field == "npcDrops" then result[index] = { 303 }
+          elseif field == "vendors" then result[index] = { 301 }
+          elseif field == "class" then result[index] = 15
+          elseif field == "flags" then result[index] = 0 end
+        end
+        return result
+      end
+      context.player.GetItemInfo = function(id)
+        return "Item " .. id, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+          nil, 15, 1, 2
+      end
+      context.player.ITEM_UNIQUE = "Einzigartig"
+      context.player.ITEM_UNIQUE_MULTIPLE = "Einzigartig (%d)"
+      local loaded = false
+      context.player.C_TooltipInfo = { GetItemByID = function(id)
+        if not loaded then return { lines = { { leftText = "Retrieving item information" } } } end
+        local label = id == 6011 and "Einzigartig"
+          or id == 6012 and "Einzigartig (2)" or "Other"
+        return { lines = { { leftText = "Item " .. id }, { leftText = label } } }
+      end }
+      context.player.IsPlayerSpell = function() return false end
+      context.ToDo.Ports.Set("oneForAll", {
+        PROFESSION_RECIPES = { Cooking = {
+          { i = 6011, n = "Item 6011", req = 1, s = 9001, reagents = {} },
+          { i = 6012, n = "Item 6012", req = 1, s = 9002, reagents = {} },
+          { i = 6013, n = "Item 6013", req = 1, s = 9003, reagents = {} },
+        } },
+      })
+      local unavailable = context.sources.ItemObjectiveSources(context.api, 6011)
+      Harness.assertNil(unavailable.unique)
+      Harness.assertNotNil(unavailable.uniquenessWarning)
+      Harness.assertEqual(0, #unavailable.auctionHousePoints)
+      Harness.assertEqual(0, #unavailable.vendorPoints)
+      Harness.assertEqual(0, #unavailable.craftingPoints)
+      Harness.assertTrue(#unavailable.questieMobDropPoints > 0)
+      local ordinaryUnavailable = context.sources.ItemObjectiveSources(context.api, 6013)
+      Harness.assertNil(ordinaryUnavailable.unique)
+      Harness.assertEqual(0, #ordinaryUnavailable.vendorPoints)
+      Harness.assertEqual(0, #ordinaryUnavailable.auctionHousePoints)
+      Harness.assertEqual(0, #ordinaryUnavailable.craftingPoints)
+      loaded = true
+      for _, itemID in ipairs({ 6011, 6012 }) do
+        local sources = context.sources.ItemObjectiveSources(context.api, itemID)
+        Harness.assertTrue(sources.unique)
+        Harness.assertEqual(0, #sources.auctionHousePoints)
+        Harness.assertEqual(0, #sources.vendorPoints)
+        Harness.assertEqual(0, #sources.craftingPoints)
+        Harness.assertTrue(#sources.questieMobDropPoints > 0)
+        Harness.assertTrue(sources.precollectable)
+      end
+      local ordinary = context.sources.ItemObjectiveSources(context.api, 6013)
+      Harness.assertFalse(ordinary.unique)
+      Harness.assertTrue(#ordinary.auctionHousePoints > 0)
+      Harness.assertTrue(#ordinary.vendorPoints > 0)
+      Harness.assertTrue(#ordinary.craftingPoints > 0)
     end,
   }
 

@@ -61,13 +61,25 @@ QuestieDB often mislabels such quest loot as consumables (for example quest
 House option, but they can still be picked up in advance. The WoW Forever client
 has no global `GetItemInfo`, so live bind and class checks use
 `C_Item.GetItemInfo` (observed bind type 4 = quest-bound for 8048, 13703, 22434).
+Items identified as unique by the localized client tooltip are not offered
+as Auction House, vendor, or crafting sources, but may still be collected
+before a quest when the other item rules permit it. The tested Forever client
+reports item 215824 as `Unique` in its tooltip while
+`C_Item.GetItemUniquenessByID` returns the same values as ordinary linen.
+Uniqueness can be unknown while item data is unavailable. The planner excludes
+purchase and crafting alternatives until uniqueness is known, so some ordinary
+items may also lose those options. Rebuild the route after item data loads to
+recheck them. Offline state exports do not include item
+tooltips, so their uniqueness is generally unknown. OneForAll's book location
+supplies missing library-book objective coordinates. The librarian, not the
+book container, is the quest starter.
 
 Buying a collect objective from the Auction House costs travel only, with no
 per-item activity time. Because candidate locations are chosen by travel, the
 planner also checks each Auction House candidate against the closest farm's
 travel plus farming time and buys when that is faster.
 
-Items that QuestieDB lists as sold by friendly vendors are always offered as a
+Items verified as non-unique that QuestieDB lists as sold by friendly vendors are offered as a
 vendor source, whatever item-source setting is selected, and buying them also
 costs travel only. For example, the Dry Times (116) drinks route to their
 barkeeps instead of the quest's hand-in NPC. Vendor-sold quest-class items
@@ -107,15 +119,42 @@ turn-in XP, topped up by XP grinding when offered) that could earn the XP
 still needed. It ignores travel, so it is loose when travel dominates.
 Candidates are tried nearest-first from the current point, ranked by travel
 plus activity time; finished tasks sort last, and ranking only steers the
-search, so route costs remain exact. A dungeon entry's rank is divided among
-the pending in-dungeon objectives and hand-ins of quests already held, so the
-search enters a dungeon once several of its quests are in the log and does
-them in one visit. A dungeon visit is estimated at 20 minutes, scaled by the
-level of the mobs its quest objectives target (doubling per five levels above
-the player and halving per five below, as for open-world objectives).
-Entering is offered only while a held quest still has work inside. Any step
-outside the dungeon leaves it, so later in-dungeon work needs another entry
-and pays the visit cost again. Quests whose objectives OneForAll notes as
+search, so route costs remain exact. Published search routes reuse each
+transition's projected XP and travel costs rather than replaying the route;
+explicit prefix replay remains available for offline state inspection.
+Blocked prerequisites are rechecked when their quest snapshot or completed
+action bits change; travel ranking still uses the current position.
+Dungeons are travel regions, not selectable entry and exit tasks. Traveling
+from outside to work inside adds a fixed 40 minutes; subsequent tasks in the
+same dungeon add no traversal time. Leaving uses the outside entrance as the
+starting point with no additional exit traversal cost. A later visit incurs
+the entry cost again, while hearthstone travel uses the normal bind-point
+rules. The first mapped entrance represents the approximate interior location
+for a dungeon; the entrance does not locate objectives or the exit inside it.
+Travel rows show entry and exit guidance, but exit navigation is manual.
+Timed-quest priority can reorder tasks and hence change travel between regions.
+The model encourages grouping dungeon work but does not guarantee one visit.
+When the client reports an instance, starting a route uses its matched recorded
+entrance as the approximate origin; this requires a matching dungeon and usable
+entrance coordinates. Automatic recognition and advancement need further live
+client verification. To check a client build, run both commands inside
+an instance and just outside the same instance and compare the results:
+
+```text
+/run local b,t=IsInInstance();local n,_,_,_,_,_,_,id=GetInstanceInfo();print("TTF",b,t,n,id)
+/run local m=C_Map.GetBestMapForUnit("player");local p=m and C_Map.GetPlayerMapPosition(m,"player");local ok,c,w=pcall(C_Map.GetWorldPosFromMapPos,m,p);print("TTF",m,p and p.x,p and p.y,ok,c,w and w.x,w and w.y)
+```
+
+Behavior across instances and client builds remains unverified. Instance
+identity and the availability and coordinate context of the map/world
+position determine whether starting-inside detection and exit reconciliation
+can safely use these APIs.
+On the user's WoW Forever client, The Hall of Thanes reported `party`, instance
+ID 3065 and no player map position inside; just outside, it reported `none`
+and an Ironforge map position. OneForAll names the dungeon "Hall of Thanes",
+without the leading "The". This is an observation for that instance and
+build, not confirmation of behavior in other dungeons or builds.
+Quests whose objectives OneForAll notes as
 outside the instance (The Deadmines' 167 and 168) are routed in the open
 world, because QuestieDB places inside and outside mobs on the same zone map.
 Rebuild the data after QuestieDB or MapWise updates with
@@ -346,8 +385,9 @@ separate observation that can be run on any scenario state.
 The route window shows that metadata at the right of the "Quest log:" line:
 what the displayed list is (optimal route, best found, partial route,
 unverified preview, outdated, or still searching) and why the search stopped
-(time limit, depth limit, search/queue limit, stopped by you, or task
-clustering preventing a proof). Hover it for candidate and state counts.
+(time limit, depth limit, search/queue limit, stopped by you, no further task
+doable, or task clustering preventing a proof). Hover it for candidate and
+state counts.
 
 ### Inspecting a state from a plan
 

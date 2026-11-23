@@ -1091,6 +1091,7 @@ local function TaskSourceIcon(step)
     objectiveKill = "Interface\\Icons\\INV_Sword_04",
     objectiveCollect = "Interface\\Icons\\INV_Misc_Bag_08",
     dungeonEntry = "Interface\\Icons\\Achievement_Dungeon_ClassicDungeonMaster",
+    dungeonExit = "Interface\\Icons\\Achievement_Dungeon_ClassicDungeonMaster",
     availableQuest = "Interface\\GossipFrame\\AvailableQuestIcon",
     turnin = "Interface\\GossipFrame\\ActiveQuestIcon",
     flightPath = "Interface\\MINIMAP\\TRACKING\\FlightMaster",
@@ -3324,8 +3325,13 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
       for _, npcID in pairs(type(starts.NPC) == "table" and starts.NPC or {}) do
         addNPC(npcID, true, "direct", "npc", "npc")
       end
-      for _, objectID in pairs(type(starts.GameObject) == "table" and starts.GameObject or {}) do
-        addObject(objectID, "direct", "other")
+      local books = ToDo.BookSources
+      local libraryQuest = isBookQuest == true and type(books) == "table"
+        and type(books.FindByQuest) == "function" and books.FindByQuest(questID)
+      if not libraryQuest then
+        for _, objectID in pairs(type(starts.GameObject) == "table" and starts.GameObject or {}) do
+          addObject(objectID, "direct", "other")
+        end
       end
       for _, itemID in pairs(type(starts.Item) == "table" and starts.Item or {}) do
         hadStarter = true
@@ -4032,6 +4038,13 @@ ToDo.RouteOrdering.SearchOutcome = function(route, building)
     }
   end
   if search.partial or search.status == "partial" then
+    if search.deadEndReached and not stopped then
+      return {
+        label = "Partial route · no further task can be done",
+        tone = "warn",
+        detail = "After these steps no remaining task's requirements can be met. Complete them and rebuild for the rest.",
+      }
+    end
     return {
       label = "Partial route · " .. (stoppedText or "goal not reached"),
       tone = "warn",
@@ -4544,13 +4557,31 @@ ToDo.RouteOrdering.GetTravelLegs = function(origin, destination)
     routeOrdering.TravelLegCache = cache
   end
 
-  local pairKey = string.format("%.17g:%.17g:%.17g>%.17g:%.17g:%.17g",
-    origin.c, origin.x, origin.y, destination.c, destination.x, destination.y)
+  local pairKey = string.format("%.17g:%.17g:%.17g:%s>%.17g:%.17g:%.17g:%s",
+    origin.c, origin.x, origin.y, tostring(origin.dungeonRegionKey or ""),
+    destination.c, destination.x, destination.y,
+    tostring(destination.dungeonRegionKey or ""))
   local cachedLegs = cache.legsByPair[pairKey]
   if cachedLegs then return cachedLegs end
 
-  local legs = travelPath(origin, destination)
-  if type(legs) ~= "table" then legs = {} end
+  local legs = {}
+  local fromRegion, toRegion = origin.dungeonRegionKey, destination.dungeonRegionKey
+  if fromRegion ~= toRegion then
+    if fromRegion then
+      legs[#legs + 1] = { k = "dungeonExit", dungeonName = origin.dungeonName }
+    end
+    local worldLegs = travelPath(origin, destination)
+    for _, leg in ipairs(type(worldLegs) == "table" and worldLegs or {}) do
+      legs[#legs + 1] = leg
+    end
+    if toRegion then
+      legs[#legs + 1] = { k = "dungeonEntry", a = destination,
+        dungeonName = destination.dungeonName, s = 2400 }
+    end
+  elseif not fromRegion then
+    local worldLegs = travelPath(origin, destination)
+    legs = type(worldLegs) == "table" and worldLegs or {}
+  end
   cache.legsByPair[pairKey] = legs
   return legs
 end
@@ -4564,6 +4595,11 @@ local TRAVEL_VERBS = {
 
 -- One label per transport leg, shared by travel rows and waypoint titles.
 ToDo.RouteOrdering.TravelLegLabel = function(leg)
+  if leg.k == "dungeonEntry" then
+    return "Enter " .. tostring(leg.dungeonName or "the dungeon")
+  elseif leg.k == "dungeonExit" then
+    return "Leave " .. tostring(leg.dungeonName or "the dungeon")
+  end
   return string.format("%s: %s -> %s", TRAVEL_VERBS[leg.k] or "Travel",
     StepLocation({ point = leg.a }), StepLocation({ point = leg.b }))
 end
@@ -4605,7 +4641,8 @@ ToDo.RouteOrdering.GetTravelLegsForStops = function(origin, stops, firstIndex, b
       local stepLegs = {}
       for _, leg in ipairs(ToDo.RouteOrdering.GetTravelLegs(origin, step.point)) do
         if leg.k == "flight" or leg.k == "boat"
-          or leg.k == "zeppelin" or leg.k == "tram" then
+          or leg.k == "zeppelin" or leg.k == "tram"
+          or leg.k == "dungeonEntry" or leg.k == "dungeonExit" then
           stepLegs[#stepLegs + 1] = { leg = leg }
           legCount = legCount + 1
         end
@@ -4942,6 +4979,31 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
   end
   if step.futureBookTurnIn then
     return false, "This hand-in is unavailable until you pick up the book."
+  end
+  if step.kind == "dungeonExit" then
+    local _, displayWarning = ClearToDoRouteDisplays()
+    activeStepIndex = index
+    local message = "The dungeon exit is not mapped. Leave manually, then select the next task."
+    if displayWarning and displayWarning ~= "" then message = message .. " " .. displayWarning end
+    if ToDo._headlessRouteBuild then ToDo._headlessRouteBuildStatus = message
+    else SetStatus(message) end
+    return true, message
+  end
+  if not navigationPoint and not step.hearthstoneBefore
+    and type(ToDo.WorldContext.RouteOrigin) == "function" then
+    local ok, origin = pcall(ToDo.WorldContext.RouteOrigin)
+    if ok and type(origin) == "table" and origin.dungeonKey then
+      origin = ToDo.DungeonTravel.Origin(origin, nil, routeSteps)
+      activeStepIndex = index
+      local _, warning = ClearToDoRouteDisplays()
+      local message = origin.dungeonRegionKey == step.dungeonRegionKey
+        and "You are inside the dungeon; the task's interior location is not mapped."
+        or "Leave the dungeon manually, then select this task again."
+      if warning and warning ~= "" then message = message .. " " .. warning end
+      if ToDo._headlessRouteBuild then ToDo._headlessRouteBuildStatus = message
+      else SetStatus(message) end
+      return true, message
+    end
   end
   if step.noLocation then
     local _, displayWarning = ClearToDoRouteDisplays()
@@ -5422,13 +5484,22 @@ end
 function ToDo.RouteActionIntegration.RefreshRouteEstimates()
   local estimatedTravelSeconds, previousPoint
   if #routeSteps > 0 and type(routeTravelTime) == "function" then
-    local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
+    local playerOK, playerPoint =
+      pcall(ToDo.WorldContext.RouteOrigin or ToDo.WorldContext.Player)
     if playerOK and HasWorldPoint(playerPoint) then
-      previousPoint = playerPoint
+      previousPoint = ToDo.DungeonTravel.Origin(playerPoint, nil, routeSteps)
       estimatedTravelSeconds = 0
       for _, step in ipairs(routeSteps) do
         local estimateOK, seconds = false, nil
-        if HasWorldPoint(step.point) then
+        local hearthstoneSeconds = 0
+        if step.hearthstoneBefore and HasWorldPoint(db and db.hearthstoneDestination) then
+          previousPoint = db.hearthstoneDestination
+          hearthstoneSeconds = 10
+        end
+        if step.kind == "dungeonExit" then
+          seconds = step.estimatedTravelSeconds
+          estimateOK = true
+        elseif HasWorldPoint(step.point) then
           estimateOK, seconds = pcall(routeTravelTime, previousPoint, step.point)
         end
         if not estimateOK or not Number(seconds) or seconds < 0
@@ -5436,6 +5507,7 @@ function ToDo.RouteActionIntegration.RefreshRouteEstimates()
           estimatedTravelSeconds = nil
           break
         end
+        seconds = seconds + hearthstoneSeconds
         step.estimatedTravelSeconds = seconds
         step.estimatedTotalSeconds = Number(step.estimatedTaskSeconds)
           and seconds + step.estimatedTaskSeconds or nil
@@ -6859,6 +6931,10 @@ ToDo.RouteAnalysis.DescribeTaskLocation = function(task, point)
   point = type(point) == "table" and point or task.point
   if not HasWorldPoint(point) then return nil end
 
+  if task.dungeonRegionKey then
+    return "Dungeon entrance · " .. StepLocation({ point = point })
+  end
+
   if task.assumedSiblingObjective then
     return "Approximate area · " .. StepLocation({ point = point })
   end
@@ -7563,9 +7639,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       return "failed"
     end
     playerPoint = origin
-    if type(origin.dungeonKey) == "string" and origin.dungeonKey ~= "" then
-      stops = ToDo.RouteInputs.RemoveEnteredDungeonStops(stops, origin.dungeonKey)
-    end
   end
   if goalSearchEnabled then
     local discovery, discoveryError =
@@ -7590,36 +7663,19 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   stops, optionalStops = ToDo.RouteInputs.ResolvePrerequisites(stops, unmappedRows, missing,
     goalQuestDiscovery and goalQuestDiscovery.conditionalStops)
   end
-  if type(playerPoint) == "table" and type(playerPoint.dungeonKey) == "string"
-    and playerPoint.dungeonKey ~= "" then
-    local removeEntered = ToDo.RouteInputs.RemoveEnteredDungeonStops
-    stops = removeEntered(stops, playerPoint.dungeonKey)
-    optionalStops = removeEntered(optionalStops, playerPoint.dungeonKey)
-    if type(goalQuestDiscovery) == "table" then
-      goalQuestDiscovery.conditionalStops =
-        removeEntered(goalQuestDiscovery.conditionalStops, playerPoint.dungeonKey)
-      goalQuestDiscovery.discoverStops =
-        removeEntered(goalQuestDiscovery.discoverStops, playerPoint.dungeonKey)
-      local function filterDiscover(discover)
-        if type(discover) ~= "function" then return discover end
-        return function(state)
-          local discovered, availability, reason = discover(state)
-          if type(discovered) == "table" then
-            discovered = removeEntered(discovered, playerPoint.dungeonKey)
-          end
-          return discovered, availability, reason
-        end
-      end
-      goalQuestDiscovery.discoverStops =
-        filterDiscover(goalQuestDiscovery.discoverStops)
-      if type(goalQuestDiscovery.createDiscoverStops) == "function" then
-        local createDiscoverStops = goalQuestDiscovery.createDiscoverStops
-        goalQuestDiscovery.createDiscoverStops = function(...)
-          return filterDiscover(createDiscoverStops(...))
-        end
-      end
-    end
+  local dungeonRegions, dungeonPreparationError
+  stops, dungeonPreparationError, dungeonRegions = ToDo.DungeonTravel.Prepare(stops)
+  if not stops then
+    SetNoRouteStatus("Could not prepare dungeon travel: " .. tostring(dungeonPreparationError))
+    return "failed"
   end
+  optionalStops, dungeonPreparationError =
+    ToDo.DungeonTravel.Prepare(optionalStops, dungeonRegions)
+  if not optionalStops then
+    SetNoRouteStatus("Could not prepare dungeon travel: " .. tostring(dungeonPreparationError))
+    return "failed"
+  end
+  playerPoint = ToDo.DungeonTravel.Origin(playerPoint, dungeonRegions, stops)
   unmappedGroups = GroupUnmappedRows(unmappedRows)
   local unmappedCount = CountUnmappedRows(unmappedGroups)
   ToDo._routeBuildDiagnostics = {

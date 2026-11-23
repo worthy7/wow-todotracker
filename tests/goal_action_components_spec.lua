@@ -81,62 +81,54 @@ return function(Harness, ToDo)
     Harness.assertTrue(defaultState.activeQuests[9003])
   end)
 
-  Harness.test("a dungeon entry is re-applicable after leaving while held quests have work inside", function()
-    local stop = { kind = "dungeonEntry", routeKey = "dungeon:9004", questID = 9005 }
-    local inside = {
-      kind = "objective", routeKey = "quest-objective:9004:1:1", questID = 9004,
-      questObjectiveIndex = 1, objectiveRequired = 1,
-      requiredStopKeys = { "dungeon:9004" },
-    }
-    local pickupInside = {
-      kind = "availableQuest", routeKey = "quest-accept:9006", questID = 9006,
-      requiredStopKeys = { "dungeon:9004" },
-    }
-    local context = ToDo.GoalActionProvider.CreateContext({ stop, inside, pickupInside })
-    local plan = ToDo.GoalModel.NormalizePlan({})
-    local function nodeHolding(activeQuests)
-      return {
-        state = ToDo.ActionState.Create({
-          level = 1,
-          faction = "Alliance",
-          simulationReady = true,
-          activeQuests = activeQuests,
-        }),
-      }
+  Harness.test("blocked prerequisites follow quest snapshots across branches", function()
+    local provider = ToDo.GoalActionProvider
+    local entry = { kind = "dungeonEntry", routeKey = "entry" }
+    local objective = { kind = "objective", questID = 81, questObjectiveIndex = 1,
+      objectiveRequired = 1, routeKey = "objective" }
+    local turnin = { kind = "turnin", questID = 81, requiredStopKeys = { "objective" } }
+    local inside = { kind = "objective", questID = 82, requiredStopKeys = { "entry" } }
+    local late = { kind = "turnin", questID = 83, requiredStopKeys = { "late" } }
+    local route = { entry, objective, turnin, inside, late }
+    local context = provider.CreateContext(route)
+    local state = ToDo.ActionState.Create({
+      level = 10, simulationReady = true, activeQuests = { [81] = true },
+      questObjectives = { [81] = { [1] = { current = 0, required = 1 } } },
+    })
+    local node, options = { state = state }, { done = "", gatesOnly = true }
+    local function blocked(index)
+      return provider.HasUnchangedBlockedDependency(index, node, context, options)
     end
-    local function applicable(node, done)
-      return ToDo.GoalActionProvider.GetApplicableAction(stop, 1, node, plan,
-        context, { done = done })
+    local function check(index)
+      return provider.GetApplicableAction(route[index], index, node, nil, context, options)
     end
 
-    -- Only the quest that created the entry (9005) or a pickup inside is not enough.
-    Harness.assertNil(applicable(nodeHolding({ [9005] = true, [9006] = true }), ""))
-    local held = nodeHolding({ [9004] = true })
-    local candidate, candidateError = applicable(held, "")
-    Harness.assertNil(candidateError)
-    Harness.assertNotNil(candidate)
-    Harness.assertNil(applicable(held, string.char(2)), "The work inside is already done")
+    Harness.assertNil(check(3))
+    Harness.assertTrue(blocked(3))
+    local unrelated = ToDo.ActionState.Reduce(state, { type = "lootItem", itemID = 99 })
+    node.state = unrelated
+    Harness.assertTrue(blocked(3))
+    local completed = ToDo.ActionState.Reduce(unrelated, {
+      type = "completeQuestObjective", questID = 81, objectiveID = 1,
+      current = 1, required = 1,
+    })
+    node.state = completed
+    Harness.assertFalse(blocked(3))
+    Harness.assertTrue(check(3))
+    node.state = state
+    Harness.assertNil(check(3))
+    options.done = string.char(2)
+    Harness.assertFalse(blocked(3))
+    Harness.assertTrue(check(3))
+    options.done = ""
 
-    -- Inside work needs the player inside; entering, staying, and leaving.
-    local function insideApplicable(node)
-      return ToDo.GoalActionProvider.GetApplicableAction(inside, 2, node, plan,
-        context, { done = string.char(1) })
-    end
-    Harness.assertNil(insideApplicable(held))
-    local entered = { state = candidate.state }
-    Harness.assertEqual("dungeon:9004", entered.state.insideDungeon)
-    Harness.assertNil(applicable(entered, string.char(1)), "Already inside")
-    local stayed = ToDo.GoalActionModel.ApplyStop(entered.state, pickupInside, nil, {}, true)
-    Harness.assertEqual("dungeon:9004", stayed.insideDungeon)
-    Harness.assertNotNil(insideApplicable(entered))
-    local left = ToDo.GoalActionModel.ApplyStop(entered.state,
-      { kind = "flightPath", flightPathID = 9007 }, nil, {}, true)
-    Harness.assertNil(left.insideDungeon)
-    Harness.assertNil(insideApplicable({ state = left }))
-    Harness.assertNotNil(applicable({ state = left }, string.char(1)),
-      "A used entry can be taken again after leaving")
-    Harness.assertEqual("dungeon:9004", entered.state.insideDungeon,
-      "Leaving must not mutate the parent state")
+    Harness.assertNil(check(5))
+    Harness.assertTrue(blocked(5))
+    local appended, appendError = provider.AppendDiscoveredStops(route, context, {
+      { kind = "availableQuest", questID = 83, routeKey = "late" },
+    })
+    Harness.assertEqual(1, appended, appendError)
+    Harness.assertFalse(blocked(5))
   end)
 
   Harness.test("goal action provider leaves duration validation to cost estimation", function()

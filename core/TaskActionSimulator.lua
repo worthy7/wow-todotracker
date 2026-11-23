@@ -287,7 +287,7 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
     end
     local ok, reason = apply({ type = "learnSpell", spellID = spellID })
     if not ok then return nil, nil, reason end
-  elseif task.kind == "dungeonEntry" then
+  elseif task.kind == "dungeonEntry" or task.kind == "dungeonExit" then
     return nextState, actions
   elseif task.kind == "xpGrind" then
     local npcID = type(task.point) == "table"

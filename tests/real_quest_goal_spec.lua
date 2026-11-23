@@ -222,34 +222,42 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
       end,
     },
     {
-      name = "Quest 78124 book item coordinates are retained by the Questie quest plan",
+      name = "Quest 78124 book container is an objective rather than a quest starter",
       callback = function()
-        local questID, itemID = 78124, 409496
+        local questID, objectID, itemID = 78124, 409496, 209843
         local startedBy = questieDB.Quest.Get(questID, "startedBy")
         Harness.assertTrue(type(startedBy) == "table")
-        local isBookStarter = false
-        for _, starterKind in ipairs({ 2, 3 }) do
-          for _, rawStarterID in ipairs(startedBy[starterKind] or {}) do
-            if tonumber(rawStarterID) == itemID then isBookStarter = true end
-          end
+        local objectListed = false
+        for _, id in ipairs(startedBy[2] or {}) do
+          if tonumber(id) == objectID then objectListed = true end
         end
-        Harness.assertTrue(isBookStarter,
-          "Questie identifies Nar'thalas Almanac as a quest starter")
+        Harness.assertTrue(objectListed, "Questie also lists the book container as a starter")
 
         local plan, planError = ToDo.MasterDataCatalog.GetQuestTaskData(questID)
         Harness.assertTrue(type(plan) == "table", planError)
-        local bookStarterPointFound = false
+        local librarianFound = false
         for _, starter in ipairs(plan.starts or {}) do
+          if starter.name == "Garion Wendell" then librarianFound = true end
           for _, point in ipairs(starter.positions or {}) do
-            if tonumber(point.recordID) == itemID
-              and tonumber(point.c or point.mapID)
-              and tonumber(point.x) and tonumber(point.y) then
-              bookStarterPointFound = true
+            Harness.assertFalse(tonumber(point.recordID) == objectID,
+              "the book container is not a quest pickup")
+          end
+        end
+        Harness.assertTrue(librarianFound)
+        local bookObjectiveFound = false
+        for _, goal in ipairs(plan.goals or {}) do
+          if tonumber(goal.itemID) == itemID then
+            for _, point in ipairs(goal.points or {}) do
+              if tonumber(point.recordID) == objectID
+                and tonumber(point.c or point.mapID)
+                and tonumber(point.x) and tonumber(point.y) then
+                bookObjectiveFound = true
+              end
             end
           end
         end
-        Harness.assertTrue(bookStarterPointFound,
-          "the normal quest plan retains Questie coordinates for the book starter")
+        Harness.assertTrue(bookObjectiveFound,
+          "the book objective retains its Questie container coordinates")
       end,
     },
     {

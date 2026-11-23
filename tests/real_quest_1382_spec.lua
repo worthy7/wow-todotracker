@@ -800,33 +800,22 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         local route, _, _, orderingError = ToDo.RouteOrdering.OrderStops(
           stops, origin, mapwise.RoutePlanner, function() return 1 end, nil, true, true)
         Harness.assertNotNil(route, orderingError)
-        local routeIndexes = {}
-        for index, stop in ipairs(route) do routeIndexes[stop] = index end
-        Harness.assertTrue(routeIndexes[entryStop] < routeIndexes[objectiveStop])
-        Harness.assertTrue(routeIndexes[objectiveStop] < routeIndexes[handInStop])
+        Harness.assertEqual(2, #route)
+        Harness.assertEqual(objectiveStop.routeKey, route[1].routeKey)
+        Harness.assertEqual(entryStop.routeKey, route[1].dungeonRegionKey)
+        Harness.assertEqual(2401, route[1].estimatedTravelSeconds)
+        Harness.assertEqual(handInStop.routeKey, route[2].routeKey)
 
-        local enteredStops = ToDo.RouteInputs.RemoveEnteredDungeonStops(stops, "drowned")
-        local enteredObjective, enteredHandIn
-        for _, stop in ipairs(enteredStops) do
-          Harness.assertFalse(stop.kind == "dungeonEntry",
-            "the route must not send an already-inside player back to the entrance")
-          if stop.kind == "objective" then enteredObjective = stop
-          elseif stop.kind == "turnin" then enteredHandIn = stop end
-        end
-        Harness.assertTrue(type(enteredObjective) == "table")
-        Harness.assertTrue(type(enteredHandIn) == "table")
-        Harness.assertNil(enteredObjective.requiredStopKeys,
-          "the location-free dungeon objective is usable without its entry stop")
+        local entrance = entryStop.points[1]
         local enteredRoute, _, _, enteredOrderingError = ToDo.RouteOrdering.OrderStops(
-          enteredStops, { c = 2, x = 214, y = 279 }, mapwise.RoutePlanner,
+          stops, { c = entrance.c, x = entrance.x, y = entrance.y,
+            dungeonKey = "drowned", dungeonName = "The Drowned City" }, mapwise.RoutePlanner,
           function() return 1 end, nil, true, true)
         Harness.assertNotNil(enteredRoute, enteredOrderingError)
-        local enteredRouteIndexes = {}
-        for index, stop in ipairs(enteredRoute) do enteredRouteIndexes[stop] = index end
-        Harness.assertNotNil(enteredRouteIndexes[enteredObjective])
-        Harness.assertNotNil(enteredRouteIndexes[enteredHandIn])
-        Harness.assertTrue(enteredRouteIndexes[enteredObjective]
-          < enteredRouteIndexes[enteredHandIn])
+        Harness.assertEqual(2, #enteredRoute)
+        Harness.assertEqual(objectiveStop.routeKey, enteredRoute[1].routeKey)
+        Harness.assertEqual(0, enteredRoute[1].estimatedTravelSeconds)
+        Harness.assertEqual(handInStop.routeKey, enteredRoute[2].routeKey)
       end,
     },
     {
@@ -897,9 +886,8 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
           Harness.assertEqual(entrance[2] / 100, entryStop.routeCandidates[index].mx)
         end
 
-        local seconds = ToDo.QuestXPProjection.EstimateTaskSeconds(stops)
-        Harness.assertTrue(type(seconds) == "number" and seconds >= 20 * 60,
-          "the dungeon visit is not treated as free")
+        local seconds = ToDo.QuestXPProjection.EstimateStopTaskSeconds(entryStop, 40)
+        Harness.assertEqual(0, seconds, "dungeon traversal is charged when exiting")
       end,
     },
     {

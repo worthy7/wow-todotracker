@@ -52,7 +52,9 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
         for _, stop in ipairs(data.stops) do
           local filter = source.id
           if source.filter then filter = source.filter(stop) end
-          if filter and isEnabled(filter) then stops[#stops + 1] = stop end
+          if stop.kind == "dungeonEntry" or filter and isEnabled(filter) then
+            stops[#stops + 1] = stop
+          end
         end
         local filteredRows = 0
         for _, row in ipairs(data.unmapped) do
@@ -97,7 +99,7 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
       if newEntry then entryKeys[stop.routeKey] = true end
       if stop.futureQuestStage or newEntry then
         local filter = futureStageSource(stop)
-        if not filter or isEnabled(filter) then stops[#stops + 1] = stop end
+        if newEntry or not filter or isEnabled(filter) then stops[#stops + 1] = stop end
       end
     end
     for _, row in ipairs(stageUnmapped or {}) do unmapped[#unmapped + 1] = row end
@@ -153,48 +155,4 @@ function Inputs.ResolvePrerequisites(stops, unmapped, missing, conditionalStops)
       stop)
   end
   return retained, blocked
-end
-
-function Inputs.RemoveEnteredDungeonStops(stops, dungeonKey)
-  if type(stops) ~= "table" or type(dungeonKey) ~= "string"
-    or dungeonKey == "" then
-    return stops or {}, {}
-  end
-
-  local entryRouteKey = "dungeon-entry:" .. dungeonKey
-  local removedKeys = {}
-  local function isEnteredDungeonEntry(stop)
-    if type(stop) ~= "table" or stop.kind ~= "dungeonEntry" then return false end
-    return stop.dungeonKey == dungeonKey or stop.routeKey == entryRouteKey
-  end
-  for _, stop in ipairs(stops) do
-    if isEnteredDungeonEntry(stop) and type(stop.routeKey) == "string" then
-      removedKeys[stop.routeKey] = true
-    end
-  end
-
-  local retained = {}
-  for _, stop in ipairs(stops) do
-    if not isEnteredDungeonEntry(stop) then
-      local retainedStop = stop
-      if type(stop.requiredStopKeys) == "table" then
-        local required = {}
-        local changed = false
-        for _, key in ipairs(stop.requiredStopKeys) do
-          if removedKeys[key] then
-            changed = true
-          else
-            required[#required + 1] = key
-          end
-        end
-        if changed then
-          retainedStop = {}
-          for key, value in pairs(stop) do retainedStop[key] = value end
-          retainedStop.requiredStopKeys = #required > 0 and required or nil
-        end
-      end
-      retained[#retained + 1] = retainedStop
-    end
-  end
-  return retained, removedKeys
 end

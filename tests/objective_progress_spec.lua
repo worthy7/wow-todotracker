@@ -203,12 +203,12 @@ return function(Harness, fixtures, loadAddonChunk)
     local vendor = { c = 0, x = 300, y = 300, targetName = "Barkeep Dobbins",
       locationSource = "QuestieDB vendor" }
     local handIn = { c = 0, x = 900, y = 900 }
-    local stops, missing, err = library.QuestStopCollector.Collect({ 116 }, {}, {
-      getQuestTaskData = function()
-        return { goals = { { kind = "item", id = 1939, count = 1,
-          label = "Skin of Sweet Rum", points = {} } },
-          turnIns = { { name = "Barkeep Daniels", points = { handIn } } } }
-      end,
+    local plan = { goals = { { kind = "item", id = 1939, count = 1,
+      label = "Skin of Sweet Rum", points = {} } },
+      turnIns = { { name = "Barkeep Daniels", points = { handIn } } } }
+    local loaded = false
+    local sources = {
+      getQuestTaskData = function() return plan end,
       getQuestSnapshot = function()
         return { onQuest = true, objectives = { { index = 1, key = "a",
           kind = "item", text = "Skin of Sweet Rum: 0/1", current = 0,
@@ -223,11 +223,19 @@ return function(Harness, fixtures, loadAddonChunk)
       itemFallback = { id = "none", categories = {} },
       itemFallbackIncludes = function() return false end,
       itemSources = function()
-        return { precollectable = false, vendorPoints = { vendor },
+        return { precollectable = false, vendorPoints = loaded and { vendor } or {},
           fallbackDetails = { vendor = { "Vendor: buy it from Barkeep Dobbins." } } }
       end,
       itemCandidates = rules.ItemSourceCandidates,
-    })
+    }
+    local before = library.QuestStopCollector.Collect({ 116 }, {}, sources)
+    for _, stop in ipairs(before) do
+      Harness.assertFalse(stop.kind == "objective" and stop.points
+        and stop.points[1] and stop.points[1].itemSourceCategory == "vendor",
+        "unavailable item data must not offer a vendor")
+    end
+    loaded = true
+    local stops, missing, err = library.QuestStopCollector.Collect({ 116 }, {}, sources)
     Harness.assertNotNil(stops, err)
     Harness.assertEqual(0, missing)
     local objective

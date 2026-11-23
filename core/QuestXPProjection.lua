@@ -172,8 +172,14 @@ local function targetMobLevel(target)
   return minimum or maximum
 end
 
+local function simulationPoint(stop)
+  if stop.displayPointBorrowed then return stop.simulationPoint end
+  return stop.point
+end
+
 local function objectiveMobXPPerKill(stop, playerLevel)
-  local selectedID = type(stop.point) == "table" and tonumber(stop.point.recordID)
+  local point = simulationPoint(stop)
+  local selectedID = type(point) == "table" and tonumber(point.recordID)
   if stop.mobXPRequireTargetID and not selectedID then return nil end
   local totalXP, count = 0, 0
   for _, target in ipairs(stop.mobXPTargets or {}) do
@@ -201,8 +207,8 @@ function Projection.MobLevelTimeMultiplier(stop, playerLevel)
     or not validInteger(playerLevel, 1, MAX_PLAYER_LEVEL) then
     return 1
   end
-  local selectedID = type(stop.point) == "table"
-    and tonumber(stop.point.recordID)
+  local point = simulationPoint(stop)
+  local selectedID = type(point) == "table" and tonumber(point.recordID)
   if stop.mobXPRequireTargetID and not selectedID then return 1 end
 
   local totalMultiplier, totalLevel, count = 0, 0, 0
@@ -276,7 +282,8 @@ local function projectMobObjective(stop, state)
   local remaining = math.max(0, required - (current or 0))
   if remaining <= 0 then return nil end
 
-  local targetID = type(stop.point) == "table" and tonumber(stop.point.recordID)
+  local point = simulationPoint(stop)
+  local targetID = type(point) == "table" and tonumber(point.recordID)
   if stop.mobXPRequireTargetID and not targetID then return nil end
   local kills = remaining
   if stop.objectiveTaskType == "collect" then
@@ -483,26 +490,15 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       local key = type(stop.routeKey) == "string" and stop.routeKey
         or type(stop.dungeonName) == "string" and stop.dungeonName
         or stop.questID
-      if key and not dungeonKeys[key] then
-        dungeonKeys[key] = true
-        local playerLevel = projectedLevelForStop(playerLevelOrByStop, stop)
-        local duration = 20 * 60
-          * Projection.MobLevelTimeMultiplier(stop, playerLevel)
-        seconds = seconds + duration
-        if annotate then stop.estimatedTaskSeconds = duration end
-        addDetail(stop, string.format(
-          "Estimated dungeon time: %.0f minutes for all pending objectives.%s",
-          duration / 60, playerLevel and levelTimeDetail(stop, playerLevel) or ""))
-      elseif annotate then
-        stop.estimatedTaskSeconds = 0
-      end
+      if key then dungeonKeys[key] = true end
+      if annotate then stop.estimatedTaskSeconds = 0 end
     end
   end
 
   for _, stop in ipairs(stops or {}) do
     local activity = stop.objectiveTaskType
     if stop.kind == "objective" and (activity == "kill" or activity == "collect") then
-      local insideDungeon = false
+      local insideDungeon = stop.dungeonRegionKey ~= nil
       for _, key in ipairs(stop.requiredStopKeys or {}) do
         if dungeonKeys[key] then insideDungeon = true; break end
       end
@@ -510,8 +506,9 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       local playerLevel = projectedLevelForStop(playerLevelOrByStop, stop)
       local levelMultiplier, averageMobLevel =
         Projection.MobLevelTimeMultiplier(stop, playerLevel)
+      local point = simulationPoint(stop)
       local instantPurchase = activity == "collect"
-        and Projection.IsInstantItemSource(stop.point)
+        and Projection.IsInstantItemSource(point)
       if insideDungeon or instantPurchase then
         duration = 0
       else
@@ -538,8 +535,8 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
           end
           count = math.max(0, math.floor(required - (current or 0)))
         end
-        if activity == "collect" and count > 0 and type(stop.point) == "table" then
-          local selectedID = tonumber(stop.point.recordID)
+        if activity == "collect" and count > 0 and type(point) == "table" then
+          local selectedID = tonumber(point.recordID)
           if selectedID then
             for _, target in ipairs(stop.mobXPTargets or {}) do
               local targetRate = tonumber(target.dropRatePercent)
@@ -559,7 +556,7 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       if annotate then
         stop.estimatedTaskSeconds = duration
         if instantPurchase then
-          addDetail(stop, stop.point.itemSourceCategory == "vendor"
+          addDetail(stop, point.itemSourceCategory == "vendor"
             and "Estimated activity time: none (bought from a vendor)."
             or "Estimated activity time: none (bought from the Auction House).")
         elseif not insideDungeon then

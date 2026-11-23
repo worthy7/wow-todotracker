@@ -20,13 +20,16 @@ runtime:get_state(state)
 local ToDo = runtime._runtime.Addon()
 
 local function deadmines(route)
-  local entries, turnIns = 0, {}
+  local entries, turnIns, previousRegion = 0, {}, nil
   for _, stop in ipairs(route) do
-    if stop.kind == "dungeonEntry" and stop.routeKey == ENTRY_KEY then
+    local region = stop.point and stop.point.dungeonRegionKey
+    if region == ENTRY_KEY and (previousRegion ~= ENTRY_KEY or stop.hearthstoneBefore) then
       entries = entries + 1
-    elseif stop.kind == "turnin" then
+    end
+    if stop.kind == "turnin" then
       turnIns[tonumber(stop.questID)] = true
     end
+    previousRegion = region
   end
   local missing = {}
   for _, questID in ipairs(DEADMINES_QUESTS) do

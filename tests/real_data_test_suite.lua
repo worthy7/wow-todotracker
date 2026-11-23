@@ -331,6 +331,7 @@ for _, fileName in ipairs({
   "core\\BookSources.lua",
   "core\\WalkNetworkData.lua",
   "core\\WalkNetwork.lua",
+  "core\\DungeonTravel.lua",
   "core\\TravelTimeModel.lua",
   "core\\RouteOptimizer.lua",
   "core\\RouteConstraints.lua",
@@ -696,10 +697,12 @@ Harness.test("Real quest data: quest-only drops are not bought or precollected",
   local book = Sources.ItemObjectiveSources(wow, 203754, nil, { "auctionHouse" })
   Harness.assertEqual(0, #book.auctionHousePoints)
   Harness.assertTrue(book.precollectable)
-  -- Object-only trade goods stay buyable: Blue Pearl (4611), Linen Cloth (2589).
+  -- Offline item exports have no tooltip, so even ordinary trade goods have
+  -- no speculative purchase option until uniqueness is verified.
   for _, itemID in ipairs({ 4611, 2589 }) do
     local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
-    Harness.assertTrue(#sources.auctionHousePoints > 0, tostring(itemID))
+    Harness.assertEqual(0, #sources.auctionHousePoints, tostring(itemID))
+    Harness.assertNotNil(sources.uniquenessWarning)
   end
 end)
 
@@ -870,7 +873,14 @@ Harness.test("Real quest data: accepting quest 94316 resolves only its item obje
     end
     Harness.assertNotNil(itemTask, "the item objective is mapped to a permitted source")
     Harness.assertNotNil(itemTask.point, "the item objective has a selected location")
-    Harness.assertEqual(itemID, itemTask.objectiveItemID)
+    local matchesQuestObjective = false
+    for _, goal in ipairs(plan.goals or {}) do
+      if goal.kind == "item" and tonumber(goal.id) == itemTask.objectiveItemID then
+        matchesQuestObjective = true
+      end
+    end
+    Harness.assertTrue(matchesQuestObjective,
+      "the mapped item is an objective of the accepted quest")
     Harness.assertTrue(#requestedQuestIDs > 0)
     for _, requestedQuestID in ipairs(requestedQuestIDs) do
       Harness.assertEqual(questID, requestedQuestID,

@@ -766,7 +766,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
           end
           if #points > 0 and dungeonEntry.routeKey then
             objectiveDetails[#objectiveDetails + 1] = "This objective is inside "
-              .. tostring(dungeonEntry.name) .. "; follow the separate dungeon-entry task first."
+              .. tostring(dungeonEntry.name) .. "; travel via the dungeon entrance."
           end
           local childPageTasks, childPageUnmapped, childPageHandled = {}, {}, false
           if #points == 0 and goal.kind == "item" and Number(tonumber(goal.id)) then
@@ -924,7 +924,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             end
             if dungeonEntry.routeKey then
               reason = reason .. " This objective is inside " .. tostring(dungeonEntry.name)
-                .. ". Use the dungeon-entry task to enter, but no in-dungeon coordinates are available."
+                .. ". Use the dungeon entrance, but no in-dungeon coordinates are available."
             end
             local task = {
               kind = "objective",
@@ -998,7 +998,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 progressText = progressText,
                 details = dungeonEntry.routeKey and {
                   "This objective is inside " .. tostring(dungeonEntry.name)
-                    .. "; follow the separate dungeon-entry task first.",
+                    .. "; travel via the dungeon entrance.",
                 } or nil,
                 requiredStopKeys = dungeonEntry.routeKey and { dungeonEntry.routeKey } or nil,
                 points = { target.point },
@@ -1076,7 +1076,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                   or                   "Using Questie's tracker map markers; no matching QuestieDB source goal was identified.",
                 dungeonEntry.routeKey and ("This objective is inside "
                   .. tostring(dungeonEntry.name)
-                  .. "; follow the separate dungeon-entry task first.") or nil,
+                  .. "; travel via the dungeon entrance.") or nil,
               },
               requiredStopKeys = dungeonEntry.routeKey and { dungeonEntry.routeKey } or nil,
               routeCandidates = trackerPoints,
@@ -1097,7 +1097,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             if trackerReason then reason = reason .. " " .. trackerReason end
             if dungeonEntry.routeKey then
               reason = reason .. " This objective is inside " .. tostring(dungeonEntry.name)
-                .. ". Use the dungeon-entry task to enter, but no in-dungeon coordinates are available."
+                .. ". Use the dungeon entrance, but no in-dungeon coordinates are available."
             end
             local task = {
               kind = "objective",
@@ -1493,33 +1493,6 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       pickup.requiredStopKeys = keys
       pickup.requiredDungeonKey = entry.key or entry.routeKey
       pickup.requiredZoneName = entry.name
-    end
-  end
-  -- A dungeon entry's time scales with the levels of the mobs its in-dungeon
-  -- objectives target.
-  local entryStops, entryTargetSeen = {}, {}
-  for _, stop in ipairs(stops) do
-    if stop.kind == "dungeonEntry" and type(stop.routeKey) == "string" then
-      entryStops[stop.routeKey] = stop
-      stop.mobXPTargets = stop.mobXPTargets or {}
-      entryTargetSeen[stop.routeKey] = {}
-      for _, target in ipairs(stop.mobXPTargets) do
-        entryTargetSeen[stop.routeKey][tonumber(target.npcID) or target] = true
-      end
-    end
-  end
-  for _, stop in ipairs(stops) do
-    if stop.kind == "objective" then
-      for _, key in ipairs(stop.requiredStopKeys or {}) do
-        local entry = entryStops[key]
-        for _, target in ipairs(entry and stop.mobXPTargets or {}) do
-          local id = type(target) == "table" and tonumber(target.npcID)
-          if id and not entryTargetSeen[key][id] then
-            entryTargetSeen[key][id] = true
-            entry.mobXPTargets[#entry.mobXPTargets + 1] = target
-          end
-        end
-      end
     end
   end
   if type(sources.isEliteQuest) == "function" then

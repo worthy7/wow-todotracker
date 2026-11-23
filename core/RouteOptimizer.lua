@@ -24,7 +24,7 @@ end
 
 local function ClosestPoint(stop, current, travelTime, checkpoint, closestStopPoint)
   if stop.noLocation then return current, 0 end
-  if type(closestStopPoint) == "function" then
+  if type(closestStopPoint) == "function" and not stop.dungeonRegionKey then
     return closestStopPoint(stop, current, checkpoint)
   end
   local best, bestTime
@@ -397,6 +397,10 @@ end
 
 -- Stops are a caller-owned working set; chosen points and estimates are written in place.
 function Optimizer.OrderStops(stops, current, options)
+  local prepared, preparationError, regions = ToDo.DungeonTravel.Prepare(stops)
+  if not prepared then return nil, false, nil, preparationError end
+  stops = prepared
+  current = ToDo.DungeonTravel.Origin(current, regions, stops)
   local routeObjective = options.routeObjective
   if routeObjective == nil then routeObjective = TRAVEL_TIME end
   if routeObjective ~= TRAVEL_TIME and routeObjective ~= XP_PER_TRAVEL_TIME then
@@ -550,6 +554,8 @@ function Optimizer.OrderStops(stops, current, options)
       return estimate
     end
   end
+  travelTime = ToDo.DungeonTravel.Wrap(travelTime)
+  travelTimeForState = ToDo.DungeonTravel.Wrap(travelTimeForState)
 
   -- Ordering progress starts after the travel model, which reports its own.
   if optimizerProgressActive then
@@ -856,7 +862,16 @@ function Optimizer.OrderStops(stops, current, options)
       end
     end
     if bestCost and bestCost < routeCost then
-      ordered[bestPrefix + 1].hearthstoneBefore = true
+      local nextStop = ordered[bestPrefix + 1]
+      nextStop.hearthstoneBefore = true
+      nextStop.estimatedTravelSeconds = 10 + travelTime(bindPoint, nextStop.point)
+      nextStop.estimatedTotalSeconds = Number(nextStop.estimatedTaskSeconds)
+        and nextStop.estimatedTravelSeconds + nextStop.estimatedTaskSeconds or nil
+      ordered.estimatedTravelSeconds = bestCost
+      ordered.estimatedTotalSeconds = bestCost + estimatedTaskSeconds
+      if totalXP ~= nil and ordered.estimatedTotalSeconds > 0 then
+        ordered.xpPerEstimatedHour = totalXP * 3600 / ordered.estimatedTotalSeconds
+      end
       local after = bestPrefix > 0 and tostring(ordered[bestPrefix].questTitle)
         or "the route start"
       log("Hearthstone routing", string.format(

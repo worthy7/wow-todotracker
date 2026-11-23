@@ -33,6 +33,315 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
   local Planner = ToDo.GoalPlanner
   local PlayerState = ToDo.PlayerStateProvider
 
+  Harness.test("dungeon anchors preserve task identity and route metadata", function()
+    local entryKey = "dungeon-entry:test"
+    local source = {
+      { kind = "dungeonEntry", routeKey = entryKey, dungeonName = "Test",
+        point = { c = 0, x = 10, y = 0, questID = 99, questTitle = "Other quest",
+          recordID = 55, targetName = "Other target", locationEntityType = "npc" } },
+      { kind = "objective", questID = 42, questTitle = "My quest",
+        requiredStopKeys = { entryKey },
+        points = { { c = 0, x = 20, y = 0, recordID = 77,
+          targetName = "My target", locationEntityType = "object" } } },
+    }
+    source.estimatedTotalSeconds = 123
+    local prepared, preparationError = ToDo.DungeonTravel.Prepare(source)
+    Harness.assertNotNil(prepared, preparationError)
+    Harness.assertEqual(123, prepared.estimatedTotalSeconds)
+    Harness.assertEqual(1, #prepared)
+    local task = prepared[1]
+    Harness.assertEqual(42, task.questID)
+    Harness.assertEqual("My quest", task.questTitle)
+    Harness.assertNil(task.point.questID)
+    Harness.assertNil(task.point.questTitle)
+    Harness.assertEqual(77, task.point.recordID)
+    Harness.assertEqual("My target", task.point.targetName)
+    Harness.assertEqual("object", task.point.locationEntityType)
+  end)
+
+  Harness.test("starting inside matches dungeon key before an ambiguous name", function()
+    local origin = { c = 0, x = 0, y = 0, dungeonKey = "right", dungeonName = "Test" }
+    local result = ToDo.DungeonTravel.Origin(origin, {
+      ["entry:right"] = { dungeonKey = "right", dungeonName = "Test" },
+    }, { { dungeonRegionKey = "entry:other", dungeonName = "Test" } })
+    Harness.assertEqual("entry:right", result.dungeonRegionKey)
+  end)
+
+  Harness.test("dungeon metadata does not pull an outside-horizon quest into the plan", function()
+    local entry = { kind = "dungeonEntry", routeKey = "entry",
+      questID = 99, questLevel = 60 }
+    local highQuest = { kind = "objective", questID = 99, questLevel = 60 }
+    local localQuest = { kind = "turnin", questID = 42, questLevel = 30,
+      requiredStopKeys = { "entry" } }
+    local filtered, excluded = Planner.FilterStopsByPlanningHorizon(
+      { entry, highQuest, localQuest },
+      { planningHorizonLevels = 2 }, { level = 30 })
+    Harness.assertEqual(2, #filtered)
+    Harness.assertEqual(entry, filtered[1])
+    Harness.assertEqual(localQuest, filtered[2])
+    Harness.assertEqual(1, #excluded)
+    Harness.assertEqual(highQuest, excluded[1].stop)
+  end)
+
+  Harness.test("a dungeon pickup includes entry travel before its outside hand-in", function()
+    local entryKey = "dungeon-entry:gnomeregan"
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+      activeQuests = {}, completedQuests = {},
+    })
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, dungeonName = "Gnomeregan",
+        point = { c = 0, x = 10, y = 0 } },
+      { kind = "availableQuest", routeKey = "accept:2945", questID = 2945,
+        objectiveFree = true, noLocation = true, requiredStopKeys = { entryKey } },
+      { kind = "turnin", routeKey = "turnin:2945", questID = 2945,
+        requiredStopKeys = { "accept:2945" }, point = { c = 0, x = 100, y = 0 } },
+    }
+    local searched, info, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, { c = 0, x = 0, y = 0 },
+      function(a, b) return math.abs(a.x - b.x) end, { requireAllTasks = true })
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(2, #searched)
+    Harness.assertEqual("accept:2945", searched[1].routeKey)
+    Harness.assertEqual("turnin:2945", searched[2].routeKey)
+    Harness.assertEqual(2410, searched[1].estimatedTravelSeconds)
+    Harness.assertEqual(90, searched[2].estimatedTravelSeconds)
+    Harness.assertEqual(2500, info.bestEstimatedSeconds)
+    local final, _, _, replayError = Planner.ReplayRoutePrefix(searched, state, nil, #searched)
+    Harness.assertNotNil(final, replayError)
+    Harness.assertTrue(final.completedQuests[2945])
+    Harness.assertNil(final.insideDungeon)
+  end)
+
+  Harness.test("a dungeon can be re-entered for a quest unlocked after leaving", function()
+    local entryKey = "dungeon-entry:chain"
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+      activeQuests = {}, completedQuests = {},
+    })
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, dungeonName = "Test",
+        point = { c = 0, x = 10, y = 0 } },
+      { kind = "availableQuest", routeKey = "accept:1", questID = 1,
+        objectiveFree = true, noLocation = true, requiredStopKeys = { entryKey } },
+      { kind = "turnin", routeKey = "turnin:1", questID = 1,
+        requiredStopKeys = { "accept:1" }, point = { c = 0, x = 20, y = 0 } },
+      { kind = "availableQuest", routeKey = "accept:2", questID = 2,
+        objectiveFree = true, noLocation = true,
+        requiredStopKeys = { entryKey, "turnin:1" } },
+      { kind = "turnin", routeKey = "turnin:2", questID = 2,
+        requiredStopKeys = { "accept:2" }, point = { c = 0, x = 20, y = 0 } },
+    }
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, { c = 0, x = 0, y = 0 },
+      function(a, b) return math.abs(a.x - b.x) end, { requireAllTasks = true })
+    Harness.assertNotNil(searched, searchError)
+    local keys, entrySeconds = {}, 0
+    for _, stop in ipairs(searched) do
+      keys[#keys + 1] = stop.routeKey
+      if stop.dungeonRegionKey then
+        entrySeconds = entrySeconds + stop.estimatedTravelSeconds
+      end
+    end
+    Harness.assertEqual("accept:1,turnin:1,accept:2,turnin:2", table.concat(keys, ","))
+    Harness.assertEqual(4820, entrySeconds)
+  end)
+
+  Harness.test("a route starting inside exits before outside tasks", function()
+    local entryKey = "dungeon-entry:test"
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+      activeQuests = { [51] = true }, questReadyToTurnIn = { [51] = true },
+    })
+    local origin = { c = 0, x = 10, y = 0, dungeonKey = "other", dungeonName = "The Test" }
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, dungeonKey = "test",
+        dungeonName = "Test", point = origin },
+      { kind = "turnin", routeKey = "turnin:51", questID = 51,
+        point = { c = 0, x = 20, y = 0 } },
+    }
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, origin, function(a, b) return math.abs(a.x - b.x) end,
+      { requireAllTasks = true })
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(1, #searched)
+    Harness.assertEqual("turnin:51", searched[1].routeKey)
+    Harness.assertEqual(10, searched[1].estimatedTravelSeconds)
+    local final, _, _, replayError = Planner.ReplayRoutePrefix(searched, state, nil, #searched)
+    Harness.assertNotNil(final, replayError)
+    Harness.assertTrue(final.completedQuests[51])
+    Harness.assertNil(final.insideDungeon)
+    local withoutEntry, _, withoutEntryError = Planner.SearchRoute({ route[2] },
+      Goals.NormalizePlan(), state, origin,
+      function(a, b) return math.abs(a.x - b.x) end, { requireAllTasks = true })
+    Harness.assertNotNil(withoutEntry, withoutEntryError)
+    Harness.assertEqual(1, #withoutEntry)
+    Harness.assertEqual("turnin:51", withoutEntry[1].routeKey)
+    Harness.assertEqual(10, withoutEntry[1].estimatedTravelSeconds)
+  end)
+
+  Harness.test("a goal completed inside a dungeon does not require an exit", function()
+    local entryKey = "dungeon-entry:test"
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+    })
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, dungeonName = "Test",
+        point = { c = 0, x = 10, y = 0 } },
+      { kind = "availableQuest", routeKey = "accept:52", questID = 52,
+        objectiveFree = true, noLocation = true, requiredStopKeys = { entryKey } },
+    }
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, { c = 0, x = 0, y = 0 },
+      function(a, b) return math.abs(a.x - b.x) end, { requireAllTasks = true })
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(1, #searched)
+    Harness.assertEqual("availableQuest", searched[1].kind)
+    Harness.assertEqual(2410, searched[1].estimatedTravelSeconds)
+  end)
+
+  Harness.test("a route starting inside can do local work before leaving", function()
+    local entryKey = "dungeon-entry:test"
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+    })
+    local origin = { c = 0, x = 10, y = 0, dungeonKey = "test", dungeonName = "Test" }
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, dungeonName = "Test", point = origin },
+      { kind = "availableQuest", routeKey = "accept:53", questID = 53,
+        objectiveFree = true, noLocation = true, requiredStopKeys = { entryKey } },
+      { kind = "turnin", routeKey = "turnin:53", questID = 53,
+        requiredStopKeys = { "accept:53" }, point = { c = 0, x = 20, y = 0 } },
+    }
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, origin, function(a, b) return math.abs(a.x - b.x) end,
+      { requireAllTasks = true })
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(2, #searched)
+    Harness.assertEqual("availableQuest", searched[1].kind)
+    Harness.assertEqual(0, searched[1].estimatedTravelSeconds)
+    Harness.assertEqual("turnin", searched[2].kind)
+    Harness.assertEqual(10, searched[2].estimatedTravelSeconds)
+  end)
+
+  Harness.test("hearthstone from a dungeon avoids world travel but not a later entry", function()
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+    })
+    local origin = { c = 0, x = 0, y = 0, dungeonKey = "first" }
+    local route = {
+      { kind = "dungeonEntry", routeKey = "dungeon-entry:second",
+        point = { c = 0, x = 101, y = 0 } },
+      { kind = "bookPickup", routeKey = "book:1", bookItemID = 1,
+        requiredStopKeys = { "dungeon-entry:second" }, noLocation = true },
+    }
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, origin, function(a, b) return math.abs(a.x - b.x) end, {
+        requireAllTasks = true, hearthstoneAvailable = true,
+        hearthstoneDestination = { c = 0, x = 100, y = 0 },
+      })
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertEqual(1, #searched)
+    Harness.assertTrue(searched[1].hearthstoneBefore)
+    Harness.assertEqual(2411, searched[1].estimatedTravelSeconds)
+  end)
+
+  Harness.test("dynamically discovered dungeon work gets an exit", function()
+    local entryKey = "dungeon-entry:discovered"
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+      activeQuests = { [61] = true }, questReadyToTurnIn = { [61] = true },
+    })
+    local route = {
+      { kind = "turnin", routeKey = "turnin:61", questID = 61,
+        point = { c = 0, x = 0, y = 0 } },
+    }
+    local function discover(projected, previous)
+      if projected.completedQuests[61] and not previous.available[62] then
+        return {
+          { kind = "dungeonEntry", routeKey = entryKey, dungeonName = "Test",
+            point = { c = 0, x = 10, y = 0 } },
+          { kind = "availableQuest", routeKey = "accept:62", questID = 62,
+            goalAvailabilityQuestID = 62, objectiveFree = true, noLocation = true,
+            requiredStopKeys = { entryKey } },
+          { kind = "turnin", routeKey = "turnin:62", questID = 62,
+            requiredStopKeys = { "accept:62" }, point = { c = 0, x = 20, y = 0 } },
+        }, { available = { [62] = true } }
+      end
+      return {}, previous
+    end
+    local searched, _, searchError = Planner.SearchRoute(route, {
+      goals = { { id = 1, type = Goals.TYPE_QUEST, target = 62 } },
+    }, state, { c = 0, x = 0, y = 0 },
+      function(a, b) return math.abs(a.x - b.x) end,
+      { initialAvailability = { available = {} }, discoverStops = discover })
+    Harness.assertNotNil(searched, searchError)
+    local kinds = {}
+    for _, stop in ipairs(searched) do kinds[#kinds + 1] = stop.kind end
+    Harness.assertEqual("turnin,availableQuest,turnin",
+      table.concat(kinds, ","))
+    Harness.assertEqual(2410, searched[2].estimatedTravelSeconds)
+    Harness.assertEqual(10, searched[3].estimatedTravelSeconds)
+  end)
+
+  Harness.test("incremental prerequisite checks preserve quest routes while avoiding repeated gates", function()
+    local route, quests, completed = {}, {}, {}
+    for id = 1, 4 do
+      local questID = 8000 + id
+      quests[questID], completed[questID] = { title = "Quest " .. id }, false
+      local objectiveKey = "objective:" .. questID
+      route[#route + 1] = {
+        kind = "objective", questID = questID, questObjectiveIndex = 1,
+        objectiveRequired = 1, routeKey = objectiveKey,
+        point = { c = 0, x = id * 10, y = 0 },
+      }
+      route[#route + 1] = {
+        kind = "turnin", questID = questID, routeKey = "turnin:" .. questID,
+        requiredStopKeys = { objectiveKey },
+        point = { c = 0, x = 0, y = 0 },
+      }
+    end
+    local state = PlayerState.FromSnapshot({
+      level = 10, faction = "Alliance", quests = quests, completedQuests = completed,
+      questObjectives = {}, questReadyToTurnIn = {}, bags = {}, bank = {},
+      knownFlightPaths = {}, flightPathStatuses = {},
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+    }, { level = 10, completedQuests = completed })
+    local original = ToDo.GoalActionProvider.GetApplicableAction
+    local calls = 0
+    ToDo.GoalActionProvider.GetApplicableAction = function(...)
+      calls = calls + 1
+      return original(...)
+    end
+    local function run(incremental)
+      calls = 0
+      local first
+      local result, info, err = Planner.SearchRoute(route, Goals.NormalizePlan(), state,
+        { c = 0, x = 0, y = 0 }, function(a, b) return math.abs(a.x - b.x) end, {
+          requireAllTasks = true, incrementalEligibility = incremental,
+          onSolution = function(solution) first = first or solution end,
+        })
+      local function keys(stops)
+        local list = {}
+        for _, stop in ipairs(stops or {}) do list[#list + 1] = stop.routeKey end
+        return table.concat(list, ",")
+      end
+      return { result = result, info = info, err = err, calls = calls,
+        first = keys(first), keys = keys(result) }
+    end
+    local baseline, incremental = run(false), run(true)
+    ToDo.GoalActionProvider.GetApplicableAction = original
+
+    Harness.assertNotNil(baseline.result, baseline.err)
+    Harness.assertNotNil(incremental.result, incremental.err)
+    Harness.assertEqual(baseline.first, incremental.first)
+    Harness.assertEqual(baseline.keys, incremental.keys)
+    Harness.assertEqual(baseline.info.bestEstimatedSeconds, incremental.info.bestEstimatedSeconds)
+    Harness.assertEqual(baseline.info.expandedStates, incremental.info.expandedStates)
+    Harness.assertTrue(incremental.calls < baseline.calls)
+  end)
+
   local function searchQuestPrerequisites(prerequisiteField, prerequisiteIDs)
     local records = {
       [100] = { id = 100, requiredLevel = 1, level = 1 },
@@ -1523,6 +1832,119 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertStringContains(invalidError, "depth limit")
   end)
 
+  Harness.test("goal search keeps the furthest dead-end route as a partial", function()
+    local bags, route = {}, {}
+    for index = 1, 3 do
+      local itemID = 2000 + index
+      bags[itemID] = 1
+      route[index] = {
+        kind = "bookTurnIn",
+        routeKey = "book-turn-in:" .. itemID,
+        requiredPlayerLevel = index == 3 and 99 or nil,
+        bookItemID = itemID,
+        bookTasks = { { itemID = itemID } },
+        point = { c = 0, x = index, y = 0 },
+      }
+    end
+    local state = PlayerState.FromSnapshot({
+      level = 10, faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = {}, completedQuests = {}, questObjectives = {},
+      questReadyToTurnIn = {}, bags = bags, bank = {},
+      knownFlightPaths = {}, flightPathStatuses = {},
+    }, { level = 10, completedQuests = {}, booksHandedIn = 0 })
+    local partial, info, searchError = Planner.SearchRoute(
+      route, Goals.NormalizePlan({ goals = {} }), state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end,
+      { requireAllTasks = true })
+
+    Harness.assertNotNil(partial, searchError)
+    Harness.assertEqual("partial", info.status)
+    Harness.assertTrue(info.deadEndReached)
+    Harness.assertNil(info.depthLimitReached)
+    Harness.assertEqual("deadEnd", info.terminationReason)
+    Harness.assertEqual(2, #partial)
+  end)
+
+  Harness.test("first route picks up a quest that also needs the dungeon before entering", function()
+    local completed = { [301] = false, [302] = false }
+    local state = PlayerState.FromSnapshot({
+      level = 30, faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = { [301] = { title = "Held dungeon quest" } },
+      completedQuests = completed, questObjectives = {},
+      questReadyToTurnIn = {}, bags = {}, bank = {},
+      knownFlightPaths = {}, flightPathStatuses = {},
+    }, { level = 30, completedQuests = completed })
+    local entryKey = "dungeon-entry:test"
+    local dungeon = { c = 0, x = 5000, y = 0 }
+    local function inside(questID, required)
+      return {
+        kind = "objective", questID = questID, questLevel = 30,
+        questObjectiveIndex = 1, objectiveCurrent = 0, objectiveRequired = 1,
+        routeKey = "quest-objective:" .. questID .. ":1",
+        requiredStopKeys = required, point = dungeon,
+      }
+    end
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, questID = 301, questLevel = 30,
+        point = dungeon },
+      inside(301, { entryKey }),
+      { kind = "availableQuest", questID = 302, questLevel = 30,
+        routeKey = "quest-accept:302", point = { c = 0, x = -7000, y = 0 } },
+      inside(302, { "quest-accept:302", entryKey }),
+    }
+    local firstRoute
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end, {
+        requireAllTasks = true,
+        onSolution = function(solution) firstRoute = firstRoute or solution end,
+      })
+
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertNotNil(firstRoute)
+    Harness.assertEqual("quest-accept:302", firstRoute[1].routeKey)
+    for _, stop in ipairs(firstRoute) do
+      Harness.assertFalse(stop.kind == "dungeonEntry" or stop.kind == "dungeonExit")
+    end
+  end)
+
+  Harness.test("entry travel cost encourages batching dungeon quests", function()
+    local state = ToDo.ActionState.Create({
+      level = 30, faction = "Alliance", simulationReady = true,
+      activeQuests = { [301] = true },
+    })
+    local entryKey = "dungeon-entry:ranking"
+    local point = { c = 0, x = 0, y = 0 }
+    local route = {
+      { kind = "dungeonEntry", routeKey = entryKey, point = point },
+      { kind = "objective", questID = 301, questObjectiveIndex = 1,
+        objectiveRequired = 1, routeKey = "objective:301",
+        requiredStopKeys = { entryKey }, point = point },
+      { kind = "availableQuest", questID = 302, routeKey = "accept:302",
+        point = { c = 0, x = 10, y = 0 } },
+      { kind = "objective", questID = 302, questObjectiveIndex = 1,
+        objectiveRequired = 1, routeKey = "objective:302",
+        requiredStopKeys = { entryKey, "accept:302" }, point = point },
+    }
+    local first
+    local searched, _, searchError = Planner.SearchRoute(route, Goals.NormalizePlan(),
+      state, point, function(a, b) return math.abs(a.x - b.x) end, {
+        requireAllTasks = true,
+        onSolution = function(solution) first = first or solution end,
+      })
+    Harness.assertNotNil(searched, searchError)
+    Harness.assertNotNil(first)
+    Harness.assertEqual("accept:302", first[1].routeKey)
+    Harness.assertEqual("objective:301", first[2].routeKey)
+    Harness.assertEqual("objective:302", first[3].routeKey)
+    Harness.assertEqual(2410, first[2].estimatedTravelSeconds)
+    Harness.assertEqual(0, first[3].estimatedTravelSeconds)
+  end)
+
   Harness.test("depth-limited search improves partial routes across branches", function()
     local state = PlayerState.FromSnapshot({
       level = 10, faction = "Alliance",
@@ -2910,6 +3332,131 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual("quest:702:objective:1", route[2].routeKey)
   end)
 
+  Harness.test("a located-elsewhere kill objective keeps its own mob XP in the route", function()
+    -- The objective without a location is shown at the previous stop, whose
+    -- enemy record must not replace its own targets when the route is replayed.
+    local state = ToDo.ActionState.Create({
+      level = 1,
+      faction = "Alliance",
+      simulationReady = true,
+      activeQuests = { [801] = true, [802] = true },
+      questObjectives = {
+        [801] = { [1] = { current = 0, required = 1, complete = false } },
+        [802] = { [1] = { current = 0, required = 1, complete = false } },
+      },
+    })
+    local function killStop(questID, npcID)
+      return {
+        kind = "objective",
+        routeKey = "quest:" .. questID .. ":objective:1",
+        questID = questID,
+        questObjectiveIndex = 1,
+        objectiveTaskType = "kill",
+        objectiveCurrent = 0,
+        objectiveCurrentKnown = true,
+        objectiveRequired = 1,
+        mobXPTargets = { { npcID = npcID, minLevel = 1, maxLevel = 1 } },
+      }
+    end
+    local located = killStop(801, 8011)
+    located.point = { c = 0, x = 10, y = 0, recordID = 8011 }
+    local unlocated = killStop(802, 8021)
+    unlocated.noLocation = true
+    unlocated.requiredStopKeys = { located.routeKey }
+    local route, _, routeError = Planner.SearchRoute({ located, unlocated },
+      Goals.NormalizePlan({
+        goals = { { id = 1, type = Goals.TYPE_LEVEL, target = 2 } },
+      }), state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end, {
+        initialXPState = ToDo.QuestXPProjection.CreateState(1, 340, 400, 60),
+      })
+
+    Harness.assertNotNil(route, routeError)
+    Harness.assertEqual(2, #route)
+    Harness.assertEqual(unlocated.routeKey, route[2].routeKey)
+    Harness.assertEqual(8011, route[2].point.recordID,
+      "the unlocated objective is shown where the player already is")
+    local finalState, finalXP, _, replayError =
+      Planner.ReplayRoutePrefix(route, state, ToDo.QuestXPProjection.CreateState(1, 340, 400, 60), #route)
+    Harness.assertNotNil(finalState, replayError)
+    Harness.assertEqual(2, finalXP.level)
+    local _, _, projected = ToDo.QuestXPProjection.ProjectRoute(route,
+      ToDo.QuestXPProjection.CreateState(1, 340, 400, 60))
+    Harness.assertEqual(projected[route[1]].reward, route[1].projectedXP)
+    Harness.assertEqual(projected[route[2]].reward, route[2].projectedXP)
+  end)
+
+  Harness.test("search retains resolved XP for grouped steps without replaying the result", function()
+    local state = ToDo.ActionState.Create({
+      level = 1, faction = "Alliance", simulationReady = true,
+      activeQuests = { [811] = true, [812] = true },
+      questObjectives = {
+        [811] = { [1] = { current = 0, required = 1 } },
+        [812] = { [1] = { current = 0, required = 1 } },
+      },
+    })
+    local xp = ToDo.QuestXPProjection.CreateState(1, 340, 400, 60)
+    local function objective(questID, x)
+      return {
+        kind = "objective", routeKey = "objective:" .. questID, questID = questID,
+        questObjectiveIndex = 1, objectiveTaskType = "kill",
+        objectiveCurrent = 0, objectiveCurrentKnown = true, objectiveRequired = 1,
+        mobXPTargets = {
+          { npcID = questID * 10, minLevel = 1, maxLevel = 1 },
+          { npcID = questID * 10 + 1, minLevel = 5, maxLevel = 5 },
+        },
+        points = { { c = 0, x = x, y = 0, recordID = questID * 10 } },
+      }
+    end
+    local model = ToDo.GoalActionModel
+    local original, replayCalls = model.ApplyStop, 0
+    model.ApplyStop = function(current, stop, xpState, catalog, suppress, ...)
+      if not suppress then replayCalls = replayCalls + 1 end
+      return original(current, stop, xpState, catalog, suppress, ...)
+    end
+    local ok, route, info, searchError = pcall(Planner.SearchRoute,
+      { objective(811, 10), objective(812, 20) }, Goals.NormalizePlan(), state,
+      { c = 0, x = 0, y = 0 }, function(a, b) return math.abs(a.x - b.x) end, {
+        requireAllTasks = true, maxDepth = 1, taskGrouping = "replace",
+        initialXPState = xp, closestStopPoint = function(stop) return stop.points[1] end,
+      })
+    model.ApplyStop = original
+    Harness.assertTrue(ok, tostring(route))
+    Harness.assertNotNil(route, searchError)
+    Harness.assertFalse(info.partial == true)
+    Harness.assertEqual(2, #route)
+    Harness.assertEqual(0, replayCalls, "publishing must use the searched transition results")
+    local _, expectedXP, projected = ToDo.QuestXPProjection.ProjectRoute(route, xp)
+    for _, stop in ipairs(route) do
+      Harness.assertNotNil(projected[stop])
+      Harness.assertEqual(projected[stop].reward, stop.projectedXP)
+    end
+    local final, replayXP, _, replayError = Planner.ReplayRoutePrefix(route, state, xp, #route)
+    Harness.assertNotNil(final, replayError)
+    Harness.assertEqual(expectedXP.level, replayXP.level)
+    Harness.assertEqual(expectedXP.xp, replayXP.xp)
+  end)
+
+  Harness.test("partial routes preserve existing XP when no XP state is available", function()
+    local state = ToDo.ActionState.Create({
+      level = 1, faction = "Alliance", simulationReady = true,
+    })
+    local route, info, searchError = Planner.SearchRoute({
+      { kind = "bookPickup", routeKey = "book:1", bookItemID = 1,
+        noLocation = true, estimatedTaskSeconds = 0, projectedXP = 17 },
+      { kind = "bookPickup", routeKey = "book:2", bookItemID = 2,
+        noLocation = true, estimatedTaskSeconds = 0, projectedXP = 23 },
+    }, Goals.NormalizePlan(), state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(to.x - from.x) end,
+      { requireAllTasks = true, maxDepth = 1, taskGrouping = "off" })
+
+    Harness.assertNotNil(route, searchError)
+    Harness.assertTrue(info.partial)
+    Harness.assertEqual(1, #route)
+    Harness.assertEqual(route[1].routeKey == "book:1" and 17 or 23,
+      route[1].projectedXP)
+  end)
+
   Harness.test("all-task BnB inserts an XP grind for a true player-level requirement", function()
     local state = ToDo.ActionState.Create({
       level = 1,
@@ -2971,6 +3518,8 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(1, grindCalls,
       "the XP grind must not be offered while a task is available")
     Harness.assertEqual(2, route[2].xpGrindTargetLevel)
+    local _, _, grindProjection = ToDo.QuestXPProjection.ProjectRoute({ route[2] }, xpState)
+    Harness.assertEqual(grindProjection[route[2]].reward, route[2].projectedXP)
     Harness.assertEqual("bookPickup", route[3].kind)
     local finalState = Planner.ReplayRoutePrefix(route, state, xpState, #route)
     Harness.assertEqual(2, finalState.level)

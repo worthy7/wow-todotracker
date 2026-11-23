@@ -35,6 +35,10 @@ local QUESTIE_DATA_CONSUMERS = {
 }
 
 local function loadAddonChunk(fileName, ToDo)
+  if (fileName == "GoalPlanner.lua" or fileName == "RouteOptimizer.lua")
+    and type(ToDo.DungeonTravel) ~= "table" then
+    loadAddonChunk("DungeonTravel.lua", ToDo)
+  end
   if QUESTIE_DATA_CONSUMERS[fileName] and type(ToDo.QuestieData) ~= "table" then
     loadAddonChunk("QuestieData.lua", ToDo)
   end
@@ -820,6 +824,50 @@ Harness.test("world context uses a marked dungeon entrance when player map posit
   Harness.assertEqual("drowned", origin.dungeonKey)
   Harness.assertTrue(origin.approximate)
   Harness.assertTrue(origin.entranceCoordinatesUnverified)
+  ToDo.Ports.Reset()
+end)
+
+Harness.test("world context matches the observed Hall of Thanes instance name", function()
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", {
+    IsInInstance = function() return true, "party" end,
+    GetInstanceInfo = function()
+      return "The Hall of Thanes", "party", 1, "Normal", 5, 0, false, 3065
+    end,
+    CreateVector2D = function(x, y) return { x = x, y = y } end,
+    C_Map = {
+      GetBestMapForUnit = function() return nil end,
+      GetWorldPosFromMapPos = function(mapID, point)
+        Harness.assertEqual(1455, mapID)
+        return 2, { x = point.x * 1000, y = point.y * 1000 }
+      end,
+    },
+  })
+  ToDo.Ports.Set("oneForAll", {
+    MAP_IDS = { Ironforge = 1455 },
+    DUNGEONS = {
+      { key = "hall", name = "Hall of Thanes",
+        mapZone = "Ironforge", mapX = 27.63, mapY = 47.83 },
+    },
+  })
+  local origin, reason = ToDo.WorldContext.RouteOrigin()
+  Harness.assertNotNil(origin, reason)
+  Harness.assertEqual("hall", origin.dungeonKey)
+  Harness.assertTrue(origin.approximate)
+  ToDo.Ports.Set("oneForAll", {
+    MAP_IDS = { Ironforge = 1455 },
+    DUNGEONS = {
+      { key = "a", name = "Hall of Thanes", mapZone = "Ironforge",
+        mapX = 27.63, mapY = 47.83 },
+      { key = "b", name = "The Hall of Thanes", mapZone = "Ironforge",
+        mapX = 27.63, mapY = 47.83 },
+      { key = "c", name = "Hall of Thanes", mapZone = "Ironforge",
+        mapX = 27.63, mapY = 47.83 },
+    },
+  })
+  local ambiguous, ambiguousError = ToDo.WorldContext.RouteOrigin()
+  Harness.assertNil(ambiguous)
+  Harness.assertStringContains(ambiguousError, "No known dungeon entrance matches")
   ToDo.Ports.Reset()
 end)
 

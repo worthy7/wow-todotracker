@@ -19,6 +19,7 @@ local enemyNPCSpawnCache = {}
 local professionDefinitionsCache
 local questieDBSource
 local itemDropCache, itemDropWorld = {}, nil
+local uniqueItemCache, uniqueItemClient = {}, nil
 -- Failed reads or map conversions must not publish incomplete definitions.
 local definitionFailures = 0
 
@@ -1508,6 +1509,52 @@ local function clientItemInfo(api, itemID)
   return { pcall(getInfo, itemID) }
 end
 
+local function itemIsUnique(api, itemID)
+  if uniqueItemClient ~= api then uniqueItemClient, uniqueItemCache = api, {} end
+  if uniqueItemCache[itemID] ~= nil then return uniqueItemCache[itemID] end
+  local tooltip = type(api.C_TooltipInfo) == "table" and api.C_TooltipInfo.GetItemByID
+  local unique, multiple = api.ITEM_UNIQUE, api.ITEM_UNIQUE_MULTIPLE
+  if type(tooltip) ~= "function" or type(unique) ~= "string"
+    or type(multiple) ~= "string" then
+    return nil, "The client does not provide item uniqueness tooltip data."
+  end
+  local prefix, suffix = multiple:match("^(.-)%%d(.-)$")
+  if not prefix then return nil, "The client uniqueness label is not recognized." end
+  local info = clientItemInfo(api, itemID)
+  if not info[1] or type(info[2]) ~= "string" then
+    if type(api.C_Item) == "table" and type(api.C_Item.RequestLoadItemDataByID) == "function" then
+      api.C_Item.RequestLoadItemDataByID(itemID)
+    end
+    return nil, "The item data is not loaded, so uniqueness is unverified."
+  end
+  local ok, data = pcall(tooltip, itemID)
+  if not ok then return nil, "Could not read the item tooltip: " .. tostring(data) end
+  if type(data) ~= "table" or type(data.lines) ~= "table"
+    or #data.lines < 2 or type(data.lines[1]) ~= "table"
+    or data.lines[1].leftText ~= info[2] then
+    return nil, "The item tooltip is incomplete, so uniqueness is unverified."
+  end
+  for _, line in ipairs(data.lines) do
+    local text = type(line) == "table" and line.leftText
+    if type(text) == "string" then
+      if text == unique then uniqueItemCache[itemID] = true; return true end
+      if text:sub(1, #prefix) == prefix
+        and (#suffix == 0 or text:sub(-#suffix) == suffix) then
+        local count = text:sub(#prefix + 1, #text - #suffix)
+        if count:match("^%d+$") then uniqueItemCache[itemID] = true; return true end
+      end
+    end
+  end
+  uniqueItemCache[itemID] = false
+  return false
+end
+
+local function libraryBook(itemID)
+  local books = ToDo.BookSources
+  return type(books) == "table" and type(books.FindByItem) == "function"
+    and books.FindByItem(itemID) or nil
+end
+
 local function itemName(lib, itemID)
   if lib and lib.Item and type(lib.Item.GetAll) == "function" then
     local packed = lib.Item.GetAll(itemID, { "name" })
@@ -1899,8 +1946,13 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
   result.precollectable = false
   if not number(itemID) then return result end
   result.precollectable = itemCanBePrecollected(lib, itemID)
+  local unique, uniqueReason = itemIsUnique(wow(), itemID)
+  result.unique = unique
+  result.uniquenessWarning = uniqueReason
+  local restrictCommerce = unique ~= false
   -- Friendly vendors (e.g. the Dry Times (116) drinks) are always a source.
-  result.vendorPoints = lib and areaMap and itemVendorPoints(lib, areaMap, itemID) or {}
+  result.vendorPoints = not restrictCommerce and lib and areaMap
+    and itemVendorPoints(lib, areaMap, itemID) or {}
   local vendorNames, vendorNameSeen = {}, {}
   for _, point in ipairs(result.vendorPoints) do
     point.locationSource = "QuestieDB vendor"
@@ -1915,6 +1967,9 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
     result.fallbackDetails.vendor = {
       "Vendor: buy it from " .. table.concat(vendorNames, ", ") .. ".",
     }
+    if uniqueReason then
+      result.fallbackDetails.vendor[#result.fallbackDetails.vendor + 1] = uniqueReason
+    end
   end
   local pointSeen, farmingMobIDSeen = {}, {}
   local categorySeen = { auctionHouse = {}, farming = {}, crafting = {} }
@@ -1941,6 +1996,9 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
     if not auctionable and auctionabilityConfirmed then
       addDetail("auctionHouse",
         "QuestieDB or WoW client metadata marks this item as non-auctionable.")
+    elseif restrictCommerce then
+      addDetail("auctionHouse", unique and "Unique items are not offered as purchases."
+        or (uniqueReason .. " Purchases are excluded until uniqueness is known."))
     elseif auctionable and (auctionabilityConfirmed or not strictAuctionEligibility) then
       if lib and areaMap then
         local points = collectAuctioneerPoints(api, lib, areaMap, progress)
@@ -2013,7 +2071,10 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
     end
   end
 
-  if selectedCategories.crafting then
+  if selectedCategories.crafting and restrictCommerce then
+    addDetail("crafting", unique and "Unique items are not offered as crafts."
+      or (uniqueReason .. " Crafting is excluded until uniqueness is known."))
+  elseif selectedCategories.crafting then
     local craft = currentProfessionRecipe(itemID)
     if craft then
       local recipeName = itemName(lib, itemID)
@@ -2311,8 +2372,15 @@ local function questRelationPoints(api, questID, relationName)
     for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
     for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
   end
+  local books = ToDo.BookSources
+  local catalog = ToDo.TaskGoalCatalog
+  local bookQuest = relationName == "startedBy"
+    and type(books) == "table" and type(books.FindByQuest) == "function"
+    and books.FindByQuest(questID)
+    and type(catalog) == "table" and type(catalog.IsBookQuest) == "function"
+    and catalog.IsBookQuest(questID) == true
   local objectPoints, _, objectNames, objectEntrance =
-    questEntityPoints("object", relation[2])
+    questEntityPoints("object", not bookQuest and relation[2] or nil)
   for _, point in ipairs(objectPoints or {}) do points[#points + 1] = point end
   for _, name in ipairs(objectNames or {}) do names[#names + 1] = name end
   usedDungeonEntrance = usedDungeonEntrance or objectEntrance == true
@@ -2475,6 +2543,18 @@ local function questTaskPlan(questID)
       end
       for _, point in ipairs(type(candidates) == "table" and candidates or {}) do
         goal.points[#goal.points + 1] = point
+      end
+      local books = ToDo.BookSources
+      local book = libraryBook(id)
+      if #goal.points == 0 and book and tonumber(book.questId) == questID
+        and type(books.GetBookPoint) == "function" then
+        local point, reason = books.GetBookPoint(book)
+        if point then
+          goal.points[1] = point
+          goal.locationDetail = "Using the OneForAll library-book location."
+        else
+          goal.locationError = reason
+        end
       end
       goal.sources = itemSources
       goal.npcIDs = itemSources.questieMobDropIDs or {}

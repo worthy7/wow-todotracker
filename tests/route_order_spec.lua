@@ -161,6 +161,38 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(task, mapWiseGoals[#mapWiseGoals], "after landing MapWise walks to the task")
   end)
 
+  Harness.test("dungeon exit navigation does not point to the outside entrance", function()
+    local game = fixtures.FakeWoWClient.new()
+    local captured
+    local namespace = setmetatable({}, {
+      __newindex = function(target, key, value)
+        if key == "AttachPlannerWindows" then
+          local attach = value
+          value = function(windows, read, actions)
+            captured = { read = read, actions = actions }
+            return attach(windows, read, actions)
+          end
+        end
+        rawset(target, key, value)
+      end,
+    })
+    local planner = loadPlanner(game, namespace)
+    local calls = 0
+    planner.Ports.Set("mapwise", { RouteUI = {
+      RouteTo = function() calls = calls + 1; return true end,
+    } })
+    local settings = planner.RouteAnalysis.InitializeSavedVariables({})
+    settings.routeDisplays = { mapWiseRoute = true }
+    table.insert(captured.read.Route(), {
+      kind = "dungeonExit", dungeonName = "Test",
+      point = { c = 0, x = 10, y = 10, zone = "1429", mx = 0.4, my = 0.6 },
+    })
+    local routed, message = captured.actions.RouteToStep(1)
+    Harness.assertTrue(routed, message)
+    Harness.assertStringContains(message, "Leave manually")
+    Harness.assertEqual(0, calls, "the entrance is not an interior exit waypoint")
+  end)
+
   -- Minimal frame API for PlannerWindows: unknown capitalised methods no-op.
   local function installFakeUI(game)
     local widgets, methods = {}, {}
@@ -603,37 +635,34 @@ return function(Harness, fixtures, loadAddonChunk)
       result.warnings.availableQuests)
   end)
 
-  Harness.test("entered dungeon entries are removed and their prerequisite links cleared", function()
+  Harness.test("dungeon metadata survives task filters for interior turn-ins and pickups", function()
     local library = {}
-    loadAddonChunk("RouteInputs.lua", library)
-    local entry = {
-      kind = "dungeonEntry",
-      routeKey = "dungeon-entry:drowned",
-      dungeonKey = "drowned",
-    }
-    local objective = {
-      kind = "objective",
-      routeKey = "quest-objective:1382",
-      requiredStopKeys = { "dungeon-entry:drowned", "quest-accept:1382" },
-    }
-    local otherEntry = {
-      kind = "dungeonEntry",
-      routeKey = "dungeon-entry:other",
-      dungeonKey = "other",
-    }
-
-    local stops, removedKeys = library.RouteInputs.RemoveEnteredDungeonStops(
-      { entry, objective, otherEntry }, "drowned")
-
-    Harness.assertEqual(2, #stops)
-    Harness.assertFalse(stops[1] == objective,
-      "the task with changed prerequisites is copied")
-    Harness.assertEqual(otherEntry, stops[2])
-    Harness.assertTrue(removedKeys["dungeon-entry:drowned"])
-    Harness.assertEqual(2, #objective.requiredStopKeys,
-      "filtering does not mutate the source task")
-    Harness.assertEqual(1, #stops[1].requiredStopKeys)
-    Harness.assertEqual("quest-accept:1382", stops[1].requiredStopKeys[1])
+    for _, file in ipairs({ "QuestObjectiveRules.lua", "QuestStopCollector.lua",
+        "RouteInputs.lua", "DungeonTravel.lua" }) do loadAddonChunk(file, library) end
+    local entry = { kind = "dungeonEntry", routeKey = "entry",
+      point = { c = 0, x = 10, y = 0 } }
+    local turnin = { kind = "turnin", questID = 1, requiredStopKeys = { "entry" } }
+    local pickup = { kind = "availableQuest", questID = 2,
+      requiredStopKeys = { "future-entry" } }
+    local futureEntry = { kind = "dungeonEntry", routeKey = "future-entry",
+      point = { c = 0, x = 20, y = 0 } }
+    local result, reason = library.RouteInputs.Collect({
+      { id = "questObjectives", enabled = true,
+        collect = function() return { entry, turnin }, 0 end,
+        filter = function(stop)
+          return stop.kind == "dungeonEntry" and "quests" or "turnIns"
+        end },
+      { id = "availableQuests", enabled = true,
+        collect = function() return { pickup }, 0 end },
+    }, function(_, _, collect) return collect() end,
+      function(id) return id == "turnIns" or id == "availableQuests" end,
+      function() return { futureEntry } end)
+    Harness.assertNotNil(result, reason)
+    local prepared, preparationError = library.DungeonTravel.Prepare(result.stops)
+    Harness.assertNotNil(prepared, preparationError)
+    Harness.assertEqual(2, #prepared)
+    Harness.assertEqual("entry", prepared[1].dungeonRegionKey)
+    Harness.assertEqual("future-entry", prepared[2].dungeonRegionKey)
   end)
 
   Harness.test("source filters exclude cached tasks and matching unmapped tasks", function()
@@ -792,6 +821,43 @@ return function(Harness, fixtures, loadAddonChunk)
       { [3364] = 100 })
     Harness.assertEqual(pinned, same)
     Harness.assertFalse(unchanged)
+  end)
+
+  Harness.test("timed quest pinning preserves dungeon transition boundaries", function()
+    local library = {}
+    loadAddonChunk("RouteActionConfirmation.lua", library)
+    local steps = {
+      { name = "entry", kind = "dungeonEntry", routeKey = "entry" },
+      { name = "other", questID = 1, requiredStopKeys = { "entry" } },
+      { name = "timed-inside", questID = 3364, requiredStopKeys = { "entry" } },
+      { name = "exit", kind = "dungeonExit", dungeonEntryKey = "entry" },
+      { name = "timed-outside", questID = 3364 },
+    }
+    local pinned, changed = library.RouteActionConfirmation.PinQuestSteps(steps, { [3364] = 100 })
+    Harness.assertTrue(changed)
+    local names = {}
+    for _, step in ipairs(pinned) do names[#names + 1] = step.name end
+    Harness.assertEqual("entry,timed-inside,other,exit,timed-outside", table.concat(names, ","))
+  end)
+
+  Harness.test("turning in a quest keeps shared dungeon travel steps", function()
+    local library = {}
+    loadAddonChunk("RouteActionConfirmation.lua", library)
+    local steps = {
+      { kind = "dungeonEntry", routeKey = "entry", questID = 1 },
+      { kind = "turnin", routeKey = "turnin:1", questID = 1 },
+      { kind = "objective", routeKey = "objective:2", questID = 2,
+        requiredStopKeys = { "entry" } },
+      { kind = "dungeonExit", routeKey = "exit", dungeonEntryKey = "entry",
+        requiredStopKeys = { "entry" } },
+    }
+    local remaining, _, applied = library.RouteActionConfirmation.ApplyToRoute(
+      steps, 2, { status = "confirmed", expected = { type = "turnInQuest", questID = 1 } })
+    Harness.assertTrue(applied)
+    Harness.assertEqual(3, #remaining)
+    Harness.assertEqual("entry", remaining[1].routeKey)
+    Harness.assertEqual("objective:2", remaining[2].routeKey)
+    Harness.assertEqual("exit", remaining[3].routeKey)
   end)
 
   Harness.test("a failed timed quest leaves the route and is recommended for abandoning", function()
@@ -963,14 +1029,47 @@ return function(Harness, fixtures, loadAddonChunk)
       travelTime = function(from, to) return math.abs(to.x - from.x) end,
     })
     Harness.assertNotNil(route, reason)
-    Harness.assertEqual(entry, route[1])
-    Harness.assertEqual(firstObjective, route[2])
-    Harness.assertEqual(secondObjective, route[3])
-    Harness.assertEqual(outsideTask, route[4])
-    Harness.assertEqual(100, route.estimatedTravelSeconds)
+    Harness.assertEqual(3, #route)
+    Harness.assertEqual(entry.routeKey, route[1].dungeonRegionKey)
+    Harness.assertEqual(entry.routeKey, route[2].dungeonRegionKey)
+    Harness.assertEqual(outsideTask, route[3])
+    Harness.assertEqual(2500, route.estimatedTravelSeconds)
   end)
 
   local routeOrdering = ToDo.RouteOrdering
+
+  Harness.test("dungeon travel rows describe entry and manual exit without route tasks", function()
+    local oldPath, oldCache = routeOrdering.TravelPath, routeOrdering.TravelLegCache
+    routeOrdering.TravelPath = function() return {} end
+    routeOrdering.TravelLegCache = nil
+    local outdoor = { c = 0, x = 0, y = 0 }
+    local inside = { c = 0, x = 10, y = 0,
+      dungeonRegionKey = "dungeon-entry:test", dungeonName = "Test" }
+    local nextInside = { c = 0, x = 10, y = 0,
+      dungeonRegionKey = "dungeon-entry:test", dungeonName = "Test" }
+    local stops = {
+      { kind = "objective", point = inside },
+      { kind = "objective", point = nextInside },
+      { kind = "turnin", point = outdoor },
+    }
+    local rows, count = routeOrdering.GetTravelLegsForStops(outdoor, stops, 1)
+    Harness.assertEqual(2, count)
+    Harness.assertEqual("dungeonEntry", rows[1][1].leg.k)
+    Harness.assertEqual(2400, rows[1][1].leg.s)
+    Harness.assertEqual(0, #rows[2])
+    Harness.assertEqual("dungeonExit", rows[3][1].leg.k)
+    Harness.assertEqual("Leave Test", routeOrdering.TravelLegLabel(rows[3][1].leg))
+    local display = routeOrdering.BuildDisplaySteps(stops, rows)
+    local taskCount, travelCount = 0, 0
+    for _, row in ipairs(display) do
+      if row.type == "task" then taskCount = taskCount + 1 end
+      if row.type == "travel" then travelCount = travelCount + 1 end
+    end
+    Harness.assertEqual(3, taskCount)
+    Harness.assertEqual(2, travelCount)
+    routeOrdering.TravelPath, routeOrdering.TravelLegCache = oldPath, oldCache
+  end)
+
   local function noQuestGoalFilters()
     return {
       quests = false,
@@ -2899,7 +2998,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("First objective", route[2].questTitle)
   end)
 
-  Harness.test("dungeon objectives stay after their separate entry task", function()
+  Harness.test("dungeon objectives route through the entrance without a task", function()
     local entrance = { c = 0, x = 50, y = 0, name = "dungeon entrance" }
     local objective = { c = 0, x = 60, y = 0, name = "inside dungeon" }
     local other = { c = 0, x = 70, y = 0, name = "other task" }
@@ -2930,8 +3029,10 @@ return function(Harness, fixtures, loadAddonChunk)
       end, nil, true, true)
 
     Harness.assertNotNil(route, failure)
-    Harness.assertEqual("dungeonEntry", route[1].kind)
-    Harness.assertEqual("inside dungeon", route[2].point.name)
+    Harness.assertEqual(2, #route)
+    Harness.assertEqual("Dungeon quest", route[1].questTitle)
+    Harness.assertEqual("dungeon entrance", route[1].point.name)
+    Harness.assertEqual(2410, route[1].estimatedTravelSeconds)
   end)
 
   Harness.test("tasks with missing prerequisites are reported without blocking unrelated tasks", function()
@@ -3994,23 +4095,8 @@ return function(Harness, fixtures, loadAddonChunk)
       },
       { kind = "objective", objectiveTaskType = "collect" },
     })
-    Harness.assertEqual(21 * 60, dungeonSeconds,
-      "dungeon objectives are covered by one 20-minute dungeon estimate")
-
-    local scaledEntry = {
-      kind = "dungeonEntry",
-      routeKey = "dungeon-entry:scaled",
-      mobXPTargets = {
-        { npcID = 801, minLevel = 17, maxLevel = 19 },
-        { npcID = 802, minLevel = 18, maxLevel = 18 },
-      },
-    }
-    Harness.assertEqual(40 * 60,
-      projection.EstimateStopTaskSeconds(scaledEntry, 13),
-      "a dungeon five levels above the player takes twice as long")
-    Harness.assertEqual(10 * 60,
-      projection.EstimateStopTaskSeconds(scaledEntry, 23),
-      "a dungeon five levels below the player takes half as long")
+    Harness.assertEqual(60, dungeonSeconds,
+      "dungeon traversal is travel time, not objective activity time")
 
     local fallbackSeconds, fallbackCount = projection.EstimateTaskSeconds({
       { kind = "objective", objectiveTaskType = "kill" },
@@ -4220,6 +4306,8 @@ return function(Harness, fixtures, loadAddonChunk)
       status = "bestFound", groupedCandidateSkips = 3 }).label)
     Harness.assertEqual("Partial route · stopped: 50-action depth limit", outcome({
       status = "partial", partial = true, depthLimitReached = true, maxDepth = 50 }).label)
+    Harness.assertEqual("Partial route · no further task can be done", outcome({
+      status = "partial", partial = true, deadEndReached = true, maxDepth = 50 }).label)
     Harness.assertEqual("Unverified preview · stopped: 5-min time limit", outcome({
       status = "limit", unverified = true, timeBudgetMinutes = 5 }).label)
     Harness.assertEqual("Outdated · progress changed during search", outcome({
