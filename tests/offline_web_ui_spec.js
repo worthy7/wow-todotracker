@@ -316,7 +316,8 @@ assert.equal(completedSection.open, true);
 assert.equal(completedSection.querySelector("summary").textContent, "Completed quests (0)");
 assert.equal(completedQuests.textContent, "None");
 run("renderState({ state: { completedQuests: { 33: true, 179: false } } })");
-assert.match(completedQuests.textContent, /^Quest #33\b/);
+// Route-step snapshots omit titled entries; titles seen earlier are reused.
+assert.match(completedQuests.textContent, /^Wolves Across the Border \(#33\)/);
 console.log("PASS completed quests track selected states separately from the active quest log");
 
 run(`renderState({
@@ -363,6 +364,25 @@ assert.equal(planStatus.children.length, 1);
 assert.ok(!planStatus.children[0].open);
 assert.match(planStatus.children[0].textContent, /quest IDs: 12, 14/);
 
+const expandedSteps = run(`expandRouteStateSnapshots([
+  { state: { level: 1, quests: { 7: { title: "A" } }, completedQuests: [true], xpState: { xp: 5 } },
+    stateExport: "TTFW2:root", questLog: { entries: [{ questID: 7 }] }, itemNames: {} },
+  { deltaFrom: 0, delta: { set: { xpState: { xp: 9 } },
+    entryChanges: { quests: { unset: ["7"] }, completedQuests: { set: { "7": true } } } },
+    questLog: { entries: [] } },
+  { deltaFrom: 1 }
+], 2)`);
+assert.equal(expandedSteps[0].stateExport, "TTFW2:root");
+assert.deepEqual(JSON.parse(JSON.stringify(expandedSteps[1].state)), {
+  level: 1, quests: {}, completedQuests: { 1: true, 7: true }, xpState: { xp: 9 }
+});
+assert.deepEqual(JSON.parse(JSON.stringify(expandedSteps[2].questLog)), { entries: [] });
+const stepExport = JSON.parse(Buffer.from(expandedSteps[2].stateExport.slice(6), "base64")
+  .toString("utf8"));
+assert.equal(stepExport.state.xpState.xp, 9);
+assert.throws(() => run("expandRouteStateSnapshots([{ state: {}, stateExport: 'x' }, {}], 1)"),
+  /invalid state delta/);
+console.log("PASS delta-encoded route steps rebuild full states and lazy exports");
 run(`renderSearchTree({
   status: "bestFound",
   terminationReason: "maxExpansions",
@@ -520,9 +540,13 @@ async function sourceFilterRegression() {
   assert.doesNotMatch(elements.get("task-options").textContent, /Nibbled-On Book/);
   await run("getGoals()");
   elements.get("capture-search-events").checked = true;
+  elements.get("capture-search-tree").checked = false;
   await run("buildPlan()");
   const planRequest = requests.find(({ endpoint }) => endpoint === "/api/plan");
   assert.equal(planRequest.body.captureSearchEvents, true);
+  assert.equal(planRequest.body.captureSearchTree, false);
+  assert.equal(planRequest.body.maxExpansions, undefined,
+    "normal builds do not apply the diagnostic expansion limit");
   await run("applyCandidate(sourceNPC)");
   for (const endpoint of ["/api/candidates", "/api/goals", "/api/plan", "/api/candidate/apply"]) {
     const request = requests.find((entry) => entry.endpoint === endpoint);
@@ -715,6 +739,13 @@ async function planPauseRegression() {
   assert.equal(page.elements.get("build-plan").textContent, "Pause");
   assert.equal(page.run("routeSteps[0].source"), "existing route",
     "resuming continues without clearing the current route");
+  await page.run("stopActivePlan()");
+  assert.deepEqual(requests, ["/api/plan/pause", "/api/plan/resume", "/api/plan/cancel"]);
+  assert.equal(page.run("routeSteps[0].source"), "existing route",
+    "stopping does not clear the previously applied route");
+  assert.match(page.elements.get("plan-status").textContent, /visualizer will retain its trace/);
+  assert.equal(page.elements.get("stop-plan").disabled, true,
+    "the stop button is disabled while cancellation is pending");
   console.log("PASS plan pause and resume preserve the route");
 }
 
@@ -754,8 +785,10 @@ async function pausedPlanSettingsRegression() {
     "the paused search remains resumable until a setting changes");
   assert.equal(page.run("goalFilterInputs.every((input) => !input.disabled)"), true,
     "source filters are editable while paused");
-  assert.equal(page.elements.get("get-goals").disabled, true,
-    "task loading remains locked until the paused search is discarded");
+  assert.equal(page.elements.get("get-goals").disabled, false,
+    "target tasks can be reloaded while paused");
+  assert.equal(page.elements.get("get-tasks").disabled, false,
+    "available actions can be refreshed while paused");
 
   page.run(`
     $("target-reach-level").checked = true;
@@ -783,6 +816,47 @@ async function pausedPlanSettingsRegression() {
   assert.equal(page.elements.get("build-plan").disabled, true,
     "the changed target settings require loading tasks before rebuilding");
   console.log("PASS changing settings while paused cancels and invalidates the search");
+}
+
+async function pausedPlanReloadRegression() {
+  const requests = [];
+  const page = openPage(new Map(), async (endpoint) => {
+    requests.push(endpoint);
+    return {
+      ok: true,
+      json: async () => endpoint === "/api/plan/cancel"
+        ? { job: { status: "running" } }
+        : { goalSnapshot: { goals: [] } }
+    };
+  });
+  page.run(`
+    activePlannerSettings = {
+      planTarget: { mode: "allTasks" },
+      constraints: { planningHorizonLevels: -2 }
+    };
+    currentStateSnapshot = {
+      state: { plannerSettings: activePlannerSettings },
+      stateExport: "TTFW2:paused-reload"
+    };
+    currentFilters = { ...DEFAULT_GOAL_FILTERS };
+    renderGoalFilters(currentFilters);
+    $("planning-horizon-levels").value = "-2";
+    $("target-all-tasks").checked = true;
+    $("target-reach-level").checked = false;
+    activePlanJobStatus = "paused";
+    planBuildInputSnapshot = planBuildInputKey();
+    updatePathConstraintStatus();
+  `);
+  assert.equal(page.run("pathConstraintValues().planningHorizonLevels"), -2,
+    "a negative quest data window is accepted");
+  await page.run("getGoals()");
+  assert.equal(requests[0], "/api/plan/cancel",
+    "loading tasks first stops the paused search built from the old tasks");
+  assert.equal(requests.includes("/api/goals"), true,
+    "target tasks load while the paused search is stopping");
+  assert.equal(requests.includes("/api/plan/resume"), false);
+  assert.equal(page.run("planInvalidated"), true);
+  console.log("PASS loading tasks while paused stops the paused search");
 }
 
 async function runningPlanControlsRegression() {
@@ -836,12 +910,15 @@ async function runningPlanControlsRegression() {
 }
 
 assert.equal(html.includes('id="quest-level-gap"'), false);
+assert.match(html, /<input id="capture-search-tree" type="checkbox">/,
+  "detailed diagnostic capture is off by default");
 assert.ok(html.indexOf('id="target-all-tasks"') < html.indexOf('id="get-goals"'));
 assert.ok(html.indexOf('id="planning-horizon-levels"') < html.indexOf('id="get-goals"'));
 assert.ok(html.indexOf('id="get-goals"') < html.indexOf('id="goal-data-section"'));
 assert.ok(html.indexOf('id="goal-data-section"') < html.indexOf('id="build-plan"'));
 Promise.resolve().then(targetModeRegression).then(sourceFilterRegression).then(inputReloadRegression)
   .then(planPauseRegression).then(pausedPlanSettingsRegression)
+  .then(pausedPlanReloadRegression)
   .then(runningPlanControlsRegression)
   .then(openVisualizerRegression).catch((error) => {
   console.error(error);

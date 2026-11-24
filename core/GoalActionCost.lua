@@ -15,10 +15,10 @@ local function hasWorldPoint(point)
     and number(point.x) and number(point.y)
 end
 
-local function taskSeconds(stop, options)
+local function taskSeconds(stop, options, point)
   if type(options.taskSecondsForState) == "function" then
     local seconds, estimateError =
-      options.taskSecondsForState(stop, tonumber(options.playerLevel))
+      options.taskSecondsForState(stop, tonumber(options.playerLevel), point)
     if seconds == nil then return nil, estimateError end
     return tonumber(seconds)
   end
@@ -42,21 +42,32 @@ local function estimateTravel(travelTime, fromPoint, toPoint, title, options)
   return seconds
 end
 
+function GoalActionCost.HeldItemCompletes(stop, state)
+  if type(stop) ~= "table" or stop.heldItemCompletes ~= true then return false end
+  local bags = type(state) == "table" and state.bagItems
+  local itemID, required = tonumber(stop.objectiveItemID), tonumber(stop.objectiveRequired)
+  if type(bags) ~= "table" or itemID == nil or required == nil then return false end
+  local simulator = ToDo.TaskActionSimulator
+  local target = type(simulator) == "table"
+    and type(simulator.ItemInventoryTarget) == "function"
+    and simulator.ItemInventoryTarget(state, stop) or required
+  return (tonumber(bags[itemID]) or 0) >= target
+end
+
 function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
   options = type(options) == "table" and options or {}
   if type(stop) ~= "table" then
     return nil, "A task action is required to estimate its cost."
   end
+  if GoalActionCost.HeldItemCompletes(stop, options.flightPathState) then
+    return {
+      taskSeconds = 0,
+      travelChoices = { { seconds = 0, hearthstone = false } },
+      point = hasWorldPoint(fromPoint) and fromPoint or nil,
+      heldItems = true,
+    }
+  end
 
-  local taskEstimate, taskEstimateError = taskSeconds(stop, options)
-  if taskEstimate == nil then
-    return nil, taskEstimateError or "The estimated task duration is invalid for "
-      .. tostring(stop.questTitle or stop.kind) .. ".", nil
-  end
-  if not number(taskEstimate) or taskEstimate < 0 then
-    return nil, "The estimated task duration is invalid for "
-      .. tostring(stop.questTitle or stop.kind) .. ".", nil
-  end
   local destination = stop.point
   if stop.noLocation ~= true and not hasWorldPoint(destination)
     and (type(options.closestStopPointForState) == "function"
@@ -82,6 +93,15 @@ function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
         end
       end
     end
+  end
+  local taskEstimate, taskEstimateError = taskSeconds(stop, options, destination)
+  if taskEstimate == nil then
+    return nil, taskEstimateError or "The estimated task duration is invalid for "
+      .. tostring(stop.questTitle or stop.kind) .. ".", nil
+  end
+  if not number(taskEstimate) or taskEstimate < 0 then
+    return nil, "The estimated task duration is invalid for "
+      .. tostring(stop.questTitle or stop.kind) .. ".", nil
   end
   local projection = ToDo.QuestXPProjection
   local isInstant = stop.objectiveTaskType == "collect"

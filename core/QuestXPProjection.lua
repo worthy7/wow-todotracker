@@ -14,7 +14,9 @@ local XP_TO_NEXT_LEVEL = {
 }
 
 local MAX_PLAYER_LEVEL = #XP_TO_NEXT_LEVEL + 1
-local MOB_LEVEL_TIME_DOUBLING_INTERVAL = 5
+-- Kill time doubles for each level a mob is above the player and halves for
+-- each level below, floored because looting and walking between mobs remain.
+local MOB_LEVEL_TIME_DOUBLING_INTERVAL = 1
 local MIN_MOB_LEVEL_TIME_MULTIPLIER = 0.25
 
 local function number(value)
@@ -177,6 +179,13 @@ local function simulationPoint(stop)
   return stop.point
 end
 
+local function durationTargetID(stop, point)
+  if type(point) ~= "table" then return nil end
+  return tonumber(point.recordID)
+    or (stop.objectiveTaskType == "collect" and tonumber(point.dropNPCID))
+    or nil
+end
+
 local function objectiveMobXPPerKill(stop, playerLevel)
   local point = simulationPoint(stop)
   local selectedID = type(point) == "table" and tonumber(point.recordID)
@@ -202,13 +211,30 @@ local function objectiveMobXPPerKill(stop, playerLevel)
   return math.floor(totalXP / count + 0.5), count
 end
 
+function Projection.MobLevelTimeScale(mobLevel, playerLevel)
+  return math.max(MIN_MOB_LEVEL_TIME_MULTIPLIER,
+    2 ^ ((mobLevel - playerLevel) / MOB_LEVEL_TIME_DOUBLING_INTERVAL))
+end
+
+-- Extra time to get past stronger enemies guarding an object place: one
+-- level-scaled fight minute beyond an even-level fight, nothing when the
+-- player is at or above the danger level.
+function Projection.DangerSeconds(stop, playerLevel)
+  local dangerLevel = type(stop) == "table" and tonumber(stop.dangerLevel)
+  if not number(dangerLevel) or not validInteger(playerLevel, 1, MAX_PLAYER_LEVEL)
+    or dangerLevel <= playerLevel then
+    return 0
+  end
+  return 60 * (Projection.MobLevelTimeScale(dangerLevel, playerLevel) - 1)
+end
+
 function Projection.MobLevelTimeMultiplier(stop, playerLevel)
   if type(stop) ~= "table"
     or not validInteger(playerLevel, 1, MAX_PLAYER_LEVEL) then
     return 1
   end
   local point = simulationPoint(stop)
-  local selectedID = type(point) == "table" and tonumber(point.recordID)
+  local selectedID = durationTargetID(stop, point)
   if stop.mobXPRequireTargetID and not selectedID then return 1 end
 
   local totalMultiplier, totalLevel, count = 0, 0, 0
@@ -217,10 +243,8 @@ function Projection.MobLevelTimeMultiplier(stop, playerLevel)
     if not selectedID or npcID == selectedID then
       local mobLevel = type(target) == "table" and targetMobLevel(target)
       if mobLevel then
-        local multiplier = 2 ^ ((mobLevel - playerLevel)
-          / MOB_LEVEL_TIME_DOUBLING_INTERVAL)
         totalMultiplier = totalMultiplier
-          + math.max(MIN_MOB_LEVEL_TIME_MULTIPLIER, multiplier)
+          + Projection.MobLevelTimeScale(mobLevel, playerLevel)
         totalLevel = totalLevel + mobLevel
         count = count + 1
       end
@@ -366,7 +390,7 @@ function Projection.ProjectRoute(stops, initialState)
   if not state then return nil, nil, nil, stateError end
   local totalXP, byStop = 0, {}
   for _, stop in ipairs(stops) do
-    if stop.kind == "objective" then
+    if stop.kind == "objective" or stop.kind == "craftReagent" then
       local projected = projectMobObjective(stop, state)
       if projected then
         totalXP = totalXP + projected.reward
@@ -456,10 +480,14 @@ end
 local function levelTimeDetail(stop, playerLevel)
   local multiplier, mobLevel =
     Projection.MobLevelTimeMultiplier(stop, playerLevel)
-  if not mobLevel or math.abs(multiplier - 1) < 0.000001 then return "" end
+  local dangerSeconds = Projection.DangerSeconds(stop, playerLevel)
+  local dangerDetail = dangerSeconds > 0 and string.format(
+    " Includes %.1f minutes to get past level-%d enemies.",
+    dangerSeconds / 60, stop.dangerLevel) or ""
+  if not mobLevel or math.abs(multiplier - 1) < 0.000001 then return dangerDetail end
   return string.format(
     " Level adjustment x%.2f for level-%d mobs at player level %d.",
-    multiplier, mobLevel, playerLevel)
+    multiplier, mobLevel, playerLevel) .. dangerDetail
 end
 
 function Projection.IsInstantItemSource(point)
@@ -497,7 +525,8 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
 
   for _, stop in ipairs(stops or {}) do
     local activity = stop.objectiveTaskType
-    if stop.kind == "objective" and (activity == "kill" or activity == "collect") then
+    if (stop.kind == "objective" or stop.kind == "craftReagent")
+      and (activity == "kill" or activity == "collect") then
       local insideDungeon = stop.dungeonRegionKey ~= nil
       for _, key in ipairs(stop.requiredStopKeys or {}) do
         if dungeonKeys[key] then insideDungeon = true; break end
@@ -536,7 +565,7 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
           count = math.max(0, math.floor(required - (current or 0)))
         end
         if activity == "collect" and count > 0 and type(point) == "table" then
-          local selectedID = tonumber(point.recordID)
+          local selectedID = durationTargetID(stop, point)
           if selectedID then
             for _, target in ipairs(stop.mobXPTargets or {}) do
               local targetRate = tonumber(target.dropRatePercent)
@@ -550,6 +579,7 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
           end
         end
         duration = (expectedMobKills or count) * 60 * levelMultiplier
+          + Projection.DangerSeconds(stop, playerLevel)
         if approximate then approximateCounts = approximateCounts + 1 end
       end
       seconds = seconds + duration
@@ -572,7 +602,8 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
               levelTimeDetail(stop, playerLevel)))
           else
             local activityDetail
-            if math.abs(levelMultiplier - 1) < 0.000001 then
+            if math.abs(levelMultiplier - 1) < 0.000001
+              and math.abs(duration - count * 60) < 0.000001 then
               activityDetail = string.format(
                 "Estimated activity time: %d minute%s for %d remaining %s.",
                 count, count == 1 and "" or "s", count,
@@ -583,8 +614,12 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
                 duration / 60, count,
                 activity == "kill" and "enemy" or "item")
             end
-            addDetail(stop,
-              activityDetail .. levelTimeDetail(stop, playerLevel))
+            local unknownDropDetail = activity == "collect"
+              and type(point) == "table" and point.itemSourceCategory == "farming"
+              and durationTargetID(stop, point)
+              and " Drop rate unavailable; assuming one activity per item." or ""
+            addDetail(stop, activityDetail .. levelTimeDetail(stop, playerLevel)
+              .. unknownDropDetail)
           end
         end
       end
@@ -605,8 +640,18 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
             duration / 60, kills or 0, multiplier, mobLevel, playerLevel))
         end
       end
-    elseif annotate and stop.kind ~= "dungeonEntry" then
-      stop.estimatedTaskSeconds = 0
+    elseif stop.kind ~= "dungeonEntry" and stop.kind ~= "craft" then
+      local playerLevel = projectedLevelForStop(playerLevelOrByStop, stop)
+      local duration = Projection.DangerSeconds(stop, playerLevel)
+      seconds = seconds + duration
+      if annotate then
+        stop.estimatedTaskSeconds = duration
+        if duration > 0 then
+          addDetail(stop, string.format(
+            "Estimated activity time: %.1f minutes to get past level-%d enemies at player level %d.",
+            duration / 60, stop.dangerLevel, playerLevel))
+        end
+      end
     end
   end
   return seconds, approximateCounts
@@ -617,13 +662,16 @@ function Projection.EstimateStopTaskSeconds(stop, playerLevel, insideDungeon)
     return nil, "A task stop is required to estimate activity time."
   end
   if insideDungeon and stop.kind == "objective" then return 0 end
-  if stop.kind == "objective"
+  if (stop.kind == "objective" or stop.kind == "craftReagent")
     and (stop.objectiveTaskType == "kill"
       or stop.objectiveTaskType == "collect")
     or stop.kind == "xpGrind" or stop.kind == "dungeonEntry" then
     return Projection.EstimateTaskSeconds({ stop }, false, playerLevel)
   end
   local seconds = tonumber(stop.estimatedTaskSeconds)
+  if stop.kind ~= "craft" and stop.dangerLevel ~= nil then
+    return Projection.DangerSeconds(stop, playerLevel)
+  end
   if number(seconds) and seconds >= 0 then return seconds end
   return 0
 end

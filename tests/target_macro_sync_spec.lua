@@ -1,4 +1,53 @@
 return function(Harness, ToDo)
+  Harness.test("secure target button updates only outside combat", function()
+    local targeting = ToDo.Targeting
+    local previousButton, previousWatcher, previousBody =
+      targeting.button, targeting.watcher, targeting.buttonBody
+    targeting.button, targeting.watcher, targeting.buttonBody = nil, nil, nil
+    local frames = {}
+    local api = {
+      UIParent = {},
+      CreateFrame = function(frameType, name, parent, template)
+        local frame = { kind = frameType, name = name, parent = parent,
+          template = template, attributes = {}, writes = 0 }
+        function frame:RegisterForClicks(...) self.clicks = { ... } end
+        function frame:SetAttribute(key, value)
+          self.attributes[key] = value
+          self.writes = self.writes + 1
+        end
+        function frame:Hide() self.hidden = true end
+        function frame:SetScript(key, value) self[key] = value end
+        frames[#frames + 1] = frame
+        return frame
+      end,
+    }
+    local ok, failure = pcall(function()
+      local update = function() end
+      Harness.assertTrue(targeting.InitializeButton(api, update, false))
+      local button = frames[1]
+      Harness.assertEqual("ToDoTrackerTargetButton", button.name)
+      Harness.assertEqual("SecureActionButtonTemplate", button.template)
+      Harness.assertEqual("macro", button.attributes.type)
+      Harness.assertEqual(update, frames[2].OnUpdate)
+      Harness.assertEqual("Target route task",
+        api["BINDING_NAME_CLICK ToDoTrackerTargetButton:LeftButton"])
+      Harness.assertTrue(targeting.SyncButton("/targetexact Wolf", false))
+      local writes = button.writes
+      Harness.assertTrue(targeting.SyncButton("/targetexact Wolf", false))
+      Harness.assertEqual(writes, button.writes)
+      Harness.assertFalse(targeting.SyncButton("/targetexact Bear", true))
+      Harness.assertEqual("/targetexact Wolf", button.attributes.macrotext)
+      Harness.assertEqual(writes, button.writes)
+      Harness.assertTrue(targeting.SyncButton("/targetexact Bear", false))
+      Harness.assertEqual("/targetexact Bear", button.attributes.macrotext)
+      Harness.assertTrue(targeting.SyncButton("/stopmacro", false))
+      Harness.assertEqual("/stopmacro", button.attributes.macrotext)
+    end)
+    targeting.button, targeting.watcher, targeting.buttonBody =
+      previousButton, previousWatcher, previousBody
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
   Harness.test("target macro reader returns the exact saved body", function()
     local body = "/cleartarget\n/targetexact Scorpashi Lasher"
     local api = {

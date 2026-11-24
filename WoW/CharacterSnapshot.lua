@@ -171,6 +171,7 @@ function Snapshot.Capture(game, readers)
   end
   local questLog = game.C_QuestLog
   local completedFunction = type(questLog) == "table" and questLog.GetAllCompletedQuestIDs
+  state.completedQuestsKnown = type(completedFunction) == "function"
   if type(completedFunction) == "function" then
     local completedOK, completed = pcall(completedFunction)
     if not completedOK or type(completed) ~= "table" then
@@ -181,6 +182,12 @@ function Snapshot.Capture(game, readers)
       if Number(questID) and questID > 0 then state.completedQuests[questID] = true end
     end
   end
+  -- Hand-ins the client never flags (repeatable quests), saved from events.
+  local observed = readers.observedTurnIns and readers.observedTurnIns()
+  for questID in pairs(type(observed) == "table" and observed or {}) do
+    questID = tonumber(questID)
+    if Number(questID) and questID > 0 then state.completedQuests[questID] = true end
+  end
   local nodes = readers.flightNodes()
   for nodeID, knowledge in pairs(nodes) do
     local numericNodeID = tonumber(nodeID)
@@ -188,6 +195,14 @@ function Snapshot.Capture(game, readers)
     if type(knowledge) == "table" and knowledge.status == "discovered" then
       state.knownFlightPaths[numericNodeID or nodeID] = true
     end
+  end
+  -- Recipes are recorded when profession windows are opened; the master
+  -- catalog is exported separately from the character's learned recipes.
+  local recipes = readers.recipes and readers.recipes()
+  if type(recipes) == "table" then
+    state.knownRecipes = recipes.knownRecipes
+    state.recipeCatalog = recipes.recipeCatalog
+    state.professions = recipes.professions
   end
   return state
 end

@@ -5,7 +5,7 @@ code through a **stateless planner service** ([planner_service.lua](planner_serv
 
 Core ideas:
 
-- **Requests carry state.** Every operation takes a TTFW1/TTFW2 state export
+- **Scenario requests carry state.** Each scenario operation takes a TTFW1/TTFW2 state export
   and returns results that include the resulting state export. The server
   keeps no session, task history, or undo stack — the browser (or test) owns
   its own history and "undoes" by resending an earlier export.
@@ -32,6 +32,7 @@ Core ideas:
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/states` | GET | Named state exports from [states.json](states.json) |
+| `/api/world` | POST | Character-independent quest locations and MapWise outlines for a quest-level range |
 | `/api/state` | POST | Seed a state (optionally replay raw simulation actions); returns the snapshot |
 | `/api/goals` | POST | Goal candidates for the supplied state |
 | `/api/objectives` | POST | Goal breakdowns for selected goal IDs |
@@ -42,16 +43,34 @@ Core ideas:
 | `/api/plan` | POST | Start the async full-plan build job |
 | `/api/plan/job` | GET | Poll job status, progress, and the finished plan |
 | `/api/plan/events?after=N` | GET | Read bounded optimizer playback events after sequence N |
+| `/api/plan/map` | GET | Read retained candidate locations, map geometry and latest best route for the current job |
 | `/api/plan/pause` | POST | Pause the active plan job without discarding its search |
 | `/api/plan/resume` | POST | Resume the paused plan job |
 | `/api/plan/cancel` | POST | Cancel the running job |
 
 Plan submissions may set `captureSearchEvents` to include lightweight progress
-and incumbent-route events. Every POST body includes `state` (the TTFW export)
+and incumbent-route events. Scenario POST bodies include `state` (the TTFW export)
 and may include `settings` (planner settings override, including
 `constraints`). The finished plan
-snapshot includes a state export for every route step, so inspecting the
-state at a plan step is just another request with that export.
+snapshot includes the character state after every route step, so inspecting
+the state at a plan step is just another request with that state's export.
+Because routes can run to thousands of steps, step snapshots are
+delta-encoded ([route_state_deltas.lua](route_state_deltas.lua)): the first is
+sent in full, and each later one is `{ deltaFrom, delta, questLog?, itemNames? }`
+where `deltaFrom` is the 0-based index of its base snapshot and
+`delta = { set, unset, entryChanges }` lists changed top-level fields and,
+for ID-keyed maps (quests, bags, flight paths, ...), only the changed entries.
+`questLog`/`itemNames` are omitted when unchanged, and no per-step export
+string is sent; the browser rebuilds each state and encodes it on demand.
+Step snapshots also omit the master recipe catalog (the runtime keeps the
+catalog it was last seeded with, and a state without one keeps that cache) and
+the titled completed-quest list (`state.completedQuests` still lists the IDs;
+the browser takes titles from earlier quest-log entries). The finished plan
+response is streamed.
+
+The in-game `settings.autoOptimize` checkbox is a live build scheduling policy,
+not another search algorithm. Headless builds continue normally regardless of
+that preference; use the plan job's pause/resume endpoints for offline control.
 
 ## Browser scenario explorer
 
@@ -78,6 +97,121 @@ QuestieDB, Questie, and MapWise addons. Questie's existing LibDeflate library
 provides pure-Lua zlib decompression; no native zlib build is needed. The web
 server binds only to `127.0.0.1`.
 
+The **offline world quest map** link opens a separate map without requiring a
+character export. It defaults to quest levels 1–62 and uses QuestieDB's quest
+levels for the inclusive range filter; unknown or dynamic levels can be
+included separately. Click a marker
+for its quest, source, UI-map coordinates, quest level and minimum player
+level. Hover and selection show how each location was derived: QuestieDB's
+NPC or object, item and its NPC drop, object drop, vendor or container chain,
+event/extra-objective coordinates, or OneForAll book coordinates. These are
+catalog sources, not confirmation that the source is currently available.
+The **Pickup sources** checkboxes filter individual pickup locations: NPC quest
+givers, mob-drop items, object quest givers, object-drop items, vendor items,
+library books, and other/unknown sources. Items obtained via containers are
+classified by the container's mob, object or vendor source. The main Pickup
+checkbox still hides all pickups; turn-ins and objectives are unaffected.
+NPC quest-giver markers are not checked for friendliness to the character.
+Markers can be colored by task type or by a fixed level 1–62 gradient,
+independent of the loaded range; level 62 and higher share the top color, and
+unknown and dynamic levels are gray. The fixed 0–30+ minute **Quest completion
+time** gradient adds estimated kill and collection activity to travel from a
+pickup through mapped objectives to a turn-in at the baked network's reference
+walking speed. It assumes no progress and uses quest level as player level
+(capped at 60); an unknown quest level omits the mob-level adjustment. Known
+objective counts and the selected direct mob source's QuestieDB drop rate feed
+the same activity estimator as the planner. Unknown counts use one activity,
+and unknown drop rates use one activity per item; the tooltip flags these
+fallbacks and shows walking and activity separately. Direct vendor purchases
+have no activity time. Container drops do not use the container's mob drop rate
+as the rate for its contents. It greedily picks locations by walking distance,
+so it is not an optimal route; transport, other activity types, restrictions,
+shared quest objectives and character state are not included. Missing or
+unsupported objectives and quests without a single-continent walking itinerary
+are gray (unknown). Mouse wheel zooms up to 100× and
+dragging pans. Local MapWise zone boundaries are
+approximate outlines, not terrain imagery; hovering shows the zone under the
+cursor and markers whose centers fall inside the displayed square. The first request initializes the
+local master catalogs and can take time; broad ranges can produce large
+responses.
+World-map JSON is sent in chunks to avoid holding the entire large response
+in the server's memory at once.
+
+The optional **Walking network** overlay shows the baked quest-location
+clusters and their baked walking-cost connections for Eastern Kingdoms and
+Kalimdor, independent of the quest filters. Hover or click a dot for its node
+number and connection count; clicking also lists the linked node IDs and baked
+edge costs. Hover near a line to see the closest connection costs and reference
+times at the baked network's base speed. These are estimated walking-equivalent
+yards, potentially including terrain or swimming penalties, not character-specific
+travel times. Lines join nodes for visualization; they are not the walking paths
+used to calculate the costs. Hide quest marker types to make the network easier
+to see. For Eastern Kingdoms and Kalimdor, the planner uses precomputed detour ratios,
+not the displayed lines: endpoints snap to nodes within 400 yards; uncovered or
+disconnected pairs have no walking estimate. Some Eastern Kingdoms graph
+edges connect previously disconnected components using MapWise user-reviewed
+roads and estimated approaches. Its scaled, quantized estimate can differ from
+a displayed edge cost. On Zephras, the lines are MapWise
+user-reviewed road edges; endpoints connect to their closest road without a
+distance cap. Those straight-line approaches are estimates, not verified
+walks. Disconnected roads remain disconnected. The overlay does not show
+flight or other transport links.
+
+Route builds stop before search if selected or conditional tasks lack a
+modeled walking or transport connection, and report the affected tasks.
+This can reflect incomplete coverage rather than an impossible in-game trip.
+The tested Forever client reports Zephras as world 2991; MapWise supplies
+airship, map and reviewed road data. The road-review status is MapWise metadata,
+not independent proof of a live walk.
+
+Hovering quest markers draws arrows for the same estimated pickup, objective
+and turn-in sequence used by their completion-time estimate. It also shows
+connected quests through explicit next-quest and positive prerequisite links,
+including branches and stages outside the loaded level range. Each linked
+group shares a color; separately hovered groups have different colors.
+Directed links connect the preceding stage's estimated turn-in to the next
+stage's estimated pickup. Prerequisites can be alternatives or other
+dependencies, so a group is not necessarily a playable linear chain or route.
+Hidden, repeatable and filtered PvP stages have no arrows, though eligible
+stages beyond them remain included; the tooltip reports excluded stages and
+how many included stages have mapped estimates. Missing or cross-continent
+estimates and connectors cannot be drawn. Out-of-range stages do not add
+markers. Arrows connect selected locations, not actual walking paths or
+walking-network edges; the selected location may differ from the hovered
+spawn. These estimates are not the character-specific planner route.
+
+Hover and selection details group visible markers by NPC, enemy objective,
+object, event or book location. Direct pickup, turn-in and objective quests
+appear under the entity; item drops or vendor goods follow, each with its
+associated quests. Known direct NPC drop rates and container chains are shown
+when available. NPC labels describe their role in the quest data, not confirmed
+hostility or friendliness to the current character. Only quests and item
+sources represented by the loaded, visible markers are listed, not every item
+an entity can drop. Hover limits large groups; click for the full list and
+source provenance. Quest-giver and vendor NPC hover headings omit NPC level
+and map coordinates; the clicked details retain them.
+
+The map is a static catalog, not a character-specific availability list. It
+excludes Questie's statically hidden quests (including inactive event lists),
+repeatable quests, and, by default, known PvP quests. The **Include known PvP
+quests** option restores the latter when the range is loaded. PvP is identified using Questie's tag
+corrections, battleground quest categories, or an objective whose known source
+locations are exclusively in Alterac Valley, Warsong Gulch, Arathi Basin or
+Darkspear Islands.
+Mixed, unknown and untagged sources are not assumed to be PvP; the map can
+therefore still include unidentified PvP quests. These map filters do not
+change the planner, whose PvP setting is independent. Faction, class,
+prerequisites, completion and current event restrictions are not evaluated.
+It shows QuestieDB pickup and turn-in sources and mapped objective
+sources (including item drops, vendors and event coordinates), plus library
+book locations from OneForAll when installed. Books without a QuestieDB quest
+level appear only when unknown/dynamic levels are included. Definitions
+without usable locations cannot be drawn. Dungeon interiors and other
+unsupported or absent coordinates can be missing. Flight discoveries, class
+skills and other character-specific activities are not included. The displayed
+missing count counts source groups without mapped points, not individual
+missing spawns or quests.
+
 Open the printed localhost URL and choose a starting state, or paste a
 TTFW1/TTFW2 state export. The built-in `level1` Human Paladin uses the same
 Elwynn world position as the saved `lvl1human` export, rather than the map
@@ -86,7 +220,9 @@ Refreshing the same tab keeps the pasted export, target selection,
 planning-horizon input, task-source choices, search text, and search
 diagnostics. It does not reload a character or restore route history.
 **Complete all tasks** makes every task from the selected sources required;
-the planning horizon caps quest levels from the starting player level, and the
+the planning horizon caps quest levels from the starting player level (from
+-60 to 60; 0 or a negative value keeps only quests at or below the starting
+level), and the
 cap does not grow during search. A quest above the cap is kept when an
 in-window quest's chain depends on it. Known out-of-range quests are filtered before
 starter classification and location lookup. **Reach level** considers every
@@ -189,10 +325,16 @@ not every map/instance transform or every other client build.
 The runtime caches the latest candidate preview by its full state export
 (including settings), so applying an already displayed action does not rebuild
 that preview. Responses are copied; caller edits cannot change cached actions.
+Candidate previews also reuse the planner inputs (collected tasks and quest
+discovery) captured for the same state export and settings, so a prefixed
+preview only replays the prefix and ranks candidates. Reseeding clears them.
 The transport hub matrix is reused only while its network and movement inputs
 match; per-build callbacks and point-access caches remain independent.
 Candidate previews skip pairwise travel lower bounds used only by full search.
-Cold startup still loads the installed game data, and changed states still
+Cold startup still loads the installed game data (about 1.6 seconds: QuestieDB
+decodes records on demand, and MapWise's whole-database Questie catalogue is
+deferred by `mapwise_catalogue.lua` until something such as the flight-master
+name fallback reads it), and changed states still
 require quest eligibility evaluation and task collection.
 Shared item-source collection caches static QuestieDB drop locations, not
 character decisions: bag counts, professions/recipes, auction eligibility, and
@@ -208,37 +350,72 @@ The Target Goals flow puts the target mode and applicable path options before
 **Build route** only while that loaded snapshot still matches the selected
 state and options. While a plan job is running, **Build route** becomes
 **Pause**; pausing preserves the current route and search, and the same
-control resumes that job. State selection and route navigation remain
+control resumes that job. **Stop search** ends it instead: the visualizer keeps
+the recorded search, but the stopped build does not apply a new route. State selection and route navigation remain
 available during a build. Those requests use a separate runtime so they
 cannot change the state being searched. Planning settings remain editable;
 changing them stops the current search and prevents using its result. If
 target-task inputs changed, load tasks again before building a replacement
 route. Selecting a planned step switches to that step's captured state export
 and refreshes the candidates.
-Build route can also capture a bounded search tree (up to 1,000 trace entries).
+Build route can optionally capture a bounded search tree (up to 1,000 trace entries).
 Expand its branches to inspect costs, lower bounds, duplicate state prunes,
 incumbent improvements, and branches cut by the current best, or open the
 captured trace as JSON in a new tab. The export includes the run's stop reason,
 expansion counts, active branch and remaining candidate/travel choices at the cutoff,
 run-wide counts for memoized-state, lower-bound, and incumbent-branch prunes,
 and the best route found, even when the tree itself is truncated. Tree capture
-is diagnostic and can be disabled when timing the planner. Capturing a tree
+is diagnostic and is off by default. Capturing a tree
 also applies the configured expansion limit; if reached, any returned route
-is explicitly marked as unproven. Uncheck capture to run an unlimited search.
+is explicitly marked as unproven. With tree capture off, there is no diagnostic
+expansion limit; other errors or search limitations can still prevent an
+optimality proof.
 
 The separate **Open optimizer visualizer** tab polls the running job's
 lightweight event stream. Open it before or during a build; playback follows
 the explored branch and brightly highlights the complete latest best route.
-Pause, step, scrub,
-zoom, or pan the visualization without pausing the optimizer. **Fit graph**
+Each horizontal edge represents the action's estimated travel plus task time:
+30 graph units per minute, with a 12-unit minimum for short or zero-time actions.
+Vertical connectors separate branches rather than representing time. Selecting
+a node shows its travel, task and total estimates. Dashed edges have unknown
+timing and use a fixed width, including traces recorded before timing was added.
+Different travel choices or timings are shown as separate branches.
+Playback pause, step and scrub affect only the visualization. While playback
+is running during a live search, it catches up to the latest received events;
+playback speed applies to retained traces. The separate **Pause search**,
+**Resume search**, and **Stop search** controls operate the optimizer.
+Stopping retains the displayed trace; pausing permits the same search to resume.
+When a search finishes, the visualizer reports whether optimality was proved
+within the modeled candidates; stopping does not prove it.
+Zoom or pan without pausing the optimizer. **Fit graph**
 zooms out to show all currently explored branches; the mouse wheel can zoom out
-further when needed. **Save trace**
+further when needed. **Follow search** keeps the active branch centered while
+zooming and as playback advances; dragging or fitting switches to manual view.
+**Save trace**
 exports the events as JSON; the visualizer can replay that file later with
 **Replay trace**. Event capture is enabled by default and emits progress
 snapshots every ten expanded states plus incumbent and lifecycle events. The
 server keeps only the newest 20,000 events per job; a viewer that falls behind
 is told when its live trace has a gap. This event capture does not calculate
 additional planner bounds.
+
+**Map view** switches from the graph to loaded candidate locations: yellow
+pickups, purple objectives, orange hand-ins, and pale blue other tasks. Shared
+locations show each task-type color. The best route is green and the branch
+under consideration is cyan. Candidate
+locations remain visible as playback advances, including alternatives and
+tasks discovered during the search. By default, Eastern Kingdoms and Kalimdor
+are shown together as separate panels, not in verified geographic positions;
+choose one continent to focus on it. Zoom with the wheel, drag to pan, and hover
+markers for task, quest, target, progress, and matching route-step details when
+available. Lines connect selected locations directly, not the actual travel
+path. Dotted cross-panel connectors are schematic, and dashed segments show
+Hearthstone use. Missing or unsupported locations cannot be drawn, and the map
+reports unavailable tasks and route steps. Progress is sampled every ten
+expanded states, so the considered route reflects the latest sampled branch.
+Saved traces include the map data; older traces without it can still replay as
+graphs but cannot display their route map. A new search with event capture
+enabled is needed to obtain map data.
 
 ## Service API for tests and scripts
 
@@ -261,6 +438,11 @@ local applied = runtime:apply_task(states.lvl1human, "quest:33:accept")
 local tasks = runtime:get_tasks(applied.stateExport)
 local plan = runtime:build_plan(applied.stateExport, { settings = ... })
 ```
+
+`build_plan` and `begin_plan` also accept `firstSolutionOnly = true`. The search
+then stops at its first verified route, which is the greedy branch, and reports
+`summary.goalSearch.firstSolutionOnly`. Its status is `bestFound`, not `exact`.
+Tests and probes use it when they need a valid route but no proof of optimality.
 
 ## Inspecting a provided state
 

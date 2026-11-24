@@ -176,12 +176,10 @@ return function(Harness, loadAddonChunk, fixtures)
     local api = { C_QuestLog = questLog }
     Harness.assertTrue(tracker:Prime(api))
     tracker:ObserveEvent("QUEST_TURNED_IN", api, 999)
-    Harness.assertTrue(tracker.suppressNextQuestLogUpdate)
 
     local changed, diff = tracker:ObserveEvent("QUEST_ACCEPTED", api, 101)
     Harness.assertFalse(changed)
     Harness.assertNil(diff.addedQuestIDs[101])
-    Harness.assertNil(tracker.suppressNextQuestLogUpdate)
 
     entries[1] = { questID = 101, isComplete = false }
     changed, diff = tracker:ObserveEvent("QUEST_LOG_UPDATE", api)
@@ -189,15 +187,17 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertTrue(diff.addedQuestIDs[101])
   end)
 
-  Harness.test("quest turn-in events remove the supplied quest without a log scan", function()
+  Harness.test("quest turn-in waits for the quest log to confirm removal", function()
     local readCount = 0
+    local entries = { { questID = 101, isComplete = true } }
     local questLog = {
       GetNumQuestLogEntries = function()
         readCount = readCount + 1
-        return 1
+        return #entries
       end,
-      GetInfo = function()
-        return { questID = 101, isComplete = true }
+      GetInfo = function(index) return entries[index] end,
+      GetLogIndexForQuestID = function(id)
+        return entries[1] and entries[1].questID == id and 1 or 0
       end,
       GetQuestObjectives = function() return {} end,
     }
@@ -208,12 +208,19 @@ return function(Harness, loadAddonChunk, fixtures)
 
     local changed, diff = tracker:ObserveEvent("QUEST_TURNED_IN", api, 101)
 
-    Harness.assertTrue(changed)
+    Harness.assertFalse(changed)
     Harness.assertEqual(readsBeforeTurnIn, readCount,
-      "the authoritative event should update local state without reading the full log")
+      "the event checks only the affected quest")
+    Harness.assertNotNil(tracker.snapshot[101])
+    Harness.assertNil(diff.removedQuestIDs[101])
+
+    entries[1] = nil
+    changed, diff = tracker:ObserveEvent("QUEST_LOG_UPDATE", api)
+    Harness.assertTrue(changed)
     Harness.assertNil(tracker.snapshot[101])
     Harness.assertTrue(diff.removedQuestIDs[101])
     Harness.assertTrue(diff.changedQuestIDs[101])
+    Harness.assertTrue(diff.confirmedTurnInQuestIDs[101])
   end)
 
   Harness.test("a duplicate quest removal after turn-in is a no-op", function()
@@ -221,21 +228,24 @@ return function(Harness, loadAddonChunk, fixtures)
     local questLog = {
       GetNumQuestLogEntries = function() return #entries end,
       GetInfo = function(index) return entries[index] end,
+      GetLogIndexForQuestID = function(id)
+        return entries[1] and entries[1].questID == id and 1 or 0
+      end,
       GetQuestObjectives = function() return {} end,
     }
     local tracker = policy.NewQuestLogTracker()
     local api = { C_QuestLog = questLog }
     Harness.assertTrue(tracker:Prime(api))
+    entries[1] = nil
     tracker:ObserveEvent("QUEST_TURNED_IN", api, 101)
 
     local changed, diff = tracker:ObserveEvent("QUEST_REMOVED", api, 101)
 
     Harness.assertFalse(changed)
     Harness.assertNil(diff.changedQuestIDs[101])
-    Harness.assertTrue(tracker.suppressNextQuestLogUpdate)
   end)
 
-  Harness.test("quest objective events update only that quest and coalesce the log update", function()
+  Harness.test("quest objective events compare the full log without duplicating changes", function()
     local client = fixtures.FakeWoWClient.new({
       quests = {
         [101] = { active = true },
@@ -306,13 +316,31 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertEqual("QUEST_LOG_UPDATE", eventResults[2][1])
     Harness.assertFalse(eventResults[2][2])
     Harness.assertEqual(0, #eventResults[2][3].objectives)
-    Harness.assertEqual(0, reads.entries,
-      "a targeted progress event must not rescan quest-log entries")
-    Harness.assertEqual(1, reads.info,
-      "the event reads one indexed quest record")
-    Harness.assertEqual(1, reads.objectives[101])
-    Harness.assertNil(reads.objectives[202],
-      "unrelated quest objectives are not re-read")
+    Harness.assertEqual(1, reads.entries)
+    Harness.assertEqual(3, reads.info)
+    Harness.assertEqual(2, reads.objectives[101])
+    Harness.assertEqual(1, reads.objectives[202])
+  end)
+
+  Harness.test("a general quest log update detects changes to another quest", function()
+    local client = fixtures.FakeWoWClient.new({
+      quests = { [101] = { active = true }, [202] = { active = true } },
+      questObjectives = {
+        [101] = { [1] = { current = 0, required = 2, complete = false } },
+        [202] = { [1] = { current = 0, required = 2, complete = false } },
+      },
+    })
+    local tracker = policy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+    client.actionState.questObjectives[101][1].current = 1
+    local changed = tracker:ObserveEvent("QUEST_WATCH_UPDATE", client, 101)
+    Harness.assertTrue(changed)
+    client.actionState.questObjectives[202][1].current = 1
+    local logChanged, diff = tracker:ObserveEvent("QUEST_LOG_UPDATE", client)
+    Harness.assertTrue(logChanged)
+    Harness.assertTrue(diff.changedQuestIDs[202])
+    Harness.assertEqual(1, diff.objectives[1].current.numFulfilled)
+    Harness.assertFalse(tracker:ObserveEvent("QUEST_LOG_UPDATE", client))
   end)
 
   Harness.test("unchanged watched quest does not suppress a later objective change", function()
@@ -334,7 +362,6 @@ return function(Harness, loadAddonChunk, fixtures)
 
     local watchChanged = tracker:ObserveEvent("QUEST_WATCH_UPDATE", client, 48)
     Harness.assertFalse(watchChanged)
-    Harness.assertFalse(tracker.suppressNextQuestLogUpdate)
 
     client.actionState.questObjectives[48][1].current = 1
     client.actionState.questObjectives[48][1].complete = true
@@ -494,7 +521,7 @@ return function(Harness, loadAddonChunk, fixtures)
     end
 
     for _, eventName in ipairs({
-      "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN",
+      "QUEST_ACCEPTED", "QUEST_TURNED_IN",
       "QUEST_WATCH_UPDATE", "QUEST_LOG_UPDATE",
     }) do
       client:On(eventName, onGameEvent)
@@ -535,10 +562,83 @@ return function(Harness, loadAddonChunk, fixtures)
       "unrelated quest tasks remain in their original route")
     Harness.assertEqual(0, rebuildCount,
       "expected quest events update the route without evaluation or sorting")
-    Harness.assertEqual(0, reads.entries,
-      "the action sequence does not rescan the quest log")
-    Harness.assertNil(reads.objectives[202],
-      "unrelated quest data is not re-read during the action sequence")
+    Harness.assertEqual(4, reads.entries,
+      "each general update compares the full quest log")
+    Harness.assertEqual(4, reads.objectives[202])
+  end)
+
+  Harness.test("shared item reservations stay visible after quest completion", function()
+    local steps = {
+      { kind = "availableQuest", questID = 2, routeKey = "accept:2" },
+      { kind = "objective", questID = 2, questObjectiveIndex = 1,
+        routeKey = "objective:2", futureQuestStage = true, futureUntilAccepted = true,
+        plannedForAvailableQuestID = 2, inventoryTracked = true, objectiveItemID = 9001,
+        objectiveRequired = 5, inventoryRequired = 13, inventoryReservations = { [1] = 8 },
+        inventoryCurrent = 8, objectiveSatisfied = false },
+      { kind = "turnin", questID = 2, routeKey = "turnin:2",
+        futureQuestStage = true, futureUntilAccepted = true, futureTurnIn = true,
+        plannedForAvailableQuestID = 2, requiredStopKeys = { "objective:2" } },
+      { kind = "turnin", questID = 1, routeKey = "turnin:1" },
+    }
+    local result = { status = "confirmed",
+      expected = { type = "acceptQuest", questID = 2 }, actual = { questComplete = true } }
+    local route, _, applied = confirmation.ApplyToRoute(steps, 1, result, { steps[3] })
+    Harness.assertTrue(applied)
+    Harness.assertEqual(3, #route)
+    Harness.assertEqual(13, route[1].inventoryRequired)
+    Harness.assertEqual("objective:2", route[2].requiredStopKeys[1])
+    local progress = confirmation.ApplyBagItemProgress(route, { [9001] = 8 })
+    Harness.assertFalse(progress[1].objectiveSatisfied)
+    Harness.assertStringContains(progress[1].progressText, "8/13")
+    local done = confirmation.ApplyBagItemProgress(progress, { [9001] = 13 })
+    Harness.assertTrue(done[1].objectiveSatisfied)
+    local afterTurnIn = confirmation.ApplyToRoute(progress, 3, {
+      status = "confirmed", expected = { type = "turnInQuest", questID = 1 },
+    })
+    Harness.assertEqual(5, afterTurnIn[1].inventoryRequired)
+    Harness.assertTrue(afterTurnIn[1].objectiveSatisfied)
+    local afterBags = confirmation.ApplyBagItemProgress(afterTurnIn, {})
+    Harness.assertFalse(afterBags[1].objectiveSatisfied)
+  end)
+
+  Harness.test("fake quest progress preserves shared item reservations in planner inputs", function()
+    local client = fixtures.FakeWoWClient.new()
+    client:ApplyAction({ type = "acceptQuest", questID = 2,
+      objectives = { [1] = { text = "Wolf meat", type = "item", current = 0, required = 5 } } })
+    local tracker = policy.NewQuestLogTracker()
+    Harness.assertTrue(tracker:Prime(client))
+    local task = { kind = "objective", questID = 2, questObjectiveIndex = 1,
+      routeKey = "objective:2", inventoryTracked = true, objectiveItemID = 9001,
+      objectiveRequired = 5 }
+    local route = { {
+      kind = "objective", questID = 2, questObjectiveIndex = 1,
+      routeKey = "objective:2", inventoryTracked = true, objectiveItemID = 9001,
+      objectiveRequired = 5, inventoryRequired = 13, inventoryReservations = { [1] = 8 },
+      inventoryCurrent = 8, objectiveSatisfied = false,
+      progressText = "8/13 items reserved for quests",
+    } }
+    local snapshot = { tasks = { task }, planningContext = {
+      goalState = { activeQuests = { [2] = true }, questObjectives = {},
+        questReadyToTurnIn = {} },
+    } }
+    client:On("QUEST_LOG_UPDATE", function(eventName)
+      local changed, diff = tracker:ObserveEvent(eventName, client)
+      if changed then
+        local reason
+        snapshot, reason = confirmation.ApplyQuestProgressToPlannerInputs(
+          snapshot, diff, tracker.snapshot, route)
+        Harness.assertNotNil(snapshot, reason)
+        Harness.assertNil(confirmation.ObserveQuest(
+          route[1], eventName, 2, diff, tracker.snapshot))
+      end
+    end)
+    client:ApplyAction({ type = "completeQuestObjective", questID = 2,
+      objectiveID = 1, current = 5, required = 5 })
+    Harness.assertEqual(1, #snapshot.tasks)
+    Harness.assertEqual(13, snapshot.tasks[1].inventoryRequired)
+    Harness.assertStringContains(snapshot.tasks[1].progressText, "8/13")
+    local updated = confirmation.ApplyBagItemProgress(route, { [9001] = 13 })
+    Harness.assertTrue(updated[1].objectiveSatisfied)
   end)
 
   Harness.test("accepting a quest whose items are already collected activates its hand-in", function()
@@ -1234,6 +1334,46 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertEqual("objective:402", turnedIn.tasks[1].routeKey)
     Harness.assertEqual(1, #turnedIn.conditionalTasks)
     Harness.assertEqual("objective:403", turnedIn.conditionalTasks[1].routeKey)
+  end)
+
+  Harness.test("quest progress updates prepared tasks and character state", function()
+    local snapshot = {
+      tasks = {
+        { kind = "objective", questID = 401, questObjectiveIndex = 1,
+          routeKey = "objective:401", objectiveCurrent = 0, objectiveRequired = 2 },
+        { kind = "turnin", questID = 401, futureTurnIn = true,
+          requiredStopKeys = { "objective:401", "other-required" } },
+      },
+      planningContext = { goalState = {
+        activeQuests = { [401] = { active = true } },
+        questObjectives = {}, questReadyToTurnIn = {},
+      }, conditionalTasks = {} },
+    }
+    local first = { type = "monster", numFulfilled = 1, numRequired = 2,
+      finished = false, text = "1/2 wolves" }
+    local quest = { complete = false, objectives = { first } }
+    local updated, reason = confirmation.ApplyQuestProgressToPlannerInputs(snapshot, {
+      quests = { [401] = { previous = { complete = false }, current = quest } },
+      objectives = { { questID = 401, objectiveID = 1,
+        previous = { type = "monster" }, current = first } },
+    }, { [401] = quest })
+    Harness.assertNotNil(updated, reason)
+    Harness.assertEqual(1, updated.tasks[1].objectiveCurrent)
+    Harness.assertEqual(0, snapshot.tasks[1].objectiveCurrent)
+    Harness.assertTrue(updated.tasks[2].futureTurnIn)
+
+    local last = { type = "monster", numFulfilled = 2, numRequired = 2,
+      finished = true, text = "2/2 wolves" }
+    local ready = { complete = true, objectives = { last } }
+    local completed, completeError = confirmation.ApplyQuestProgressToPlannerInputs(updated, {
+      quests = { [401] = { previous = quest, current = ready } },
+      objectives = { { questID = 401, objectiveID = 1, previous = first, current = last } },
+    }, { [401] = ready })
+    Harness.assertNotNil(completed, completeError)
+    Harness.assertEqual(1, #completed.tasks)
+    Harness.assertNil(completed.tasks[1].futureTurnIn)
+    Harness.assertEqual("other-required", completed.tasks[1].requiredStopKeys[1])
+    Harness.assertTrue(completed.planningContext.goalState.questReadyToTurnIn[401])
   end)
 
   Harness.test("accepting a quest activates its planned route stages in place", function()

@@ -9,6 +9,7 @@ return function(Harness, fixtures, loadAddonChunk)
     return loadAddonChunk(fileName, ToDo)
   end
   load("IntegrationPorts.lua")
+  load("ActionState.lua")
   load("QuestSelection.lua")
   load("RouteEventPolicy.lua")
   load("RouteActionConfirmation.lua")
@@ -40,6 +41,8 @@ return function(Harness, fixtures, loadAddonChunk)
         planningContext = {
           conditionalTasks = {
             { kind = "turnin", questID = 619 },
+            { kind = "objective", questID = 621, questObjectiveIndex = 1,
+              plannedForAvailableQuestID = 621 },
           },
           unmappedRows = {
             { task = { kind = "objective", questID = 620, questObjectiveIndex = 3 } },
@@ -53,6 +56,7 @@ return function(Harness, fixtures, loadAddonChunk)
       "current route tasks remain covered")
     Harness.assertTrue(index.accepts[618], "optional tasks remain covered")
     Harness.assertTrue(index.turnIns[619], "conditional tasks remain covered")
+    Harness.assertTrue(index.accepts[621], "future stages identify their planned acceptance")
     Harness.assertTrue(index.objectives[620][3],
       "unmapped initial tasks remain covered")
     Harness.assertNil(index.objectives[617][3],
@@ -865,7 +869,7 @@ return function(Harness, fixtures, loadAddonChunk)
       "QUEST_WATCH_UPDATE", { questSources = true }, true, diff))
   end)
 
-  Harness.test("turn-in confirmation advances a known route before the quest log updates", function()
+  Harness.test("turn-in confirmation advances a known route only after the quest log changes", function()
     local client = fixtures.FakeWoWClient.new({
       quests = { [101] = true },
       questObjectives = {
@@ -932,6 +936,11 @@ return function(Harness, fixtures, loadAddonChunk)
     end)
 
     client:Emit("QUEST_TURNED_IN", 101)
+
+    Harness.assertEqual(0, handledCount)
+    Harness.assertNil(turnInResult)
+    Harness.assertEqual(2, #route)
+    client:TurnInQuest(101)
 
     Harness.assertEqual(1, handledCount)
     Harness.assertEqual("confirmed", turnInResult.status)
@@ -1143,6 +1152,123 @@ return function(Harness, fixtures, loadAddonChunk)
     local unfinishedRoute = { step }
     Harness.assertEqual(0, #ToDo.Targeting.NamesForRoute(unfinishedRoute, 1, true),
       "do not target from an old route before a provisional route is available")
+  end)
+
+  Harness.test("target macro includes actionable nearby upcoming mobs and NPCs", function()
+    local function point(x, name, continent)
+      return { c = continent or 0, x = x, y = 0, targetName = name,
+        locationEntityType = "npc" }
+    end
+    local route = {
+      { kind = "availableQuest", questID = 1, point = point(900, "Current") },
+      { kind = "objective", questID = 2,
+        point = { c = 0, x = 100, y = 0, targetName = "Wolf", locationEntityType = "enemy" },
+        mobTargetName = "Wolf" },
+      { kind = "availableQuest", questID = 3, point = point(150, "Giver") },
+      { kind = "turnin", questID = 4, point = point(200, "Finisher") },
+      { kind = "availableQuest", questID = 5, point = point(20, "Future"),
+        requiredStopKeys = { "blocked" } },
+      { kind = "objective", questID = 6, point = point(10, "Future mob"),
+        mobTargetName = "Future mob", futureUntilAccepted = true },
+      { kind = "availableQuest", questID = 7, point = point(401, "Too far") },
+      { kind = "availableQuest", questID = 8, point = point(10, "Other continent", 1) },
+      { kind = "turnin", questID = 9, point = point(30, "Not ready") },
+      { kind = "objective", questID = 10, routeKey = "blocked",
+        point = point(50, "Done mob"), mobTargetName = "Done mob",
+        objectiveSatisfied = true },
+      { kind = "availableQuest", questID = 11, point = point(400, "Boundary") },
+      { kind = "availableQuest", questID = 12, point = point(5, "Beyond window") },
+    }
+    -- A pending prerequisite may be farther down than the target's search window.
+    route[13] = { routeKey = "blocked", kind = "objective" }
+    local available = { [3] = true, [5] = true, [7] = true, [8] = true,
+      [11] = true, [12] = true }
+    local projection = { availability = { available = available },
+      state = { activeQuests = { [2] = true, [4] = true, [9] = true } } }
+    local function snapshot(id)
+      if id == 2 or id == 9 then return { onQuest = true, complete = false } end
+      if id == 4 then return { onQuest = true, complete = true } end
+      return { onQuest = false, complete = false }
+    end
+    local names = ToDo.Targeting.NamesForRoute(route, 1, false,
+      point(0, "Player"), projection, snapshot)
+    Harness.assertEqual("Current,Wolf,Giver,Finisher,Boundary", table.concat(names, ","))
+    local macro = ToDo.Targeting.MacroText(names)
+    Harness.assertStringContains(macro, "/targetexact Current")
+    Harness.assertStringContains(macro, "Wolf")
+    Harness.assertStringContains(macro, "Giver")
+    Harness.assertTrue(#macro <= 255)
+  end)
+
+  Harness.test("target macro uses nearby spawn identity and current quest state", function()
+    local function point(x, name, entity)
+      return { c = 0, x = x, y = 0, targetName = name,
+        locationEntityType = entity }
+    end
+    local route = {
+      { kind = "objective", futureUntilAccepted = true, point = point(0, "Blocked", "enemy") },
+      { kind = "objective", questID = 20, point = point(600, "Far wolf", "enemy"),
+        routeCandidates = {
+          point(600, "Far wolf", "enemy"), point(50, "Nearby wolf", "enemy"),
+          point(60, "Nearby wolf", "enemy"), point(30, "Crate", "object"),
+        } },
+      { kind = "availableQuest", questID = 21, point = point(40, "Chest", "object") },
+      { kind = "availableQuest", questID = 22, point = point(30, "Not available", "npc") },
+      { kind = "availableQuest", questID = 23, point = point(500, "Far giver", "npc"),
+        routeCandidates = { point(80, "Near giver", "npc") } },
+      { kind = "objective", questID = 24, preQuestCollectible = true,
+        point = point(10, "Completed drop", "enemy") },
+      { kind = "objective", questID = 25,
+        point = point(10, "Dungeon mob", "enemy") },
+      { kind = "objective", questID = 26, questObjectiveIndex = 1,
+        point = point(10, "Finished objective", "enemy") },
+      { kind = "objective", questID = 27,
+        point = point(10, "Unknown quest state", "enemy") },
+    }
+    route[7].point.questieDungeonEntrance = true
+    local projection = { availability = { available = { [21] = true, [23] = true } },
+      state = { activeQuests = { [20] = true, [25] = true },
+        completedQuests = { [24] = true } } }
+    local function snapshot(id)
+      if id == 26 then
+        return { onQuest = true, complete = false, objectives = { { finished = true } } }
+      end
+      if id == 27 then return nil, "quest log unavailable" end
+      return { onQuest = id == 20 or id == 25, complete = false }
+    end
+    local names = ToDo.Targeting.NamesForRoute(route, 1, false,
+      point(0, "Player", "npc"), projection, snapshot)
+    Harness.assertEqual("Nearby wolf,Near giver", table.concat(names, ","))
+    local farNames = ToDo.Targeting.NamesForRoute(route, 1, false,
+      point(1000, "Player", "npc"), projection, snapshot)
+    Harness.assertEqual("Far wolf", table.concat(farNames, ","))
+    projection.availability = nil
+    names = ToDo.Targeting.NamesForRoute(route, 1, false,
+      point(0, "Player", "npc"), projection, snapshot)
+    Harness.assertEqual("Nearby wolf", table.concat(names, ","))
+  end)
+
+  Harness.test("target button clears stale targets without a saved tar macro", function()
+    local targeting = ToDo.Targeting
+    local oldButton, oldBody, oldSync = targeting.button, targeting.buttonBody,
+      targeting.SyncSavedMacro
+    local oldDiagnostic, oldPosition = ToDo.LogDiagnostic, ToDo.WorldContext.Player
+    local oldPositionError, oldMacroError = targeting.lastPositionError,
+      targeting.lastMacroSyncError
+    local button = {}
+    function button:SetAttribute(key, value) self[key] = value end
+    local ok, failure = pcall(function()
+      targeting.button, targeting.buttonBody = button, "old target"
+      targeting.SyncSavedMacro = function() return false, 'No macro named "tar".' end
+      ToDo.LogDiagnostic = function() end
+      ToDo.WorldContext.Player = function() return { c = 0, x = 0, y = 0 } end
+      targeting.UpdateSavedMacro()
+      Harness.assertEqual("/stopmacro", button.macrotext)
+    end)
+    targeting.button, targeting.buttonBody, targeting.SyncSavedMacro = oldButton, oldBody, oldSync
+    ToDo.LogDiagnostic, ToDo.WorldContext.Player = oldDiagnostic, oldPosition
+    targeting.lastPositionError, targeting.lastMacroSyncError = oldPositionError, oldMacroError
+    Harness.assertTrue(ok, tostring(failure))
   end)
 
   Harness.test("target macro stays within the secure macro length limit", function()

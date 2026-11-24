@@ -6,6 +6,10 @@ ToDo.RouteConstraints = Constraints
 
 local MAX_LEVEL = 60
 local DEFAULT_PLANNING_HORIZON_LEVELS = 4
+-- Zero or negative horizons limit quests to the player's level or below.
+local MIN_PLANNING_HORIZON_LEVELS = -MAX_LEVEL
+Constraints.PLANNING_HORIZON_ERROR =
+  "Planning horizon must be a whole number from -60 to 60."
 
 local function number(value)
   return type(value) == "number" and value - value == 0
@@ -16,11 +20,15 @@ local function integer(value, minimum, maximum)
     and value >= minimum and value <= maximum
 end
 
+function Constraints.IsValidPlanningHorizon(value)
+  return integer(value, MIN_PLANNING_HORIZON_LEVELS, MAX_LEVEL)
+end
+
 function Constraints.Normalize(value)
   value = type(value) == "table" and value or {}
   local planningHorizonLevels = tonumber(value.planningHorizonLevels)
   return {
-    planningHorizonLevels = integer(planningHorizonLevels, 1, MAX_LEVEL)
+    planningHorizonLevels = Constraints.IsValidPlanningHorizon(planningHorizonLevels)
       and planningHorizonLevels or DEFAULT_PLANNING_HORIZON_LEVELS,
   }
 end
@@ -28,8 +36,8 @@ end
 function Constraints.SetPlanningHorizonLevels(value, planningHorizonLevels)
   local updated = Constraints.Normalize(value)
   planningHorizonLevels = tonumber(planningHorizonLevels)
-  if not integer(planningHorizonLevels, 1, MAX_LEVEL) then
-    return nil, "Planning horizon must be a whole number from 1 to 60."
+  if not Constraints.IsValidPlanningHorizon(planningHorizonLevels) then
+    return nil, Constraints.PLANNING_HORIZON_ERROR
   end
   updated.planningHorizonLevels = planningHorizonLevels
   return updated
@@ -48,8 +56,8 @@ function Constraints.PlanningLevelCeiling(value, realPlayerLevel)
   if not integer(realPlayerLevel, 1, MAX_LEVEL) then
     return nil, "The real player level is unavailable for the planning window."
   end
-  return math.min(MAX_LEVEL,
-    realPlayerLevel + normalized.planningHorizonLevels)
+  return math.max(0, math.min(MAX_LEVEL,
+    realPlayerLevel + normalized.planningHorizonLevels))
 end
 
 function Constraints.WithinPlanningWindow(questLevel, maximumQuestLevel)

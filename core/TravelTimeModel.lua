@@ -17,6 +17,107 @@ local function HasWorldPoint(point)
     and Number(point.x) and Number(point.y)
 end
 
+function TravelTimeModel.ValidateStops(stops, origin, travelTime, options)
+  options = type(options) == "table" and options or {}
+  if type(stops) ~= "table" or not HasWorldPoint(origin)
+    or type(travelTime) ~= "function" then
+    return nil, "Travel preflight requires tasks, a valid origin, and a travel model."
+  end
+  local state = { knownFlightPaths = {}, flightPathStatuses = {} }
+  for _, field in ipairs({ "knownFlightPaths", "flightPathStatuses" }) do
+    for key, value in pairs(type(options.state) == "table"
+      and type(options.state[field]) == "table" and options.state[field] or {}) do
+      state[field][key] = value
+    end
+  end
+  local groups, byKey = {}, {}
+  for listIndex, list in ipairs({ stops, options.potentialStops or {},
+      options.projectedFlightStops or {} }) do
+    for _, stop in ipairs(list) do
+      if listIndex ~= 3 or stop.kind == "flightPath" then
+        local key = type(stop.routeKey) == "string" and stop.routeKey or stop
+        local group = byKey[key]
+        if not group then
+          group = { stop = stop, alternatives = {}, check = listIndex ~= 3 }
+          byKey[key] = group
+          groups[#groups + 1] = group
+        end
+        group.alternatives[#group.alternatives + 1] = stop
+      end
+    end
+  end
+  local function canReach(point)
+    if not HasWorldPoint(point) then return false end
+    for _, from in ipairs({ origin, options.hearthstoneAvailable
+      and options.hearthstoneDestination or false }) do
+      if HasWorldPoint(from) then
+        if options.checkpoint then options.checkpoint() end
+        local seconds
+        if type(options.travelTimeForState) == "function" then
+          seconds = options.travelTimeForState(from, point, state)
+        else
+          seconds = travelTime(from, point)
+        end
+        if Number(seconds) and seconds >= 0 and seconds < UNREACHABLE_TRAVEL_TIME then
+          return true
+        end
+      end
+    end
+    return false
+  end
+  local function reachable(group)
+    for _, stop in ipairs(group.alternatives) do
+      if stop.noLocation == true then return true end
+      if options.fixedPoints and HasWorldPoint(stop.point) then
+        if canReach(stop.point) then return true end
+      else
+        if canReach(stop.point) then return true end
+        for _, point in ipairs(type(stop.points) == "table" and stop.points or {}) do
+          if canReach(point) then return true end
+        end
+      end
+    end
+    return false
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for _, group in ipairs(groups) do
+      local stop = group.stop
+      local id = stop.kind == "flightPath" and tonumber(stop.flightPathID or stop.nodeID)
+      if id and state.knownFlightPaths[id] ~= true and reachable(group) then
+        local nextState = { knownFlightPaths = {}, flightPathStatuses = {} }
+        for key, value in pairs(state.knownFlightPaths) do nextState.knownFlightPaths[key] = value end
+        for key, value in pairs(state.flightPathStatuses) do nextState.flightPathStatuses[key] = value end
+        nextState.knownFlightPaths[id] = true
+        nextState.flightPathStatuses[id] = "discovered"
+        state = nextState
+        changed = true
+      end
+    end
+  end
+  local missing = {}
+  for _, group in ipairs(groups) do
+    if options.checkpoint then options.checkpoint() end
+    if group.check and not reachable(group) then
+      local stop = group.stop
+      local title = stop.questTitle or stop.name or stop.objectiveText or stop.routeKey or stop.kind or "Task"
+      if stop.questID then title = title .. " (quest #" .. tostring(stop.questID) .. ")" end
+      if stop.kind then title = title .. " [" .. tostring(stop.kind) .. "]" end
+      local point = stop.point or type(stop.points) == "table" and stop.points[1]
+      if HasWorldPoint(point) then title = title .. " (world " .. tostring(point.c) .. ")" end
+      missing[#missing + 1] = title
+    end
+  end
+  if #missing > 0 then
+    return nil, string.format(
+      "Travel preflight failed: %d task(s) have no modeled walking or transport connection: %s. "
+        .. "The network may be incomplete; this does not prove they are unreachable in game.",
+      #missing, table.concat(missing, "; ")), missing
+  end
+  return true
+end
+
 function TravelTimeModel.Build(options)
   options = type(options) == "table" and options or {}
   local geometry = options.geometry or ToDo.WorldGeometry
@@ -36,11 +137,11 @@ function TravelTimeModel.Build(options)
     eventNowMilliseconds = nowMilliseconds
   end
   if type(geometry) ~= "table" or type(geometry.Distance) ~= "function"
+    or type(geometry.WalkingDistance) ~= "function"
     or type(geometry.WalkTime) ~= "function" then
     return nil, "ToDo Tracker's local travel-time functions are unavailable."
   end
-  local walkingDistance = type(geometry.WalkingDistance) == "function"
-    and geometry.WalkingDistance or geometry.Distance
+  local walkingDistance = geometry.WalkingDistance
 
   local data = options.mapWiseData
   if type(data) ~= "table" then
@@ -644,6 +745,20 @@ function TravelTimeModel.Build(options)
         if Number(directSeconds) then
           bestPoint, bestSeconds, bestIndex =
             directPoint, directSeconds, directIndex
+        end
+        for index, candidate in ipairs(points) do
+          if checkpoint then checkpoint("Choosing route task locations...") end
+          if index ~= directIndex and HasWorldPoint(candidate) and candidate.c == point.c then
+            local squared = geometry.DistanceSquared(point, candidate)
+            if Number(squared) and (not bestSeconds or not walkSpeedCeiling
+              or squared <= (bestSeconds * walkSpeedCeiling) ^ 2) then
+              local seconds = WalkTimeBetween(point, candidate)
+              if Number(seconds) and (not bestSeconds or seconds < bestSeconds
+                or seconds == bestSeconds and index < bestIndex) then
+                bestPoint, bestSeconds, bestIndex = candidate, seconds, index
+              end
+            end
+          end
         end
       end
     else

@@ -1,15 +1,21 @@
 local json = require("json")
+local jsonWriter = require("json.encode.output")
 
 local ARRAY_KEYS = {
   actions = true,
+  boundaries = true,
   candidates = true,
   completedEntries = true,
+  edges = true,
   entries = true,
   events = true,
   goals = true,
   history = true,
   items = true,
+  links = true,
   locations = true,
+  maps = true,
+  nodes = true,
   objectives = true,
   points = true,
   path = true,
@@ -55,7 +61,12 @@ local function encode(value)
   return json.encode(markArrays(value))
 end
 
+local function encodeTo(value, output)
+  return json.encode(markArrays(value), { output = jsonWriter.getIoWriter(output) })
+end
+
 return {
   MarkArrays = markArrays,
   Encode = encode,
+  EncodeTo = encodeTo,
 }

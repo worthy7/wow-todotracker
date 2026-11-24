@@ -31,6 +31,12 @@
     #status { color: #a9bacd; flex: 1 1 280px; min-width: 180px; }
     main { flex: 1; min-height: 340px; position: relative; }
     canvas { display: block; width: 100%; height: 100%; min-height: 340px; }
+    canvas[hidden], #map-controls[hidden] { display: none; }
+    #map-hover {
+      position: absolute; z-index: 1; left: 12px; top: 12px; max-width: min(460px, 85%);
+      padding: 6px 9px; background: #10151b; border: 1px solid #8da1b3;
+      border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none;
+    }
     footer {
       display: grid; grid-template-columns: minmax(200px, 1fr) auto;
       gap: 10px 18px; align-items: center; padding: 10px 16px;
@@ -62,6 +68,18 @@
     </label>
     <button id="follow" type="button">Follow search</button>
     <button id="fit" type="button">Fit graph</button>
+    <button id="map-toggle" type="button">Map view</button>
+    <button id="pause-search" type="button" disabled>Pause search</button>
+    <button id="stop-search" type="button" disabled>Stop search</button>
+    <div id="map-controls" hidden>
+      <label>Maps <select id="map-continent"></select></label>
+      <span><i class="dot" style="background:#ffd166"></i>Pickup</span>
+      <span><i class="dot" style="background:#e8a1ff"></i>Objective</span>
+      <span><i class="dot" style="background:#ff9955"></i>Hand-in</span>
+      <span><i class="dot" style="background:#b7c8dc"></i>Other task</span>
+      <span>Green line: best · Cyan line: under consideration</span>
+      <span id="map-status"></span>
+    </div>
     <button id="export" type="button">Save trace</button>
     <label class="file-button" for="trace-file">Replay trace…</label>
     <input id="trace-file" type="file" accept=".json,application/json">
@@ -71,9 +89,12 @@
       <span><i class="dot" style="background:#45ff96"></i>Best route</span>
       <span><i class="dot" style="background:#f0b45a"></i>Pruned</span>
       <span><i class="dot" style="background:#8391a3"></i>Explored</span>
+      <span>Horizontal edge: estimated travel + task time (30 units/min, 12 minimum); dashed = unknown</span>
     </div>
   </header>
-  <main><canvas id="graph" aria-label="Animated optimizer search graph"></canvas></main>
+  <main><canvas id="graph" aria-label="Animated optimizer search graph"></canvas>
+    <canvas id="route-map" hidden aria-label="Optimizer route map"></canvas>
+    <div id="map-hover" role="status" hidden></div></main>
   <footer>
     <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Trace playback position">
     <div id="metrics">No search events yet</div>
@@ -85,6 +106,8 @@
       const $ = (id) => document.getElementById(id);
       const canvas = $("graph");
       const context = canvas.getContext("2d");
+      const mapCanvas = $("route-map");
+      const mapContext = mapCanvas.getContext("2d");
       const nodes = new Map();
       const children = new Map();
       const events = [];
@@ -99,6 +122,8 @@
       let live = true;
       let jobID = null;
       let searchStatus = "idle";
+      let remoteStatus = "idle";
+      let controlPending = false;
       let activeNode = root;
       let selectedNode = null;
       let latestProgress = null;
@@ -106,19 +131,73 @@
       let lastDraw = 0;
       let accumulator = 0;
       let zoom = 1;
-      const MIN_ZOOM = 0.05;
       const MAX_ZOOM = 3;
       let manualPan = false;
       let panX = 0;
       let panY = 0;
       let dragging = null;
-      let graphBounds = { width: 1, height: 1 };
+      let graphBounds = { maxX: 0, maxY: 0 };
       let captureGap = false;
       let eventCatchup = false;
+      let finishCatchup = false;
       let pollTimer = null;
+      let mapView = false, mapData = null, mapRevision = 0, wantedMapRevision = 0;
+      let mapLoading = null, mapZoom = 1, mapPanX = 0, mapPanY = 0, mapDragging = null;
+      let mapError = null, mapPoints = [], mapGeneration = 0, mapHover = null;
+      let currentPath = [], bestPath = [];
 
       function routeKey(step, index) {
         return String(step.routeKey || step.task || `step-${index + 1}`);
+      }
+
+      function seconds(value) {
+        return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+      }
+
+      function mapTaskType(task) {
+        switch (task.kind) {
+          case "availableQuest": case "bookPickup": return { label: "Pickup", color: "#ffd166" };
+          case "objective": return { label: "Objective", color: "#e8a1ff" };
+          case "turnin": case "bookTurnIn": return { label: "Hand-in", color: "#ff9955" };
+          case "dungeonEntry": return { label: "Dungeon entry", color: "#b7c8dc" };
+          case "flightPath": return { label: "Flight path", color: "#b7c8dc" };
+          case "classSkill": return { label: "Class skill", color: "#b7c8dc" };
+          default: return { label: task.kind || "Other task", color: "#b7c8dc" };
+        }
+      }
+
+      function updateMapHover() {
+        const tip = $("map-hover");
+        if (!mapView || !mapHover) { tip.hidden = true; return; }
+        const hits = mapPoints.filter(point =>
+          Math.abs(point.x - mapHover.x) <= 6 && Math.abs(point.y - mapHover.y) <= 6);
+        const lines = [];
+        for (const hit of hits) {
+          for (const item of hit.tasks) {
+            const { task, point } = item;
+            if (lines.length) lines.push("");
+            lines.push(`${mapTaskType(task).label}: ${task.task || task.routeKey || "Task"}`
+              + (task.questID != null ? ` (quest #${task.questID})` : ""));
+            if (task.objectiveText && task.objectiveText !== task.task) lines.push(`Objective: ${task.objectiveText}`);
+            if (point.targetName || task.targetName) lines.push(`Target: ${point.targetName || task.targetName}`);
+            if (task.progressText) lines.push(`Progress: ${task.progressText}`);
+            for (const [label, path] of [["Best route", bestPath.length ? bestPath
+              : captureGap && Array.isArray(mapData?.bestPath) ? mapData.bestPath : []],
+              ["Under consideration", currentPath]]) {
+              path.forEach((step, index) => {
+                if (!task.routeKey || step.routeKey !== task.routeKey || !step.point
+                  || step.point.c !== hit.point.c || step.point.x !== hit.point.x
+                  || step.point.y !== hit.point.y) return;
+                const travel = seconds(step.estimatedTravelSeconds), activity = seconds(step.estimatedTaskSeconds);
+                lines.push(`${label}: step ${index + 1}`
+                  + (travel !== null ? ` · travel ${travel.toFixed(1)}s` : "")
+                  + (activity !== null ? ` · task ${activity.toFixed(1)}s` : ""));
+              });
+            }
+          }
+        }
+        tip.textContent = lines.join("\n");
+        tip.hidden = lines.length === 0;
       }
 
       function getOrCreatePath(path, visitNode) {
@@ -126,7 +205,9 @@
         const keys = [];
         path.forEach((step, index) => {
           const part = routeKey(step, index);
-          keys.push(part);
+          const travelSeconds = seconds(step.estimatedTravelSeconds);
+          const taskSeconds = seconds(step.estimatedTaskSeconds);
+          keys.push([part, step.hearthstone === true, travelSeconds, taskSeconds]);
           const key = JSON.stringify(keys);
           let node = nodes.get(key);
           if (!node) {
@@ -135,6 +216,7 @@
               task: step.task || step.stop?.questTitle || step.stop?.objectiveText
                 || part,
               routeKey: step.routeKey || null,
+              travelSeconds, taskSeconds,
               status: "explored", children: [], traversals: 0, incumbent: false
             };
             nodes.set(key, node);
@@ -158,10 +240,13 @@
         activeNode = root;
         latestProgress = null;
         selectedNode = null;
+        currentPath = [];
+        bestPath = [];
       }
 
       function applyEvent(event) {
         if (event.type === "progress") {
+          currentPath = Array.isArray(event.path) ? event.path : [];
           if (activeNode && activeNode.status === "active") activeNode.status = "explored";
           const pathNode = getOrCreatePath(Array.isArray(event.path) ? event.path : []);
           pathNode.status = "active";
@@ -170,6 +255,8 @@
           searchStatus = "running";
           if (!manualPan) panTo(pathNode);
         } else if (event.type === "incumbent") {
+          bestPath = Array.isArray(event.path) ? event.path : [];
+          currentPath = bestPath;
           for (const node of nodes.values()) node.incumbent = false;
           const pathNode = getOrCreatePath(
             Array.isArray(event.path) ? event.path : [],
@@ -211,16 +298,31 @@
         eventCursor = events.reduce((max, event) =>
           Math.max(max, Number(event.sequence) || 0), 0);
         resetGraph();
+        mapGeneration++;
+        mapData = trace && !Array.isArray(trace) && trace.map || null;
+        captureGap = !Array.isArray(trace) && trace?.captureGap === true;
+        finishCatchup = false;
+        mapError = null;
+        mapRevision = mapData?.revision || 0;
+        wantedMapRevision = mapRevision;
+        setMapOptions();
         playbackIndex = -1;
         live = false;
         playing = false;
         searchStatus = "replay";
+        remoteStatus = "idle";
         $("status").textContent = `Loaded ${events.length} trace event(s) from file.`;
         updateControls();
         draw();
       }
 
       function updateControls() {
+        $("pause-search").textContent = remoteStatus === "paused"
+          ? "Resume search" : "Pause search";
+        $("pause-search").disabled = controlPending
+          || !["running", "paused"].includes(remoteStatus);
+        $("stop-search").disabled = controlPending
+          || !["running", "paused"].includes(remoteStatus);
         $("timeline").max = String(Math.max(0, events.length - 1));
         $("timeline").value = String(Math.max(0, playbackIndex));
         $("play").textContent = playing ? "Pause playback" : "Play";
@@ -234,6 +336,12 @@
           $("selection").textContent = `${selectedNode.task} · depth ${selectedNode.depth}`
             + ` · visited ${selectedNode.traversals || 0} time(s)`
             + (selectedNode.incumbent ? " · on an incumbent route" : "");
+          if (selectedNode !== root) {
+            const travel = selectedNode.travelSeconds, task = selectedNode.taskSeconds;
+            $("selection").textContent += ` · travel ${travel === null ? "unknown" : `${travel.toFixed(1)}s`}`
+              + ` · task ${task === null ? "unknown" : `${task.toFixed(1)}s`}`
+              + ` · total ${travel === null || task === null ? "unknown" : `${(travel + task).toFixed(1)}s`}`;
+          }
         } else if (captureGap) {
           $("selection").textContent =
             "The live event buffer rolled over before this viewer caught up; the displayed trace has a gap.";
@@ -246,21 +354,22 @@
 
       function layout() {
         let leaf = 0;
-        function visit(node) {
+        let maxX = 0;
+        function visit(node, parentX) {
+          const known = node.travelSeconds !== null && node.taskSeconds !== null;
+          node.x = node === root ? 0 : parentX + (known
+            ? Math.max(12, (node.travelSeconds + node.taskSeconds) * 0.5) : 210);
           if (!node.children.length) {
             node.y = leaf++ * 30;
           } else {
             node.y = node.children.reduce((sum, child) =>
-              sum + visit(child), 0) / node.children.length;
+              sum + visit(child, node.x), 0) / node.children.length;
           }
-          node.x = node.depth * 210;
+          maxX = Math.max(maxX, node.x);
           return node.y;
         }
-        visit(root);
-        graphBounds = {
-          width: Math.max(1, (root.depth + 1) * 210),
-          height: Math.max(1, leaf * 30)
-        };
+        visit(root, 0);
+        graphBounds = { maxX, maxY: Math.max(0, (leaf - 1) * 30) };
       }
 
       function panTo(node) {
@@ -269,28 +378,21 @@
         panY = node.y;
       }
 
-      function fitGraph() {
-        layout();
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-        for (const node of nodes.values()) {
-          minX = Math.min(minX, node.x);
-          minY = Math.min(minY, node.y);
-          maxX = Math.max(maxX, node.x);
-          maxY = Math.max(maxY, node.y);
-        }
+      function fitZoom() {
         const width = Math.max(1, canvas.clientWidth);
         const height = Math.max(1, canvas.clientHeight);
-        const graphWidth = Math.max(1, maxX - minX + 200);
-        const graphHeight = Math.max(1, maxY - minY + 40);
-        zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM,
-          (width - 64) / graphWidth, (height - 64) / graphHeight));
-        panX = (minX + maxX) / 2;
-        panY = (minY + maxY) / 2;
+        return Math.min(MAX_ZOOM,
+          Math.max(1, width - 64) / (graphBounds.maxX + 200),
+          Math.max(1, height - 64) / (graphBounds.maxY + 40));
+      }
+
+      function fitGraph() {
+        layout();
+        zoom = fitZoom();
+        panX = graphBounds.maxX / 2;
+        panY = graphBounds.maxY / 2;
         manualPan = true;
-        draw();
+        draw(true);
       }
 
       function nodeColor(node) {
@@ -300,7 +402,206 @@
         return "#8391a3";
       }
 
-      function draw() {
+      function setMapOptions() {
+        const select = $("map-continent"), previous = select.value;
+        const maps = Array.isArray(mapData?.maps) ? mapData.maps : [];
+        select.replaceChildren();
+        const all = document.createElement("option");
+        all.value = "all";
+        all.textContent = "All continents (schematic)";
+        select.append(all);
+        for (const map of maps) {
+          const option = document.createElement("option");
+          option.value = String(map.continent);
+          option.textContent = map.id === "Azeroth" ? "Eastern Kingdoms"
+            : map.id === "2991" ? "Zephras Isle" : map.id;
+          select.append(option);
+        }
+        select.value = previous === "all" || !maps.some(map => String(map.continent) === previous)
+          ? "all" : previous;
+      }
+
+      async function refreshMap() {
+        if (mapLoading) return mapLoading;
+        const requestedJob = jobID, generation = mapGeneration;
+        let loaded = false;
+        mapLoading = (async () => {
+          try {
+            const response = await fetch("/api/plan/map");
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || `Map request failed (${response.status}).`);
+            if (result.jobID !== requestedJob || jobID !== requestedJob
+              || generation !== mapGeneration) return false;
+            if (result.status !== "ready") {
+              $("map-status").textContent = "Waiting for candidate locations.";
+              return false;
+            }
+            mapData = result;
+            mapRevision = result.revision;
+            loaded = true;
+            mapError = null;
+            setMapOptions();
+            if (mapView) drawMap();
+            return true;
+          } catch (error) {
+            if (generation !== mapGeneration) return false;
+            mapError = `Could not load optimizer map: ${error.message}`;
+            $("map-status").textContent = mapError;
+            return false;
+          }
+        })();
+        try { return await mapLoading; } finally {
+          mapLoading = null;
+          if (mapView && (loaded || generation !== mapGeneration) && searchStatus !== "replay"
+            && wantedMapRevision > mapRevision) refreshMap();
+        }
+      }
+
+      function drawMap() {
+        const width = Math.max(1, mapCanvas.clientWidth), height = Math.max(1, mapCanvas.clientHeight);
+        const ratio = window.devicePixelRatio || 1;
+        if (mapCanvas.width !== Math.round(width * ratio) || mapCanvas.height !== Math.round(height * ratio)) {
+          mapCanvas.width = Math.round(width * ratio);
+          mapCanvas.height = Math.round(height * ratio);
+        }
+        mapContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+        mapContext.clearRect(0, 0, width, height);
+        const maps = Array.isArray(mapData?.maps) ? mapData.maps : [];
+        const selected = $("map-continent").value;
+        const visibleMaps = selected === "all" ? maps
+          : maps.filter(item => String(item.continent) === selected);
+        if (!visibleMaps.length) {
+          mapPoints = [];
+          updateMapHover();
+          $("map-status").textContent = mapError || (live
+            ? "Waiting for candidate locations; search-event capture must be enabled."
+            : "No map data in this trace; start a new captured search.");
+          return;
+        }
+        const panelWidth = width / visibleMaps.length;
+        const panels = visibleMaps.map((map, index) => {
+          const mapWidth = Math.max(1, Math.min(panelWidth - 20, (height - 20) * map.aspect)) * mapZoom;
+          const mapHeight = mapWidth / map.aspect;
+          const center = width / 2 + ((index + 0.5) * panelWidth - width / 2) * mapZoom + mapPanX;
+          return { map, width: mapWidth, height: mapHeight,
+            left: center - mapWidth / 2, top: (height - mapHeight) / 2 + mapPanY };
+        });
+        for (const panel of panels) {
+          const { map, left, top } = panel, mapWidth = panel.width, mapHeight = panel.height;
+          mapContext.fillStyle = "#1d3841";
+          mapContext.fillRect(left, top, mapWidth, mapHeight);
+          for (const boundary of map.boundaries || []) {
+            mapContext.beginPath();
+            boundary.points.forEach((point, index) => {
+              const x = left + point[0] * mapWidth, y = top + point[1] * mapHeight;
+              if (index === 0) mapContext.moveTo(x, y); else mapContext.lineTo(x, y);
+            });
+            mapContext.closePath();
+            mapContext.fillStyle = "#375040"; mapContext.fill();
+            mapContext.strokeStyle = "#63806a"; mapContext.lineWidth = 1; mapContext.stroke();
+          }
+          mapContext.fillStyle = "#e6edf5";
+          mapContext.font = "12px system-ui, sans-serif";
+          mapContext.fillText(map.id === "Azeroth" ? "Eastern Kingdoms"
+            : map.id === "2991" ? "Zephras Isle" : map.id, left + 6, top + 16);
+        }
+        function normalized(point, candidateMap) {
+          if (!point || point.c !== candidateMap.continent
+            || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
+          const bounds = candidateMap.worldBounds;
+          const west = (point.y - bounds[0]) / (bounds[1] - bounds[0]);
+          const north = (point.x - bounds[2]) / (bounds[3] - bounds[2]);
+          if (!Number.isFinite(west) || !Number.isFinite(north) || west < 0 || west > 1 || north < 0 || north > 1) return null;
+          return { west, north };
+        }
+        function position(point) {
+          for (const panel of panels) {
+            const p = normalized(point, panel.map);
+            if (p) return { x: panel.left + p.west * panel.width,
+              y: panel.top + p.north * panel.height };
+          }
+          return null;
+        }
+        let locations = 0, unavailable = 0;
+        mapPoints = [];
+        const pointGroups = new Map();
+        for (const task of mapData.tasks || []) {
+          if (!task.noLocation && !(task.points || []).some(point =>
+            maps.some(candidateMap => normalized(point, candidateMap)))) unavailable++;
+          for (const point of task.points || []) {
+            const p = position(point);
+            if (!p) continue;
+            locations++;
+            const key = `${point.c}:${point.x}:${point.y}`;
+            let group = pointGroups.get(key);
+            if (!group) {
+              group = { x: p.x, y: p.y, point, tasks: [] };
+              pointGroups.set(key, group);
+              mapPoints.push(group);
+            }
+            group.tasks.push({ task, point });
+          }
+        }
+        function drawRoute(path, color, lineWidth, radius) {
+          let previous = mapData.origin, missing = 0;
+          function line(from, to, teleport) {
+            const a = position(from), b = position(to);
+            if (!a || !b) return;
+            mapContext.setLineDash(teleport ? [6, 4] : from.c !== to.c ? [2, 5] : []);
+            mapContext.beginPath(); mapContext.moveTo(a.x, a.y); mapContext.lineTo(b.x, b.y);
+            mapContext.strokeStyle = color; mapContext.lineWidth = lineWidth; mapContext.stroke();
+            const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy);
+            if (length > 12) {
+              const x = a.x + dx * 0.6, y = a.y + dy * 0.6, ux = dx / length, uy = dy / length;
+              mapContext.setLineDash([]);
+              mapContext.beginPath(); mapContext.moveTo(x - ux * 6 - uy * 3, y - uy * 6 + ux * 3);
+              mapContext.lineTo(x, y); mapContext.lineTo(x - ux * 6 + uy * 3, y - uy * 6 - ux * 3);
+              mapContext.stroke();
+            }
+          }
+          for (const step of path) {
+            if (step.noLocation) continue;
+            if (!step.point || !Number.isFinite(step.point.c)
+              || !Number.isFinite(step.point.x) || !Number.isFinite(step.point.y)) {
+              previous = null; missing++; continue;
+            }
+            if (step.hearthstone) {
+              line(previous, mapData.hearthstone, true);
+              previous = mapData.hearthstone;
+            }
+            line(previous, step.point, false);
+            const p = position(step.point);
+            if (p) {
+              mapContext.beginPath(); mapContext.arc(p.x, p.y, radius, 0, Math.PI * 2);
+              mapContext.fillStyle = color; mapContext.fill();
+            }
+            previous = step.point;
+          }
+          return missing;
+        }
+        const displayedBest = bestPath.length ? bestPath
+          : captureGap && Array.isArray(mapData.bestPath) ? mapData.bestPath : [];
+        const missingBest = drawRoute(displayedBest, "#45ff96", 5, 6);
+        const missingCurrent = drawRoute(currentPath, "#63d8ff", 2, 3);
+        mapContext.setLineDash([]);
+        for (const group of mapPoints) {
+          const colors = [...new Set(group.tasks.map(item => mapTaskType(item.task).color))];
+          colors.forEach((color, index) => {
+            mapContext.fillStyle = color;
+            mapContext.fillRect(group.x - 4 + 8 * index / colors.length, group.y - 4, 8 / colors.length, 8);
+          });
+        }
+        updateMapHover();
+        $("map-status").textContent = (mapError ? `${mapError} Showing last loaded map. ` : "")
+          + `${locations.toLocaleString()} candidate location(s) on visible maps; `
+          + `${unavailable.toLocaleString()} task(s) without locations on available maps. `
+          + `${missingBest + missingCurrent} route step(s) missing coordinates. `
+          + "Maps are separate coordinate systems, not geographic placement. "
+          + "Lines join selected locations, not actual travel paths; dotted lines cross maps, dashed lines indicate Hearthstone.";
+      }
+
+      function draw(alreadyLaidOut = false) {
+        if (mapView) { drawMap(); return; }
         const ratio = window.devicePixelRatio || 1;
         const width = Math.max(1, canvas.clientWidth);
         const height = Math.max(1, canvas.clientHeight);
@@ -311,7 +612,7 @@
         }
         context.setTransform(ratio, 0, 0, ratio, 0, 0);
         context.clearRect(0, 0, width, height);
-        layout();
+        if (!alreadyLaidOut) layout();
         context.save();
         context.translate(width / 2 + (panX ? -panX * zoom : 0),
           height / 2 + (panY ? -panY * zoom : 0));
@@ -319,14 +620,26 @@
         context.lineWidth = 1 / zoom;
         for (const node of nodes.values()) {
           for (const child of node.children) {
+            if (node.y !== child.y) {
+              context.setLineDash([]);
+              context.beginPath();
+              context.moveTo(node.x, node.y);
+              context.lineTo(node.x, child.y);
+              context.strokeStyle = "#33404e";
+              context.lineWidth = 1 / zoom;
+              context.stroke();
+            }
             context.beginPath();
-            context.moveTo(node.x, node.y);
+            context.moveTo(node.x, child.y);
             context.lineTo(child.x, child.y);
             context.strokeStyle = child.incumbent ? "#45ff96" : "#33404e";
             context.lineWidth = (child.incumbent ? 3 : 1) / zoom;
+            context.setLineDash(child.travelSeconds === null || child.taskSeconds === null
+              ? [6 / zoom, 4 / zoom] : []);
             context.stroke();
           }
         }
+        context.setLineDash([]);
         const pulse = 5 + Math.sin(performance.now() / 180) * 1.5;
         for (const node of nodes.values()) {
           context.beginPath();
@@ -354,9 +667,9 @@
         lastFrame = now;
         if (playing && playbackIndex < events.length - 1) {
           accumulator += elapsed * Number($("speed").value);
-          const advance = Math.floor(accumulator);
+          const advance = live ? events.length : Math.floor(accumulator);
           if (advance > 0) {
-            accumulator -= advance;
+            accumulator = live ? 0 : accumulator - advance;
             const target = Math.min(events.length - 1, playbackIndex + advance);
             for (let index = playbackIndex + 1; index <= target; index += 1) {
               applyEvent(events[index]);
@@ -390,6 +703,13 @@
             playing = true;
             live = true;
             captureGap = false;
+            finishCatchup = false;
+            mapData = null;
+            mapGeneration++;
+            mapError = null;
+            mapRevision = 0;
+            wantedMapRevision = 0;
+            setMapOptions();
           }
           if (result.droppedThroughSequence > eventCursor) captureGap = true;
           if (Array.isArray(result.events) && result.events.length) {
@@ -398,29 +718,74 @@
             if (playbackIndex < 0 && playing) playbackIndex = -1;
           }
           eventCatchup = eventCursor < (result.latestSequence || 0);
-          searchStatus = result.status || "idle";
-          if (["done", "failed", "cancelled"].includes(searchStatus)) live = false;
+          wantedMapRevision = result.mapRevision || 0;
+          if (mapView && wantedMapRevision > mapRevision) refreshMap();
+          const wasActive = ["running", "paused"].includes(remoteStatus);
+          remoteStatus = result.status || "idle";
+          searchStatus = remoteStatus;
+          if (["done", "failed", "cancelled"].includes(searchStatus)) {
+            if (wasActive && playing) finishCatchup = true;
+            if (finishCatchup && playing) {
+              for (let index = playbackIndex + 1; index < events.length; index += 1) {
+                applyEvent(events[index]);
+              }
+              playbackIndex = events.length - 1;
+            }
+            if (!eventCatchup || !playing) finishCatchup = false;
+            live = false;
+          }
           const hasPlaybackEvents = events.some((event) =>
             event.type === "progress" || event.type === "incumbent");
-          if (!hasPlaybackEvents && ["running", "paused", "done"].includes(searchStatus)) {
-            $("status").textContent =
-              "Job is active or complete, but playback capture was disabled.";
+          if (!hasPlaybackEvents && !eventCatchup
+            && (["running", "paused"].includes(searchStatus)
+              || (searchStatus === "done" && result.captureSearchEvents === false))) {
+            $("status").textContent = result.captureSearchEvents === false
+              ? "Job is active or complete, but playback capture was disabled."
+              : `Job ${jobID}: ${searchStatus} · waiting for search progress`;
           } else if (searchStatus === "idle") {
             $("status").textContent = "Waiting for an optimizer job. Start a build in the other tab.";
           } else {
+            const outcome = searchStatus === "done" && result.exact === true
+              ? " · optimal within modeled candidates"
+              : searchStatus === "done" && result.exact === false
+                ? " · not proven optimal"
+                : searchStatus === "cancelled" ? " · stopped; not proven optimal" : "";
             $("status").textContent = `Job ${jobID}: ${searchStatus}`
-              + (live ? " · following live search" : " · trace retained for replay");
+              + outcome + (live ? " · following live search" : " · trace retained for replay");
           }
           updateControls();
         } catch (error) {
           $("status").textContent = `Could not read optimizer events: ${error.message}`;
         }
-        if (live || eventCatchup || searchStatus === "idle"
-          || searchStatus === "paused" || searchStatus === "running") {
-          pollTimer = setTimeout(pollEvents, 300);
+        pollTimer = setTimeout(pollEvents,
+          live || eventCatchup || searchStatus === "paused" || searchStatus === "running"
+            ? 300 : 1000);
+      }
+
+      async function controlSearch(action) {
+        if (controlPending || !["running", "paused"].includes(remoteStatus)) return;
+        controlPending = true;
+        updateControls();
+        try {
+          const response = await fetch(`/api/plan/${action}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}"
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || `Could not ${action} the search.`);
+          remoteStatus = result.job?.status || remoteStatus;
+        } catch (error) {
+          $("status").textContent = `Could not control optimizer: ${error.message}`;
+        } finally {
+          controlPending = false;
+          updateControls();
         }
       }
 
+      $("pause-search").addEventListener("click", () =>
+        controlSearch(remoteStatus === "paused" ? "resume" : "pause"));
+      $("stop-search").addEventListener("click", () => controlSearch("cancel"));
       $("play").addEventListener("click", () => {
         playing = !playing;
         if (playing && !live && playbackIndex >= events.length - 1) rebuildTo(-1);
@@ -443,6 +808,18 @@
         draw();
       });
       $("fit").addEventListener("click", fitGraph);
+      $("map-toggle").addEventListener("click", () => {
+        mapView = !mapView;
+        if (!mapView) { mapHover = null; updateMapHover(); }
+        canvas.hidden = mapView;
+        mapCanvas.hidden = !mapView;
+        $("map-controls").hidden = !mapView;
+        $("follow").disabled = mapView;
+        $("fit").disabled = mapView;
+        $("map-toggle").textContent = mapView ? "Graph view" : "Map view";
+        if (mapView && wantedMapRevision > mapRevision) refreshMap();
+        draw();
+      });
       $("timeline").addEventListener("change", (event) => {
         playing = false;
         manualPan = true;
@@ -459,12 +836,18 @@
           $("status").textContent = `Could not load trace: ${error.message}`;
         }
       });
-      $("export").addEventListener("click", () => {
+      $("export").addEventListener("click", async () => {
+        if (wantedMapRevision > mapRevision && !await refreshMap()) {
+          $("status").textContent = "Could not save the trace with its map data; see the map status.";
+          return;
+        }
         const blob = new Blob([JSON.stringify({
           formatVersion: 1,
           jobID,
           status: searchStatus,
-          events
+          events,
+          map: mapData,
+          captureGap
         }, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -475,10 +858,11 @@
       });
       canvas.addEventListener("wheel", (event) => {
         event.preventDefault();
-        manualPan = true;
-        zoom = Math.max(MIN_ZOOM,
+        layout();
+        const minZoom = Math.min(zoom, 0.05, fitZoom() / 10);
+        zoom = Math.max(minZoom,
           Math.min(MAX_ZOOM, zoom * (event.deltaY < 0 ? 1.12 : .89)));
-        draw();
+        draw(true);
       }, { passive: false });
       canvas.addEventListener("pointerdown", (event) => {
         dragging = { x: event.clientX, y: event.clientY, panX, panY };
@@ -509,6 +893,39 @@
         updateControls();
         draw();
       });
+      $("map-continent").addEventListener("change", () => {
+        mapHover = null;
+        mapZoom = 1; mapPanX = 0; mapPanY = 0; draw();
+      });
+      mapCanvas.addEventListener("wheel", (event) => {
+        event.preventDefault();
+        const next = Math.max(1, Math.min(100, mapZoom * (event.deltaY < 0 ? 1.25 : 0.8)));
+        const factor = next / mapZoom;
+        const x = event.offsetX - mapCanvas.clientWidth / 2;
+        const y = event.offsetY - mapCanvas.clientHeight / 2;
+        mapPanX = x - (x - mapPanX) * factor;
+        mapPanY = y - (y - mapPanY) * factor;
+        mapZoom = next;
+        draw();
+      }, { passive: false });
+      mapCanvas.addEventListener("pointerdown", (event) => {
+        mapHover = null; updateMapHover();
+        mapDragging = { x: event.clientX, y: event.clientY, panX: mapPanX, panY: mapPanY };
+        mapCanvas.setPointerCapture(event.pointerId);
+      });
+      mapCanvas.addEventListener("pointermove", (event) => {
+        if (!mapDragging) {
+          mapHover = { x: event.offsetX, y: event.offsetY };
+          updateMapHover();
+          return;
+        }
+        mapPanX = mapDragging.panX + event.clientX - mapDragging.x;
+        mapPanY = mapDragging.panY + event.clientY - mapDragging.y;
+        draw();
+      });
+      mapCanvas.addEventListener("pointerup", () => { mapDragging = null; });
+      mapCanvas.addEventListener("pointerleave", () => { mapHover = null; updateMapHover(); });
+      mapCanvas.addEventListener("pointercancel", () => { mapDragging = null; mapHover = null; updateMapHover(); });
 
       pollEvents();
       requestAnimationFrame(animate);

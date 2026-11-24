@@ -426,7 +426,7 @@ return function(Harness, fixtures, loadAddonChunk)
       end
 
       for _, eventName in ipairs({
-        "QUEST_WATCH_UPDATE", "QUEST_LOG_UPDATE", "QUEST_REMOVED", "QUEST_TURNED_IN",
+        "QUEST_WATCH_UPDATE", "QUEST_LOG_UPDATE", "QUEST_TURNED_IN",
       }) do
         client:On(eventName, onPlayerEvent)
       end

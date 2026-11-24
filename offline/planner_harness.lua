@@ -10,10 +10,23 @@
 -- and no undo stack. Callers own their own state-export history.
 local ToDo = {}
 local fixtures = dofile(ADDON_DIR .. "\\WoW\\FakeWoWClient.lua")
+local routeStateDeltas = dofile(ADDON_DIR .. "\\offline\\route_state_deltas.lua")
 local FakeWoWClient = fixtures.FakeWoWClient
+
+-- Standard Lua globals the fake client never provides. Copying them into each
+-- addon environment avoids a metamethod call per lookup in the hot QuestieDB
+-- and MapWise loaders; client and addon globals still resolve dynamically.
+local STANDARD_GLOBALS = {
+  "assert", "error", "getmetatable", "ipairs", "next", "pairs", "pcall",
+  "rawequal", "rawget", "rawset", "select", "setmetatable", "tonumber",
+  "tostring", "type", "unpack", "xpcall", "math", "string", "table",
+}
 
 local function clientEnvironment(client)
   local environment = {}
+  for _, key in ipairs(STANDARD_GLOBALS) do
+    if client[key] == nil then environment[key] = _G[key] end
+  end
   setmetatable(environment, {
     __index = function(_, key)
       if key == "_G" then return environment end
@@ -111,6 +124,8 @@ local function captureSimulationState()
     skills = state.skills,
     knownSpells = state.knownSpells,
     knownRecipes = state.knownRecipes,
+    recipeCatalog = ToDo.RecipeCatalog and next(ToDo.RecipeCatalog.Get()) ~= nil
+      and ToDo.RecipeCatalog.Get() or nil,
     professions = state.professions,
     professionSlots = state.professionSlots,
     classTrainerSpellsDue = state.classTrainerSpellsDue,
@@ -149,7 +164,7 @@ local function addRouteQuestLevels(stop, lib)
   end
 end
 
-local function buildQuestLog(state, lib)
+local function buildQuestLog(state, lib, omitCompleted)
   local function byQuestID(a, b) return a.questID < b.questID end
   local entries = {}
   for questID, quest in pairs(state.quests) do
@@ -193,7 +208,7 @@ local function buildQuestLog(state, lib)
     end
   end
   local completedEntries = {}
-  for questID, completed in pairs(state.completedQuests) do
+  for questID, completed in pairs(omitCompleted and {} or state.completedQuests) do
     if type(questID) == "number" and completed == true then
       local definition = questDefinition(questID, lib)
       completedEntries[#completedEntries + 1] = addQuestLevels({
@@ -206,7 +221,7 @@ local function buildQuestLog(state, lib)
   table.sort(completedEntries, byQuestID)
   return {
     entries = entries,
-    completedEntries = completedEntries,
+    completedEntries = not omitCompleted and completedEntries or nil,
     capacity = ToDo.ActionState.MAX_QUEST_LOG_SIZE,
   }
 end
@@ -235,18 +250,27 @@ local function buildItemNames(state, lib)
   return names
 end
 
-local function createStateSnapshot()
+-- Route steps can number in the thousands, so their snapshots omit data that
+-- would be repeated at every step: the static master recipe catalog (cached in
+-- the runtime; seeding without one keeps the cache) and the titled
+-- completed-quest list (state.completedQuests still lists the IDs). Later
+-- route steps are sent as deltas, so they also skip the state export.
+local function createStateSnapshot(routeStep, withoutExport)
   local state = captureSimulationState()
-  local stateExport, exportError = ToDo.FakeWoWState.Encode(state)
-  if type(stateExport) ~= "string" then
-    error("Could not encode the FakeWoW state snapshot: "
-      .. tostring(exportError), 0)
+  if routeStep then state.recipeCatalog = nil end
+  local stateExport, exportError
+  if not withoutExport then
+    stateExport, exportError = ToDo.FakeWoWState.Encode(state)
+    if type(stateExport) ~= "string" then
+      error("Could not encode the FakeWoW state snapshot: "
+        .. tostring(exportError), 0)
+    end
   end
   local lib = ToDo.Ports and ToDo.Ports.Get("questieDB")
   return {
     state = state,
     stateExport = stateExport,
-    questLog = buildQuestLog(state, lib),
+    questLog = buildQuestLog(state, lib, routeStep),
     itemNames = buildItemNames(state, lib),
   }
 end
@@ -303,7 +327,13 @@ local mapwiseRouteKnown
 
 -- QuestieDB and MapWise capture this proxy at load time; it always reads the
 -- currently seeded client so re-seeding does not leave them a stale client.
-local wowProxy = setmetatable({}, { __index = function(_, key) return wow[key] end })
+-- Its __index is repointed whenever the client changes (see setClient).
+local wowProxyMeta = {}
+local wowProxy = setmetatable({}, wowProxyMeta)
+local function setClient(client)
+  wow = client
+  wowProxyMeta.__index = client
+end
 
 local function applyClientOverrides()
   wow.GetLocale = function() return "enUS" end
@@ -330,6 +360,7 @@ local function applyClientOverrides()
     return { GetXY = function() return x, y end }
   end
   if mapwise then
+    local worldBySet = { Azeroth = 0, Kalimdor = 1, ["2991"] = 2991 }
     wow.C_Map.GetWorldPosFromMapPos = function(mapID, point)
       local set, bounds = mapwise.NativeMap:Box(mapID)
       if type(bounds) ~= "table" then return nil end
@@ -337,7 +368,8 @@ local function applyClientOverrides()
       -- MapWise terrain bounds are west/north; C_Map vectors are north/west.
       local west = bounds[1] + x * (bounds[2] - bounds[1])
       local north = bounds[3] + y * (bounds[4] - bounds[3])
-      local continent = set == "Kalimdor" and 1 or 0
+      local continent = worldBySet[set]
+      if continent == nil then return nil end
       return continent, { GetXY = function() return north, west end }
     end
   else
@@ -431,6 +463,7 @@ local function initializeMasterData()
   local selectedMapWiseFiles = {
     ["Localization.lua"] = true,
     ["Locale_enUS.lua"] = true,
+    ["LocaleData_enUS.lua"] = true,
     ["SearchLocale.lua"] = true,
     ["RouteLocale.lua"] = true,
     ["Core.lua"] = true,
@@ -485,10 +518,7 @@ local function initializeMasterData()
     end
     ToDo.Ports.Set("oneForAll", oneForAll)
   end
-  local mapwiseReady, mapwiseError = mapwise.Provider:InitializeCatalogue()
-  if not mapwiseReady then
-    error(mapwiseError or "MapWise could not initialize its QuestieDB catalogue.", 0)
-  end
+  dofile(ADDON_DIR .. "\\offline\\mapwise_catalogue.lua").Defer(mapwise)
 
   local addonToc = ADDON_DIR .. "\\ToDoTracker.toc"
   local skippedAddonFiles = {
@@ -541,11 +571,11 @@ local function initializeMasterData()
   ToDo.GoalActionProvider.GetApplicableAction = function(...)
     if not searchProfile then return originalGetApplicableAction(...) end
     local startedAt = os.clock()
-    local action, errorMessage, ineligibility = originalGetApplicableAction(...)
+    local action, errorMessage, ineligibility, detail = originalGetApplicableAction(...)
     searchProfile.eligibilitySeconds =
       searchProfile.eligibilitySeconds + os.clock() - startedAt
     searchProfile.eligibilityCalls = searchProfile.eligibilityCalls + 1
-    return action, errorMessage, ineligibility
+    return action, errorMessage, ineligibility, detail
   end
   local originalEstimateCost = ToDo.GoalActionCost.Estimate
   ToDo.GoalActionCost.Estimate = function(...)
@@ -583,6 +613,7 @@ local function initializeMasterData()
       local maxExpansions = tonumber(ROUTE_SEARCH_MAX_EXPANSIONS)
       if maxExpansions then options.maxExpansions = maxExpansions end
     end
+    if ROUTE_FIRST_SOLUTION_ONLY == true then options.firstSolutionOnly = true end
     searchProfile = {
       applySeconds = 0,
       applyCalls = 0,
@@ -1016,15 +1047,40 @@ end
 
 local runtime = {}
 
+function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
+  if not masterInitialized then
+    setClient(FakeWoWClient.new())
+    applyClientOverrides()
+    initializeMasterData()
+    applyClientOverrides()
+  end
+  if not runtime.worldCatalog then
+    runtime.worldCatalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(ToDo, mapwise)
+  end
+  return runtime.worldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
+end
+
+function runtime.WorldGeometry()
+  if not runtime.worldCatalog then
+    runtime.worldCatalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(ToDo, mapwise)
+  end
+  return runtime.worldCatalog(nil, nil, nil, nil, true)
+end
+
 local function requireSeeded()
   if wow == nil then
     error("Seed a FakeWoW state before using the runtime.", 0)
   end
 end
 
+-- Planner inputs for the current state and settings. Prefixed previews replay
+-- from the same starting state, so they reuse these instead of recollecting.
+local cachedPlannerInputs
+
 function runtime.SeedState(stateExport, settings)
   local stateOptions, client = decodeSeedState(stateExport)
-  wow = client
+  setClient(client)
+  cachedPlannerInputs = nil
   inputState = stateOptions
   capturedXPState = type(stateOptions.xpState) == "table" and stateOptions.xpState or {}
   hasMapPosition = stateOptions.mapPosition ~= nil
@@ -1048,6 +1104,13 @@ function runtime.SeedState(stateExport, settings)
   if not initialized then
     error("Could not initialize planner settings: " .. tostring(settingsError), 0)
   end
+  if type(stateOptions.recipeCatalog) == "table" then
+    ToDo.RecipeCatalog.Set(stateOptions.recipeCatalog)
+  end
+  ToDo.RecipeCatalog.SetCharacter({
+    knownRecipes = stateOptions.knownRecipes,
+    professions = stateOptions.professions,
+  })
   return createStateSnapshot()
 end
 
@@ -1146,7 +1209,8 @@ function runtime.ApplyTask(taskID, filters, goalIDs)
   return result
 end
 
-local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress)
+local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress,
+    preparedPlannerInputs)
   local planStart
   if candidatePreview == nil then
     local copied, state = pcall(ToDo.ActionState.Create, wow.actionState)
@@ -1163,7 +1227,7 @@ local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress)
   end
   local snapshot, snapshotError =
     ToDo.RouteAnalysis.BuildSnapshot(routeSettings, candidatePreview, nil, onProgress,
-      yieldBetweenProgress)
+      yieldBetweenProgress, preparedPlannerInputs)
   if not snapshot then
     error(snapshotError or "Route analysis failed.", 0)
   end
@@ -1192,6 +1256,7 @@ local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress)
     end
 
     local stateSnapshots = {}
+    local deltaTracker = routeStateDeltas.NewTracker()
     local captured, captureError = pcall(function()
       for index, entry in ipairs(entries) do
         local completedSteps = index - 1
@@ -1202,7 +1267,10 @@ local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress)
           entry.point or planStart.worldPosition,
           entry.xpState or planStart.capturedXPState
         )
-        stateSnapshots[index] = createStateSnapshot()
+        stateSnapshots[index] =
+          deltaTracker.Next(createStateSnapshot(true, index > 1))
+        entries[index] = false
+        if index % 128 == 0 then collectgarbage("collect") end
       end
     end)
     restoreState(
@@ -1238,12 +1306,30 @@ end
 local cachedCandidatePreview
 local function candidatePreviewSnapshot(prefix)
   local cacheable = prefix == nil or #prefix == 0
-  local stateExport = cacheable and createStateSnapshot().stateExport
+  local stateExport = createStateSnapshot().stateExport
   if cacheable and cachedCandidatePreview
     and cachedCandidatePreview.stateExport == stateExport then
     return cachedCandidatePreview.preview
   end
-  local snapshot = buildSnapshot({ prefix = prefix or {} })
+  local prepared = cachedPlannerInputs
+    and cachedPlannerInputs.stateExport == stateExport
+    and cachedPlannerInputs.settings == routeSettings
+    and cachedPlannerInputs.inputs or nil
+  if not prepared then
+    local captured, captureError =
+      ToDo.RouteAnalysis.BuildSnapshot(routeSettings, nil, true)
+    if not captured then error(captureError or "Route analysis failed.", 0) end
+    if type(captured.plannerInputs) == "table"
+      and type(captured.plannerInputs.planningContext) == "table" then
+      prepared = captured.plannerInputs
+      cachedPlannerInputs = {
+        stateExport = stateExport,
+        settings = routeSettings,
+        inputs = prepared,
+      }
+    end
+  end
+  local snapshot = buildSnapshot({ prefix = prefix or {} }, nil, nil, prepared)
   local preview = snapshot.candidatePreview
   if type(preview) ~= "table" then
     error(snapshot.message or "The planner did not return candidate-preview data.", 0)
@@ -1259,6 +1345,16 @@ end
 function runtime.Addon()
   requireSeeded()
   return ToDo
+end
+
+function runtime.GetQuestTasks(questIDs, maximumQuestLevel)
+  requireSeeded()
+  local result, collectError =
+    ToDo.AvailableQuest.CollectQuestTasks(questIDs, maximumQuestLevel)
+  if not result then
+    error(collectError or "Quest tasks are unavailable.", 0)
+  end
+  return result
 end
 
 function runtime.GetCandidatePreview(prefix)

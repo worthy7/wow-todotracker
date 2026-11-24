@@ -14,6 +14,56 @@ local function lookup(values, id)
   return value
 end
 
+-- Child quests a parent requires. Questie-hidden children are never shown in
+-- game and are not treated as requirements of their parent.
+function Discovery.RequiredChildQuestIDs(provider, parent)
+  local ids = {}
+  if type(parent) ~= "table" or type(parent.childQuests) ~= "table" then return ids end
+  for _, childQuestID in ipairs(parent.childQuests) do
+    childQuestID = tonumber(childQuestID)
+    local child = childQuestID and childQuestID > 0 and provider:GetQuest(childQuestID)
+    if childQuestID and childQuestID > 0
+      and not (type(child) == "table" and (child.hidden == true or child.isHidden == true)) then
+      ids[#ids + 1] = childQuestID
+    end
+  end
+  return ids
+end
+
+-- Route keys whose stop can eventually run: every key it requires is itself
+-- reachable. Keys with no stop, and keys only provided through a dependency
+-- cycle, stay unreachable. Ignores travel, levels, and inventory.
+function Discovery.ReachableRouteKeys(routeStops, preparedStops)
+  local pending = {}
+  local function add(stop)
+    if type(stop) == "table" and type(stop.routeKey) == "string" then
+      pending[#pending + 1] = stop
+    end
+  end
+  for _, stop in ipairs(routeStops or {}) do add(stop) end
+  for _, stops in pairs(preparedStops or {}) do
+    for _, stop in ipairs(stops) do add(stop) end
+  end
+  local reachable = {}
+  repeat
+    local remaining, progressed = {}, false
+    for _, stop in ipairs(pending) do
+      local ready = true
+      for _, key in ipairs(stop.pairedRequiredStopKeys or stop.requiredStopKeys or {}) do
+        if not reachable[key] then ready = false break end
+      end
+      if ready then
+        reachable[stop.routeKey] = true
+        progressed = true
+      else
+        remaining[#remaining + 1] = stop
+      end
+    end
+    pending = remaining
+  until not progressed or #pending == 0
+  return reachable, pending
+end
+
 function Discovery.RelevantQuestIDs(goalPlan, goalState,
   initialAvailability, provider, includeAllNewQuestsForAllTasks)
   local relevantQuestIDs, pendingQuestIDs, requiredChildQuestIDs = {}, {}, {}
@@ -78,12 +128,8 @@ function Discovery.RelevantQuestIDs(goalPlan, goalState,
       end
       addRelevantQuest(quest.parentQuest)
       addRelevantQuest(quest.availableStartingWith)
-      for _, childQuestID in ipairs(type(quest.childQuests) == "table"
-          and quest.childQuests or {}) do
-        local numericChildQuestID = tonumber(childQuestID)
-        if numericChildQuestID and numericChildQuestID > 0 then
-          requiredChildQuestIDs[numericChildQuestID] = true
-        end
+      for _, childQuestID in ipairs(Discovery.RequiredChildQuestIDs(provider, quest)) do
+        requiredChildQuestIDs[childQuestID] = true
         addRelevantQuest(childQuestID)
       end
     end
@@ -94,6 +140,218 @@ function Discovery.RelevantQuestIDs(goalPlan, goalState,
   return relevantQuestIDs, includeAllNewQuests, requiredChildQuestIDs
 end
 
+function Discovery.ProjectAbandons(snapshot, recommendations, options)
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  local state = type(context) == "table" and context.goalState
+  local discovery = type(context) == "table" and context.discovery
+  local projection = type(context) == "table" and context.availableQuestProjection
+  local provider = type(projection) == "table" and projection.provider
+  local availability = type(projection) == "table" and projection.availability
+  local evaluate = type(discovery) == "table" and discovery.evaluateQuestIDs
+  if type(evaluate) ~= "function" and type(provider) == "table"
+    and type(provider.EvaluateQuestIDs) == "function" then
+    evaluate = function(value, ids)
+      return provider:EvaluateQuestIDs(value, ids, {
+        allowRepeatableQuestIDs = discovery.requiredChildQuestIDs,
+      })
+    end
+  end
+  local recoveryStops = type(discovery) == "table"
+    and (discovery.recoveryStops or discovery.conditionalStops)
+  if type(state) ~= "table" or type(state.activeQuests) ~= "table"
+    or type(discovery) ~= "table" or type(recoveryStops) ~= "table"
+    or type(evaluate) ~= "function"
+    or type(discovery.affectedQuestIDs) ~= "function"
+    or type(discovery.createDiscoverStops) ~= "function"
+    or type(availability) ~= "table" or type(availability.available) ~= "table" then
+    return nil, "Cached quest stages or availability are unavailable."
+  end
+  local function copy(value)
+    local result = {}
+    for key, item in pairs(type(value) == "table" and value or {}) do
+      result[key] = item
+    end
+    return result
+  end
+  local stages, stageKeys, pickup = {}, {}, {}
+  for _, task in ipairs(recoveryStops) do
+    local id = tonumber(task.conditionalAvailabilityQuestID)
+    if id then
+      stages[id] = stages[id] or {}
+      stages[id][#stages[id] + 1] = task
+      stageKeys[id] = stageKeys[id] or {}
+      if type(task.routeKey) == "string" then stageKeys[id][task.routeKey] = true end
+      if task.kind == "availableQuest" or task.handInOnly == true then pickup[id] = true end
+    end
+  end
+  local selected, rejected = {}, {}
+  local blacklist = type(context.settings) == "table"
+    and context.settings.availableQuestBlacklist or {}
+  for _, recommendation in ipairs(recommendations or {}) do
+    local id = tonumber(recommendation.questID)
+    local reason
+    if not id or not lookup(state.activeQuests, id) then
+      reason = "The quest is not in the captured quest log."
+    elseif type(blacklist) == "table" and (blacklist[id] or blacklist[tostring(id)]) then
+      reason = "The quest pickup is blacklisted."
+    elseif not pickup[id] or discovery.unmappedByQuest and discovery.unmappedByQuest[id] then
+      reason = "The cached pickup, objectives, or hand-in are incomplete."
+    else
+      if type(recommendation.starterPoint) == "table" then
+        local starter, found = recommendation.starterPoint, false
+        for _, task in ipairs(stages[id]) do
+          if task.kind == "availableQuest" or task.handInOnly == true then
+            for _, point in ipairs(task.routeCandidates or task.points or {}) do
+              if point.c == starter.c and Number(point.x) and Number(point.y)
+                and Number(starter.x) and Number(starter.y)
+                and math.abs(point.x - starter.x) < 1
+                and math.abs(point.y - starter.y) < 1 then
+                found = true
+                break
+              end
+            end
+          end
+        end
+        if not found then reason = "The nearby pickup is not enabled in the cached quest stages." end
+      end
+      for _, row in ipairs(context.unmappedRows or {}) do
+        local task = type(row) == "table" and row.task
+        if type(task) == "table" and tonumber(task.questID) == id then
+          reason = "The current quest has unmapped tasks."
+          break
+        end
+      end
+      for _, task in ipairs(snapshot.tasks or {}) do
+        if tonumber(task.questID) == id and task.kind ~= "dungeonEntry"
+          and (type(task.routeKey) ~= "string" or not stageKeys[id][task.routeKey]) then
+          reason = "The cached quest stages do not cover the current tasks."
+          break
+        end
+      end
+    end
+    if reason then
+      rejected[#rejected + 1] = { questID = id, reason = reason }
+    else
+      selected[id] = recommendation
+    end
+  end
+  local projectedState, projectedAvailability
+  while next(selected) do
+    projectedState = copy(state)
+    projectedState.activeQuests = copy(state.activeQuests)
+    projectedState.questObjectives = copy(state.questObjectives)
+    projectedState.questReadyToTurnIn = copy(state.questReadyToTurnIn)
+    local affected, seen = {}, {}
+    local function add(id)
+      id = tonumber(id)
+      if id and not seen[id] then seen[id] = true; affected[#affected + 1] = id end
+    end
+    for id in pairs(selected) do
+      projectedState.activeQuests[id] = nil
+      projectedState.activeQuests[tostring(id)] = nil
+      projectedState.questObjectives[id] = nil
+      projectedState.questObjectives[tostring(id)] = nil
+      projectedState.questReadyToTurnIn[id] = nil
+      projectedState.questReadyToTurnIn[tostring(id)] = nil
+      add(id)
+      local ok, dependents = pcall(discovery.affectedQuestIDs, id)
+      if not ok or type(dependents) ~= "table" then
+        return nil, "Could not check dependencies for quest #" .. tostring(id)
+          .. ": " .. tostring(dependents)
+      end
+      for _, dependent in ipairs(dependents) do add(dependent) end
+    end
+    local ok, evaluated = pcall(evaluate, projectedState, affected)
+    if not ok or type(evaluated) ~= "table" or type(evaluated.available) ~= "table" then
+      return nil, "Could not evaluate quest availability after assumed abandons: "
+        .. tostring(evaluated)
+    end
+    projectedAvailability = copy(availability)
+    projectedAvailability.available = copy(availability.available)
+    projectedAvailability.excluded = copy(availability.excluded)
+    local changed
+    for _, id in ipairs(affected) do
+      if evaluated.available[id] == nil then
+        return nil, "Quest availability is missing for quest #" .. tostring(id) .. "."
+      end
+      projectedAvailability.available[id] = evaluated.available[id]
+      projectedAvailability.excluded[id] =
+        type(evaluated.excluded) == "table" and evaluated.excluded[id] or nil
+      if selected[id] and evaluated.available[id] ~= true
+        and not (type(options) == "table" and options.allowLocked == true) then
+        selected[id] = nil
+        rejected[#rejected + 1] = { questID = id,
+          reason = "Quest prerequisites do not currently allow reacceptance." }
+        changed = true
+      end
+    end
+    if not changed then break end
+  end
+  if not next(selected) then return snapshot, {}, rejected end
+  projectedAvailability.questIDs = {}
+  for id, available in pairs(projectedAvailability.available) do
+    if available == true and tonumber(id) then
+      projectedAvailability.questIDs[#projectedAvailability.questIDs + 1] = tonumber(id)
+    end
+  end
+  table.sort(projectedAvailability.questIDs)
+  local tasks, seenKeys = {}, {}
+  local function append(task)
+    local key = task.routeKey
+    if type(key) ~= "string" or not seenKeys[key] then
+      tasks[#tasks + 1] = task
+      if type(key) == "string" then seenKeys[key] = true end
+    end
+  end
+  for _, task in ipairs(snapshot.tasks or {}) do
+    if task.kind == "dungeonEntry" or not selected[tonumber(task.questID)] then
+      append(task)
+    end
+  end
+  local accepted = {}
+  for _, recommendation in ipairs(recommendations or {}) do
+    local id = tonumber(recommendation.questID)
+    if selected[id] then
+      accepted[#accepted + 1] = recommendation
+      for _, task in ipairs(stages[id]) do
+        local activated = copy(task)
+        activated.conditional = nil
+        activated.conditionalAvailabilityQuestID = nil
+        append(activated)
+      end
+    end
+  end
+  for _, id in ipairs(projectedAvailability.questIDs) do
+    if not selected[id] and availability.available[id] ~= true
+      and not (type(blacklist) == "table" and (blacklist[id] or blacklist[tostring(id)])) then
+      for _, task in ipairs(stages[id] or {}) do
+        local activated = copy(task)
+        activated.conditional = nil
+        activated.conditionalAvailabilityQuestID = nil
+        append(activated)
+      end
+    end
+  end
+  local nextContext, nextProjection, nextDiscovery = copy(context), copy(projection), copy(discovery)
+  nextContext.goalState = projectedState
+  nextProjection.state = projectedState
+  nextProjection.availability = projectedAvailability
+  nextContext.availableQuestProjection = nextProjection
+  nextDiscovery.initialAvailability = {
+    questIDs = projectedAvailability.questIDs,
+    available = projectedAvailability.available,
+  }
+  local factory = discovery.createDiscoverStops
+  nextDiscovery.createDiscoverStops = function(baseState, baseAvailability)
+    return factory(baseState or projectedState, baseAvailability or nextDiscovery.initialAvailability)
+  end
+  nextContext.discovery = nextDiscovery
+  local result = copy(snapshot)
+  result.tasks = tasks
+  result.planningContext = nextContext
+  return result, accepted, rejected
+end
+
 -- Keep eligibility and discovered-starter caches local to a single goal search.
 function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAvailability,
     planningMaxQuestLevel, includeAllNewQuestsForAllTasks, sources)
@@ -101,22 +359,19 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     Discovery.RelevantQuestIDs(
       goalPlan, goalState, initialAvailability, provider,
       includeAllNewQuestsForAllTasks)
-  -- Routed parents gain child hand-in prerequisites below, so their child
-  -- quests (often repeatable) must be discoverable too.
-  local childSeenParents = {}
+  -- Any parent may be routed, including one discovered mid-search, and gains
+  -- child hand-in prerequisites below; its children (often repeatable) must be
+  -- discoverable too. They only become available while the parent is active.
+  for _, rawQuestID in ipairs(provider:GetQuestIDs()) do
+    for _, childQuestID in ipairs(Discovery.RequiredChildQuestIDs(
+        provider, provider:GetQuest(rawQuestID))) do
+      requiredChildQuestIDs[childQuestID] = true
+    end
+  end
   for _, stop in ipairs(routeStops or {}) do
-    local parentQuestID = tonumber(stop.questID)
-    if parentQuestID and not childSeenParents[parentQuestID] then
-      childSeenParents[parentQuestID] = true
-      local parent = provider:GetQuest(parentQuestID)
-      for _, childQuestID in ipairs(type(parent) == "table"
-          and type(parent.childQuests) == "table" and parent.childQuests or {}) do
-        childQuestID = tonumber(childQuestID)
-        if childQuestID and childQuestID > 0 then
-          requiredChildQuestIDs[childQuestID] = true
-          relevantQuestIDs[childQuestID] = true
-        end
-      end
+    local parent = tonumber(stop.questID) and provider:GetQuest(stop.questID)
+    for _, childQuestID in ipairs(Discovery.RequiredChildQuestIDs(provider, parent)) do
+      relevantQuestIDs[childQuestID] = true
     end
   end
   if not Number(tonumber(planningMaxQuestLevel)) then
@@ -154,6 +409,7 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
       available = available,
     }
   end
+
   local initialSnapshot = compactAvailability(initialAvailability)
 
   local questIDs
@@ -202,7 +458,7 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     end
   end
 
-  local preparedStops, warning = {}, nil
+  local preparedStops, unmappedByQuest, warning = {}, {}, nil
   if #prepareIDs > 0 then
     table.sort(prepareIDs)
     local availableStops, collectWarning = sources.collectStarters(goalState, prepareIDs)
@@ -211,9 +467,26 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     end
     warning = collectWarning
     if #availableStops > 0 then
-      local plannedStops, _, stageWarning = sources.attachFutureStages(availableStops)
+      local plannedStops, stageMissing, stageWarning, unmapped =
+        sources.attachFutureStages(availableStops)
       if type(plannedStops) ~= "table" then
         return nil, stageWarning or "Could not prepare future quest objectives and hand-ins."
+      end
+      local unassignedMissing = false
+      for _, row in ipairs(type(unmapped) == "table" and unmapped or {}) do
+        local task = type(row) == "table" and row.task
+        local questID = type(task) == "table"
+          and tonumber(task.plannedForAvailableQuestID or task.questID)
+        if questID then
+          unmappedByQuest[questID] = true
+        else
+          unassignedMissing = true
+        end
+      end
+      local missingCount = tonumber(stageMissing)
+      if unassignedMissing
+        or missingCount and missingCount > #(type(unmapped) == "table" and unmapped or {}) then
+        for _, questID in ipairs(prepareIDs) do unmappedByQuest[questID] = true end
       end
       if stageWarning then warning = warning and (warning .. " " .. stageWarning) or stageWarning end
       for _, stop in ipairs(plannedStops) do
@@ -257,28 +530,6 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
           bucket[#bucket + 1] = stop
         end
       end
-    end
-  end
-  local childTurnInKeys = {}
-  local function recordChildTurnIns(stops)
-    for _, stop in ipairs(stops or {}) do
-      local questID = tonumber(stop.questID)
-      if questID and stop.kind == "turnin"
-        and stop.routeKey == "quest-turnin:" .. tostring(questID) then
-        childTurnInKeys[questID] = true
-      end
-    end
-  end
-  recordChildTurnIns(routeStops)
-  for _, stops in pairs(preparedStops) do recordChildTurnIns(stops) end
-  for questID in pairs(requiredChildQuestIDs) do
-    local childState = lookup(goalState.completedQuests, questID)
-    local childCompleted = childState == true or childState == 1
-      or type(childState) == "table"
-    if not childCompleted and not childTurnInKeys[questID] then
-      local message = ("Required child quest #%d has no mapped hand-in task; parent objectives are blocked.")
-        :format(questID)
-      warning = warning and (warning .. " " .. message) or message
     end
   end
   local missingIDs = {}
@@ -334,7 +585,7 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
         end
       end
     end
-    return stateDependents[questID]
+    return stateDependents[questID] or {}
   end
 
   -- Returns the cache key, the key of the non-quest inputs, and the active
@@ -355,6 +606,16 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
       for index, id in ipairs(result) do result[index] = tostring(id) end
       return table.concat(result, ","), set
     end
+    local function numericValues(values)
+      local result = {}
+      for key, value in pairs(type(values) == "table" and values or {}) do
+        if tonumber(key) and tonumber(value) then
+          result[#result + 1] = tostring(tonumber(key)) .. ":" .. tostring(tonumber(value))
+        end
+      end
+      table.sort(result)
+      return table.concat(result, ",")
+    end
     local skillStates = {}
     for skillID, skill in pairs(type(state.skills) == "table" and state.skills or {}) do
       local value = type(skill) == "table" and (skill.value or skill.skill) or skill
@@ -368,29 +629,33 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
         type(state.professions) == "table" and state.professions or {}) do
       if type(profession) == "table" then
         skillStates[#skillStates + 1] = table.concat({
-          tostring(name), tostring(profession.skill or profession.value or ""),
+          tostring(name), tostring(profession.skillLine or ""),
+          tostring(profession.skill or profession.value or ""),
           tostring(profession.maxSkill or profession.maxValue or ""),
         }, ":")
+      elseif tonumber(profession) then
+        skillStates[#skillStates + 1] = tostring(name) .. ":" .. tostring(profession)
       end
     end
     table.sort(skillStates)
     local activeKey, activeSet = ids(state.activeQuests)
     local completedKey, completedSet = ids(state.completedQuests)
+    local spellsKey = ids(state.knownSpells)
+    local recipesKey = ids(state.knownRecipes)
     local contextKey = table.concat({
       tostring(state.level),
       tostring(state.faction),
       tostring(state.classMask),
       tostring(state.raceMask),
       table.concat(skillStates, ","),
+      spellsKey,
+      recipesKey,
+      numericValues(state.reputation),
     }, "|")
     return table.concat({
-      tostring(state.level),
-      tostring(state.faction),
-      tostring(state.classMask),
-      tostring(state.raceMask),
+      contextKey,
       activeKey,
       completedKey,
-      table.concat(skillStates, ","),
     }, "|"), contextKey, activeSet, completedSet
   end
 
@@ -406,17 +671,13 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     for _, stop in ipairs(stops or {}) do
       local parentQuestID = tonumber(stop.questID)
       if parentQuestID and (stop.kind == "objective" or stop.kind == "turnin") then
-        local parent = provider:GetQuest(parentQuestID)
-        for _, childQuestID in ipairs(type(parent) == "table"
-            and type(parent.childQuests) == "table" and parent.childQuests or {}) do
-          childQuestID = tonumber(childQuestID)
-          if childQuestID and childQuestID > 0 then
-            local childState = lookup(goalState.completedQuests, childQuestID)
-            local childCompleted = childState == true or childState == 1
-              or type(childState) == "table"
-            if not childCompleted then
-              addRequiredStopKey(stop, "quest-turnin:" .. tostring(childQuestID))
-            end
+        for _, childQuestID in ipairs(Discovery.RequiredChildQuestIDs(
+            provider, provider:GetQuest(parentQuestID))) do
+          local childState = lookup(goalState.completedQuests, childQuestID)
+          local childCompleted = childState == true or childState == 1
+            or type(childState) == "table"
+          if not childCompleted then
+            addRequiredStopKey(stop, "quest-turnin:" .. tostring(childQuestID))
           end
         end
       end
@@ -425,6 +686,39 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
   addChildQuestPrerequisites(routeStops)
   for _, stops in pairs(preparedStops) do
     addChildQuestPrerequisites(stops)
+  end
+
+  -- A discovered quest whose stops need a route key that no stop provides, or
+  -- that only a dependency cycle provides, can never finish and would dead-end
+  -- the search. A static reachability pass finds both without searching.
+  local unplannable, unplannableQuests = {}, {}
+  local reachable = Discovery.ReachableRouteKeys(routeStops, preparedStops)
+  for questID, stops in pairs(preparedStops) do
+    local blockedKey
+    for _, stop in ipairs(stops) do
+      for _, key in ipairs(stop.requiredStopKeys or {}) do
+        if not reachable[key] then blockedKey = key break end
+      end
+      if blockedKey then break end
+    end
+    if blockedKey then
+      preparedStops[questID] = nil
+      unmappedByQuest[questID] = true
+      unplannable[#unplannable + 1] = ("#%d (needs %s)"):format(questID, blockedKey)
+      local first = stops[1]
+      unplannableQuests[#unplannableQuests + 1] = {
+        questID = questID,
+        questTitle = type(first) == "table" and first.questTitle or nil,
+        blockedKey = blockedKey,
+      }
+    end
+  end
+  table.sort(unplannableQuests, function(a, b) return a.questID < b.questID end)
+  if #unplannable > 0 then
+    table.sort(unplannable)
+    local message = ("Quests excluded before planning because a required task cannot be planned: %s.")
+      :format(table.concat(unplannable, ", "))
+    warning = warning and (warning .. " " .. message) or message
   end
 
   local conditionalStops = {}
@@ -441,13 +735,13 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
     return tostring(first.routeKey or "") < tostring(second.routeKey or "")
   end)
 
-  local function createDiscoverStops()
+  local function createDiscoverStops(baseState, baseAvailability)
     local remainingStops = {}
     for questID, stops in pairs(preparedStops) do
       remainingStops[questID] = stops
     end
     local availabilityCache = {
-      [availabilityStateKey(goalState)] = initialSnapshot,
+      [availabilityStateKey(baseState or goalState)] = baseAvailability or initialSnapshot,
     }
     local incremental = type(provider.EvaluateQuestIDs) == "function"
       and type(provider.StateInputIDs) == "function"
@@ -554,9 +848,19 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
   return {
     initialAvailability = initialSnapshot,
     initialWarning = warning,
+    affectedQuestIDs = dependentsOf,
+    evaluateQuestIDs = function(state, ids)
+      return provider:EvaluateQuestIDs(state, ids, {
+        allowRepeatableQuestIDs = requiredChildQuestIDs,
+      })
+    end,
+    requiredChildQuestIDs = requiredChildQuestIDs,
     createDiscoverStops = createDiscoverStops,
     discoverStops = createDiscoverStops(),
     conditionalStops = conditionalStops,
+    recoveryStops = conditionalStops,
+    unmappedByQuest = unmappedByQuest,
+    unplannableQuests = unplannableQuests,
     relevantQuestIDs = relevantQuestIDs,
     includeAllNewQuests = includeAllNewQuests,
   }

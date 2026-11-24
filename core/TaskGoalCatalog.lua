@@ -51,12 +51,19 @@ local function matchingBookQuestStarter(npcIDs)
   end
   return false
 end
+Catalog.IsLibrarianStarted = matchingBookQuestStarter
+
+local function bookHandInQuest(questID, record)
+  local books = ToDo.BookSources
+  return type(books) == "table" and type(books.IsBookHandInQuest) == "function"
+    and books.IsBookHandInQuest(questID, record) == true
+end
 
 function Catalog.IsBookQuest(questID, record, database)
   local starters = type(record) == "table" and (record.startedBy or record.Starts)
   local npcIDs = type(starters) == "table" and (starters[1] or starters.NPC)
   if type(npcIDs) == "table" then
-    return matchingBookQuestStarter(npcIDs)
+    return matchingBookQuestStarter(npcIDs) or bookHandInQuest(questID, record)
   end
   if type(starters) == "table"
     and (type(starters[2] or starters.GameObject) == "table"
@@ -83,7 +90,7 @@ function Catalog.IsBookQuest(questID, record, database)
   if type(npcIDs) ~= "table" then
     return nil, "QuestieDB returned no NPC starter list."
   end
-  return matchingBookQuestStarter(npcIDs)
+  return matchingBookQuestStarter(npcIDs) or bookHandInQuest(questID)
 end
 
 local function itemStarterCategory(itemID)
@@ -191,6 +198,10 @@ end
 
 local function isPvPQuest(database, questID)
   return tagStatus(database, questID, "PVP")
+end
+
+function Catalog.IsPvPQuest(questID, database)
+  return isPvPQuest(database or questieDatabase(), questID)
 end
 
 function Catalog.IsEliteQuest(questID, database)

@@ -412,7 +412,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       context.questieDB.Item.GetAll = function(itemID, fields)
         if tonumber(itemID) ~= 6012 then return end
         if fields[1] == "name" then return { "Test Relic" } end
-        if fields[1] == "npcDrops" then return { nil, { 904, 905 } } end
+        if fields[1] == "npcDrops" then return { { 303 }, { 904, 905 } } end
       end
       context.questieDB.Object.GetAll = function(objectID)
         if objectID == 904 then
@@ -440,7 +440,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
           if field == "objectives" then return { [3] = { { 6012 } } } end
           if field == "objectivesText" then return { "Collect 1 Test Relic" } end
           if field == "name" then return "Object-drop objective" end
-          if field == "startedBy" or field == "finishedBy" then return { {}, {} } end
+          if field == "startedBy" then return { {}, {}, { 6012 } } end
+          if field == "finishedBy" then return { {}, {} } end
         end,
       }
 
@@ -461,11 +462,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertTrue(usedDungeonEntrance, table.concat(pointSummary, ", "))
       Harness.assertEqual("object",
         sources.questieObjectDropPoints[1].locationEntityType)
+      local itemStarter = context.sources.QuestStarterPoints(context.api, 9102)
+      Harness.assertTrue(#itemStarter > 0, "ordinary starter lookup includes item drops")
+      local giverOnly = context.sources.QuestStarterPoints(context.api, 9102, true)
+      Harness.assertEqual(0, #giverOnly, "giver-only lookup excludes item-drop objects")
 
       local plan, reason = context.sources.QuestTaskPlan(9102)
       Harness.assertTrue(type(plan) == "table", reason)
       Harness.assertEqual(1, #plan.goals)
-      Harness.assertEqual(2, #plan.goals[1].points)
+      Harness.assertEqual(3, #plan.goals[1].points)
       Harness.assertEqual(0, plan.missing)
     end,
   }
@@ -678,18 +683,18 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       context.ToDo.Ports.Set("oneForAll", {
         REAGENT_SOURCES = { [6011] = { d = { 303 } } },
         REAGENT_MOBS = { [303] = { "Sand Crawler", 100, 60, 60 } },
-        PROFESSION_RECIPES = {
-          Cooking = {
-            { i = 6011, n = "Craftable Quest Item", req = 1, s = 9001, reagents = {} },
-          },
-        },
       })
+      local recipes = context.ToDo.RecipeCatalog
+      recipes.Set({ [9001] = { name = "Craftable Quest Item", professionID = 185,
+        professionName = "Cooking", outputItemID = 6011,
+        reagents = { { itemID = 2589, count = 1 } } } })
+      recipes.SetCharacter({})
 
       context.player.GetProfessions = function() return nil end
       local withoutProfession = context.sources.ItemObjectiveSources(
         context.api, 6011, function() end)
       Harness.assertEqual(0, #withoutProfession.auctionHousePoints,
-        "unknown uniqueness excludes Auction House options")
+        "unknown uniqueness without client bind data is not bought")
 
       local unknownPvPItem = context.sources.ItemObjectiveSources(
         context.api, 6011, function() end, nil, true)
@@ -698,7 +703,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertFalse(table.concat(
         unknownPvPItem.fallbackDetails.auctionHouse, " "):find("binding data", 1, true) ~= nil)
       Harness.assertTrue(#withoutProfession.farmingPoints > 0)
-      Harness.assertEqual(0, #withoutProfession.craftingPoints)
+      Harness.assertEqual(0, #withoutProfession.crafts,
+        "an unlearned recipe is not a craft option")
 
       itemBindType = 1
       local boundItem = context.sources.ItemObjectiveSources(
@@ -726,18 +732,22 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       context.player.GetItemInfo = legacyGetItemInfo
       itemBindType = 2
 
-      context.player.GetProfessions = function() return 1 end
-      context.player.IsPlayerSpell = function() return false end
+      recipes.SetCharacter({ knownRecipes = { [9001] = true } })
       local withProfession = context.sources.ItemObjectiveSources(
         context.api, 6011, function() end)
+      recipes.Set({})
+      recipes.SetCharacter({})
       Harness.assertTrue(#withProfession.auctionHousePoints > 0)
       Harness.assertTrue(#withProfession.farmingPoints > 0)
-      Harness.assertTrue(#withProfession.craftingPoints > 0)
+      Harness.assertEqual(1, #withProfession.crafts)
+      Harness.assertEqual(9001, withProfession.crafts[1].recipe.recipeID)
+      Harness.assertNil(withProfession.crafts[1].stationPoints,
+        "a recipe without tools can be crafted anywhere")
     end,
   }
 
   specs[#specs + 1] = {
-    name = "unique objective items do not offer purchase or crafting sources",
+    name = "unique objective items do not offer purchase sources but may be crafted",
     callback = function()
       local context = makeContext()
       local npcGetAll = context.questieDB.Npc.GetAll
@@ -773,33 +783,29 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
           or id == 6012 and "Einzigartig (2)" or "Other"
         return { lines = { { leftText = "Item " .. id }, { leftText = label } } }
       end }
-      context.player.IsPlayerSpell = function() return false end
-      context.ToDo.Ports.Set("oneForAll", {
-        PROFESSION_RECIPES = { Cooking = {
-          { i = 6011, n = "Item 6011", req = 1, s = 9001, reagents = {} },
-          { i = 6012, n = "Item 6012", req = 1, s = 9002, reagents = {} },
-          { i = 6013, n = "Item 6013", req = 1, s = 9003, reagents = {} },
-        } },
+      local recipes = context.ToDo.RecipeCatalog
+      local reagents = { { itemID = 2589, count = 1 } }
+      recipes.Set({
+        [9001] = { name = "Item 6011", outputItemID = 6011, reagents = reagents },
+        [9002] = { name = "Item 6012", outputItemID = 6012, reagents = reagents },
+        [9003] = { name = "Item 6013", outputItemID = 6013, reagents = reagents },
       })
+      recipes.SetCharacter({ knownRecipes = { [9001] = true, [9002] = true, [9003] = true } })
       local unavailable = context.sources.ItemObjectiveSources(context.api, 6011)
       Harness.assertNil(unavailable.unique)
       Harness.assertNotNil(unavailable.uniquenessWarning)
-      Harness.assertEqual(0, #unavailable.auctionHousePoints)
-      Harness.assertEqual(0, #unavailable.vendorPoints)
-      Harness.assertEqual(0, #unavailable.craftingPoints)
+      -- Unknown uniqueness keeps purchase and craft options available.
+      Harness.assertTrue(#unavailable.auctionHousePoints > 0)
+      Harness.assertTrue(#unavailable.vendorPoints > 0)
       Harness.assertTrue(#unavailable.questieMobDropPoints > 0)
-      local ordinaryUnavailable = context.sources.ItemObjectiveSources(context.api, 6013)
-      Harness.assertNil(ordinaryUnavailable.unique)
-      Harness.assertEqual(0, #ordinaryUnavailable.vendorPoints)
-      Harness.assertEqual(0, #ordinaryUnavailable.auctionHousePoints)
-      Harness.assertEqual(0, #ordinaryUnavailable.craftingPoints)
       loaded = true
       for _, itemID in ipairs({ 6011, 6012 }) do
         local sources = context.sources.ItemObjectiveSources(context.api, itemID)
         Harness.assertTrue(sources.unique)
         Harness.assertEqual(0, #sources.auctionHousePoints)
         Harness.assertEqual(0, #sources.vendorPoints)
-        Harness.assertEqual(0, #sources.craftingPoints)
+        Harness.assertEqual(1, #sources.crafts,
+          "a unique item the character can craft is still a craft option")
         Harness.assertTrue(#sources.questieMobDropPoints > 0)
         Harness.assertTrue(sources.precollectable)
       end
@@ -807,7 +813,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertFalse(ordinary.unique)
       Harness.assertTrue(#ordinary.auctionHousePoints > 0)
       Harness.assertTrue(#ordinary.vendorPoints > 0)
-      Harness.assertTrue(#ordinary.craftingPoints > 0)
+      Harness.assertEqual(1, #ordinary.crafts)
+      recipes.Set({})
+      recipes.SetCharacter({})
     end,
   }
 

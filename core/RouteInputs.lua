@@ -88,6 +88,17 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
   end
   local stages, _, warning, stageUnmapped = attachFutureStages(pickups, stops)
   if type(stages) == "table" then
+    -- Pickups omitted from the staged result became hand-in-only turn-ins or
+    -- were withdrawn, so they must not stay in the route as separate accepts.
+    local keptPickups = {}
+    for _, stop in ipairs(stages) do
+      if stop.kind == "availableQuest" then keptPickups[stop] = true end
+    end
+    local kept = {}
+    for _, stop in ipairs(stops) do
+      if stop.kind ~= "availableQuest" or keptPickups[stop] then kept[#kept + 1] = stop end
+    end
+    stops = kept
     local entryKeys = {}
     for _, stop in ipairs(stops) do
       if stop.kind == "dungeonEntry" then entryKeys[stop.routeKey] = true end
@@ -109,6 +120,108 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
     warnings.availableQuests = earlier and (earlier .. " " .. warning) or warning
   end
   return { stops = stops, unmapped = unmapped, missing = missing, warnings = warnings }
+end
+
+local DANGER_DETAIL_PREFIX = "Danger level"
+
+-- Map locations of a stop that is only object places (books, chests,
+-- interactable objects); stops with any NPC or enemy point are fought or
+-- talked to, and their own levels already describe them.
+local function objectPlaceLocations(stop)
+  local points = type(stop.points) == "table" and stop.points or {}
+  if #points == 0 then return nil end
+  local objectStop = stop.kind == "bookPickup"
+  if not objectStop and stop.kind ~= "availableQuest" and stop.kind ~= "objective" then
+    return nil
+  end
+  local locations = {}
+  for _, point in ipairs(points) do
+    if type(point) ~= "table" then return nil end
+    if not objectStop and point.locationEntityType ~= "object" then return nil end
+    local mapID, x, y = tonumber(point.zone), tonumber(point.mx), tonumber(point.my)
+    if mapID and x and y then
+      locations[#locations + 1] = { mapID = mapID, x = x * 100, y = y * 100 }
+    end
+  end
+  return #locations > 0 and locations or nil
+end
+
+local function questKey(stop)
+  local questID = tonumber(stop.plannedForAvailableQuestID or stop.questID
+    or stop.bookQuestID)
+  return questID and ("quest:" .. questID) or nil
+end
+
+-- Raises object-place stops to the level of the strongest hostile NPC within
+-- radiusYards (the safest of a stop's points counts), and gives every stop of
+-- the same quest that level as its planning level. Quest levels used for XP
+-- are left unchanged. Safe to re-run on cached stops.
+function Inputs.ApplyDangerLevels(stops, faction, radiusYards)
+  local locations, owners = {}, {}
+  for _, stop in ipairs(stops or {}) do
+    stop.dangerLevel, stop.dangerSource, stop.questDangerLevel = nil, nil, nil
+    if type(stop.details) == "table" then
+      for index = #stop.details, 1, -1 do
+        local detail = stop.details[index]
+        if type(detail) == "string"
+          and detail:sub(1, #DANGER_DETAIL_PREFIX) == DANGER_DETAIL_PREFIX then
+          table.remove(stop.details, index)
+        end
+      end
+    end
+    local stopLocations = (tonumber(radiusYards) or 0) > 0 and objectPlaceLocations(stop)
+    for _, location in ipairs(stopLocations or {}) do
+      locations[#locations + 1] = location
+      owners[#locations] = stop
+    end
+  end
+  if #locations == 0 then return true end
+  local sources = ToDo.QuestieSources
+  if type(sources) ~= "table" or type(sources.EnemyDangerLevels) ~= "function" then
+    return nil, "The QuestieDB danger-level lookup is unavailable."
+  end
+  local ok, results, lookupError =
+    pcall(sources.EnemyDangerLevels, locations, faction, radiusYards)
+  if not ok then return nil, tostring(results) end
+  if type(results) ~= "table" then return nil, lookupError end
+
+  local safest, unresolved = {}, {}
+  for index, stop in ipairs(owners) do
+    local result = results[index]
+    if result == nil then
+      unresolved[stop] = true
+    else
+      local current = safest[stop]
+      local level = result and result.level or 0
+      if current == nil or level < (current and current.level or 0) then
+        safest[stop] = result
+      end
+    end
+  end
+  local questDanger = {}
+  for stop, result in pairs(safest) do
+    if result and not unresolved[stop] then
+      stop.dangerLevel = result.level
+      stop.dangerSource = {
+        npcID = result.npcID, name = result.name, level = result.level,
+        elite = result.elite, distance = result.distance,
+      }
+      stop.details = type(stop.details) == "table" and stop.details or {}
+      stop.details[#stop.details + 1] = string.format(
+        "%s %d: %s (level %d%s) %d yd away.", DANGER_DETAIL_PREFIX, result.level,
+        tostring(result.name or ("NPC #" .. tostring(result.npcID))), result.level,
+        result.elite and " elite" or "", math.floor(result.distance + 0.5))
+      local key = questKey(stop)
+      if key and (questDanger[key] or 0) < result.level then
+        questDanger[key] = result.level
+      end
+    end
+  end
+  for _, stop in ipairs(stops) do
+    local key = questKey(stop)
+    stop.questDangerLevel = key and questDanger[key] or stop.dangerLevel
+  end
+  return true
 end
 
 function Inputs.ApplyPlanningWindow(stops, unmapped, plan, player)

@@ -68,6 +68,17 @@ end
 
 Settings.DEFAULT_GOAL_SEARCH_MINUTES = 10
 Settings.MAX_GOAL_SEARCH_MINUTES = 999
+Settings.DEFAULT_DANGER_RADIUS_YARDS = 110
+Settings.MAX_DANGER_RADIUS_YARDS = 1000
+
+-- Whole yards; 0 turns danger levels off.
+function Settings.NormalizeDangerRadiusYards(value)
+  value = tonumber(value)
+  if not value or value ~= value or value < 0 then
+    return Settings.DEFAULT_DANGER_RADIUS_YARDS
+  end
+  return math.min(Settings.MAX_DANGER_RADIUS_YARDS, math.floor(value))
+end
 
 -- In-game goal-search time budget in whole minutes; 0 means no time limit.
 function Settings.NormalizeGoalSearchMinutes(value)
@@ -145,6 +156,8 @@ function Settings.NormalizeInPlace(db)
     and db.availableQuestBlacklist or {}
   db.classSkillBlacklist = type(db.classSkillBlacklist) == "table"
     and db.classSkillBlacklist or {}
+  db.exclusiveQuestChoices = type(db.exclusiveQuestChoices) == "table"
+    and db.exclusiveQuestChoices or {}
   local legacyGoalPlan = type(db.goalPlan) == "table" and db.goalPlan or {}
   local savedConstraints = type(db.constraints) == "table" and db.constraints
     or type(legacyGoalPlan.constraints) == "table" and legacyGoalPlan.constraints or {}
@@ -194,8 +207,13 @@ function Settings.NormalizeInPlace(db)
   if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
   db.questObjectiveFallback = Settings.NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
   db.taskGrouping = Settings.NormalizeTaskGrouping(db.taskGrouping)
+  if type(db.autoOptimize) ~= "boolean" then
+    db.autoOptimize = db.searchAlgorithm ~= "greedy"
+  end
+  db.searchAlgorithm = nil
   db.areaSweepYards = Settings.NormalizeAreaSweepYards(db.areaSweepYards)
   db.goalSearchMinutes = Settings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
+  db.dangerRadiusYards = Settings.NormalizeDangerRadiusYards(db.dangerRadiusYards)
   db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
   return db, planTargetWarning
 end

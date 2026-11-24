@@ -36,7 +36,10 @@ function Geometry.WalkingDistance(first, second)
   if type(network) == "table" and type(network.Yards) == "function" then
     return network.Yards(first, second)
   end
-  return Geometry.Distance(first, second)
+  if first.c == second.c and first.x == second.x and first.y == second.y then
+    return 0
+  end
+  return nil, "The walking network is unavailable."
 end
 
 function Geometry.WalkTime(distance, movement)

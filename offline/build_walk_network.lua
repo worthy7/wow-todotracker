@@ -3,7 +3,11 @@
 -- all-pairs detour ratios the runtime looks up. Run after QuestieDB or
 -- MapWise route data changes:
 --   lua offline\build_walk_network.lua [--cell 250] [--radius 900]
---     [--neighbors 10] [--continent C] [--limit N] [--out FILE]
+--     [--neighbors 10] [--continent C] [--limit N] [--merge FILE] [--out FILE]
+--   lua offline\build_walk_network.lua --roads --continent C
+--     --merge core\WalkNetworkData.lua --out core\WalkNetworkData.lua
+--   lua offline\build_walk_network.lua --connect --continent C
+--     --merge core\WalkNetworkData.lua --out core\WalkNetworkData.lua
 -- --reuse recomputes the ratios from the edges already in --out without
 -- querying MapWise again.
 local source = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("/", "\\")
@@ -32,21 +36,32 @@ local function parseArguments(arguments)
   while index <= #arguments do
     local name, value = arguments[index], arguments[index + 1]
     local key = name:match("^%-%-(%a+)$")
-    if key == "reuse" then
-      options.reuse = true
+    if key == "reuse" or key == "roads" or key == "connect" then
+      options[key] = true
       index = index + 1
     else
-      if not key or options[key] == nil and key ~= "continent" and key ~= "limit" then
+      if not key or options[key] == nil and key ~= "continent" and key ~= "limit"
+        and key ~= "merge" then
         error("Unknown argument: " .. tostring(name), 0)
       end
-      if key == "out" or key == "state" then
+      if key == "out" or key == "state" or key == "merge" then
+        if not value then error(name .. " requires a path", 0) end
         options[key] = value
       else
         options[key] = tonumber(value) or error(name .. " requires a number", 0)
+        if key == "cell" then options.cellProvided = true end
       end
       index = index + 2
     end
   end
+  if (options.roads or options.connect) and not options.continent then
+    error("--roads and --connect require --continent", 0)
+  end
+  if (options.roads or options.connect) and not options.merge then
+    error("--roads and --connect require --merge to preserve the existing network", 0)
+  end
+  if options.roads and options.connect then error("--roads cannot be used with --connect", 0) end
+  if options.merge and options.reuse then error("--merge cannot be used with --reuse", 0) end
   return options
 end
 
@@ -268,6 +283,156 @@ local function shortestFrom(adjacency, source)
   return distances
 end
 
+local function roadDistances(nodes, edges)
+  local adjacency = {}
+  for index = 1, #nodes do adjacency[index] = {} end
+  for _, edge in ipairs(edges) do
+    local from, to = adjacency[edge[1]], adjacency[edge[2]]
+    from[#from + 1], from[#from + 2] = edge[2], edge[3]
+    to[#to + 1], to[#to + 2] = edge[1], edge[3]
+  end
+  local rows = {}
+  for first = 1, #nodes - 1 do
+    local distances = shortestFrom(adjacency, first)
+    local row = {}
+    for second = first + 1, #nodes do
+      row[#row + 1] = distances[second] ~= math.huge and distances[second] or false
+    end
+    rows[first] = row
+  end
+  return rows
+end
+
+local function reviewedRoads(mapwise, continent)
+  assert(mapwise.RouteRoads and type(mapwise.RouteRoads.Build) == "function",
+    "MapWise road graph is unavailable.")
+  local graph = mapwise.RouteRoads:Build()
+  local nodes, edges, indices = {}, {}, {}
+  local function index(id)
+    if not indices[id] then
+      local point = graph.nodes[id]
+      nodes[#nodes + 1] = { x = point.x, y = point.y }
+      indices[id] = #nodes
+    end
+    return indices[id]
+  end
+  for _, edge in ipairs(graph.edges) do
+    local from, to = graph.nodes[edge.a], graph.nodes[edge.b]
+    if from.c == continent and to.c == continent and edge.k == "walk"
+      and edge.status == "user_reviewed" then
+      assert(not edge.path and not edge.transition and not edge.direction,
+        "Reviewed road has unsupported geometry or direction.")
+      edges[#edges + 1] = { index(edge.a), index(edge.b), edge.distance }
+    end
+  end
+  assert(#edges > 0, "No reviewed walking roads found for world " .. continent)
+  return { nodes = nodes, edges = edges, roadProjection = true }
+end
+
+local function reviewedRoadWalk(route)
+  if type(route) ~= "table" or route.error or route.pending or route.directionOnly
+    or type(route.seconds) ~= "number" or route.seconds - route.seconds ~= 0
+    or route.seconds < 0 then return false end
+  local hasRoad = false
+  for index, leg in ipairs(route.legs or {}) do
+    if leg.k ~= "walk" then return false end
+    if leg.road then
+      if type(leg.segments) ~= "table" or #leg.segments == 0 then return false end
+      for _, segment in ipairs(leg.segments) do
+        if segment.status ~= "user_reviewed" then return false end
+      end
+      hasRoad = true
+    elseif not leg.directionOnly or index ~= 1 and index ~= #route.legs then
+      return false
+    end
+  end
+  return hasRoad
+end
+
+local function connectComponents(planner, entry, points, continent)
+  assert(not entry.roadProjection, "--connect requires a quest-location network.")
+  local nodes, parent, counts, samples = entry.nodes, {}, {}, {}
+  for index = 1, #nodes do parent[index] = index end
+  local function root(index)
+    while parent[index] ~= index do
+      parent[index] = parent[parent[index]]
+      index = parent[index]
+    end
+    return index
+  end
+  for _, edge in ipairs(entry.edges) do
+    local first, second = root(edge[1]), root(edge[2])
+    if first ~= second then parent[first] = second end
+  end
+  for index = 1, #nodes do
+    local component = root(index)
+    counts[component] = (counts[component] or 0) + 1
+  end
+  local main, size
+  for component, count in pairs(counts) do
+    if not size or count > size or count == size and component < main then
+      main, size = component, count
+    end
+  end
+  assert(main, "The merged walking network contains no nodes.")
+  for _, point in ipairs(points or {}) do
+    local key = string.format("%.1f:%.1f", point.x, point.y)
+    if not samples[key] then samples[key] = point end
+  end
+  local function sample(index)
+    local node = nodes[index]
+    return samples[string.format("%.1f:%.1f", node.x, node.y)]
+  end
+  local components = {}
+  for component in pairs(counts) do
+    if component ~= main then components[#components + 1] = component end
+  end
+  table.sort(components)
+  local worker = newWorker(planner, { data = planner:Data(), terrain = {} })
+  local context = { fac = "A", known = {}, quotes = {},
+    movement = { { name = "Walk", speed = BASE_SPEED, cast = 0 } } }
+  entry.estimatedBridges = entry.estimatedBridges or {}
+  local added = 0
+  for _, component in ipairs(components) do
+    local candidates = {}
+    for first = 1, #nodes do
+      if root(first) == component and sample(first) then
+        for second = 1, #nodes do
+          if root(second) == main and sample(second) then
+            candidates[#candidates + 1] = { first, second, distance(nodes[first], nodes[second]) }
+          end
+        end
+      end
+    end
+    table.sort(candidates, function(left, right)
+      if left[3] ~= right[3] then return left[3] < right[3] end
+      if left[1] ~= right[1] then return left[1] < right[1] end
+      return left[2] < right[2]
+    end)
+    local connected
+    for index = 1, math.min(50, #candidates) do
+      local pair = candidates[index]
+      local route = worker:PlanMode(sample(pair[1]), sample(pair[2]), "walk", context)
+      if reviewedRoadWalk(route) then
+        local yards = math.floor(math.max(route.seconds * BASE_SPEED, pair[3]) + 0.5)
+        entry.edges[#entry.edges + 1] = { pair[1], pair[2], yards }
+        entry.estimatedBridges[#entry.estimatedBridges + 1] = #entry.edges
+        parent[root(pair[1])] = main
+        added = added + 1
+        connected = true
+        log("Continent %d: connected component %d via nodes %d and %d (%d yd)",
+          continent, component, pair[1], pair[2], yards)
+        break
+      end
+    end
+    if not connected then
+      log("Continent %d: component %d remains disconnected (no reviewed road route among %d candidates)",
+        continent, component, math.min(50, #candidates))
+    end
+  end
+  return added
+end
+
 -- Row i encodes, for every node j > i, the shortest network path divided by
 -- the nodes' straight-line distance (at least one cell), as RATIO_BASE^k.
 local function detourRatios(nodes, edges, cellSize)
@@ -303,8 +468,8 @@ end
 
 local function writeData(path, options, continents)
   local file = assert(io.open(path, "wb"))
-  file:write("-- Generated by offline\\build_walk_network.lua from MapWise walking routes",
-    " between QuestieDB master-catalog locations. Do not edit by hand.\n")
+  file:write("-- Generated by offline\\build_walk_network.lua from MapWise walking",
+    " and road data. Do not edit by hand.\n")
   file:write("local _, ToDo = ...\n")
   file:write("ToDo.WalkNetworkData = {\n")
   file:write(string.format("  version = 2,\n  speed = %d,\n  cell = %d,\n",
@@ -320,18 +485,37 @@ local function writeData(path, options, continents)
     file:write(string.format("    [%d] = {\n      nodes = {", continent))
     for index, node in ipairs(entry.nodes) do
       if index % 8 == 1 then file:write("\n        ") end
-      file:write(string.format("%.1f,%.1f,", node.x, node.y))
+      file:write(string.format(entry.roadProjection and "%.3f,%.3f," or "%.1f,%.1f,",
+        node.x, node.y))
     end
     file:write("\n      },\n      edges = {")
     for index, edge in ipairs(entry.edges) do
       if index % 10 == 1 then file:write("\n        ") end
-      file:write(string.format("%d,%d,%d,", edge[1], edge[2], edge[3]))
+      file:write(string.format(entry.roadProjection and "%d,%d,%.3f," or "%d,%d,%d,",
+        edge[1], edge[2], edge[3]))
     end
-    file:write("\n      },\n      ratios = {\n")
-    for _, row in ipairs(entry.ratios) do
-      file:write("        \"", row, "\",\n")
+    if entry.roadProjection then
+      file:write("\n      },\n      roadProjection = true,\n      roadDistances = {\n")
+      for _, row in ipairs(entry.roadDistances) do
+        file:write("        {")
+        for _, value in ipairs(row) do
+          file:write(value and string.format("%.3f,", value) or "false,")
+        end
+        file:write("},\n")
+      end
+    else
+      file:write("\n      },\n      ratios = {\n")
+      for _, row in ipairs(entry.ratios) do
+        file:write("        \"", row, "\",\n")
+      end
     end
-    file:write("      },\n    },\n")
+    file:write("      },\n")
+    if entry.estimatedBridges then
+      file:write("      estimatedBridges = {")
+      for _, index in ipairs(entry.estimatedBridges) do file:write(index, ",") end
+      file:write("},\n")
+    end
+    file:write("    },\n")
   end
   file:write("  },\n}\n")
   file:close()
@@ -353,19 +537,27 @@ local function loadMeasuredContinents(path)
     for index = 1, #entry.edges - 2, 3 do
       edges[#edges + 1] = { entry.edges[index], entry.edges[index + 1], entry.edges[index + 2] }
     end
-    continents[continent] = { nodes = nodes, edges = edges }
+    continents[continent] = { nodes = nodes, edges = edges, ratios = entry.ratios,
+      roadProjection = entry.roadProjection, roadDistances = entry.roadDistances,
+      estimatedBridges = entry.estimatedBridges }
   end
-  return continents, data.cell
+  return continents, data.cell, data
 end
 
 local function addRatios(continents, cellSize)
   for continent, entry in pairs(continents) do
     local started = os.clock()
-    local connected
-    entry.ratios, connected = detourRatios(entry.nodes, entry.edges, cellSize)
-    local total = #entry.nodes * (#entry.nodes - 1) / 2
-    log("Continent %d: detour ratios for %d node pairs (%.0f%% connected) in %.0fs",
-      continent, total, total > 0 and connected * 100 / total or 0, os.clock() - started)
+    if entry.roadProjection then
+      entry.roadDistances = roadDistances(entry.nodes, entry.edges)
+      log("Continent %d: road distances for %d nodes in %.0fs",
+        continent, #entry.nodes, os.clock() - started)
+    else
+      local connected
+      entry.ratios, connected = detourRatios(entry.nodes, entry.edges, cellSize)
+      local total = #entry.nodes * (#entry.nodes - 1) / 2
+      log("Continent %d: detour ratios for %d node pairs (%.0f%% connected) in %.0fs",
+        continent, total, total > 0 and connected * 100 / total or 0, os.clock() - started)
+    end
   end
 end
 
@@ -390,10 +582,39 @@ local function main(arguments)
   local terrainLoaders = mapwise.RouteTerrainLoaders or {}
 
   local started = os.clock()
+  local continents = {}
+  if options.merge then
+    local cell, data
+    continents, cell, data = loadMeasuredContinents(options.merge)
+    assert(data.speed == BASE_SPEED and data.ratioBase == RATIO_BASE
+      and data.ratioAlphabet == RATIO_ALPHABET and type(cell) == "number",
+      "Incompatible walking network metadata.")
+    assert(not options.cellProvided or options.cell == cell,
+      "--cell must match the merged network.")
+    options.cell = cell
+  end
+  if options.roads then
+    local entry = reviewedRoads(mapwise, options.continent)
+    addRatios({ [options.continent] = entry }, options.cell)
+    continents[options.continent] = entry
+    writeData(options.out, options, continents)
+    log("Wrote %s in %.0fs", options.out, os.clock() - started)
+    return
+  end
+  if options.connect then
+    local entry = assert(continents[options.continent], "The merged network has no selected world.")
+    local byContinent = collectPoints(ToDo, terrainLoaders)
+    local added = connectComponents(planner, entry, byContinent[options.continent], options.continent)
+    if added > 0 then addRatios({ [options.continent] = entry }, options.cell) end
+    writeData(options.out, options, continents)
+    log("Wrote %s with %d new road-based connections in %.0fs",
+      options.out, added, os.clock() - started)
+    return
+  end
   local byContinent, questCount = collectPoints(ToDo, terrainLoaders)
   log("Collected catalog points from %d quests in %.0fs", questCount, os.clock() - started)
 
-  local continents = {}
+  local measured = {}
   for continent, points in pairs(byContinent) do
     if not options.continent or options.continent == continent then
       local nodes = clusterNodes(points, options.cell)
@@ -407,9 +628,11 @@ local function main(arguments)
       log("Continent %d: %d edges measured; failures: %s", continent, #edges,
         #reasons > 0 and table.concat(reasons, ", ") or "none")
       continents[continent] = { nodes = nodes, edges = edges }
+      measured[continent] = continents[continent]
     end
   end
-  addRatios(continents, options.cell)
+  assert(next(measured), "No matching terrain-based quest locations found.")
+  addRatios(measured, options.cell)
   writeData(options.out, options, continents)
   log("Wrote %s in %.0fs", options.out, os.clock() - started)
 end

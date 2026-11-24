@@ -458,6 +458,103 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     end
     stops[#stops + 1] = stop
   end
+  -- Each learned recipe for an objective item is an optional chain: gather
+  -- every reagent, then craft at the recipe's station. Holding the crafted
+  -- item completes the objective without visiting its own locations.
+  local function AddCraftChain(objectiveStop, crafts, itemID, required, current)
+    local missingCount = math.max(0, (required or 1) - (current or 0))
+    if missingCount <= 0 or not objectiveStop.routeKey then return 0 end
+    local added = 0
+    for _, craft in ipairs(crafts) do
+      local recipe = craft.recipe
+      local craftCount = math.ceil(missingCount / recipe.outputQuantity)
+      local craftKey = "craft:" .. objectiveStop.routeKey .. ":" .. tostring(recipe.recipeID)
+      local reagentTotals, reagentStops, obtainable = {}, {}, true
+      for _, reagent in ipairs(recipe.reagents) do
+        local total = reagent.count * craftCount
+        local owned = sources.bagCount and sources.bagCount(reagent.itemID) or 0
+        local reagentName = sources.getItemName and sources.getItemName(reagent.itemID)
+          or sources.getItemField and sources.getItemField(reagent.itemID, "name")
+          or ("item #" .. tostring(reagent.itemID))
+        reagentTotals[#reagentTotals + 1] = { itemID = reagent.itemID, count = total }
+        if owned < total then
+          local reagentSources = sources.itemSources and sources.itemSources(
+            reagent.itemID, progress, fallbackOption.categories, false)
+          local points = reagentSources and sources.itemCandidates(
+            reagentSources, fallbackOption.categories, {}) or {}
+          if #points == 0 then
+            obtainable = false
+            break
+          end
+          local mobXPTargets
+          local mobIDs = QuestObjectiveRules.MobTargetIDs(
+            { kind = "item", id = reagent.itemID }, nil, reagentSources)
+          if #mobIDs > 0 and sources.mobExperienceInfo then
+            mobXPTargets = sources.mobExperienceInfo(mobIDs, reagent.itemID)
+          end
+          reagentStops[#reagentStops + 1] = {
+            kind = "craftReagent",
+            questID = objectiveStop.questID,
+            questTitle = objectiveStop.questTitle,
+            questLevel = objectiveStop.questLevel,
+            goalOptional = true,
+            objectiveText = string.format("Gather %s x%d for %s", reagentName, total,
+              tostring(recipe.name)),
+            objectiveTaskType = "collect",
+            objectiveItemID = reagent.itemID,
+            inventoryTracked = true,
+            objectiveRequired = total,
+            objectiveCurrent = owned,
+            objectiveCurrentKnown = true,
+            progressText = string.format("%d/%d", owned, total),
+            mobTargetNames = reagentSources.questieMobDropNames,
+            mobXPTargets = mobXPTargets,
+            mobXPRequireTargetID = true,
+            routeCandidates = points,
+            points = cluster(points),
+            craftObjectiveKey = objectiveStop.routeKey,
+            craftGoalItemID = itemID,
+            craftGoalRequired = required,
+            details = { "Optional crafting step for " .. tostring(objectiveStop.questTitle) .. "." },
+            routeKey = craftKey .. ":reagent:" .. tostring(reagent.itemID),
+          }
+        end
+      end
+      if obtainable then
+        for _, reagentStop in ipairs(reagentStops) do stops[#stops + 1] = reagentStop end
+        local stationPoints = craft.stationPoints
+        stops[#stops + 1] = {
+          kind = "craft",
+          questID = objectiveStop.questID,
+          questTitle = objectiveStop.questTitle,
+          questLevel = objectiveStop.questLevel,
+          goalOptional = true,
+          objectiveText = string.format("Craft %s x%d%s", tostring(recipe.name), craftCount,
+            #recipe.tools > 0 and (" at a " .. table.concat(recipe.tools, " or ")) or ""),
+          craftRecipeID = recipe.recipeID,
+          craftReagents = reagentTotals,
+          craftOutputItemID = itemID,
+          craftOutputCount = craftCount * recipe.outputQuantity,
+          objectiveItemID = itemID,
+          objectiveRequired = required,
+          objectiveCurrent = current or 0,
+          objectiveCurrentKnown = true,
+          inventoryTracked = true,
+          craftObjectiveKey = objectiveStop.routeKey,
+          craftGoalItemID = itemID,
+          craftGoalRequired = required,
+          estimatedTaskSeconds = 5 * craftCount,
+          noLocation = stationPoints == nil or nil,
+          routeCandidates = stationPoints,
+          points = stationPoints and cluster(stationPoints) or {},
+          details = { "Optional crafting step for " .. tostring(objectiveStop.questTitle) .. "." },
+          routeKey = craftKey,
+        }
+        added = added + 1
+      end
+    end
+    return added
+  end
   local function MarkUnmappedObjective(questID)
     questID = tonumber(questID)
     if questID then unmappedObjectivesByQuest[questID] = true end
@@ -604,6 +701,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             sources.pvpQuestStatus(questID) == true)
         end
         local itemCount, itemRequired, itemSatisfied = itemProgress(goal, objective)
+        local heldCoversFutureItem = false
         if futureQuest then
           itemRequired = tonumber(objective and objective.numRequired)
             or tonumber(goal.count) or itemRequired
@@ -611,7 +709,11 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             and itemSources and itemSources.precollectable == true
           if canPrecollect then
             itemCount = itemCount or 0
-            itemSatisfied = itemRequired ~= nil and itemCount >= itemRequired
+            -- Plan the whole quest: held items are allocated during simulation
+            -- (active quests first), so the collection step always exists and
+            -- costs nothing while unreserved bag items cover it.
+            heldCoversFutureItem = itemRequired ~= nil and itemCount >= itemRequired
+            itemSatisfied = false
             if itemRequired then
               local requirements = precollectRequirements[questID]
               if not requirements then
@@ -707,6 +809,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
           end
           local extraObjectivePoints, extraObjectiveReason, extraObjectiveNames = {}, nil, nil
           local points, itemSourceDetailsByCategory
+          local crafts = {}
           if goal.kind == "item" then
             local clientPoints = clientObjectivePoints(
               snapshot, objective.key, clientFallbackObjectiveCount == 1)
@@ -726,6 +829,10 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             end
             points, itemSourceDetailsByCategory = sources.itemCandidates(
               itemSources, fallbackOption.categories, extraFarmingPoints)
+            if itemSources and type(itemSources.crafts) == "table"
+              and (not futureQuest or itemSources.precollectable == true) then
+              crafts = itemSources.crafts
+            end
             if #points == 0 and itemSources then
               for _, category in ipairs(fallbackOption.categories) do
                 local details = itemSources.fallbackDetails
@@ -768,14 +875,17 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             objectiveDetails[#objectiveDetails + 1] = "This objective is inside "
               .. tostring(dungeonEntry.name) .. "; travel via the dungeon entrance."
           end
+          local craftOnly = #points == 0 and #crafts > 0
           local childPageTasks, childPageUnmapped, childPageHandled = {}, {}, false
-          if #points == 0 and goal.kind == "item" and Number(tonumber(goal.id)) then
+          if #points == 0 and not craftOnly and goal.kind == "item"
+            and Number(tonumber(goal.id)) then
             childPageTasks, childPageUnmapped, childPageHandled =
               childRewardObjectiveStops(questID, tonumber(goal.id),
                 questTitle, fallbackOption, progress)
           end
           local assumedQuestHandIn
-          if not childPageHandled and #points == 0 and not dungeonEntry.routeKey then
+          if not childPageHandled and #points == 0 and not craftOnly
+            and not dungeonEntry.routeKey then
             local turnInRecords = type(plan) == "table"
               and type(plan.turnIns) == "table" and plan.turnIns or {}
             for _, record in ipairs(turnInRecords) do
@@ -798,6 +908,12 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 "Objective location unavailable, and no quest hand-in location is available to assume."
             end
           end
+          local heldOnly = not childPageHandled and #points == 0 and not craftOnly
+            and heldCoversFutureItem
+          if heldOnly then
+            objectiveDetails[#objectiveDetails + 1] =
+              "No source location is known; this uses the item already in your bags."
+          end
           if childPageHandled then
             for _, childTask in ipairs(childPageTasks) do
               AddObjectiveStop(childTask, questID, goalIndex)
@@ -816,7 +932,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 })
             end
             matchedObjectives[objectiveIndex] = true
-          elseif #points > 0 then
+          elseif #points > 0 or craftOnly or heldOnly then
             local objectiveStop = {
               kind = "objective",
               questID = questID,
@@ -843,6 +959,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               points = cluster(points),
               objectiveRouteIdentity = "goal:" .. tostring(goalIndex),
               assumedQuestHandIn = assumedQuestHandIn,
+              noLocation = (craftOnly or heldOnly) or nil,
             }
             applyTaskMetadata(objectiveStop, goal,
               type(questieObjectiveData) == "table"
@@ -857,13 +974,36 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 objectiveStop.preQuestCollectible = true
                 objectiveStop.objectiveItemID = tonumber(goal.id)
                 objectiveStop.inventoryTracked = true
+                objectiveStop.heldItemCompletes = heldCoversFutureItem or nil
+                if heldOnly then
+                  objectiveStop.requiresHeldItem = true
+                  objectiveStop.mobXPTargets = nil
+                  objectiveStop.routeCandidates = nil
+                end
               end
               objectiveStop.progressText = itemRequired
                 and string.format("%d/%d", itemCount or 0, itemRequired)
                 or objectiveStop.progressText
             end
+            if #crafts > 0 then
+              objectiveStop.objectiveItemID = tonumber(goal.id)
+              objectiveStop.inventoryTracked = true
+              objectiveStop.heldItemCompletes = true
+              if craftOnly then
+                objectiveStop.requiresHeldItem = true
+                objectiveStop.mobXPTargets = nil
+                objectiveStop.routeCandidates = nil
+              end
+            end
             AddObjectiveStop(objectiveStop, nil, goalIndex)
             addedForQuest = addedForQuest + 1
+            if #crafts > 0 then
+              local itemCurrent = futureQuest and (itemCount or 0)
+                or (sources.bagCount and sources.bagCount(tonumber(goal.id)))
+                or objectiveStop.objectiveCurrent
+              AddCraftChain(objectiveStop, crafts, tonumber(goal.id),
+                objectiveStop.objectiveRequired, itemCurrent)
+            end
           elseif dungeonEntry.routeKey then
             objectiveDetails[#objectiveDetails + 1] = "No in-dungeon coordinates are known; "
               .. "enter " .. tostring(dungeonEntry.name)
@@ -903,6 +1043,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 objectiveStop.preQuestCollectible = true
                 objectiveStop.objectiveItemID = tonumber(goal.id)
                 objectiveStop.inventoryTracked = true
+                objectiveStop.heldItemCompletes = heldCoversFutureItem or nil
               end
               objectiveStop.progressText = itemRequired
                 and string.format("%d/%d", itemCount or 0, itemRequired)
@@ -1124,7 +1265,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       for stopIndex = firstQuestStopIndex, #stops do
         local stop = stops[stopIndex]
         if stop.kind == "objective" and tonumber(stop.questID) == questID
-          and (stop.assumedQuestHandIn or stop.noLocation) then
+          and (stop.assumedQuestHandIn or stop.noLocation and not stop.requiresHeldItem) then
           needsSibling = true
         end
         if stop.kind == "objective" and tonumber(stop.questID) == questID
@@ -1190,7 +1331,8 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       for stopIndex = firstQuestStopIndex, #stops do
         local stop = stops[stopIndex]
         if stop.kind == "objective" and tonumber(stop.questID) == questID
-          and stop.questObjectiveIndex and (stop.assumedQuestHandIn or stop.noLocation) then
+          and stop.questObjectiveIndex and not stop.requiresHeldItem
+          and (stop.assumedQuestHandIn or stop.noLocation) then
           assumeSiblingLocation(stop)
         end
       end
@@ -1255,22 +1397,66 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       questIndex, totalQuests))
   end
 
-  local turnInWork = {}
+  local turnInWork, turnInWorkByQuest = {}, {}
   for _, work in ipairs(objectiveWork) do
-    turnInWork[#turnInWork + 1] = {
-      questID = work.questID,
-      future = true,
-      futureUntilAccepted = work.future == true,
-    }
+    if not turnInWorkByQuest[work.questID] then
+      local entry = {
+        questID = work.questID,
+        future = true,
+        futureUntilAccepted = work.future == true,
+      }
+      turnInWork[#turnInWork + 1] = entry
+      turnInWorkByQuest[work.questID] = entry
+    end
   end
-  for _, questID in ipairs(turnInIDs) do
-    turnInWork[#turnInWork + 1] = { questID = questID }
+  for _, rawQuestID in ipairs(turnInIDs) do
+    local questID = tonumber(rawQuestID)
+    if questID then
+      local entry = turnInWorkByQuest[questID]
+      if entry then
+        entry.alsoReady = true
+      else
+        entry = { questID = questID }
+        turnInWork[#turnInWork + 1] = entry
+        turnInWorkByQuest[questID] = entry
+      end
+    end
   end
   for turnInIndex, turnIn in ipairs(turnInWork) do
     local questID, futureTurnIn = turnIn.questID, turnIn.future == true
     local turnInPlan, turnInPlanError = getTaskData(questID)
     local snapshot, snapshotError = sources.getQuestSnapshot(questID, turnInPlan)
+    if turnIn.alsoReady and type(snapshot) == "table"
+      and snapshot.onQuest == true and snapshot.complete == true then
+      futureTurnIn = false
+      turnIn.futureUntilAccepted = nil
+    end
     local turnInTitle = sources.displayTitle(questID, snapshot, turnInPlan)
+    local assumedConsumedItems = {}
+    local turnInGoals = type(turnInPlan) == "table"
+      and type(turnInPlan.goals) == "table" and turnInPlan.goals or {}
+    local turnInObjectives = type(snapshot) == "table"
+      and type(snapshot.objectives) == "table" and snapshot.objectives or {}
+    local itemMatches = MatchQuestGoals(
+      turnInGoals, turnInObjectives, nil, sources.getObjectiveData(questID), sources.getItemName)
+    for goalIndex, goal in ipairs(turnInGoals) do
+      local itemID = type(goal) == "table" and tonumber(goal.id)
+      local objectiveIndex = itemMatches[goalIndex]
+      local objective = objectiveIndex and turnInObjectives[objectiveIndex]
+      local count = tonumber(type(objective) == "table" and objective.numRequired)
+        or tonumber(type(goal) == "table" and goal.count)
+      if type(goal) == "table" and goal.kind == "item" and Number(itemID)
+        and itemID > 0 and itemID == math.floor(itemID) then
+        assumedConsumedItems[#assumedConsumedItems + 1] = {
+          itemID = itemID,
+          required = Number(count) and count > 0 and count == math.floor(count)
+            and count or nil,
+          objectiveID = type(objective) == "table"
+            and (tonumber(objective.index) or objectiveIndex)
+            or turnIn.futureUntilAccepted and goalIndex or nil,
+        }
+      end
+    end
     local turnInRecords = type(turnInPlan) == "table"
       and type(turnInPlan.turnIns) == "table" and turnInPlan.turnIns or {}
     local points = {}
@@ -1361,6 +1547,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         questXPAssumed = questXPSource == "ToDoTracker fallback" or nil,
         finisherDetails = finisherDetails,
         assumedStarterHandIn = assumedStarterHandIn or nil,
+        assumedConsumedItems = #assumedConsumedItems > 0 and assumedConsumedItems or nil,
         details = futureTurnIn and {
           "Future hand-in; navigate only after all quest objectives are complete.",
           finisherDetails,
@@ -1371,6 +1558,10 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         } or { sources.questXPDetail(questID) },
         points = points,
       }
+      if turnInStop.assumedConsumedItems then
+        turnInStop.details[#turnInStop.details + 1] =
+          "Planning assumes quest objective items are consumed at hand-in; this is unverified."
+      end
       if turnIn.futureUntilAccepted then
         turnInStop.requiredStopKeys = turnInStop.requiredStopKeys or {}
         turnInStop.requiredStopKeys[#turnInStop.requiredStopKeys + 1] =
@@ -1516,18 +1707,19 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
   return stops, missing, nil, unmapped
 end
 
--- A repeatable quest handed in at its own giver, whose objectives are all
--- items that can be collected beforehand (or none), is never accepted into
--- the quest log: the giver takes the items in one step. Its pickup is dropped
--- and the hand-in carries the pickup's gates and item requirements. Returns
--- the set of merged pickups.
-function Collector.MergeHandInOnlyQuests(pickups, futureStops, unmapped,
+-- Fully precollectable same-giver quests wait for their items, then accept
+-- and hand in together. Actual hand-in-only quests still omit acceptance.
+-- Returns only the pickups removed for hand-in-only quests.
+function Collector.PrepareSameGiverQuests(pickups, futureStops, unmapped,
     precollectRequirements, objectiveFreeQuestIDs, dungeonStarterPickups)
   local merged, candidates = {}, {}
   for _, stop in ipairs(dungeonStarterPickups or {}) do merged[stop] = false end
   for _, stop in ipairs(pickups) do
+    stop.pairedTurnInKey = nil
+    stop.pairedRequiredStopKeys = nil
     local questID = tonumber(stop.questID)
-    if questID and stop.handInAtStarter == true and merged[stop] == nil
+    if questID and (stop.sameGiver == true or stop.handInAtStarter == true)
+      and merged[stop] == nil
       and (precollectRequirements[questID] or objectiveFreeQuestIDs[questID]) then
       candidates[questID] = { pickup = stop }
     end
@@ -1551,7 +1743,19 @@ function Collector.MergeHandInOnlyQuests(pickups, futureStops, unmapped,
   end
   for questID, candidate in pairs(candidates) do
     local pickup, turnIn = candidate.pickup, candidate.turnIn
-    if turnIn then
+    if turnIn and pickup.handInAtStarter ~= true then
+      pickup.pairedTurnInKey = turnIn.routeKey
+      local requiredStopKeys, seen = {}, {}
+      for _, stop in ipairs({ pickup, turnIn }) do
+        for _, key in ipairs(stop.requiredStopKeys or {}) do
+          if key ~= pickup.routeKey and not seen[key] then
+            requiredStopKeys[#requiredStopKeys + 1] = key
+            seen[key] = true
+          end
+        end
+      end
+      pickup.pairedRequiredStopKeys = #requiredStopKeys > 0 and requiredStopKeys or nil
+    elseif turnIn then
       merged[pickup] = true
       local requiredStopKeys = {}
       for _, key in ipairs(turnIn.requiredStopKeys or {}) do
@@ -1581,7 +1785,26 @@ function Collector.MergeHandInOnlyQuests(pickups, futureStops, unmapped,
   for stop, value in pairs(merged) do
     if value ~= true then merged[stop] = nil end
   end
-  return merged
+  -- A book hand-in quest can never be accepted, so when it cannot become a
+  -- hand-in-only task it is withdrawn rather than offered as a pickup.
+  local withdrawn = {}
+  for _, stop in ipairs(pickups) do
+    local questID = tonumber(stop.questID)
+    if stop.bookHandIn == true and not merged[stop] and questID then
+      merged[stop] = true
+      withdrawn[questID] = true
+      if type(unmapped) == "table" then
+        unmapped[#unmapped + 1] = {
+          title = stop.questTitle or ("Quest #" .. tostring(questID)),
+          reason = "This book hand-in quest is only offered while the book is in bags, "
+            .. "but the book has no routeable location.",
+          objectiveText = "Collect the book, then hand it in",
+          task = { kind = "turnin", questID = questID, questTitle = stop.questTitle },
+        }
+      end
+    end
+  end
+  return merged, withdrawn
 end
 
 function Collector.AttachFutureStages(availableStops, projection, baseStops, sources)
@@ -1792,7 +2015,7 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
   if type(futureStops) ~= "table" then
     return nil, missing, reason, unmapped
   end
-  local handInOnlyPickups = Collector.MergeHandInOnlyQuests(
+  local handInOnlyPickups, withdrawnQuestIDs = Collector.PrepareSameGiverQuests(
     pickups, futureStops, unmapped, precollectRequirements,
     objectiveFreeQuestIDs, dungeonStarterPickups)
   local combined = {}
@@ -1806,6 +2029,10 @@ function Collector.AttachFutureStages(availableStops, projection, baseStops, sou
     end
     if not handInOnlyPickups[stop] then combined[#combined + 1] = stop end
   end
-  for _, stop in ipairs(futureStops) do combined[#combined + 1] = stop end
+  for _, stop in ipairs(futureStops) do
+    if not withdrawnQuestIDs[tonumber(stop.questID)] then
+      combined[#combined + 1] = stop
+    end
+  end
   return combined, missing, chainWarning, unmapped
 end

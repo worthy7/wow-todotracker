@@ -12,6 +12,7 @@ local service = dofile(offlineDir .. "\\planner_service.lua")
 local function usage()
   io.write("Usage: lua tests\\run_lua.lua [--unit-only] [--lua-test NAME]\n")
   io.write("       lua tests\\run_lua.lua [--fakewow-state FILE]\n")
+  io.write("       lua tests\\run_lua.lua --quest-tasks [questID ...]\n")
 end
 
 local function readFile(path)
@@ -38,6 +39,13 @@ local function parseArguments(arguments)
       options.fakeWoWState = arguments[index + 1]
       if not options.fakeWoWState then error("--fakewow-state requires a file path.", 0) end
       index = index + 2
+    elseif value == "--quest-tasks" then
+      options.questTasks = {}
+      index = index + 1
+      while arguments[index] and tonumber(arguments[index]) do
+        options.questTasks[tonumber(arguments[index])] = true
+        index = index + 1
+      end
     elseif value == "--help" or value == "-h" then
       options.help = true
       index = index + 1
@@ -90,7 +98,17 @@ local function main(arguments)
     end
   end
 
-  local ok, err = pcall(dofile, testsDir .. "\\run.lua")
+  local ok, err
+  if options.questTasks then
+    if not options.runRealData then error("--quest-tasks needs real QuestieDB data.", 0) end
+    ok, err = pcall(function()
+      local Harness = dofile(testsDir .. "\\harness.lua")
+      dofile(testsDir .. "\\quest_task_spec.lua")(Harness, { questIDs = options.questTasks })
+      if not Harness.run(TEST_FILTER) then error("Lua test run failed.", 0) end
+    end)
+  else
+    ok, err = pcall(dofile, testsDir .. "\\run.lua")
+  end
   if not ok then
     io.stderr:write("Lua test run failed:\n", tostring(err), "\n")
     return 1

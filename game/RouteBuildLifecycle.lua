@@ -112,7 +112,8 @@ function Lifecycle.ReconcileGoalRoute(previousRoute, previousActiveIndex,
     local key = routeKey(step)
     local liveStep = key and liveByKey[key]
     local removed = key and draftKeys[key] and not liveStep
-    if not removed and not (liveStep and liveStep.objectiveSatisfied == true) then
+    if not removed and not (liveStep and liveStep.objectiveSatisfied == true
+      and liveStep.heldItemsCovered ~= true) then
       Lifecycle.CopyRouteProgress(step, liveStep)
       route[#route + 1] = step
       if key and key == activeKey then activeIndex = #route end

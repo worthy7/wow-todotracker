@@ -1,4 +1,90 @@
 return function(Harness, ToDo)
+  Harness.test("simulated hand-ins consume assumed quest items before another pickup", function()
+    local state = ToDo.ActionState.Create({
+      level = 10, simulationReady = true, activeQuests = { [1] = true },
+      questReadyToTurnIn = { [1] = true }, bagItems = { [9001] = 3 },
+    })
+    local turned, _, err = ToDo.TaskActionSimulator.Apply(state, {
+      kind = "turnin", questID = 1,
+      assumedConsumedItems = { { itemID = 9001, required = 2 } },
+    }, nil, { strictAvailability = true })
+    Harness.assertNotNil(turned, err)
+    Harness.assertEqual(1, turned.bagItems[9001])
+    Harness.assertEqual(3, state.bagItems[9001])
+    local accepted, _, acceptError = ToDo.TaskActionSimulator.Apply(turned, {
+      kind = "availableQuest", questID = 2,
+      precollectItemRequirements = { { objectiveID = 1, itemID = 9001, required = 2 } },
+    }, nil, { strictAvailability = true })
+    Harness.assertNotNil(accepted, acceptError)
+    Harness.assertFalse(accepted.questObjectives[2][1].complete)
+    Harness.assertEqual(1, accepted.questObjectives[2][1].current)
+
+    local bothActive = ToDo.ActionState.Create({
+      level = 10, simulationReady = true, activeQuests = { [1] = true, [2] = true },
+      questReadyToTurnIn = { [1] = true, [2] = true }, bagItems = { [9001] = 2 },
+      questObjectives = { [2] = { [1] = { current = 2, required = 2, complete = true } } },
+    })
+    local after, _, afterError = ToDo.TaskActionSimulator.Apply(bothActive, {
+      kind = "turnin", questID = 1,
+      assumedConsumedItems = { { itemID = 9001, required = 2 } },
+    }, { [2] = { [1] = { itemID = 9001, required = 2 } } }, { strictAvailability = true })
+    Harness.assertNotNil(after, afterError)
+    Harness.assertNil(after.bagItems[9001])
+    Harness.assertEqual(0, after.questObjectives[2][1].current)
+    Harness.assertFalse(after.questReadyToTurnIn[2])
+
+    local unknownCount = ToDo.TaskActionSimulator.Apply(state, {
+      kind = "turnin", questID = 1,
+      assumedConsumedItems = { { itemID = 9001 } },
+    }, nil, { strictAvailability = true })
+    Harness.assertNil(unknownCount.bagItems[9001])
+
+    local missing = ToDo.ActionState.Create({
+      level = 10, simulationReady = true, activeQuests = { [1] = true },
+      questReadyToTurnIn = { [1] = true }, bagItems = { [9001] = 1 },
+      captureAvailability = { bagItems = true },
+    })
+    local invalid, _, reason = ToDo.TaskActionSimulator.Apply(missing, {
+      kind = "turnin", questID = 1,
+      assumedConsumedItems = { { itemID = 9001, required = 2 } },
+    }, nil, { strictAvailability = true })
+    Harness.assertNil(invalid)
+    Harness.assertStringContains(reason, "only 1 are in bags")
+  end)
+
+  Harness.test("precollected items are reserved separately for future quests", function()
+    local state = ToDo.ActionState.Create({ level = 10, simulationReady = true })
+    local function collect(current, questID, count)
+      return ToDo.TaskActionSimulator.Apply(current, {
+        kind = "objective", questID = questID, questObjectiveIndex = 1,
+        preQuestCollectible = true, inventoryTracked = true,
+        objectiveItemID = 9001, objectiveRequired = count,
+      }, nil, { strictAvailability = true })
+    end
+    local first, _, err = collect(state, 1, 8)
+    Harness.assertNotNil(first, err)
+    local second, _, secondError = collect(first, 2, 5)
+    Harness.assertNotNil(second, secondError)
+    Harness.assertEqual(13, second.bagItems[9001])
+    local accepted, _, acceptError = ToDo.TaskActionSimulator.Apply(second, {
+      kind = "availableQuest", questID = 2,
+      precollectItemRequirements = { { objectiveID = 1, itemID = 9001, required = 5 } },
+    }, nil, { strictAvailability = true })
+    Harness.assertNotNil(accepted, acceptError)
+    Harness.assertTrue(accepted.questReadyToTurnIn[2])
+    Harness.assertEqual(8, accepted.plannedItemReservations[1][9001])
+    Harness.assertEqual(5, accepted.plannedItemReservations[2][9001])
+    Harness.assertNil(first.plannedItemReservations[2], "reservation writes must not mutate the parent")
+    local turned, _, turnError = ToDo.TaskActionSimulator.Apply(accepted, {
+      kind = "turnin", questID = 2,
+      assumedConsumedItems = { { itemID = 9001, required = 5 } },
+    }, nil, { strictAvailability = true, copyOnWrite = true })
+    Harness.assertNotNil(turned, turnError)
+    Harness.assertNil(turned.plannedItemReservations[2])
+    Harness.assertEqual(8, turned.plannedItemReservations[1][9001])
+    Harness.assertEqual(5, accepted.plannedItemReservations[2][9001])
+  end)
+
   Harness.test("action-state forks share untouched maps and isolate reducer writes", function()
     local state = ToDo.ActionState.Create({
       level = 1,

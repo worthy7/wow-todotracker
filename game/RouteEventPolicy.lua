@@ -302,7 +302,6 @@ function QuestLogTracker:Prime(api)
   self.signature = signature
   self.snapshot = snapshotOrReason
   self.signatures = signatures
-  self.suppressNextQuestLogUpdate = nil
   return true
 end
 
@@ -314,7 +313,6 @@ function QuestLogTracker:Observe(api)
   self.signature = signature
   self.snapshot = snapshotOrReason
   self.signatures = signatures
-  self.suppressNextQuestLogUpdate = nil
   return changed, diff
 end
 
@@ -345,7 +343,6 @@ function QuestLogTracker:ApplyRemoval(questID, eventName)
   self.signatures = type(self.signatures) == "table" and self.signatures or {}
   self.signatures[questID] = nil
   self.signature = composeQuestLogSignature(self.signatures)
-  self.suppressNextQuestLogUpdate = true
   return true, {
     addedQuestIDs = {},
     removedQuestIDs = { [questID] = true },
@@ -367,7 +364,6 @@ function QuestLogTracker:ObserveQuest(api, questID, requirePresent)
   local record, recordSignature, reason = captureQuestLogQuest(api, questID)
   if reason then return nil, nil, reason end
   if requirePresent == true and not record then
-    self.suppressNextQuestLogUpdate = nil
     return false, emptyQuestDiff()
   end
 
@@ -382,30 +378,48 @@ function QuestLogTracker:ObserveQuest(api, questID, requirePresent)
   self.signatures[questID] = recordSignature
   self.signature = composeQuestLogSignature(self.signatures)
   local changed = next(diff.changedQuestIDs) ~= nil
-  self.suppressNextQuestLogUpdate = changed
   return changed, diff
 end
 
-function QuestLogTracker:ClearPendingQuestLogUpdate()
-  self.suppressNextQuestLogUpdate = nil
-end
-
 function QuestLogTracker:ObserveEvent(eventName, api, eventQuestID)
+  local function confirmPending(changed, diff, reason)
+    if type(diff) == "table" and type(self.pendingTurnIns) == "table" then
+      for questID in pairs(self.pendingTurnIns) do
+        if diff.removedQuestIDs[questID] then
+          diff.confirmedTurnInQuestIDs = diff.confirmedTurnInQuestIDs or {}
+          diff.confirmedTurnInQuestIDs[questID] = true
+          self.pendingTurnIns[questID] = nil
+        end
+      end
+    end
+    return changed, diff, reason
+  end
   if eventName == "QUEST_TURNED_IN" then
-    return self:ApplyTurnIn(eventQuestID)
+    local questID = tonumber(eventQuestID)
+    local previous = self.snapshot and self.snapshot[questID]
+    if not previous then
+      return false, emptyQuestDiff()
+    end
+    local record, _, reason = captureQuestLogQuest(api, questID)
+    if reason then return nil, nil, reason end
+    if record then
+      self.pendingTurnIns = self.pendingTurnIns or {}
+      self.pendingTurnIns[questID] = true
+      return false, emptyQuestDiff()
+    end
+    local changed, diff, observeReason = self:ObserveQuest(api, questID, false)
+    if observeReason then return changed, diff, observeReason end
+    if self.pendingTurnIns then self.pendingTurnIns[questID] = nil end
+    diff.confirmedTurnInQuestIDs = { [questID] = true }
+    return changed, diff
   end
   if eventName == "QUEST_REMOVED" then
     return self:ApplyRemoval(eventQuestID, eventName)
   end
-  if eventName == "QUEST_LOG_UPDATE" and self.suppressNextQuestLogUpdate then
-    self.suppressNextQuestLogUpdate = nil
-    return false, emptyQuestDiff()
+  if eventName == "QUEST_ACCEPTED" or eventName == "QUEST_WATCH_UPDATE" then
+    return confirmPending(self:ObserveQuest(api, eventQuestID, eventName == "QUEST_ACCEPTED"))
   end
-  if eventName == "QUEST_ACCEPTED" or eventName == "QUEST_WATCH_UPDATE"
-    or (eventName == "QUEST_LOG_UPDATE" and tonumber(eventQuestID)) then
-    return self:ObserveQuest(api, eventQuestID, eventName == "QUEST_ACCEPTED")
-  end
-  return self:Observe(api)
+  return confirmPending(self:Observe(api))
 end
 
 local questDiffAffectsRouteTasks

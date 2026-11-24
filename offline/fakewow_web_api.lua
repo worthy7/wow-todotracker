@@ -100,8 +100,8 @@ local function validateSettings(value)
     if planningHorizon ~= nil
       and (type(planningHorizon) ~= "number"
         or planningHorizon ~= math.floor(planningHorizon)
-        or planningHorizon < 1 or planningHorizon > 60) then
-      badRequest("Planning horizon must be a whole number from 1 to 60.")
+        or planningHorizon < -60 or planningHorizon > 60) then
+      badRequest("Planning horizon must be a whole number from -60 to 60.")
     end
   end
   return settings
@@ -150,6 +150,40 @@ end
 
 local function appendSearchEvent(record, event)
   if type(event) ~= "table" then return end
+  if event.type == "mapLocations" then
+    if event.reset or not record.map then
+      record.map = { tasks = {}, origin = event.origin, hearthstone = event.hearthstone }
+      record.mapIndex = {}
+    end
+    for _, task in ipairs(event.tasks or {}) do
+      local key = type(task.routeKey) == "string" and task.routeKey
+        or ("anonymous:" .. tostring(#record.map.tasks + 1))
+      local entry = record.mapIndex[key]
+      if not entry then
+        entry = { task = { routeKey = task.routeKey, task = task.task, kind = task.kind,
+          questID = task.questID, objectiveText = task.objectiveText,
+          targetName = task.targetName, progressText = task.progressText,
+          points = {}, noLocation = task.noLocation }, seen = {} }
+        record.mapIndex[key] = entry
+        record.map.tasks[#record.map.tasks + 1] = entry.task
+      end
+      for _, field in ipairs({ "task", "kind", "questID", "objectiveText", "targetName", "progressText" }) do
+        if entry.task[field] == nil then entry.task[field] = task[field] end
+      end
+      for _, point in ipairs(task.points or {}) do
+        local pointKey = tostring(point.c) .. ":" .. tostring(point.x) .. ":" .. tostring(point.y)
+        local existing = entry.seen[pointKey]
+        if not existing then
+          entry.seen[pointKey] = point
+          entry.task.points[#entry.task.points + 1] = point
+        elseif existing.targetName == nil then
+          existing.targetName = point.targetName
+        end
+      end
+    end
+    record.mapRevision = (record.mapRevision or 0) + 1
+    return
+  end
   local sequence = (record.nextEventSequence or 0) + 1
   record.nextEventSequence = sequence
   event = {
@@ -167,6 +201,10 @@ local function appendSearchEvent(record, event)
     lowerBoundPrunes = event.lowerBoundPrunes,
     incumbentBranchPrunes = event.incumbentBranchPrunes,
   }
+  if event.type == "incumbent" then
+    record.bestEvent = event
+    record.mapRevision = (record.mapRevision or 0) + 1
+  end
   local slot = (sequence - 1) % MAX_SEARCH_EVENTS + 1
   record.searchEvents[slot] = event
   record.droppedThroughSequence = math.max(0, sequence - MAX_SEARCH_EVENTS)
@@ -214,17 +252,51 @@ local function execute(path, payload, runtime)
         events[#events + 1] = event
       end
     end
+    local goalSearch = record.snapshot and record.snapshot.summary
+      and record.snapshot.summary.goalSearch
+    local exact
+    if type(goalSearch) == "table" then exact = goalSearch.exact end
     return {
       formatVersion = 1,
       jobID = record.id,
       status = record.status,
+      exact = exact,
+      captureSearchEvents = record.captureSearchEvents,
       events = events,
       latestSequence = record.nextEventSequence or 0,
       droppedThroughSequence = record.droppedThroughSequence or 0,
+      mapRevision = record.mapRevision or 0,
     }
   end
 
+  if path == "/api/plan/map" then
+    local record = job.active or job.latest
+    if not record then return { jobID = nil, status = "idle" } end
+    if not record.map then return { jobID = record.id, status = "waiting" } end
+    local maps = runtime:get_world_geometry()
+    if not maps then return { jobID = record.id, status = "waiting" } end
+    return { jobID = record.id, status = "ready", revision = record.mapRevision,
+      maps = maps, tasks = record.map.tasks, origin = record.map.origin,
+      hearthstone = record.map.hearthstone, bestPath = record.bestEvent and record.bestEvent.path }
+  end
+
   if not isObject(payload) then badRequest("Request body must be a JSON object.") end
+
+  if path == "/api/world" then
+    local minLevel, maxLevel = payload.minLevel, payload.maxLevel
+    if type(minLevel) ~= "number" or type(maxLevel) ~= "number"
+      or minLevel ~= math.floor(minLevel) or maxLevel ~= math.floor(maxLevel)
+      or minLevel < 1 or maxLevel > 100 or minLevel > maxLevel then
+      badRequest("Quest level range must be whole numbers from 1 to 100, lowest first.")
+    end
+    if type(payload.includeUnknown) ~= "boolean" then
+      badRequest("includeUnknown must be a boolean.")
+    end
+    if payload.includePvP ~= nil and type(payload.includePvP) ~= "boolean" then
+      badRequest("includePvP must be a boolean.")
+    end
+    return runtime:get_world_catalog(minLevel, maxLevel, payload.includeUnknown, payload.includePvP == true)
+  end
 
   if path == "/api/plan/cancel" then
     if not job.active then
@@ -301,6 +373,7 @@ local function execute(path, payload, runtime)
       id = job.nextID,
       status = "running",
       progress = "Starting the plan build...",
+      captureSearchEvents = captureEvents,
       startedAt = os.clock(),
       stepper = stepper,
       searchEvents = {},
@@ -432,7 +505,7 @@ end
 function API.Handle(path, payload, runtime)
   local requestRuntime = runtime
   if job.active and path ~= "/api/plan" and path ~= "/api/plan/job"
-    and path ~= "/api/plan/events" and path ~= "/api/plan/cancel"
+    and path ~= "/api/plan/events" and path ~= "/api/plan/map" and path ~= "/api/plan/cancel"
     and path ~= "/api/plan/pause" and path ~= "/api/plan/resume" then
     if not job.interactionRuntime then
       job.interactionRuntime = service.NewRuntime()

@@ -720,7 +720,7 @@ local function questLogRows()
   return rows, #warnings > 0 and table.concat(warnings, " ") or nil
 end
 
-local function completedQuestSet(game, questIDs)
+local function completedQuestFlags(game, questIDs)
   local api = type(game) == "table" and game.C_QuestLog
   local getAll = type(api) == "table" and api.GetAllCompletedQuestIDs
   local completed = {}
@@ -753,6 +753,17 @@ local function completedQuestSet(game, questIDs)
     end
   end
   return completed
+end
+
+local function completedQuestSet(game, questIDs)
+  local completed, reason = completedQuestFlags(game, questIDs)
+  -- Repeatable hand-ins the client never flags, saved from QUEST_TURNED_IN.
+  local observed = completed and type(ToDo.ObservedTurnIns) == "function"
+    and ToDo.ObservedTurnIns()
+  for questID in pairs(type(observed) == "table" and observed or {}) do
+    completed[questID] = true
+  end
+  return completed, reason
 end
 
 local function currentAvailableQuestSet()
@@ -1448,7 +1459,7 @@ local TAB_COLUMNS = {
   quests = {
     { key = "taskID", label = "Planner task ID", width = 180 },
     { key = "quest", label = "Task", width = 230 },
-    { key = "taskKind", label = "Kind", width = 85 },
+    { key = "taskKind", label = "Kind", width = 125 },
     { key = "statusText", label = "Status", width = 150 },
     { key = "location", label = "Location", width = 220 },
     { key = "progress", label = "Progress", width = 75 },
@@ -1668,6 +1679,16 @@ local function updateTargetOptions()
   end
   if plannerSnapshotLoading then window.taskGroupingButton:Disable()
   else window.taskGroupingButton:Enable() end
+  local itemSources = ToDo.RouteSettings.NormalizeQuestObjectiveFallback(
+    options.questObjectiveFallback)
+  for _, option in ipairs(ToDo.RouteSettings.QuestObjectiveFallbacks) do
+    if option.id == itemSources then
+      window.itemSourcesButton:SetText("Items: " .. option.label)
+    end
+  end
+  window.itemSourcesButton:SetShown(activeTab == "quests")
+  window.itemSourcesButton:SetEnabled(not plannerSnapshotLoading)
+  window.autoOptimizeCheck:SetChecked(options.autoOptimize ~= false)
   return levelMode
 end
 
@@ -1725,7 +1746,7 @@ local function updateGoalFilters()
   window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
   window.scroll:ClearAllPoints()
   window.scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -(headerOffset + 24))
-  window.scroll:SetPoint("BOTTOMRIGHT", window.buildRouteButton, "TOPRIGHT", 0, 8)
+  window.scroll:SetPoint("BOTTOMRIGHT", window.buildRouteButton, "TOPRIGHT", 0, 36)
 
   for _, button in pairs(window.probeButtons) do button:Hide() end
   window.viewBlacklistButton:SetShown(activeTab == "quests")
@@ -1735,6 +1756,99 @@ local function updateGoalFilters()
   window.loadAllButton:SetShown(status == "notStarted")
   window.loadAllButton:SetEnabled(status ~= "loading")
   window.loadAllButton:SetText(status == "loading" and "Loading..." or "Load all")
+end
+
+local function currentAbandonRecommendation(questID)
+  local inputs = ToDo.RoutePlannerInputSnapshot
+  if not plannerRows or plannerSnapshotDirty or plannerSnapshotLoading
+    or type(inputs) == "table" and inputs.staleReason then
+    return nil, "Reload Target Goals before abandoning this quest."
+  end
+  for _, row in ipairs(plannerRows.recommendations or {}) do
+    if row.abandonQuestID == questID then return row end
+  end
+  return nil, "This quest is no longer an abandon recommendation."
+end
+
+local function liveAbandonQuest(questID)
+  local game = wow()
+  local api = type(game) == "table" and game.C_QuestLog
+  if type(api) ~= "table" or type(api.GetLogIndexForQuestID) ~= "function"
+    or type(api.GetInfo) ~= "function" or type(api.SetSelectedQuest) ~= "function"
+    or type(api.SetAbandonQuest) ~= "function" or type(api.GetAbandonQuest) ~= "function"
+    or type(api.AbandonQuest) ~= "function" then
+    return nil, "The quest abandonment API is unavailable on this client."
+  end
+  local ok, index = pcall(api.GetLogIndexForQuestID, questID)
+  if not ok then return nil, "Could not locate quest #" .. questID .. ": " .. tostring(index) end
+  if not tonumber(index) or tonumber(index) <= 0 then
+    return nil, "Quest #" .. questID .. " is no longer in the quest log."
+  end
+  local readOK, info = pcall(api.GetInfo, index)
+  if not readOK then return nil, "Could not read quest #" .. questID .. ": " .. tostring(info) end
+  if type(info) ~= "table" or tonumber(info.questID) ~= questID then
+    return nil, "The quest log entry no longer matches quest #" .. questID .. "."
+  end
+  return api
+end
+
+local function reportAbandonError(reason)
+  if window and window.status then window.status:SetText(tostring(reason)) end
+  if type(ToDo.LogDiagnostic) == "function" then
+    ToDo.LogDiagnostic("Abandon quest", tostring(reason))
+  end
+end
+
+local function confirmAbandonQuest(frame, data)
+  data = data or frame and frame.data
+  local questID = type(data) == "table" and tonumber(data.questID)
+  if not questID then return reportAbandonError("The quest to abandon is unavailable.") end
+  local recommendation, reason = currentAbandonRecommendation(questID)
+  if not recommendation then return reportAbandonError(reason) end
+  local api
+  api, reason = liveAbandonQuest(questID)
+  if not api then return reportAbandonError(reason) end
+  local selected, selectError = pcall(api.SetSelectedQuest, questID)
+  if not selected then return reportAbandonError("Could not select the quest: " .. tostring(selectError)) end
+  local marked, markError = pcall(api.SetAbandonQuest)
+  if not marked then return reportAbandonError("Could not prepare abandonment: " .. tostring(markError)) end
+  local readOK, target = pcall(api.GetAbandonQuest)
+  if not readOK or tonumber(target) ~= questID then
+    return reportAbandonError("The game did not confirm the intended quest for abandonment.")
+  end
+  local requested, abandonError = pcall(api.AbandonQuest)
+  if not requested then return reportAbandonError("Could not abandon the quest: " .. tostring(abandonError)) end
+  if window and window.status then
+    window.status:SetText("Abandon requested for quest #" .. questID .. "; awaiting quest-log confirmation.")
+  end
+end
+
+local function requestAbandonQuest(row)
+  local questID = type(row) == "table" and tonumber(row.abandonQuestID)
+  if not questID then return reportAbandonError("The quest to abandon is unavailable.") end
+  local recommendation, reason = currentAbandonRecommendation(questID)
+  if not recommendation then return reportAbandonError(reason) end
+  local api
+  api, reason = liveAbandonQuest(questID)
+  if not api then return reportAbandonError(reason) end
+  local game = wow()
+  if type(game.StaticPopupDialogs) ~= "table" or type(game.StaticPopup_Show) ~= "function" then
+    return reportAbandonError("Quest abandonment confirmation is unavailable.")
+  end
+  game.StaticPopupDialogs.TODOTRACKER_ABANDON_QUEST = {
+    text = "Abandon %s?\nQuest progress and quest items may be lost.",
+    button1 = "Abandon",
+    button2 = game.CANCEL or "Cancel",
+    OnAccept = confirmAbandonQuest,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+  }
+  local ok, popup = pcall(game.StaticPopup_Show, "TODOTRACKER_ABANDON_QUEST",
+    recommendation.quest .. " (#" .. questID .. ")", nil, { questID = questID })
+  if not ok or not popup then
+    return reportAbandonError("Could not display the abandonment confirmation: " .. tostring(popup))
+  end
 end
 
 local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height)
@@ -1771,6 +1885,19 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
       rowFrame.mapButton:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", placement.offset, -9)
       rowFrame.mapButton:SetSize(placement.width, 24)
       rowFrame.mapButton:Show()
+    elseif column.key == "taskKind" and row.abandonQuestID then
+      if rowFrame.cells[columnIndex] then rowFrame.cells[columnIndex]:Hide() end
+      if not rowFrame.abandonQuestButton then
+        rowFrame.abandonQuestButton = CreateFrame("Button", nil, rowFrame, "UIPanelButtonTemplate")
+        rowFrame.abandonQuestButton:SetText("Abandon")
+        rowFrame.abandonQuestButton:SetScript("OnClick", function()
+          requestAbandonQuest(rowFrame.row)
+        end)
+      end
+      rowFrame.abandonQuestButton:ClearAllPoints()
+      rowFrame.abandonQuestButton:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", placement.offset, -9)
+      rowFrame.abandonQuestButton:SetSize(placement.width, 24)
+      rowFrame.abandonQuestButton:Show()
     else
       local cell = rowFrame.cells[columnIndex]
       if not cell then
@@ -1779,6 +1906,9 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
         cell:SetJustifyV("TOP")
         cell:SetWordWrap(true)
         rowFrame.cells[columnIndex] = cell
+      end
+      if not row.abandonQuestID and rowFrame.abandonQuestButton then
+        rowFrame.abandonQuestButton:Hide()
       end
       cell:ClearAllPoints()
       cell:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", placement.offset, -5)
@@ -1820,7 +1950,9 @@ local function updatePlanStatus()
   if window.refreshButton then
     window.refreshButton:SetText(plannerSnapshotLoading and "Loading..."
       or hasRows and "Reload tasks" or "Load tasks")
-    if buildState.active or plannerSnapshotLoading then window.refreshButton:Disable()
+    if buildState.active and not buildState.paused or plannerSnapshotLoading
+      or buildState.pauseRequested or buildState.cancelRequested then
+      window.refreshButton:Disable()
     else window.refreshButton:Enable() end
   end
   if window.buildRouteButton then
@@ -1905,6 +2037,185 @@ local function taskRequirementsText(task)
     and table.concat(task.requiredStopKeys, ", ") or ""
 end
 
+function Explorer.PrebuildAbandonRecommendations(snapshot)
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  if type(context) ~= "table" or context.allTasksTarget ~= true then return {} end
+  local state = context.goalState
+  if type(state) ~= "table" or type(state.activeQuests) ~= "table"
+    or type(state.questObjectives) ~= "table" or type(snapshot.tasks) ~= "table" then
+    return nil, "Quest progress is unavailable for pre-build abandon suggestions."
+  end
+  local sources = ToDo.QuestieSources
+  if type(sources) ~= "table" or type(sources.QuestStarterPoints) ~= "function" then
+    return nil, "Quest starter locations are unavailable for pre-build abandon suggestions."
+  end
+  local settings = type(context.settings) == "table" and context.settings or {}
+  local radius = ToDo.RouteSettings.NormalizeAreaSweepYards(settings.areaSweepYards)
+    or ToDo.GoalPlanner.DEFAULT_AREA_SWEEP_YARDS
+  local grid, heldTasks = {}, {}
+  local function cellKey(c, x, y)
+    return tostring(c) .. ":" .. tostring(x) .. ":" .. tostring(y)
+  end
+  local function usable(point)
+    return type(point) == "table" and finiteNumber(point.c)
+      and finiteNumber(point.x) and finiteNumber(point.y)
+      and point.questieDungeonEntrance ~= true
+  end
+  for _, task in ipairs(snapshot.tasks) do
+    if type(task) == "table" and task.goalOptional ~= true and task.noLocation ~= true then
+      local questID = tonumber(task.questID or task.bookQuestID)
+      if questID and state.activeQuests[questID] and not heldTasks[questID] then
+        heldTasks[questID] = task.questTitle or task.name or ("Quest #" .. questID)
+      end
+      local function addPoint(point)
+        if usable(point) then
+          local key = cellKey(point.c, math.floor(point.x / radius), math.floor(point.y / radius))
+          grid[key] = grid[key] or {}
+          grid[key][#grid[key] + 1] = { point = point, task = task, questID = questID }
+        end
+      end
+      if type(task.point) == "table" then addPoint(task.point) end
+      for _, point in ipairs(task.routeCandidates or task.points or {}) do addPoint(point) end
+    end
+  end
+  local timers = type(ToDo.QuestRoute) == "table"
+    and type(ToDo.QuestRoute.ReadQuestTimers) == "function"
+    and ToDo.QuestRoute.ReadQuestTimers(wow()) or {}
+  local recommendations, missingStarters, starterError = {}, 0, nil
+  for questID, title in pairs(heldTasks) do
+    local objectives = state.questObjectives[questID]
+    local unprogressed = type(objectives) == "table" and next(objectives) ~= nil
+      and not (state.questReadyToTurnIn and state.questReadyToTurnIn[questID])
+      and not timers[questID]
+    if unprogressed then
+      for _, progress in pairs(objectives) do
+        local current = type(progress) == "table"
+          and tonumber(progress.current or progress.numFulfilled)
+        if not finiteNumber(current) or current ~= 0
+          or progress.complete == true or progress.finished == true then
+          unprogressed = false
+          break
+        end
+      end
+    end
+    if unprogressed then
+      local points, reason = sources.QuestStarterPoints(wow(), questID, true)
+      if type(points) ~= "table" then
+        return nil, "Could not read quest starter locations: " .. tostring(reason)
+      end
+      if #points == 0 then
+        missingStarters = missingStarters + 1
+        starterError = starterError or reason
+      end
+      local bestDistance, bestTask, bestPoint
+      for _, point in ipairs(points) do
+        if usable(point) and (point.locationEntityType == "npc"
+          or point.locationEntityType == "object") then
+          local x, y = math.floor(point.x / radius), math.floor(point.y / radius)
+          for dx = -1, 1 do
+            for dy = -1, 1 do
+              for _, entry in ipairs(grid[cellKey(point.c, x + dx, y + dy)] or {}) do
+                if entry.questID ~= questID then
+                  local distance = ToDo.WorldGeometry.Distance(point, entry.point)
+                  if distance and distance <= radius
+                    and (not bestDistance or distance < bestDistance) then
+                    bestDistance, bestTask, bestPoint = distance, entry.task, point
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      if bestDistance then
+        recommendations[#recommendations + 1] = {
+          questID = questID, title = title, distance = bestDistance,
+          starterPoint = bestPoint,
+          starter = bestPoint.targetName or bestPoint.name or "quest giver",
+          nearbyTask = bestTask.questTitle or bestTask.bookName or bestTask.name
+            or bestTask.objectiveText or "another task",
+        }
+      end
+    end
+  end
+  table.sort(recommendations, function(a, b)
+    return a.distance == b.distance and a.questID < b.questID or a.distance < b.distance
+  end)
+  return recommendations, missingStarters > 0
+    and (tostring(missingStarters) .. " held quests have no known pickup location."
+      .. (starterError and (" " .. tostring(starterError)) or "")) or nil
+end
+
+function Explorer.ProjectRecommendedAbandons(snapshot)
+  local recommendations, warning = Explorer.PrebuildAbandonRecommendations(snapshot)
+  if type(recommendations) ~= "table" then return nil, nil, warning end
+  if #recommendations == 0 then return snapshot, recommendations, warning end
+  local discovery = ToDo.GoalQuestDiscovery
+  if type(discovery) ~= "table" or type(discovery.ProjectAbandons) ~= "function" then
+    return nil, nil, "Cached quest-stage projection is unavailable."
+  end
+  local projected, accepted, rejected = discovery.ProjectAbandons(snapshot, recommendations)
+  if not projected then return nil, nil, accepted end
+  if #rejected > 0 then
+    local parts = {}
+    for _, item in ipairs(rejected) do
+      parts[#parts + 1] = "Quest #" .. tostring(item.questID) .. ": " .. item.reason
+    end
+    local message = "Some nearby quests cannot safely be assumed abandoned: "
+      .. table.concat(parts, " ")
+    warning = warning and (warning .. " " .. message) or message
+  end
+  return projected, accepted, warning
+end
+
+-- Quests dropped before the search starts, so the player can see why a goal
+-- will not appear in the route: a mutually exclusive alternative was kept, or
+-- a required task can never be planned.
+function Explorer.PreSearchExclusionRows(snapshot)
+  local rows, seen = {}, {}
+  local function add(questID, title, statusText, details, exclusive)
+    questID = tonumber(questID)
+    if not questID or seen[questID] then return end
+    seen[questID] = true
+    title = tostring(title or ("Quest #" .. tostring(questID)))
+    rows[#rows + 1] = {
+      taskID = "excluded:" .. tostring(questID),
+      questID = questID,
+      quest = title,
+      taskKind = "excluded",
+      statusText = statusText,
+      location = "Not planned",
+      hasLocation = false,
+      plannerDetails = details,
+      -- Right-click can blacklist the quest, or choose an excluded alternative.
+      plannerTask = {
+        kind = "availableQuest", questID = questID, questTitle = title,
+        exclusiveAlternatives = exclusive
+          and { { questID = questID, questTitle = title } } or nil,
+      },
+    }
+  end
+  for _, task in ipairs(type(snapshot) == "table" and type(snapshot.tasks) == "table"
+      and snapshot.tasks or {}) do
+    for _, alternative in ipairs(type(task) == "table"
+        and type(task.exclusiveAlternatives) == "table" and task.exclusiveAlternatives or {}) do
+      add(alternative.questID, alternative.questTitle, "Excluded · exclusive choice",
+        ("Mutually exclusive with %s #%s, which is planned. Right-click to do this quest instead.")
+          :format(tostring(task.questTitle), tostring(task.questID)), true)
+    end
+  end
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  local discovery = type(context) == "table" and context.discovery
+  for _, row in ipairs(type(discovery) == "table"
+      and type(discovery.unplannableQuests) == "table" and discovery.unplannableQuests or {}) do
+    add(row.questID, row.questTitle, "Excluded · cannot be planned",
+      "Needs " .. tostring(row.blockedKey)
+        .. ", which no planned task provides (missing data or a circular requirement).")
+  end
+  table.sort(rows, function(a, b) return a.questID < b.questID end)
+  return rows
+end
+
 local function plannerRowsByTab(snapshot)
   if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
     return nil, "The planner task snapshot is unavailable."
@@ -1937,7 +2248,8 @@ local function plannerRowsByTab(snapshot)
         seenTaskIDs[taskID] = true
         local title = task.objectiveText or task.questTitle or task.name
           or task.dungeonName or task.location or "Planner task"
-        if task.kind == "objective" and task.questTitle and task.objectiveText then
+        if (task.kind == "objective" or task.kind == "craftReagent" or task.kind == "craft")
+          and task.questTitle and task.objectiveText then
           title = task.title or (task.questTitle .. ": " .. task.objectiveText)
         elseif task.kind == "bookPickup" then
           title = "Pick up: " .. tostring(task.bookName or task.questTitle or "Library book")
@@ -1997,6 +2309,52 @@ local function plannerRowsByTab(snapshot)
     end)
     for _, row in ipairs(tabRows) do row.sourceOrder = nil end
   end
+  rows.excluded = Explorer.PreSearchExclusionRows(snapshot)
+  local _, recommendations, recommendationWarning = Explorer.ProjectRecommendedAbandons(snapshot)
+  rows.recommendationWarning = recommendationWarning
+  rows.recommendationsAvailable = type(recommendations) == "table"
+  rows.recommendationsEnabled = type(snapshot.planningContext) == "table"
+    and snapshot.planningContext.allTasksTarget == true
+  rows.recommendationCount = recommendations and #recommendations or 0
+  rows.recommendations = {}
+  if rows.recommendationsEnabled then
+    rows.recommendations[#rows.recommendations + 1] = {
+      taskID = "RECOMMENDED ABANDONS",
+      quest = "Optional: abandoning frees a log slot; the plan keeps these quests",
+      statusText = "Abandon manually",
+    }
+    for _, candidate in ipairs(recommendations or {}) do
+      rows.recommendations[#rows.recommendations + 1] = {
+        taskID = "Quest #" .. candidate.questID,
+        questID = candidate.questID,
+        abandonQuestID = candidate.questID,
+        quest = candidate.title,
+        taskKind = "Abandon?",
+        statusText = "No objective progress",
+        location = string.format("%s: %.0f yd from %s", candidate.starter,
+          candidate.distance, candidate.nearbyTask),
+        plannerDetails = "The route keeps this quest. If you abandon it, Target Goals are updated and the route must be rebuilt.",
+      }
+    end
+    if not recommendations or #recommendations == 0 then
+      rows.recommendations[#rows.recommendations + 1] = {
+        taskID = "Recommendations",
+        quest = recommendations and "No eligible nearby quests found."
+          or "Could not evaluate abandon recommendations.",
+        abandonDetails = recommendations
+          and "Suggestions require a held quest with known zero progress, a nearby enabled pickup, complete cached stages, and current reacceptance eligibility."
+          or recommendationWarning,
+      }
+    end
+    if recommendationWarning then
+      rows.recommendations[#rows.recommendations + 1] = {
+        taskID = "Warning",
+        quest = recommendationWarning,
+        plannerDetails = recommendationWarning,
+        abandonDetails = recommendationWarning,
+      }
+    end
+  end
   return rows
 end
 
@@ -2008,6 +2366,15 @@ local function acquireRowFrame(slot)
   rowFrame.bg:SetAllPoints()
   rowFrame.cells = {}
   rowFrame:EnableMouse(true)
+  rowFrame:SetScript("OnEnter", function(self)
+    local details = self.row and self.row.abandonDetails
+    if not details then return end
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Recommended abandons", 1, 1, 1)
+    GameTooltip:AddLine(details, 0.8, 0.8, 0.8, true)
+    GameTooltip:Show()
+  end)
+  rowFrame:SetScript("OnLeave", function() GameTooltip:Hide() end)
   rowFrame:SetScript("OnMouseUp", function(self, button)
     if button ~= "RightButton" then return end
     local menu = ToDo.TaskContextMenu
@@ -2087,6 +2454,8 @@ render = function()
   window.sourceNote:Show()
   window.refreshButton:SetText(plannerRows and "Reload tasks" or "Load tasks")
   if not plannerRows then
+    window.abandonButton:SetText("Abandons: load tasks")
+    window.abandonButton:Disable()
     visibleList = { rows = {} }
     for _, rowFrame in ipairs(rowFrames) do rowFrame:Hide() end
     window.entryStatusText = lastError and ("Could not load planner tasks: "
@@ -2101,6 +2470,32 @@ render = function()
 
   local lastRows = plannerRows[activeTab] or {}
   local displayRows = isQuestPage and filterQuestRows(lastRows, questSearchText) or lastRows
+  local displayTaskCount = #displayRows
+  local plannerInputs = ToDo.RoutePlannerInputSnapshot
+  local snapshotStale = plannerSnapshotDirty or plannerSnapshotLoading
+    or type(plannerInputs) == "table" and plannerInputs.staleReason
+  if snapshotStale then
+    window.abandonButton:SetText("Abandons: reload tasks")
+    window.abandonButton:Disable()
+  elseif not plannerRows.recommendationsEnabled then
+    window.abandonButton:SetText("Abandons: all-tasks only")
+    window.abandonButton:Disable()
+  else
+    local label = not plannerRows.recommendationsAvailable and "unavailable"
+      or plannerRows.recommendationCount == 0 and "none"
+      or tostring(plannerRows.recommendationCount) .. " suggested"
+    if plannerRows.recommendationWarning then label = label .. " (warning)" end
+    window.abandonButton:SetText("Abandons: " .. label)
+    window.abandonButton:Enable()
+  end
+  if isQuestPage and not snapshotStale and not questSearchText:match("%S")
+    and (#plannerRows.recommendations > 0 or #(plannerRows.excluded or {}) > 0) then
+    local combined = {}
+    for _, row in ipairs(displayRows) do combined[#combined + 1] = row end
+    for _, row in ipairs(plannerRows.excluded or {}) do combined[#combined + 1] = row end
+    for _, row in ipairs(plannerRows.recommendations) do combined[#combined + 1] = row end
+    displayRows = combined
+  end
 
   visibleList = { rows = displayRows, columns = columns, layout = layout }
   local listHeight = #displayRows * ROW_HEIGHT
@@ -2125,10 +2520,12 @@ render = function()
     window.empty:Hide()
   end
   local entryCount = isQuestPage and questSearchText:match("%S")
-    and (tostring(#displayRows) .. " of " .. tostring(#lastRows) .. " planner tasks")
-    or (tostring(#displayRows) .. " planner tasks")
+    and (tostring(displayTaskCount) .. " of " .. tostring(#lastRows) .. " planner tasks")
+    or (tostring(displayTaskCount) .. " planner tasks")
   window.entryStatusText = entryCount
     .. (lastWarning and ("; " .. lastWarning) or "")
+    .. (plannerRows.recommendationWarning
+      and ("; " .. plannerRows.recommendationWarning) or "")
     .. (type(lastRefreshedAt) == "string" and lastRefreshedAt ~= ""
       and ("; refreshed " .. lastRefreshedAt) or "")
   updatePlanStatus()
@@ -2214,8 +2611,23 @@ loadPlannerTasks = function(buildAfterLoad)
   local buildState = type(routeAnalysis.GetBuildState) == "function"
     and routeAnalysis.GetBuildState() or {}
   if buildState.active then
-    window.status:SetText("Wait for the route build to finish before reloading Target Goals.")
-    return
+    if not buildState.paused and not buildState.cancelRequested then
+      window.status:SetText("Pause the route build before reloading Target Goals.")
+      return
+    end
+    if buildState.paused and not buildState.pauseRequested
+      and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
+      routeAnalysis.CancelBuildForSettingsChange(
+        "Reloading Target Goals. Build a new route when tasks are loaded.")
+      buildState = routeAnalysis.GetBuildState()
+    end
+    if buildState.active then
+      -- The worker may not stop synchronously (for example, in combat).
+      window.status:SetText(
+        "Stopping the paused route build before reloading Target Goals...")
+      ToDo.Ports.After(0.25, function() loadPlannerTasks(buildAfterLoad) end)
+      return
+    end
   end
   plannerSnapshotLoadGeneration = plannerSnapshotLoadGeneration + 1
   local generation = plannerSnapshotLoadGeneration
@@ -2470,8 +2882,8 @@ local function createWindow()
   window.horizonLabel:SetJustifyH("LEFT")
   window.horizonInput = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
   window.horizonInput:SetAutoFocus(false)
-  window.horizonInput:SetNumeric(true)
-  window.horizonInput:SetMaxLetters(2)
+  window.horizonInput:SetNumeric(false)
+  window.horizonInput:SetMaxLetters(3)
   window.horizonInput:SetSize(38, 22)
   window.horizonInput:SetPoint("LEFT", window.horizonLabel, "RIGHT", 4, 0)
   window.horizonInput:SetScript("OnEnterPressed", function(edit)
@@ -2508,6 +2920,22 @@ local function createWindow()
     GameTooltip:Show()
   end)
   window.taskGroupingButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.itemSourcesButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.itemSourcesButton:SetSize(210, 22)
+  window.itemSourcesButton:SetPoint("LEFT", window.taskGroupingButton, "RIGHT", 6, 0)
+  window.itemSourcesButton:SetScript("OnClick", function()
+    markTargetGoalOptionsChanged(ToDo.RouteAnalysis.CycleQuestItemSources)
+  end)
+  window.itemSourcesButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Quest item sources", 1, 1, 1)
+    GameTooltip:AddLine("Which acquisition methods quest item objectives may use: Questie mob/object drops, Auction Houses, and crafting with recipes captured from your profession windows.",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine("With all sources, the optimizer picks the candidate with the least added travel time.",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:Show()
+  end)
+  window.itemSourcesButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.targetDescription = window:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
   window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -131)
@@ -2576,6 +3004,49 @@ local function createWindow()
     if built == false then
       window.status:SetText(tostring(buildError or "Could not build from Target Goals."))
     end
+  end)
+  window.autoOptimizeCheck = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
+  window.autoOptimizeCheck:SetSize(22, 22)
+  window.autoOptimizeCheck:SetPoint("BOTTOMLEFT", window.buildRouteButton, "TOPLEFT", 0, 6)
+  window.autoOptimizeCheck.label = window.autoOptimizeCheck:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.autoOptimizeCheck.label:SetPoint("LEFT", window.autoOptimizeCheck, "RIGHT", 2, 0)
+  window.autoOptimizeCheck.label:SetText("Auto optimize")
+  window.autoOptimizeCheck:SetScript("OnClick", function(self)
+    local changed, reason = ToDo.RouteAnalysis.SetAutoOptimize(self:GetChecked() == true)
+    render()
+    if changed == nil then
+      window.status:SetText(tostring(reason or "Could not change automatic optimization."))
+    end
+  end)
+  window.autoOptimizeCheck:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Auto optimize", 1, 1, 1)
+    GameTooltip:AddLine("Checked: keep improving after finding a valid complete route.",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:AddLine("Unchecked: pause at the first complete route. Resume continues the same search. All requirements still apply.",
+      0.8, 0.8, 0.8, true)
+    GameTooltip:Show()
+  end)
+  window.autoOptimizeCheck:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.abandonButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.abandonButton:SetSize(220, 24)
+  window.abandonButton:SetPoint("BOTTOMLEFT", window, "BOTTOMLEFT", 16, 12)
+  window.abandonButton:SetScript("OnClick", function()
+    local inputs = ToDo.RoutePlannerInputSnapshot
+    if not plannerRows or not plannerRows.recommendationsEnabled
+      or plannerSnapshotDirty or plannerSnapshotLoading
+      or type(inputs) == "table" and inputs.staleReason then return end
+    activeTab = "quests"
+    questSearchText = ""
+    window.questSearch:SetText("")
+    window.questSearch:ClearFocus()
+    render()
+    local offset = (#plannerRows.quests + #(plannerRows.excluded or {})) * ROW_HEIGHT
+    local range = window.scroll.GetVerticalScrollRange
+      and tonumber(window.scroll:GetVerticalScrollRange())
+    window.scroll:SetVerticalScroll(range and math.min(offset, range) or offset)
+    layoutVisibleRows()
   end)
   window.viewBlacklistButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.viewBlacklistButton:SetSize(108, 24)
@@ -2665,7 +3136,7 @@ local function createWindow()
 
   window.scroll = CreateFrame("ScrollFrame", nil, window, "UIPanelScrollFrameTemplate")
   window.scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -184)
-  window.scroll:SetPoint("BOTTOMRIGHT", window.buildRouteButton, "TOPRIGHT", 0, 8)
+  window.scroll:SetPoint("BOTTOMRIGHT", window.buildRouteButton, "TOPRIGHT", 0, 36)
   window.content = CreateFrame("Frame", nil, window.scroll)
   window.content:SetSize(840, 1)
   window.scroll:SetScrollChild(window.content)
@@ -2707,7 +3178,7 @@ function Explorer.Refresh()
 end
 
 function Explorer.UpdateRouteStatus()
-  updatePlanStatus()
+  if window and window:IsShown() then render() else updatePlanStatus() end
 end
 
 function Explorer.SelectTab(tabID)

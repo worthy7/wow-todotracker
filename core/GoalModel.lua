@@ -32,7 +32,8 @@ function GoalModel.NormalizePlan(value)
   local normalizedConstraints = ToDo.RouteConstraints.Normalize({
     planningHorizonLevels = rawPlanningHorizon,
   })
-  local planningHorizonValid = integer(rawPlanningHorizon, 1, MAX_LEVEL)
+  local planningHorizonValid =
+    ToDo.RouteConstraints.IsValidPlanningHorizon(rawPlanningHorizon)
   local plan = {
     goals = {},
     nextID = 1,

@@ -96,17 +96,28 @@ end
 function Harness.run(testFilter)
   local passed, failed = 0, 0
   local selected = 0
+  local collectedHeapKB = collectgarbage("count")
 
   for _, test in ipairs(Harness.tests) do
     if testFilter == nil or test.name == testFilter then
       selected = selected + 1
+      local started = os.clock()
       local ok, err = xpcall(test.callback, traceback)
+      -- Real-data suites retain large runtimes; collecting after tests that grew
+      -- the heap keeps the next route build's peak within 32-bit Lua's address
+      -- space. Small tests skip the full sweep over the retained master data.
+      if collectgarbage("count") - collectedHeapKB > 32 * 1024 then
+        collectgarbage("collect")
+        collectedHeapKB = collectgarbage("count")
+      end
+      local elapsed = os.clock() - started
+      local timing = elapsed >= 1 and string.format(" (%.1fs)", elapsed) or ""
       if ok then
         passed = passed + 1
-        io.write("PASS ", test.name, "\n")
+        io.write("PASS ", test.name, timing, "\n")
       else
         failed = failed + 1
-        io.write("FAIL ", test.name, "\n", tostring(err), "\n")
+        io.write("FAIL ", test.name, timing, "\n", tostring(err), "\n")
       end
     end
   end

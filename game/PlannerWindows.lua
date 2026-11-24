@@ -17,7 +17,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local TaskSourceIcon = actions.TaskSourceIcon
   local DurationText = actions.DurationText
   local ToggleRouteDisplay = actions.ToggleRouteDisplay
-  local CycleQuestObjectiveFallback = actions.CycleQuestObjectiveFallback
   local CaptureCharacterSnapshot = actions.CaptureCharacterSnapshot
 
   local MIN_WIDTH, MIN_HEIGHT = 340, 420
@@ -256,6 +255,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         and "Blacklist class skill" or "Blacklist quest", function()
           IgnoreTask(step, report)
         end)
+      for _, alternative in ipairs(type(step.exclusiveAlternatives) == "table"
+          and step.exclusiveAlternatives or {}) do
+        root:CreateButton("Do instead: " .. tostring(alternative.questTitle
+            or ("Quest #" .. tostring(alternative.questID))), function()
+          local chosen, reason = ToDo.AvailableQuest.ChooseExclusiveQuest(alternative.questID)
+          report(chosen and "Quest choice saved. Reload tasks, then build a new route."
+            or tostring(reason))
+        end)
+      end
     end)
     return true
   end
@@ -311,6 +319,219 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return ToDo.RouteOrdering.TaskLabels(step, RouteTaskLocation(step))
   end
 
+  local routeMap = { pins = {}, enabled = false }
+
+  local function DrawRouteMap()
+    if ToDo.Ports.InCombat() then return end
+    local mapwise = ToDo.Ports.Get("mapwise")
+    local map = type(mapwise) == "table" and mapwise.Map
+    local projector = type(mapwise) == "table" and mapwise.RouteUI
+    local view = type(map) == "table" and map.view
+    if not routeMap.enabled or not view
+      or not map.canvas or not projector
+      or type(projector.Projection) ~= "function" then
+      for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+      return
+    end
+    if not routeMap.overlay then
+      routeMap.overlay = CreateFrame("Frame", nil, view)
+      routeMap.overlay:EnableMouse(false)
+      routeMap.overlay:SetScript("OnUpdate", function(self, elapsed)
+        self.elapsed = (self.elapsed or 0) + elapsed
+        if routeMap.cache and routeMap.cache.unprojected then
+          self.retryElapsed = (self.retryElapsed or 0) + elapsed
+          if self.retryElapsed >= 2 then
+            self.retryElapsed = 0
+            routeMap.cache = nil
+          end
+        else
+          self.retryElapsed = 0
+        end
+        if self.elapsed >= 0.2 then
+          self.elapsed = 0
+          DrawRouteMap()
+        end
+      end)
+    elseif routeMap.overlay:GetParent() ~= view then
+      routeMap.overlay:SetParent(view)
+    end
+    local overlay = routeMap.overlay
+    overlay:ClearAllPoints()
+    overlay:SetAllPoints(view)
+    overlay:SetFrameLevel(view:GetFrameLevel() + 4)
+    overlay:Show()
+    if not map.rect then
+      for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+      routeMap.cache = nil
+      return
+    end
+    local width, height, scale = map.canvas:GetWidth(), map.canvas:GetHeight(), map.scale
+    if not Number(width) or not Number(height) or width <= 0 or height <= 0
+      or not Number(scale) or scale <= 0 then
+      for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+      routeMap.cache = nil
+      return
+    end
+    local cache = routeMap.cache
+    local paper = mapwise.PaperAtlas and mapwise.PaperAtlas.state
+    local seamless = mapwise.Seamless and mapwise.Seamless.state
+    local steps = read.Route()
+    if cache and not routeMap.dirty then
+      if #steps ~= #cache.steps then
+        routeMap.dirty = true
+      else
+        for index, step in ipairs(steps) do
+          local previous = cache.steps[index]
+          local point = type(step.point) == "table" and step.point or nil
+          if previous.step ~= step or previous.point ~= step.point
+            or previous.satisfied ~= step.objectiveSatisfied
+            or previous.x ~= (point and point.x) or previous.y ~= (point and point.y)
+            or previous.c ~= (point and point.c) then
+            routeMap.dirty = true
+            break
+          end
+        end
+      end
+    end
+    if cache and not routeMap.dirty and cache.signature == map.signature
+      and cache.rect == map.rect and cache.width == width and cache.height == height
+      and cache.scale == scale and cache.active == map.active and cache.paper == paper
+      and cache.seamless == seamless and cache.highlight == routeMap.highlight
+      and cache.projection == projector.Projection then return end
+    routeMap.dirty = false
+    routeMap.cache = {
+      signature = map.signature, rect = map.rect, width = width, height = height,
+      scale = scale, active = map.active, paper = paper, seamless = seamless,
+      highlight = routeMap.highlight, projection = projector.Projection,
+      steps = {},
+    }
+    local used, unprojected, cells = 0, 0, {}
+    local rect = map.rect
+    for index, step in ipairs(steps) do
+      local point = type(step.point) == "table" and step.point or nil
+      routeMap.cache.steps[index] = {
+        step = step, point = step.point, satisfied = step.objectiveSatisfied,
+        x = point and point.x, y = point and point.y, c = point and point.c,
+      }
+      if step.objectiveSatisfied ~= true and HasWorldPoint(step.point) then
+        local x, y = projector:Projection(step.point)
+        if not Number(x) or not Number(y) then unprojected = unprojected + 1 end
+        if Number(x) and Number(y) and x >= rect[1] and x <= rect[3]
+          and y >= rect[2] and y <= rect[4] then
+          used = used + 1
+          local pin = routeMap.pins[used]
+          if not pin then
+            pin = CreateFrame("Button", nil, overlay)
+            pin:SetSize(24, 24)
+            pin.bg = pin:CreateTexture(nil, "BACKGROUND")
+            pin.bg:SetAllPoints()
+            pin.bg:SetTexture("Interface\\Buttons\\UI-Quickslot2")
+            pin.glow = pin:CreateTexture(nil, "OVERLAY")
+            pin.glow:SetSize(42, 42)
+            pin.glow:SetPoint("CENTER")
+            pin.glow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+            pin.label = pin:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            pin.label:SetAllPoints()
+            pin.label:SetJustifyH("CENTER")
+            pin:SetScript("OnEnter", function(self)
+              GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+              local title, subtitle = RouteTaskLabels(self.step)
+              GameTooltip:AddLine(tostring(self.index) .. ". " .. title, 1, 1, 1, true)
+              GameTooltip:AddLine(subtitle, 0.75, 0.8, 0.82, true)
+              GameTooltip:Show()
+            end)
+            pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            routeMap.pins[used] = pin
+          end
+          pin.index, pin.step = index, step
+          pin.label:SetText(tostring(index))
+          pin.label:SetTextColor(index == routeMap.highlight and 1 or 0.93,
+            index == routeMap.highlight and 0.8 or 0.94,
+            index == routeMap.highlight and 0.2 or 0.95)
+          pin.glow:SetShown(index == routeMap.highlight)
+          local cell = math.floor(x * width * scale / 24) .. ":" .. math.floor(y * height * scale / 24)
+          local count = cells[cell] or 0
+          cells[cell] = count + 1
+          local angle = count * 2.399963
+          local radius = count == 0 and 0 or 25 * math.sqrt(count)
+          local s = 1 / scale
+          pin:SetScale(s)
+          pin:ClearAllPoints()
+          pin:SetPoint("CENTER", overlay, "TOPLEFT",
+            x * width / s + radius * math.cos(angle),
+            -y * height / s + radius * math.sin(angle))
+          pin:Show()
+        end
+      end
+    end
+    for index = used + 1, #routeMap.pins do routeMap.pins[index]:Hide() end
+    routeMap.cache.unprojected = unprojected > 0
+    return unprojected
+  end
+
+  local function HighlightRouteMap(index)
+    routeMap.highlight = index
+    if routeMap.enabled then DrawRouteMap() end
+  end
+
+  local function ToggleRouteMap()
+    if ToDo.Ports.InCombat() then
+      SetStatus("Change the route map after combat.")
+      return
+    end
+    if routeMap.enabled and WorldMapFrame and WorldMapFrame:IsShown() then
+      routeMap.enabled = false
+      routeMap.cache = nil
+      if routeMap.overlay then routeMap.overlay:Hide() end
+      SetStatus("Route map overlay disabled.")
+      return
+    end
+    local mapwise = ToDo.Ports.Get("mapwise")
+    if type(mapwise) ~= "table" or type(mapwise.RouteUI) ~= "table"
+      or type(mapwise.RouteUI.Projection) ~= "function" then
+      SetStatus("Route map requires MapWise with route projection support.")
+      return
+    end
+    if not WorldMapFrame or not WorldMapFrame:IsShown() then
+      if type(ToggleWorldMap) ~= "function" then
+        SetStatus("The world map is unavailable.")
+        return
+      end
+      local opened, openError = pcall(ToggleWorldMap)
+      if not opened then
+        SetStatus("The world map could not be opened: " .. tostring(openError))
+        return
+      end
+      if not WorldMapFrame or not WorldMapFrame:IsShown() then
+        SetStatus("The world map could not be opened.")
+        return
+      end
+    end
+    if not mapwise.Map or not mapwise.Map.view then
+      SetStatus("MapWise's map view is not ready; open the world map and try again.")
+      return
+    end
+    routeMap.enabled = true
+    routeMap.cache = nil
+    local missing = 0
+    for _, step in ipairs(read.Route()) do
+      if step.objectiveSatisfied ~= true and not HasWorldPoint(step.point) then
+        missing = missing + 1
+      end
+    end
+    local unprojected = DrawRouteMap()
+    local message = "Route map enabled."
+    if missing > 0 then
+      message = message .. string.format(" %d tasks have no world location.", missing)
+    end
+    if unprojected == nil then
+      message = message .. " Map coordinates are not ready yet."
+    elseif unprojected > 0 then
+      message = message .. string.format(" %d locations cannot be projected on this map.", unprojected)
+    end
+    SetStatus(message)
+  end
+
   local function IsCurrentQuestTask(step, membership)
     if type(step) ~= "table" or step.kind == "availableQuest" then return false end
     local questID = ToDo.QuestOpening.QuestIDForStep(step)
@@ -357,10 +578,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     row:SetScript("OnEnter", function(self)
       self.hover:Show()
+      HighlightRouteMap(self.stepIndex)
       ToDo.QuestOpening.ShowStepTooltip(self, self.step)
     end)
     row:SetScript("OnLeave", function(self)
       self.hover:Hide()
+      HighlightRouteMap(nil)
       GameTooltip:Hide()
     end)
     row.bg = row:CreateTexture(nil, "BACKGROUND")
@@ -671,26 +894,30 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       windows.settingsFrame.areaSweepInput:SetText(tostring(db and db.areaSweepYards
         or ToDo.GoalPlanner.DEFAULT_AREA_SWEEP_YARDS))
     end
+    if not windows.settingsFrame.dangerRadiusInput:HasFocus() then
+      windows.settingsFrame.dangerRadiusInput:SetText(tostring(
+        ToDo.RouteSettings.NormalizeDangerRadiusYards(db and db.dangerRadiusYards)))
+    end
 
     local sourceWidth = math.max(160, windows.settingsFrame:GetWidth() - 52)
     windows.settingsFrame.fakeWoWStateHeading:ClearAllPoints()
-    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -218)
+    windows.settingsFrame.fakeWoWStateHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -242)
     windows.settingsFrame.fakeWoWStateHeading:SetText("FAKEWOW TEST STATE")
     windows.settingsFrame.fakeWoWStateDescription:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateDescription:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -238)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -262)
     windows.settingsFrame.fakeWoWStateDescription:SetWidth(sourceWidth)
     windows.settingsFrame.fakeWoWStateDescription:SetHeight(54)
     windows.settingsFrame.fakeWoWStateDescription:SetText(
       "Exports character state and XP, not planner settings, so the same start can be tested with different settings. Character name, realm, and GUID are excluded. Copy to offline/states.json or paste into the web simulator (lua offline\\fakewow_web.lua).")
     windows.settingsFrame.fakeWoWStateButton:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateButton:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -297)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -321)
     windows.settingsFrame.fakeWoWStateButton:SetSize(sourceWidth, 24)
     windows.settingsFrame.fakeWoWStateButton:Enable()
     windows.settingsFrame.fakeWoWStateEditBox:ClearAllPoints()
     windows.settingsFrame.fakeWoWStateEditBox:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -326)
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -350)
     windows.settingsFrame.fakeWoWStateEditBox:SetSize(sourceWidth, 104)
 
     windows.settingsFrame.sourceHeading:Hide()
@@ -812,6 +1039,48 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local ROUTE_VIEWPORT_MARGIN = 240
   local routeLayout = { items = {} }
   local measuredRouteItemHeights = {}
+  local LayoutVisibleRouteItems
+
+  local function FindRouteTask(nextMatch)
+    local query = windows.frame.findInput:GetText():lower()
+    if not query:match("%S") then
+      windows.frame.findResult:SetText("")
+      windows.frame.findIndex = nil
+      LayoutVisibleRouteItems()
+      return
+    end
+    local matches = {}
+    for _, item in ipairs(routeLayout.items) do
+      if item.kind == "task" then
+        local title, subtitle = RouteTaskLabels(item.step)
+        if (title .. " " .. subtitle):lower():find(query, 1, true) then
+          matches[#matches + 1] = item
+        end
+      end
+    end
+    if #matches == 0 then
+      windows.frame.findIndex = nil
+      windows.frame.findResult:SetText("No matches")
+      LayoutVisibleRouteItems()
+      return
+    end
+    local selected = 1
+    if nextMatch and windows.frame.findIndex then
+      for i, item in ipairs(matches) do
+        if item.index == windows.frame.findIndex then
+          selected = i % #matches + 1
+          break
+        end
+      end
+    end
+    local item = matches[selected]
+    windows.frame.findIndex = item.index
+    windows.frame.findResult:SetText(selected .. "/" .. #matches)
+    local scroll = windows.frame.scroll
+    local maximum = math.max(0, windows.frame.content:GetHeight() - scroll:GetHeight())
+    scroll:SetVerticalScroll(math.min(item.y, maximum))
+    LayoutVisibleRouteItems()
+  end
 
   local function AcquireRow(pool, used, create)
     local row = pool[used]
@@ -895,8 +1164,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.title:SetWordWrap(false)
     row.title:SetHeight(18)
     local title, subtitle = RouteTaskLabels(step)
-    row.title:SetText(title)
-    SetColor(row.title, active and ACCENT or TEXT)
+    row.title:SetText(tostring(index) .. ". " .. title)
+    SetColor(row.title, (active or windows.frame.findIndex == index) and ACCENT or TEXT)
     row.detail:ClearAllPoints()
     row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
     row.detail:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
@@ -908,8 +1177,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.detail:Show()
     rowHeight = math.max(rowHeight, 27 + detailHeight)
     row:SetSize(width, rowHeight)
-    row.bg:SetColorTexture(active and 0.09 or 0.07, active and 0.15 or 0.09,
-      active and 0.17 or 0.12, active and 0.9 or 0.72)
+    local emphasized = active or windows.frame.findIndex == index
+    row.bg:SetColorTexture(emphasized and 0.09 or 0.07, emphasized and 0.15 or 0.09,
+      emphasized and 0.17 or 0.12, emphasized and 0.9 or 0.72)
     row:Show()
     return rowHeight
   end
@@ -1072,7 +1342,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     gap = FillGapRow,
   }
 
-  local function LayoutVisibleRouteItems()
+  LayoutVisibleRouteItems = function()
     if not windows.frame then return end
     local scroll = windows.frame.scroll
     local offset = scroll.GetVerticalScroll and scroll:GetVerticalScroll()
@@ -1118,7 +1388,13 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if not windows.frame then return end
     local currentQuestMembership = {}
     local outcome = windows.frame.routeOutcome
-    local outcomeInfo = ToDo.RouteOrdering.SearchOutcome(routeSteps, windows.frame.buildingRoute)
+    local hasIncumbent
+    if windows.frame.goalRouteBuild then
+      hasIncumbent = windows.frame.goalSearchHasIncumbent == true
+    end
+    local outcomeInfo = ToDo.RouteOrdering.SearchOutcome(
+      routeSteps, windows.frame.buildingRoute, hasIncumbent,
+      windows.frame.routeBuildPaused)
     outcome.info = outcomeInfo
     if outcomeInfo then
       outcome.text:SetText(outcomeInfo.label)
@@ -1199,7 +1475,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       ToDo.RouteOrdering.FormatRouteHeader(routeSteps, displayTaskCount)
     windows.frame.routeEstimate:ClearAllPoints()
     local routeHeaderOffset = ToDo.RouteProgress.goalSearchActive and -104 or -78
-    local routeListOffset = ToDo.RouteProgress.goalSearchActive and -122 or -96
+    local routeListOffset = ToDo.RouteProgress.goalSearchActive and -150 or -124
     windows.frame.routeEstimate:SetPoint("TOPRIGHT", windows.frame, "TOPRIGHT", -12, routeHeaderOffset)
     windows.frame.routeEstimate:SetText(routeEstimateText or "")
     if routeEstimateText then
@@ -1215,6 +1491,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       windows.frame.routeHeading:SetPoint("RIGHT", windows.frame, "RIGHT", -12, 0)
     end
     windows.frame.routeHeading:SetText(routeHeadingText)
+    windows.frame.findInput:ClearAllPoints()
+    windows.frame.findInput:SetPoint("TOPLEFT", windows.frame, "TOPLEFT", 50, routeListOffset + 25)
     windows.frame.scroll:ClearAllPoints()
     windows.frame.scroll:SetPoint("TOPLEFT", windows.frame, "TOPLEFT", 12, routeListOffset)
     windows.frame.scroll:SetPoint("BOTTOMRIGHT", windows.frame, "BOTTOMRIGHT", -30, 42)
@@ -1508,6 +1786,10 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.content:SetHeight(math.max(y, windows.frame.scroll:GetHeight()))
     if windows.frame.scroll.UpdateScrollChildRect then windows.frame.scroll:UpdateScrollChildRect() end
     LayoutVisibleRouteItems()
+    if routeMap.enabled then
+      routeMap.dirty = true
+      DrawRouteMap()
+    end
   end
 
   -- Item progress changes the visible row text only, so the layout is kept.
@@ -1605,6 +1887,17 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       GameTooltip:Show()
     end)
     windows.frame.explorerButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    windows.frame.routeMapButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
+    windows.frame.routeMapButton:SetSize(50, 22)
+    windows.frame.routeMapButton:SetPoint("RIGHT", windows.frame.explorerButton, "LEFT", -2, 0)
+    windows.frame.routeMapButton:SetText("Map")
+    windows.frame.routeMapButton:SetScript("OnClick", ToggleRouteMap)
+    windows.frame.routeMapButton:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:AddLine("Toggle numbered route on the MapWise world map", 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    windows.frame.routeMapButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
     windows.frame.pauseBuildButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
     windows.frame.pauseBuildButton:SetSize(72, 22)
     windows.frame.pauseBuildButton:SetText("Pause")
@@ -1684,6 +1977,27 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.routeEstimate = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.routeEstimate:SetJustifyH("RIGHT")
     SetColor(windows.frame.routeEstimate, ACCENT)
+
+    windows.frame.findInput = CreateFrame("EditBox", nil, windows.frame, "InputBoxTemplate")
+    windows.frame.findInput:SetSize(120, 20)
+    windows.frame.findInput:SetAutoFocus(false)
+    windows.frame.findLabel = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.frame.findLabel:SetPoint("RIGHT", windows.frame.findInput, "LEFT", -8, 0)
+    windows.frame.findLabel:SetText("Find:")
+    SetColor(windows.frame.findLabel, MUTED)
+    windows.frame.findInput:SetScript("OnTextChanged", function()
+      FindRouteTask(false)
+    end)
+    windows.frame.findInput:SetScript("OnEnterPressed", function() FindRouteTask(true) end)
+    windows.frame.findInput:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    windows.frame.findButton = CreateFrame("Button", nil, windows.frame, "UIPanelButtonTemplate")
+    windows.frame.findButton:SetSize(76, 20)
+    windows.frame.findButton:SetPoint("LEFT", windows.frame.findInput, "RIGHT", 7, 0)
+    windows.frame.findButton:SetText("Find Next")
+    windows.frame.findButton:SetScript("OnClick", function() FindRouteTask(true) end)
+    windows.frame.findResult = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.frame.findResult:SetPoint("LEFT", windows.frame.findButton, "RIGHT", 6, 0)
+    SetColor(windows.frame.findResult, MUTED)
 
     windows.frame.scroll = CreateFrame("ScrollFrame", nil, windows.frame, "UIPanelScrollFrameTemplate")
     windows.frame.scroll:SetPoint("TOPLEFT", windows.frame, "TOPLEFT", 12, -96)
@@ -2012,6 +2326,57 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.areaSweepSuffix:SetText("yards")
     SetColor(windows.settingsFrame.areaSweepSuffix, MUTED)
 
+    local function dangerRadiusText()
+      return tostring(ToDo.RouteSettings.NormalizeDangerRadiusYards(
+        read.Settings().dangerRadiusYards))
+    end
+    local function applyDangerRadius(edit)
+      local db = read.Settings()
+      local value = tonumber(edit:GetText())
+      if value then
+        db.dangerRadiusYards = ToDo.RouteSettings.NormalizeDangerRadiusYards(value)
+      end
+      edit:SetText(dangerRadiusText())
+      edit:ClearFocus()
+    end
+    windows.settingsFrame.dangerRadiusLabel =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.settingsFrame.dangerRadiusLabel:SetPoint(
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 16, -212)
+    windows.settingsFrame.dangerRadiusLabel:SetText("Danger radius")
+    SetColor(windows.settingsFrame.dangerRadiusLabel, TEXT)
+    windows.settingsFrame.dangerRadiusInput = CreateFrame("EditBox", nil,
+      windows.settingsFrame, "InputBoxTemplate")
+    windows.settingsFrame.dangerRadiusInput:SetSize(42, 18)
+    windows.settingsFrame.dangerRadiusInput:SetPoint(
+      "LEFT", windows.settingsFrame.dangerRadiusLabel, "RIGHT", 10, 0)
+    windows.settingsFrame.dangerRadiusInput:SetAutoFocus(false)
+    windows.settingsFrame.dangerRadiusInput:SetNumeric(true)
+    windows.settingsFrame.dangerRadiusInput:SetMaxLetters(4)
+    windows.settingsFrame.dangerRadiusInput:SetScript("OnEnterPressed", applyDangerRadius)
+    windows.settingsFrame.dangerRadiusInput:SetScript("OnEditFocusLost", applyDangerRadius)
+    windows.settingsFrame.dangerRadiusInput:SetScript("OnEscapePressed", function(edit)
+      edit:SetText(dangerRadiusText())
+      edit:ClearFocus()
+    end)
+    windows.settingsFrame.dangerRadiusInput:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Danger radius", 1, 1, 1)
+      GameTooltip:AddLine(string.format(
+        "Books, quest objects and object objectives take the level of the strongest hostile NPC (QuestieDB spawns) within this distance. The whole quest then uses that level for the planning window, and the place costs extra time while you are below it. 0 turns this off. Applies to the next task load or route build. Range: 0-%d yd. Default: %d.",
+        ToDo.RouteSettings.MAX_DANGER_RADIUS_YARDS,
+        ToDo.RouteSettings.DEFAULT_DANGER_RADIUS_YARDS), 0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    windows.settingsFrame.dangerRadiusInput:SetScript(
+      "OnLeave", function() GameTooltip:Hide() end)
+    windows.settingsFrame.dangerRadiusSuffix =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    windows.settingsFrame.dangerRadiusSuffix:SetPoint(
+      "LEFT", windows.settingsFrame.dangerRadiusInput, "RIGHT", 6, 0)
+    windows.settingsFrame.dangerRadiusSuffix:SetText("yards (0 = off)")
+    SetColor(windows.settingsFrame.dangerRadiusSuffix, MUTED)
+
     windows.settingsFrame.sourceHeading = windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     windows.settingsFrame.sourceHeading:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -132)
     windows.settingsFrame.sourceHeading:SetText("GOAL FILTERS")
@@ -2020,22 +2385,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.sourceContent = CreateFrame("Frame", nil, windows.settingsFrame.sourceScroll)
     windows.settingsFrame.sourceContent:SetSize(320, 1)
     windows.settingsFrame.sourceScroll:SetScrollChild(windows.settingsFrame.sourceContent)
-    windows.settingsFrame.questFallbackHeading =
-      windows.settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    SetColor(windows.settingsFrame.questFallbackHeading, ACCENT)
-    windows.settingsFrame.questFallbackButton =
-      CreateFrame("Button", nil, windows.settingsFrame.sourceContent, "UIPanelButtonTemplate")
-    windows.settingsFrame.questFallbackButton:SetScript("OnClick", CycleQuestObjectiveFallback)
-    windows.settingsFrame.questFallbackButton:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine("Quest item source preference", 1, 1, 1)
-      GameTooltip:AddLine("Choose which acquisition methods the planner may use.", 0.75, 0.8, 0.82, true)
-      GameTooltip:AddLine("With all sources enabled, the optimizer selects the candidate with the least added travel time and displays only that source.", 0.75, 0.8, 0.82, true)
-      GameTooltip:AddLine("Questie mob and object drops, Auction Houses, and available crafting sources respect this preference.", 0.75, 0.8, 0.82, true)
-      GameTooltip:Show()
-    end)
-    windows.settingsFrame.questFallbackButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-
     windows.settingsFrame.questObjectiveClusterHeading =
       windows.settingsFrame.sourceContent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     SetColor(windows.settingsFrame.questObjectiveClusterHeading, ACCENT)
@@ -2106,7 +2455,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       CreateFrame("Button", nil, windows.settingsFrame, "UIPanelButtonTemplate")
     windows.settingsFrame.fakeWoWStateButton:SetText("Capture FakeWoW state")
     windows.settingsFrame.fakeWoWStateButton:SetScript("OnClick", function()
-      local snapshot, captureError = CaptureCharacterSnapshot()
+      local snapshot, captureError = CaptureCharacterSnapshot(true)
       if not snapshot then
         SetStatus("FakeWoW state export failed: " .. tostring(captureError))
         return

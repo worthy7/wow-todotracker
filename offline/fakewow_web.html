@@ -329,8 +329,9 @@
 <body>
   <header>
     <h1>FakeWoW Scenario Explorer</h1>
+    <p><a href="/world_map.html">Open the offline world quest map</a></p>
     <p>Choose a starting state, inspect the actions available there, and optionally build a full plan from that same simulated state.</p>
-    <p class="muted">Route optimization uses GoalPlanner. Tree capture runs with the expansion limit below and may return an unproven partial result; uncheck it for an unlimited search. All changes stay in FakeWoW and never affect the live WoW character.</p>
+    <p class="muted">Route optimization uses GoalPlanner. Optional tree capture applies the diagnostic expansion limit below and may return an unproven result. Without it, the search has no diagnostic expansion limit, but other limitations can prevent an optimality proof. All changes stay in FakeWoW and never affect the live WoW character.</p>
     <div id="status" class="status" role="status">Loading state templates...</div>
   </header>
 
@@ -367,10 +368,10 @@
       <p id="target-description" class="muted"></p>
       <div class="constraint-grid">
         <label id="planning-window-control" for="planning-horizon-levels">
-          Quest data window above the starting level
+          Quest data window relative to the starting level
           <input id="planning-horizon-levels" class="constraint-input" type="number"
-            min="1" max="60" step="1" value="4">
-          <span class="muted">For “Complete all tasks,” this limits quest data loaded for the target list.</span>
+            min="-60" max="60" step="1" value="4">
+          <span class="muted">For “Complete all tasks,” this limits quest data loaded for the target list. Use 0 or a negative value to keep only quests at or below the starting level.</span>
         </label>
         <p id="planning-window-auto" class="muted" hidden></p>
       </div>
@@ -381,7 +382,7 @@
       </div>
       <div class="controls">
         <label class="search-tree-toggle muted">
-          <input id="capture-search-tree" type="checkbox" checked>
+          <input id="capture-search-tree" type="checkbox">
           Capture up to 1,000 trace entries
         </label>
         <label class="search-tree-toggle muted" for="search-expansion-limit">
@@ -416,6 +417,7 @@
       <h2>Build route</h2>
       <div class="controls">
         <button id="build-plan" type="button" disabled>Build route</button>
+        <button id="stop-plan" type="button" disabled>Stop search</button>
         <button id="open-optimizer-visualizer" type="button">Open optimizer visualizer</button>
       </div>
       <label class="search-tree-toggle muted">
@@ -648,10 +650,11 @@
     }
 
     function pathConstraintValues() {
-      const planningHorizonLevels = Number($("planning-horizon-levels").value);
+      const rawHorizon = String($("planning-horizon-levels").value ?? "").trim();
+      const planningHorizonLevels = rawHorizon === "" ? NaN : Number(rawHorizon);
       if (!Number.isInteger(planningHorizonLevels)
-        || planningHorizonLevels < 1 || planningHorizonLevels > 60) {
-        return { error: "Planning horizon must be a whole number from 1 to 60." };
+        || planningHorizonLevels < -60 || planningHorizonLevels > 60) {
+        return { error: "Planning horizon must be a whole number from -60 to 60." };
       }
       return { planningHorizonLevels };
     }
@@ -731,8 +734,8 @@
         || activePlannerSettings?.goalPlan?.constraints || {};
       settings.constraints = {
         planningHorizonLevels: values.planningHorizonLevels
-          || Number(originalConstraints.planningHorizonLevels)
-          || 4
+          ?? (Number.isInteger(Number(originalConstraints.planningHorizonLevels))
+            ? Number(originalConstraints.planningHorizonLevels) : 4)
       };
       return settings;
     }
@@ -760,7 +763,7 @@
           ? Number(storedTarget.level) : 60);
       $("planning-horizon-levels").value = savedInput("planning-horizon-levels")
         ?? (Number.isInteger(planningHorizonLevels)
-        && planningHorizonLevels >= 1 && planningHorizonLevels <= 60
+        && planningHorizonLevels >= -60 && planningHorizonLevels <= 60
         ? planningHorizonLevels : 4);
       currentFilters = {
         ...DEFAULT_GOAL_FILTERS,
@@ -804,11 +807,14 @@
         && loadedTargetGoalsKey === targetGoalsInputKey();
       const planActive = activePlanJobStatus === "running"
         || activePlanJobStatus === "paused";
+      // A settled pause may reload data; loading target tasks discards the paused build.
+      const planBlocksReload = planActive && (activePlanJobStatus !== "paused"
+        || planPauseRequestPending || planCancelRequestPending);
       const requestBusy = activeScenarioRequests > 0 || targetLoadActive;
       $("get-goals").disabled = Boolean(optionError) || !currentStateSnapshot
-        || planActive || requestBusy;
+        || planBlocksReload || requestBusy;
       $("get-tasks").disabled = needsApply || !currentStateSnapshot
-        || planActive || requestBusy;
+        || planBlocksReload || requestBusy;
       $("build-plan").textContent = activePlanJobStatus === "running"
         ? planCancelRequestPending ? "Stopping..." : "Pause"
         : activePlanJobStatus === "paused"
@@ -820,6 +826,8 @@
         ? planPauseRequestPending || planCancelRequestPending
         : needsApply || !targetGoalsLoaded || !currentStateSnapshot
           || requestBusy;
+      $("stop-plan").disabled = !planActive || planPauseRequestPending
+        || planCancelRequestPending;
       if (optionError) {
         $("constraint-status").textContent = optionError;
         $("constraint-status").className = "status error";
@@ -882,6 +890,61 @@
         binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
       }
       return `TTFW2:${btoa(binary)}`;
+    }
+
+    // Route steps after the first arrive as deltas without exports; the
+    // export is encoded from the rebuilt state only when a step is used.
+    function withLazyStateExport(snapshot) {
+      if (typeof Object.getOwnPropertyDescriptor(snapshot, "stateExport")?.value === "string") {
+        return snapshot;
+      }
+      let encoded;
+      Object.defineProperty(snapshot, "stateExport", {
+        get() { return (encoded ??= encodeStateExport(this.state)); },
+        enumerable: false,
+        configurable: true
+      });
+      return snapshot;
+    }
+
+    function idMap(value) {
+      if (Array.isArray(value)) {
+        return Object.fromEntries(value.map((entry, index) => [String(index + 1), entry]));
+      }
+      return { ...(value && typeof value === "object" ? value : {}) };
+    }
+
+    function applyStateDelta(base, delta = {}) {
+      const state = { ...base };
+      Object.entries(delta.set || {}).forEach(([field, value]) => { state[field] = value; });
+      normalizeArray(delta.unset).forEach((field) => { delete state[field]; });
+      Object.entries(delta.entryChanges || {}).forEach(([field, change]) => {
+        const map = idMap(state[field]);
+        Object.entries(change?.set || {}).forEach(([key, value]) => { map[key] = value; });
+        normalizeArray(change?.unset).forEach((key) => { delete map[String(key)]; });
+        state[field] = map;
+      });
+      return state;
+    }
+
+    function expandRouteStateSnapshots(entries, routeLength) {
+      if (entries.length !== routeLength + 1 || !isStateSnapshot(entries[0])) {
+        throw new Error("The optimizer returned incomplete state snapshots for its route.");
+      }
+      const expanded = [entries[0]];
+      for (let index = 1; index < entries.length; index += 1) {
+        const entry = entries[index];
+        const base = expanded[entry?.deltaFrom];
+        if (!Number.isInteger(entry?.deltaFrom) || entry.deltaFrom >= index || !base?.state) {
+          throw new Error(`The optimizer returned an invalid state delta for route step ${index}.`);
+        }
+        expanded.push(withLazyStateExport({
+          state: applyStateDelta(base.state, entry.delta || {}),
+          questLog: entry.questLog ?? base.questLog,
+          itemNames: entry.itemNames ?? base.itemNames
+        }));
+      }
+      return expanded;
     }
 
     function levelOneTemplate() {
@@ -1291,13 +1354,24 @@
       }
     }
 
+    // Route-step snapshots omit titled completed-quest lists; titles come from
+    // any quest-log entries already seen (quests are in the log before turn-in).
+    const knownQuestInfo = new Map();
+
+    function rememberQuestInfo(snapshot) {
+      const log = snapshot?.questLog;
+      for (const quest of [...normalizeArray(log?.entries), ...normalizeArray(log?.completedEntries)]) {
+        if (quest?.questID != null && quest.title) knownQuestInfo.set(String(quest.questID), quest);
+      }
+    }
+
     function renderCompletedQuests(snapshot, state) {
       const completed = snapshot?.questLog?.completedEntries;
       const entries = completed
         ? normalizeArray(completed).map((quest) => [quest.questID, quest])
         : stateEntries(state.completedQuests).filter(([, value]) => value === true)
           .sort(([a], [b]) => Number(a) - Number(b))
-          .map(([questID]) => [questID, {}]);
+          .map(([questID]) => [questID, knownQuestInfo.get(String(questID)) || {}]);
       renderStateList("completed-quests-section", "completed-quests", "Completed quests",
         entries, (questID, quest) => {
           const label = makeElement("div");
@@ -1309,6 +1383,7 @@
 
     function renderState(snapshot) {
       currentStateSnapshot = snapshot;
+      rememberQuestInfo(snapshot);
       const state = snapshot?.state || {};
       $("state-summary").textContent = stateSummary(state);
       $("state-data").textContent = JSON.stringify(state, null, 2);
@@ -2013,17 +2088,15 @@
 
     function renderPlan(snapshot) {
       const route = normalizeArray(snapshot.route);
-      const stateSnapshots = normalizeArray(snapshot.stateSnapshots);
-      if (stateSnapshots.length !== route.length + 1
-        || stateSnapshots.some((state) => !isStateSnapshot(state))) {
-        throw new Error("The optimizer returned incomplete state snapshots for its route.");
-      }
+      const stateSnapshots = expandRouteStateSnapshots(
+        normalizeArray(snapshot.stateSnapshots), route.length);
+      stateSnapshots.forEach(rememberQuestInfo);
       const prefixIndex = selectedRouteStateIndex;
       const prefixHistory = normalizeArray(routeStates[prefixIndex]?.history)
         .map((item) => ({ id: item.id, title: item.title }));
       routeSteps = routeSteps.slice(0, prefixIndex);
       routeStates = routeStates.slice(0, prefixIndex + 1);
-      routeStates[prefixIndex] = { ...stateSnapshots[0], history: prefixHistory };
+      routeStates[prefixIndex] = withLazyStateExport({ ...stateSnapshots[0], history: prefixHistory });
       candidateTraversalRootIndex = prefixIndex;
 
       route.forEach((step, index) => {
@@ -2033,7 +2106,7 @@
           ...normalizeArray(routeStates[prefixIndex + index].history),
           { id: step.taskID || step.id || step.routeKey || `route-step-${index + 1}`, title }
         ];
-        routeStates.push({ ...stateSnapshots[index + 1], history });
+        routeStates.push(withLazyStateExport({ ...stateSnapshots[index + 1], history }));
       });
       currentStateSnapshot = routeStates[prefixIndex];
       const summary = snapshot.summary || {};
@@ -2287,6 +2360,10 @@
     }
 
     async function getGoals() {
+      if (activePlanJobStatus === "paused" && !planInvalidated) {
+        await discardActivePlan(
+          "Reloading target tasks. Stopping the paused route build...");
+      }
       const thisRequest = ++requestID;
       targetLoadActive = true;
       setScenarioRequestPending(true);
@@ -2547,14 +2624,14 @@
       }
     }
 
-    async function discardActivePlan() {
+    async function discardActivePlan(message) {
       if ((activePlanJobStatus !== "running" && activePlanJobStatus !== "paused")
         || planCancelRequestPending) return;
       planInvalidated = true;
       planCancelRequestPending = true;
       ++requestID;
-      $("plan-status").textContent =
-        "Your settings changed. Stopping the current route build...";
+      $("plan-status").textContent = message
+        || "Your settings changed. Stopping the current route build...";
       $("plan-status").className = "status";
       updatePathConstraintStatus();
       try {
@@ -2572,6 +2649,24 @@
         planCancelRequestPending = false;
         $("plan-status").textContent =
           "Couldn't stop the current route build. Please try again.";
+        $("plan-status").className = "status error";
+      }
+      updatePathConstraintStatus();
+    }
+
+    async function stopActivePlan() {
+      if ((activePlanJobStatus !== "running" && activePlanJobStatus !== "paused")
+        || planPauseRequestPending || planCancelRequestPending) return;
+      planCancelRequestPending = true;
+      updatePathConstraintStatus();
+      try {
+        const result = await postJSON("/api/plan/cancel", {});
+        activePlanJobStatus = result.job?.status || "running";
+        $("plan-status").textContent = "Stopping the search; the visualizer will retain its trace.";
+        $("plan-status").className = "status";
+      } catch (error) {
+        planCancelRequestPending = false;
+        $("plan-status").textContent = error.message;
         $("plan-status").className = "status error";
       }
       updatePathConstraintStatus();
@@ -2626,7 +2721,9 @@
             activePlanJobStatus = job.status;
             updatePathConstraintStatus();
             $("plan-status").textContent = planCancelRequestPending
-              ? "Stopping the current route build. Your changes will be used in a new build."
+              ? planInvalidated
+                ? "Stopping the current route build. Your changes will be used in a new build."
+                : "Stopping the search; the visualizer will retain its trace."
               : planInvalidated
                 ? "Your changes mean this route build can't continue. Try again before starting a new build."
               : job.status === "paused"
@@ -2659,6 +2756,12 @@
           }
         }
         if (thisRequest !== requestID) return;
+        if (job.status === "cancelled") {
+          $("plan-status").textContent =
+            "Search stopped. The visualizer retains its trace; no new route was applied.";
+          $("plan-status").className = "status";
+          return;
+        }
         if (job.status !== "done") {
           throw new Error(job.error || `The route optimization was ${job.status}.`);
         }
@@ -2685,6 +2788,7 @@
     $("undo").addEventListener("click", undoTask);
     $("restart").addEventListener("click", restartState);
     $("open-search-tree").addEventListener("click", openSearchTree);
+    $("stop-plan").addEventListener("click", stopActivePlan);
     $("load-state").addEventListener("click", loadPastedState);
     rememberInput("state-export-input");
     rememberInput("planning-horizon-levels", updatePathConstraintStatus);

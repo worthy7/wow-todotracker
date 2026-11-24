@@ -18,7 +18,7 @@ local STATE_FIELDS = {
   "level", "faction", "class", "race", "inCombat", "mapPosition", "worldPosition",
   "quests", "completedQuests", "questObjectives", "questReadyToTurnIn",
   "bags", "bank", "knownFlightPaths", "flightPathStatuses",
-  "skills", "knownSpells", "knownRecipes", "professions", "professionSlots",
+  "skills", "knownSpells", "knownRecipes", "recipeCatalog", "professions", "professionSlots",
   "classTrainerSpellsDue", "xpState", "xpCaptureWarning", "plannerSettings",
 }
 
@@ -187,7 +187,7 @@ local function projectState(source)
   for _, field in ipairs({
     "quests", "completedQuests", "questObjectives", "questReadyToTurnIn",
     "bags", "bank", "knownFlightPaths", "flightPathStatuses", "skills",
-    "knownSpells", "knownRecipes", "professions", "professionSlots",
+    "knownSpells", "knownRecipes", "recipeCatalog", "professions", "professionSlots",
     "classTrainerSpellsDue", "xpState", "plannerSettings",
   }) do
     if state[field] ~= nil and type(state[field]) ~= "table" then

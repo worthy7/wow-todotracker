@@ -83,8 +83,13 @@ local function objectivePoints(db, objective)
       dropperIDs[#dropperIDs + 1] = dropper.id
       entityPoints(lookup(db, "GetNpc", dropper.id), "enemy", points)
     end
+    local questie = ToDo.QuestieSources
     for _, source in ipairs(item and item.objects or {}) do
-      entityPoints(lookup(db, "GetObject", source.id), "object", points)
+      local object = lookup(db, "GetObject", source.id)
+      if not (object and questie and questie.IsRandomLootChestName
+        and questie.IsRandomLootChestName(object.name)) then
+        entityPoints(object, "object", points)
+      end
     end
     return points, item and item.name, dropperIDs
   elseif kind == "event" then

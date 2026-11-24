@@ -485,12 +485,15 @@ return function(Harness, fixtures, loadAddonChunk)
       local route = plannedRoute()
       local itemTask, itemIndex = findStep(route, "objective")
       local _, questIndex = findStep(route, "availableQuest")
-      local _, turnInIndex = findStep(route, "turnin")
+      local turnIn, turnInIndex = findStep(route, "turnin")
       Harness.assertNotNil(itemTask, "the route should include the missing item objective")
       Harness.assertTrue(itemTask.preQuestCollectible)
       Harness.assertEqual(itemID, itemTask.objectiveItemID)
       Harness.assertEqual(0, itemTask.objectiveCurrent)
       Harness.assertEqual(requiredCount, itemTask.objectiveRequired)
+      Harness.assertEqual(itemID, turnIn.assumedConsumedItems[1].itemID)
+      Harness.assertEqual(requiredCount, turnIn.assumedConsumedItems[1].required)
+      Harness.assertStringContains(table.concat(turnIn.details, " "), "assumes")
       Harness.assertTrue(itemIndex < questIndex,
         "the item objective should be routed before accepting the quest")
       Harness.assertTrue(questIndex < turnInIndex,
@@ -528,12 +531,23 @@ return function(Harness, fixtures, loadAddonChunk)
           and displayStep.task.routeKey == itemTask.routeKey,
           "satisfied item objectives should disappear from the route list")
       end
+      local lostRoute = context.ToDo.RouteActionConfirmation.ApplyBagItemProgress(
+        progressedRoute, { [itemID] = 0 })
+      local reappeared = false
+      for _, displayStep in ipairs(context.ToDo.RouteOrdering.BuildDisplaySteps(lostRoute, {})) do
+        if displayStep.type == "task" and displayStep.task.routeKey == itemTask.routeKey then
+          reappeared = true
+        end
+      end
+      Harness.assertTrue(reappeared, "losing the items restores the collection step")
 
       route = plannedRoute()
       itemTask = findStep(route, "objective")
       local _, questIndexAfterLoot = findStep(route, "availableQuest")
       local _, turnInIndexAfterLoot = findStep(route, "turnin")
-      Harness.assertNil(itemTask,
+      -- The whole quest keeps its collect step; owned items satisfy it.
+      Harness.assertNotNil(itemTask)
+      Harness.assertTrue(itemTask.heldItemCompletes,
         "owned items should satisfy the pre-quest collection task")
       Harness.assertEqual("availableQuest", route[questIndexAfterLoot].kind)
       Harness.assertTrue(questIndexAfterLoot < turnInIndexAfterLoot)
@@ -554,6 +568,7 @@ return function(Harness, fixtures, loadAddonChunk)
         context.api, {}, { 7001 }, function() end)
       Harness.assertEqual(1, #handInStops)
       Harness.assertEqual("turnin", handInStops[1].kind)
+      Harness.assertEqual(itemID, handInStops[1].assumedConsumedItems[1].itemID)
       context.player:TurnInQuest(7001)
       Harness.assertTrue(context.player.completedQuests[7001])
       Harness.assertEqual(requiredCount, context.player:GetBagCount(itemID))

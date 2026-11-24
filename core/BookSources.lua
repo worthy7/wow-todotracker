@@ -116,6 +116,51 @@ function BookSources.FindByItem(itemID)
   return books and catalogByItem[tonumber(itemID)] or nil
 end
 
+local function idSet(values)
+  local set, any = {}, false
+  for _, value in pairs(type(values) == "table" and values or {}) do
+    local id = tonumber(value)
+    if id then set[id], any = true, true end
+  end
+  return any and set or nil
+end
+
+-- A book hand-in quest is listed in QuestieDB as started by the book object
+-- and its finisher NPC, with that book as the only objective. The NPC offers
+-- it only while the book is in bags and completes it at once, so the quest is
+-- never accepted. Book evidence comes from the OneForAll catalog (matching
+-- item) or a known librarian starter; the shape alone also fits normal quests.
+function BookSources.IsBookHandInQuest(questID, quest)
+  questID = tonumber(questID)
+  if not questID then return false end
+  if type(quest) ~= "table" or type(quest.Starts) ~= "table" then
+    local questieData = ToDo.QuestieData
+    local database = type(questieData) == "table"
+      and type(questieData.Database) == "function" and questieData.Database()
+    quest = type(database) == "table" and database.GetQuest(questID) or nil
+  end
+  if type(quest) ~= "table" or type(quest.Starts) ~= "table" then return false end
+  local starters, finishers = quest.Starts, quest.Finisher or {}
+  local starterNPCs, finisherNPCs = idSet(starters.NPC), idSet(finishers.NPC)
+  if not idSet(starters.GameObject) or not starterNPCs or not finisherNPCs
+    or idSet(starters.Item) or idSet(finishers.GameObject) then
+    return false
+  end
+  for npcID in pairs(finisherNPCs) do
+    if not starterNPCs[npcID] then return false end
+  end
+  local objectives = type(quest.ObjectiveData) == "table" and quest.ObjectiveData or {}
+  local objective = objectives[1]
+  if #objectives ~= 1 or type(objective) ~= "table" or objective.Type ~= "item" then
+    return false
+  end
+  local book = BookSources.FindByQuest(questID)
+  if book then return tonumber(book.itemId) == tonumber(objective.Id) end
+  local catalog = ToDo.TaskGoalCatalog
+  return type(catalog) == "table" and type(catalog.IsLibrarianStarted) == "function"
+    and catalog.IsLibrarianStarted(starters.NPC) == true
+end
+
 function BookSources.GetCatalog()
   local oneForAll = integration("oneForAll")
   local books, reason = bookDefinitions(oneForAll)

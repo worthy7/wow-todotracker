@@ -148,6 +148,34 @@ local function appendWarning(warnings, warning)
   end
 end
 
+function PlayerStateProvider.NormalizeQuestObjectives(quests)
+  local normalized = {}
+  for questID, objectives in pairs(quests or {}) do
+    if type(objectives) == "table" then
+      local entries = {}
+      for objectiveID, objective in pairs(objectives) do
+        if type(objective) == "table" then
+          local entry = {}
+          for key, value in pairs(objective) do entry[key] = value end
+          local current = tonumber(objective.current) or tonumber(objective.numFulfilled)
+          local required = tonumber(objective.required) or tonumber(objective.numRequired)
+          entry.current = current
+          entry.required = required
+          entry.complete = objective.complete == true or objective.finished == true
+            or current ~= nil and required ~= nil and required > 0 and current >= required
+          entries[objectiveID] = entry
+        else
+          entries[objectiveID] = objective
+        end
+      end
+      normalized[questID] = entries
+    else
+      normalized[questID] = objectives
+    end
+  end
+  return normalized
+end
+
 function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarnings)
   progress = type(progress) == "table" and progress or {}
   snapshot = type(snapshot) == "table" and snapshot or nil
@@ -204,8 +232,8 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
     position = position,
     activeQuests = activeQuests,
     completedQuests = completedQuests,
-    questObjectives = copyNumericMap(snapshot and snapshot.questObjectives,
-      "quest objective", warnings),
+    questObjectives = PlayerStateProvider.NormalizeQuestObjectives(
+      copyNumericMap(snapshot and snapshot.questObjectives, "quest objective", warnings)),
     questReadyToTurnIn = copyNumericMap(snapshot and snapshot.questReadyToTurnIn,
       "ready-to-turn-in quest", warnings),
     bagItems = copyNumericMap(snapshot and snapshot.bags, "bag item", warnings),
@@ -234,8 +262,9 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
 
   state.captureAvailability = {
     level = levelKnown,
-    completedQuests = type(snapshot and snapshot.completedQuests) == "table"
-      or type(progress.completedQuests) == "table",
+    completedQuests = not (snapshot and snapshot.completedQuestsKnown == false)
+      and (type(snapshot and snapshot.completedQuests) == "table"
+        or type(progress.completedQuests) == "table"),
     activeQuests = type(snapshotQuests) == "table",
     bagItems = type(snapshot and snapshot.bags) == "table",
     bankItems = type(snapshot and snapshot.bank) == "table",

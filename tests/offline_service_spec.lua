@@ -1,8 +1,483 @@
-return function(Harness)
+return function(Harness, sharedRuntime)
   local service = dofile(ADDON_DIR .. "\\offline\\planner_service.lua")
+  -- QuestieDB/MapWise load once per runtime; tests that do not need an isolated
+  -- environment or a separate heap share this one.
+  sharedRuntime = sharedRuntime or service.NewRuntime()
   local api = dofile(ADDON_DIR .. "\\offline\\fakewow_web_api.lua")
   local codec = dofile(ADDON_DIR .. "\\offline\\questie_db_support.lua")
   local json = require("json")
+
+  Harness.test("world catalog resolves quest sources without character state", function()
+    local quests = {
+      [1] = { Id = 1, name = "Test quest", level = 5, requiredLevel = 3,
+        Starts = { NPC = { 10 }, Item = { 30 } }, Finisher = { GameObject = { 20 } },
+        ObjectiveData = {
+          { Type = "item", Id = 31, Text = "Collect" },
+          { Type = "event", Text = "Visit", Coordinates = { [100] = { { 75, 25 } } } },
+          { Type = "reputation" },
+        } },
+      [2] = { Id = 2, name = "Dynamic", level = -1, Starts = { GameObject = { 20 } },
+        Finisher = {}, ObjectiveData = {} },
+      [3] = { Id = 3, name = "Walking itinerary", level = 6, Starts = { NPC = { 10, 13 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {
+          { Type = "monster", Id = 11, Text = "Defeat" },
+          { Type = "event", Text = "Visit", Coordinates = { [100] = { { 75, 25 } } } },
+        } },
+      [4] = { Id = 4, name = "Unmapped", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = { { Type = "reputation" } } },
+      [5] = { Id = 5, name = "Delivery", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {} },
+      [6] = { Id = 6, name = "Across continents", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { NPC = { 12 } }, ObjectiveData = {} },
+      [7] = { Id = 7, name = "Hidden event", level = 6, isHidden = true,
+        Starts = { NPC = { 10 } }, Finisher = {}, ObjectiveData = {} },
+      [8] = { Id = 8, name = "Repeatable", level = 6, specialFlags = 1,
+        Starts = { NPC = { 10 } }, Finisher = {}, ObjectiveData = {} },
+      [9] = { Id = 9, name = "Tagged PvP", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {}, ObjectiveData = {} },
+      [10] = { Id = 10, name = "Battleground event", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "event", Coordinates = { [300] = { { 20, 20 } } } } } },
+      [11] = { Id = 11, name = "Mixed locations", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "event", Coordinates = {
+          [300] = { { 20, 20 } }, [100] = { { 20, 20 } },
+        } } } },
+      [12] = { Id = 12, name = "Battleground category", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {}, ObjectiveData = {} },
+      [13] = { Id = 13, name = "Battleground enemy", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "monster", Id = 14 } } },
+      [14] = { Id = 14, name = "Enemy in mixed locations", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "monster", Id = 15 } } },
+      [15] = { Id = 15, name = "Battleground item drop", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "item", Id = 33 } } },
+      [16] = { Id = 16, name = "Unknown alternative", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "killcredit", IdList = { 14, 99 } } } },
+      [17] = { Id = 17, name = "Darkspear Islands", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "event", Coordinates = { [400] = { { 20, 20 } } } } } },
+      [18] = { Id = 18, name = "Extra outdoor alternative", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "event", Coordinates = { [300] = { { 20, 20 } } } } } },
+      [19] = { Id = 19, name = "Extra battleground alternative", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = {},
+        ObjectiveData = { { Type = "event", Coordinates = { [300] = { { 20, 20 } } } } } },
+      [20] = { Id = 20, name = "Mob drops", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } },
+        ObjectiveData = { { Type = "item", Id = 34, Text = "Collect drops" } } },
+      [21] = { Id = 21, name = "Vendor supplies", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } },
+        ObjectiveData = { { Type = "item", Id = 35, Text = "Buy supplies" } } },
+      [22] = { Id = 22, name = "Unknown rate", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } },
+        ObjectiveData = { { Type = "item", Id = 36, Text = "Collect unknown drops" } } },
+      [23] = { Id = 23, name = "Container drops", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } },
+        ObjectiveData = { { Type = "item", Id = 37, Text = "Collect from containers" } } },
+      [24] = { Id = 24, name = "Unknown count", level = 6, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } },
+        ObjectiveData = { { Type = "monster", Id = 11, Text = "Defeat enemies" } } },
+      [25] = { Id = 25, name = "Next stage", level = 20, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {}, preQuestSingle = { 3 } },
+      [26] = { Id = 26, name = "Branch", level = 21, Starts = { NPC = { 13 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {}, preQuestSingle = { 25 },
+        nextQuestInChain = 25 },
+      [27] = { Id = 27, name = "Book branch", level = 22, Starts = {},
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {}, preQuestGroup = { { 25 } } },
+      [28] = { Id = 28, name = "Negative prerequisite", level = 23, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {}, preQuestSingle = { -25 } },
+      [29] = { Id = 29, name = "Hidden chain stage", level = 24, isHidden = true,
+        Starts = { NPC = { 10 } }, Finisher = { GameObject = { 20 } }, ObjectiveData = {},
+        preQuestSingle = { 25 } },
+      [30] = { Id = 30, name = "Beyond hidden stage", level = 25, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = {}, preQuestSingle = { 29 } },
+      [31] = { Id = 31, name = "Battleground chain stage", level = 26, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, preQuestSingle = { 25 },
+        ObjectiveData = { { Type = "event", Coordinates = { [300] = { { 20, 20 } } } } } },
+      [32] = { Id = 32, name = "Unmapped chain stage", level = 27, Starts = { NPC = { 10 } },
+        Finisher = { GameObject = { 20 } }, ObjectiveData = { { Type = "reputation" } },
+        preQuestSingle = { 25 } },
+    }
+    quests[3].nextQuestInChain = 25
+    local lib = {
+      Quest = { GetAllIds = function() return { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 } end,
+        Get = function(id, field)
+          if id == 12 and field == "zoneOrSort" then return 300 end
+          if id == 11 and field == "extraObjectives" then
+            return { { { [300] = { { 20, 20 } } }, nil, "Alternative location", 1 } }
+          end
+          if (id == 18 or id == 19) and field == "extraObjectives" then
+            local area = id == 18 and 100 or 300
+            return { { { [area] = { { 20, 20 } } }, nil, "Alternative location", 1 } }
+          end
+          return quests[id] and quests[id][field]
+        end },
+      Npc = { GetAll = function(id)
+        if id == 10 then return { "Starter", { [100] = { { 25, 50 } } } } end
+        if id == 11 then return { "Dropper", { [100] = { { 50, 50 } } } } end
+        if id == 12 then return { "Other continent", { [200] = { { 50, 50 } } } } end
+        if id == 13 then return { "Alternative", { [100] = { { 70, 25 } } } } end
+        if id == 14 then return { "Battleground enemy", { [300] = { { 20, 20 } } } } end
+        if id == 15 then return { "Mixed enemy", { [300] = { { 20, 20 } }, [100] = { { 30, 30 } } } } end
+      end },
+      Object = { GetAll = function(id)
+        if id == 20 then return { "Chest", { [100] = { { 10, 20 } } } } end
+      end },
+      Item = { GetAll = function(id)
+        if id == 30 then return { "Quest letter", { 11 }, { 20 }, { 10 }, { 32 } } end
+        if id == 31 then return { "Supplies", {}, { 20 }, {}, {} } end
+        if id == 32 then return { "Lockbox", { 11 }, {}, {}, { 30 } } end
+        if id == 33 then return { "Battleground item", { 14 }, {}, {}, {} } end
+        if id == 34 then return { "Drops", { 11, 13 }, {}, {}, {} } end
+        if id == 35 then return { "Supplies", {}, {}, { 10 }, {} } end
+        if id == 36 then return { "Unknown drops", { 11 }, {}, {}, {} } end
+        if id == 37 then return { "Nested drops", {}, {}, {}, { 38 } } end
+        if id == 38 then return { "Container", { 11 }, {}, {}, {} } end
+      end },
+    }
+    local addon = {
+      WalkNetworkData = { speed = 7, continents = {
+        [0] = { nodes = { 50, 75, 25, 50 }, edges = { 1, 2, 80 } },
+      } },
+      WalkNetwork = { Yards = function(a, b)
+        if a.c ~= b.c then return nil end
+        return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2)
+      end },
+      Ports = { Get = function(name)
+        if name == "oneForAll" then return { MAP_IDS = { Zone = 10 } } end
+        return lib
+      end },
+      BookSources = { GetCatalog = function() return {
+        { questId = 1, name = "Book", zone = "Zone", x = 25, y = 50, status = "wowhead" },
+        { questId = 7, name = "Hidden book", zone = "Zone", x = 25, y = 50 },
+        { questId = 10, name = "Battleground book", zone = "Zone", x = 25, y = 50 },
+        { questId = 27, name = "Book branch", zone = "Zone", x = 25, y = 50 },
+      } end },
+      QuestieData = {
+        ZoneDB = function() return { GetUiMapIdByAreaId = function(_, id)
+          if id == 100 then return 10 end
+          if id == 200 then return 20 end
+          if id == 300 then return 1459 end
+          if id == 400 then return 2524 end
+        end } end,
+        Database = function() return { GetQuest = function(id) return quests[id] end,
+          GetQuestTagInfo = function(id) if id == 9 then return 41, "PvP" end end } end,
+      },
+      QuestieSources = {
+        QuestMobObjectives = function(id)
+          if id == 3 then return { { kind = "monster", rootID = 11, npcIDs = { 11 }, count = 4 } } end
+          if id == 20 then return { { kind = "item", itemID = 34, count = 8 } } end
+          if id == 21 then return { { kind = "item", itemID = 35, count = 8 } } end
+          if id == 22 then return { { kind = "item", itemID = 36, count = 2 } } end
+          if id == 23 then return { { kind = "item", itemID = 37, count = 2 } } end
+          return {}
+        end,
+        ObjectiveTextCount = function() return nil end,
+        MobExperienceInfo = function(ids, itemID)
+          return { { npcID = ids[1], minLevel = 6, maxLevel = 6,
+            dropRatePercent = itemID == 34 and (ids[1] == 11 and 25 or 50) or nil } }
+        end,
+      },
+    }
+    assert(loadfile(ADDON_DIR .. "\\core\\QuestAvailability.lua"))("ToDoTracker", addon)
+    assert(loadfile(ADDON_DIR .. "\\core\\TaskGoalCatalog.lua"))("ToDoTracker", addon)
+    assert(loadfile(ADDON_DIR .. "\\core\\QuestXPProjection.lua"))("ToDoTracker", addon)
+    local mapwise = {
+      TerrainIndex = { boxes = { Azeroth = { [0] = { 100, 0, 100, 0 } },
+        Kalimdor = { [0] = { 100, 0, 100, 0 } } } },
+      NativeMap = { Box = function(_, id)
+        if id == 10 then return "Azeroth", { 100, 0, 100, 0 } end
+        if id == 20 then return "Kalimdor", { 100, 0, 100, 0 } end
+      end },
+      Locale = { DataField = function(_, group, id)
+        if group == "maps" and id == 10 then return "Fixture zone" end
+      end },
+      Boundaries = { [10] = { set = "Azeroth", rings = {
+        { { 100, 100 }, { 100, 0 }, { 0, 0 }, { 0, 100 } },
+      } } },
+    }
+    local catalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(addon, mapwise)
+    local result = catalog(5, 5, false)
+    Harness.assertEqual(6, #result.tasks)
+    Harness.assertEqual(1, result.missing)
+    Harness.assertEqual(0.25, result.tasks[1].points[1][2])
+    Harness.assertEqual(0.5, result.tasks[1].points[1][3])
+    Harness.assertEqual("Fixture zone", result.maps[1].boundaries[1].name)
+    local graph = result.maps[1].walkNetwork
+    Harness.assertEqual(7, graph.baseSpeed)
+    Harness.assertEqual(0.25, graph.nodes[1])
+    Harness.assertEqual(0.5, graph.nodes[2])
+    Harness.assertEqual(0.5, graph.nodes[3])
+    Harness.assertEqual(0.75, graph.nodes[4])
+    Harness.assertEqual(1, graph.edges[1])
+    Harness.assertEqual(2, graph.edges[2])
+    Harness.assertEqual(80, graph.edges[3])
+    Harness.assertEqual("QuestieDB: NPC (#10)", result.tasks[1].points[1][8])
+    local npcInfo = result.sourceInfo[result.tasks[1].points[1][8]]
+    Harness.assertEqual("npc", npcInfo.entityKind)
+    Harness.assertEqual(10, npcInfo.entityID)
+    local sources = {}
+    for _, point in ipairs(result.tasks[2].points) do sources[point[8]] = point[7] end
+    Harness.assertEqual("Dropper", sources["QuestieDB: item Quest letter (#30) from NPC drop (#11)"])
+    Harness.assertEqual("Chest", sources["QuestieDB: item Quest letter (#30) from object drop (#20)"])
+    Harness.assertEqual("Starter", sources["QuestieDB: item Quest letter (#30) from vendor (#10)"])
+    Harness.assertEqual("Dropper", sources["QuestieDB: item Quest letter (#30) from container item Lockbox (#32) from NPC drop (#11)"])
+    local nested = result.sourceInfo["QuestieDB: item Quest letter (#30) from container item Lockbox (#32) from NPC drop (#11)"]
+    Harness.assertEqual("npc", nested.entityKind)
+    Harness.assertEqual(11, nested.entityID)
+    Harness.assertEqual(30, nested.items[1].id)
+    Harness.assertEqual(32, nested.items[2].id)
+    Harness.assertNil(nested.dropRatePercent, "a container's drop rate must not be presented as the contained item's rate")
+    local vendor = result.sourceInfo["QuestieDB: item Quest letter (#30) from vendor (#10)"]
+    Harness.assertEqual("vendor", vendor.relation)
+    local object = result.sourceInfo["QuestieDB: item Supplies (#31) from object drop (#20)"]
+    Harness.assertEqual("object", object.entityKind)
+    Harness.assertEqual(20, object.entityID)
+    Harness.assertEqual("turnin", result.tasks[3].kind)
+    Harness.assertEqual("QuestieDB: object (#20)", result.tasks[3].points[1][8])
+    Harness.assertEqual("QuestieDB: item Supplies (#31) from object drop (#20)", result.tasks[4].points[1][8])
+    Harness.assertEqual("QuestieDB: event coordinates", result.tasks[5].points[1][8])
+    Harness.assertEqual(3, result.tasks[1].requiredLevel)
+    Harness.assertStringContains(result.tasks[6].label, "OneForAll")
+    Harness.assertEqual("OneForAll: library book coordinates", result.tasks[6].points[1][8])
+    Harness.assertStringContains(dofile(ADDON_DIR .. "\\offline\\json_output.lua").Encode(result),
+      '"QuestieDB: event coordinates"')
+    Harness.assertNil(getmetatable(addon.WalkNetworkData.continents[0].edges))
+    Harness.assertEqual(7, #catalog(5, 5, true).tasks)
+    local otherRange = catalog(6, 6, false)
+    local byQuest = {}
+    for _, task in ipairs(otherRange.tasks) do
+      byQuest[task.questID] = byQuest[task.questID] or {}
+      byQuest[task.questID][#byQuest[task.questID] + 1] = task
+    end
+    local expected = (5 + math.sqrt(1250) + 50) / 7
+    for _, task in ipairs(byQuest[3]) do
+      Harness.assertTrue(math.abs(task.travelSeconds - expected) < 0.000001)
+      Harness.assertEqual(240, task.activitySeconds)
+      Harness.assertTrue(math.abs(task.completionSeconds - expected - 240) < 0.000001)
+    end
+    Harness.assertEqual(1920, byQuest[20][1].activitySeconds,
+      "eight items at the chosen mob's 25% rate require 32 kills")
+    Harness.assertEqual(0, byQuest[21][1].activitySeconds,
+      "direct vendor purchases have no activity time")
+    Harness.assertEqual(120, byQuest[22][1].activitySeconds,
+      "unknown rates use one activity per item")
+    Harness.assertTrue(byQuest[22][1].completionApproximate)
+    Harness.assertEqual(120, byQuest[23][1].activitySeconds,
+      "a container's drop is not treated as a direct drop of its contents")
+    Harness.assertTrue(byQuest[23][1].completionApproximate)
+    Harness.assertEqual(60, byQuest[24][1].activitySeconds)
+    Harness.assertTrue(byQuest[24][1].completionApproximate,
+      "an unknown objective count is marked as a fallback")
+    local path = otherRange.travelPaths["3"]
+    Harness.assertEqual(4, #path)
+    for index, point in ipairs({ { 0.70, 0.25 }, { 0.75, 0.25 }, { 0.50, 0.50 }, { 0.10, 0.20 } }) do
+      Harness.assertEqual("Azeroth", path[index][1])
+      Harness.assertTrue(math.abs(path[index][2] - point[1]) < 0.000001)
+      Harness.assertTrue(math.abs(path[index][3] - point[2]) < 0.000001)
+    end
+    for _, task in ipairs(byQuest[4]) do
+      Harness.assertNil(task.travelSeconds)
+      Harness.assertStringContains(task.travelEstimateReason, "objective")
+    end
+    Harness.assertTrue(math.abs(byQuest[5][1].travelSeconds - math.sqrt(1125) / 7) < 0.000001)
+    Harness.assertEqual(2, #otherRange.travelPaths["5"])
+    local chain = otherRange.chains[otherRange.questChains["3"]]
+    Harness.assertEqual("3,25,26,27,30,32", table.concat(chain.stages, ","))
+    Harness.assertEqual(2, chain.excluded)
+    Harness.assertEqual(5, #chain.links)
+    Harness.assertEqual(3, chain.links[1][1])
+    Harness.assertEqual(25, chain.links[1][2])
+    Harness.assertEqual(26, chain.links[2][2])
+    Harness.assertEqual(27, chain.links[3][2])
+    Harness.assertEqual(32, chain.links[4][2])
+    Harness.assertEqual(25, chain.links[5][2])
+    Harness.assertNotNil(otherRange.travelPaths["25"])
+    Harness.assertNotNil(otherRange.travelPaths["26"])
+    Harness.assertNotNil(otherRange.travelPaths["27"], "out-of-range book pickups contribute to itineraries")
+    Harness.assertNil(otherRange.travelPaths["32"], "unmapped stages remain in the chain without a path")
+    for _, id in ipairs({ 25, 26, 27, 28, 29, 30, 31, 32 }) do
+      Harness.assertNil(byQuest[id], "out-of-range stages do not add visible markers")
+    end
+    Harness.assertNil(otherRange.questChains["28"], "negative prerequisites are not progression links")
+    Harness.assertEqual(otherRange.questChains["3"], otherRange.questChains["30"],
+      "eligible stages beyond an excluded quest remain in the group")
+    Harness.assertNotNil(otherRange.travelPaths["30"])
+    local bookRange = catalog(22, 22, false)
+    Harness.assertEqual(otherRange.travelPaths["27"], bookRange.travelPaths["27"],
+      "out-of-range book itinerary remains valid when later loaded as a marker")
+    Harness.assertEqual(2, #bookRange.tasks)
+    Harness.assertNil(otherRange.travelPaths["4"])
+    Harness.assertNil(byQuest[6][1].travelSeconds)
+    Harness.assertNil(otherRange.travelPaths["6"])
+    Harness.assertStringContains(byQuest[6][1].travelEstimateReason, "single-continent")
+    for _, id in ipairs({ 7, 8, 9, 10, 12, 13, 15, 17, 19 }) do
+      Harness.assertNil(byQuest[id], "excluded quest #" .. id .. " has no map markers")
+      Harness.assertNil(otherRange.travelPaths[tostring(id)])
+    end
+    for _, id in ipairs({ 11, 14, 16, 18 }) do
+      Harness.assertNotNil(byQuest[id], "mixed or unknown sources are not classified as PvP")
+    end
+    Harness.assertEqual(1, otherRange.excluded.hidden)
+    Harness.assertEqual(1, otherRange.excluded.repeatable)
+    Harness.assertEqual(7, otherRange.excluded.pvp)
+    local includingPvP = catalog(6, 6, false, true)
+    local included = {}
+    for _, task in ipairs(includingPvP.tasks) do included[task.questID] = true end
+    for _, id in ipairs({ 9, 10, 12, 13, 15, 17, 19 }) do
+      Harness.assertTrue(included[id], "PvP option restores quest #" .. id)
+    end
+    Harness.assertNil(included[7])
+    Harness.assertNil(included[8])
+    Harness.assertEqual(0, includingPvP.excluded.pvp)
+    Harness.assertNotNil(includingPvP.questChains["31"], "PvP option includes linked battleground stages")
+    Harness.assertEqual(80, otherRange.maps[1].walkNetwork.edges[3])
+    local cached = catalog(3, 6, false)
+    Harness.assertEqual(path, cached.travelPaths["3"])
+    local output = dofile(ADDON_DIR .. "\\offline\\json_output.lua")
+    local chunks = {}
+    output.EncodeTo(otherRange, { write = function(_, part) chunks[#chunks + 1] = part end })
+    local encoded = table.concat(chunks)
+    local decoded = json.decode(encoded)
+    Harness.assertFalse(json.util.IsArray(decoded.travelPaths))
+    Harness.assertFalse(json.util.IsArray(decoded.sourceInfo))
+    Harness.assertTrue(json.util.IsArray(decoded.sourceInfo["QuestieDB: item Drops (#34) from NPC drop (#11)"].items))
+    Harness.assertTrue(json.util.IsArray(decoded.travelPaths["3"]))
+    Harness.assertTrue(json.util.IsArray(decoded.travelPaths["3"][1]))
+    Harness.assertTrue(json.util.IsArray(decoded.chains[decoded.questChains["3"]].stages))
+    Harness.assertTrue(json.util.IsArray(decoded.chains[decoded.questChains["3"]].links))
+    Harness.assertEqual("Azeroth", decoded.travelPaths["3"][1][1])
+    Harness.assertEqual("{}", output.Encode(catalog(99, 99, false).travelPaths))
+  end)
+
+  Harness.test("world map API validates range without requiring a state", function()
+    local runtime = { get_world_catalog = function(_, low, high, unknown, pvp)
+      return { tasks = {}, maps = {}, missing = 0, low = low, high = high, unknown = unknown, pvp = pvp }
+    end }
+    local status, result = api.Handle("/api/world",
+      { minLevel = 3, maxLevel = 10, includeUnknown = true }, runtime)
+    Harness.assertEqual(200, status)
+    Harness.assertEqual(3, result.low)
+    Harness.assertTrue(result.unknown)
+    Harness.assertFalse(result.pvp)
+    status, result = api.Handle("/api/world",
+      { minLevel = 3, maxLevel = 10, includeUnknown = true, includePvP = true }, runtime)
+    Harness.assertEqual(200, status)
+    Harness.assertTrue(result.pvp)
+    status = api.Handle("/api/world",
+      { minLevel = 3, maxLevel = 10, includeUnknown = true, includePvP = "true" }, runtime)
+    Harness.assertEqual(400, status)
+    status = api.Handle("/api/world",
+      { minLevel = 10, maxLevel = 3, includeUnknown = false }, runtime)
+    Harness.assertEqual(400, status)
+    status = api.Handle("/api/world", { minLevel = 1, maxLevel = 5 }, runtime)
+    Harness.assertEqual(400, status)
+  end)
+
+  Harness.test("optimizer map retains candidates while a plan job is running", function()
+    local isolated = dofile(ADDON_DIR .. "\\offline\\fakewow_web_api.lua")
+    local callback, count = nil, 0
+    local runtime = {
+      begin_plan = function(_, _, options)
+        callback = options.onSearchEvent
+        return { Step = function()
+          count = count + 1
+          if count == 1 then
+            callback({ type = "mapLocations", reset = true, origin = { c = 0, x = 1, y = 2 },
+              tasks = { { routeKey = "a", task = "Initial", kind = "objective", questID = 235,
+                objectiveText = "Collect livers", targetName = "Goretusk", progressText = "1/8",
+                points = { { c = 0, x = 3, y = 4 } } } } })
+          elseif count == 2 then
+            callback({ type = "mapLocations", tasks = {
+              { routeKey = "a", points = { { c = 0, x = 3, y = 4, targetName = "Young Goretusk" },
+                { c = 0, x = 5, y = 6 } } },
+              { routeKey = "b", task = "Discovered", points = { { c = 0, x = 7, y = 8 } } },
+            } })
+          else
+            callback({ type = "incumbent", path = { { routeKey = "b", point = { c = 0, x = 7, y = 8 } } } })
+          end
+          return { done = false }
+        end, Cancel = function() end }
+      end,
+      get_world_geometry = function()
+        return { { id = "Azeroth", continent = 0, aspect = 1,
+          worldBounds = { 100, 0, 100, 0 }, boundaries = {} } }
+      end,
+    }
+    local status, response = isolated.Handle("/api/plan",
+      { state = "TTFW2:test", captureSearchEvents = true }, runtime)
+    Harness.assertEqual(200, status)
+    isolated.StepJob(0)
+    status, response = isolated.Handle("/api/plan/map", nil, runtime)
+    Harness.assertEqual(200, status)
+    Harness.assertEqual("ready", response.status)
+    Harness.assertEqual(1, #response.tasks)
+    Harness.assertEqual(1, response.revision)
+    isolated.StepJob(0)
+    isolated.StepJob(0)
+    status, response = isolated.Handle("/api/plan/map", nil, runtime)
+    Harness.assertEqual("ready", response.status)
+    Harness.assertEqual(3, response.revision)
+    Harness.assertEqual(2, #response.tasks)
+    Harness.assertEqual(2, #response.tasks[1].points)
+    Harness.assertEqual("Young Goretusk", response.tasks[1].points[1].targetName)
+    Harness.assertEqual(235, response.tasks[1].questID)
+    Harness.assertEqual("Collect livers", response.tasks[1].objectiveText)
+    Harness.assertEqual("Goretusk", response.tasks[1].targetName)
+    Harness.assertEqual("1/8", response.tasks[1].progressText)
+    Harness.assertEqual("b", response.bestPath[1].routeKey)
+    status, response = isolated.Handle("/api/plan/events", { after = 0 }, runtime)
+    Harness.assertEqual(3, response.mapRevision)
+  end)
+
+  Harness.test("optimizer job retains its trace when stopped and reports proof", function()
+    local isolated = dofile(ADDON_DIR .. "\\offline\\fakewow_web_api.lua")
+    local callback, cancelled, exact = nil, false, false
+    local runtime = {
+      begin_plan = function(_, _, options)
+        callback, cancelled = options.onSearchEvent, false
+        return {
+          Step = function()
+            if cancelled then return { done = true, cancelled = true } end
+            callback({ type = "incumbent", path = { { routeKey = "best" } } })
+            if exact ~= nil then
+              return { done = true, snapshot = { summary = { goalSearch = { exact = exact } } } }
+            end
+            return { done = false }
+          end,
+          Cancel = function() cancelled = true end,
+        }
+      end,
+    }
+    for _, proven in ipairs({ false, true }) do
+      exact = proven
+      local status = isolated.Handle("/api/plan",
+        { state = "TTFW2:test", captureSearchEvents = true }, runtime)
+      Harness.assertEqual(200, status)
+      isolated.StepJob(0)
+      local _, result = isolated.Handle("/api/plan/events", { after = 0 }, runtime)
+      Harness.assertEqual(proven, result.exact)
+    end
+    exact = nil
+    local status = isolated.Handle("/api/plan",
+      { state = "TTFW2:test", captureSearchEvents = true }, runtime)
+    Harness.assertEqual(200, status)
+    isolated.StepJob(0)
+    status = isolated.Handle("/api/plan/pause", {}, runtime)
+    Harness.assertEqual(200, status)
+    status = isolated.Handle("/api/plan/cancel", {}, runtime)
+    Harness.assertEqual(200, status)
+    isolated.StepJob(0)
+    local _, result = isolated.Handle("/api/plan/events", { after = 0 }, runtime)
+    Harness.assertEqual("cancelled", result.status)
+    Harness.assertEqual("incumbent", result.events[2].type)
+    Harness.assertEqual("best", result.events[2].path[1].routeKey)
+    Harness.assertEqual("finished", result.events[#result.events].type)
+  end)
 
   Harness.test("Lua planner service previews FakeWoW actions", function()
     local states = service.LoadNamedStates()
@@ -45,10 +520,11 @@ return function(Harness)
   end)
 
   Harness.test("offline JSON output keeps empty search paths and event lists as arrays", function()
-    local encode = dofile(ADDON_DIR .. "\\offline\\json_output.lua").Encode
-    local decoded = json.decode(encode({
+    local output = dofile(ADDON_DIR .. "\\offline\\json_output.lua")
+    local value = {
       run = {
         events = {},
+        title = "Quote \" slash \\ newline\n",
         activeBranch = {
           actions = {},
           choiceCursor = {
@@ -58,13 +534,19 @@ return function(Harness)
         },
         currentEvent = { path = {} },
       },
-    }))
-    local cursor = decoded.run.activeBranch.choiceCursor
-    Harness.assertTrue(json.util.IsArray(decoded.run.events))
-    Harness.assertTrue(json.util.IsArray(decoded.run.activeBranch.actions))
-    Harness.assertTrue(json.util.IsArray(cursor.remainingCandidates))
-    Harness.assertTrue(json.util.IsArray(cursor.remainingTravelChoices))
-    Harness.assertTrue(json.util.IsArray(decoded.run.currentEvent.path))
+    }
+    local chunks = {}
+    output.EncodeTo(value, { write = function(_, part) chunks[#chunks + 1] = part end })
+    for _, encoded in ipairs({ output.Encode(value), table.concat(chunks) }) do
+      local decoded = json.decode(encoded)
+      local cursor = decoded.run.activeBranch.choiceCursor
+      Harness.assertEqual(value.run.title, decoded.run.title)
+      Harness.assertTrue(json.util.IsArray(decoded.run.events))
+      Harness.assertTrue(json.util.IsArray(decoded.run.activeBranch.actions))
+      Harness.assertTrue(json.util.IsArray(cursor.remainingCandidates))
+      Harness.assertTrue(json.util.IsArray(cursor.remainingTravelChoices))
+      Harness.assertTrue(json.util.IsArray(decoded.run.currentEvent.path))
+    end
   end)
 
   Harness.test("Lua QuestieDB bridge decodes base64 and CBOR values", function()
@@ -95,23 +577,246 @@ return function(Harness)
   end
 
   if RUN_REAL_DATA_TESTS == true then
-    local runtime = service.NewRuntime()
+    -- Search fixtures exclude quests without baked walking coverage.
+    local uncoveredZephrasQuests = {
+      ["92460"] = "Coming of Age", ["92461"] = "Harmony in Balance",
+      ["92462"] = "Infestation Investigation", ["92463"] = "The Cirrusfly Queen",
+      ["92464"] = "Elemental Unrest", ["92465"] = "Agitators",
+      ["92532"] = "The Warrior's Path", ["94414"] = "The Anchors of Zephras",
+    }
+    Harness.test("world map catalog uses installed quest data independently of state", function()
+      local runtime = sharedRuntime
+      local result = runtime:get_world_catalog(1, 10, false)
+      local kinds, letterDrop = {}, nil
+      for _, task in ipairs(result.tasks) do
+        if task.questID == 6 then
+          kinds[task.kind] = task
+          Harness.assertTrue(task.questLevel >= 1 and task.questLevel <= 10)
+        elseif task.questID == 123 and task.kind == "pickup" then
+          for _, point in ipairs(task.points) do
+            if point[8] == "QuestieDB: item Gold Pickup Schedule (#1307) from NPC drop (#97)" then
+              letterDrop = point
+              break
+            end
+          end
+        end
+      end
+      Harness.assertNotNil(kinds.pickup)
+      Harness.assertNotNil(kinds.turnin)
+      Harness.assertNotNil(kinds.objective)
+      local researchRange = runtime:get_world_catalog(1, 62, false)
+      local goretusk
+      for _, task in ipairs(researchRange.tasks) do
+        Harness.assertTrue(task.questID ~= 7025, "Winter Veil quest must be excluded")
+        Harness.assertTrue(task.questID ~= 7081, "tagged PvP quest must be excluded")
+        Harness.assertTrue(task.questID ~= 7863, "untagged battleground-category quest must be excluded")
+        if task.questID == 22 and task.kind == "objective" then goretusk = task end
+      end
+      Harness.assertNotNil(goretusk)
+      local selected = researchRange.travelPaths["22"][2]
+      local mobID, selectedSource
+      for _, point in ipairs(goretusk.points) do
+        if point[1] == selected[1] and point[2] == selected[2] and point[3] == selected[3] then
+          mobID = tonumber((point[8] or ""):match("NPC drop %(#(%d+)%)$"))
+          if mobID then selectedSource = point[8]; break end
+        end
+      end
+      Harness.assertNotNil(mobID, "the selected Goretusk point identifies its drop source")
+      runtime:get_state(service.LoadNamedStates().lvl1human)
+      local addon = runtime._runtime.Addon()
+      local target = addon.QuestieSources.MobExperienceInfo({ mobID }, 723)[1]
+      Harness.assertNotNil(target.dropRatePercent)
+      local info = researchRange.sourceInfo[selectedSource]
+      Harness.assertEqual("npc", info.entityKind)
+      Harness.assertEqual(mobID, info.entityID)
+      Harness.assertEqual(723, info.items[1].id)
+      Harness.assertEqual(target.dropRatePercent, info.dropRatePercent)
+      local stop = { kind = "objective", objectiveTaskType = "collect",
+        objectiveCurrent = 0, objectiveCurrentKnown = true, objectiveRequired = 8,
+        mobXPRequireTargetID = true, mobXPTargets = { target }, point = { recordID = mobID } }
+      local expectedActivity = addon.QuestXPProjection.EstimateStopTaskSeconds(stop, 12, false)
+      Harness.assertTrue(math.abs(goretusk.activitySeconds - expectedActivity) < 0.000001,
+        "the map includes the selected mob's drop-rate and level estimates")
+      Harness.assertTrue(math.abs(goretusk.completionSeconds
+        - goretusk.travelSeconds - expectedActivity) < 0.000001)
+      Harness.assertTrue(researchRange.excluded.hidden > 0)
+      Harness.assertTrue(researchRange.excluded.repeatable > 0)
+      Harness.assertTrue(researchRange.excluded.pvp > 0)
+      for level, questID in pairs({ [34] = 7863, [60] = 7081 }) do
+        local withPvP = runtime:get_world_catalog(level, level, false, true)
+        local found = false
+        for _, task in ipairs(withPvP.tasks) do
+          if task.questID == questID then found = true end
+          Harness.assertTrue(task.questID ~= 7025, "including PvP must not restore hidden event quests")
+        end
+        Harness.assertTrue(found, "PvP option must restore quest #" .. questID)
+      end
+      Harness.assertTrue(type(kinds.pickup.travelSeconds) == "number" and kinds.pickup.travelSeconds > 0)
+      Harness.assertEqual(kinds.pickup.travelSeconds, kinds.objective.travelSeconds)
+      local path = result.travelPaths["6"]
+      Harness.assertNotNil(path)
+      Harness.assertTrue(#path >= 3)
+      local function containsPoint(task, point)
+        for _, candidate in ipairs(task.points) do
+          if candidate[1] == point[1] and candidate[2] == point[2] and candidate[3] == point[3] then
+            return true
+          end
+        end
+        return false
+      end
+      Harness.assertTrue(containsPoint(kinds.pickup, path[1]))
+      Harness.assertTrue(containsPoint(kinds.turnin, path[#path]))
+      Harness.assertTrue(#kinds.pickup.points > 0)
+      Harness.assertEqual("Azeroth", kinds.pickup.points[1][1])
+      Harness.assertStringContains(kinds.pickup.points[1][8], "QuestieDB: NPC")
+      Harness.assertNotNil(letterDrop)
+      Harness.assertEqual("Riverpaw Runt", letterDrop[7])
+      Harness.assertEqual(1429, letterDrop[4])
+      Harness.assertTrue(#result.maps > 0)
+      local elwynn, worldNetworks
+      worldNetworks = {}
+      for _, map in ipairs(result.maps) do
+        if map.walkNetwork then worldNetworks[map.id] = map.walkNetwork end
+        for _, boundary in ipairs(map.boundaries) do
+          if boundary.mapID == 1429 then elwynn = boundary.name end
+        end
+      end
+      Harness.assertEqual("Elwynn Forest", elwynn)
+      Harness.assertTrue(#worldNetworks.Azeroth.nodes > 2000)
+      Harness.assertTrue(#worldNetworks.Kalimdor.nodes > 2000)
+      Harness.assertTrue(#worldNetworks["2991"].nodes > 0)
+      Harness.assertTrue(#worldNetworks["2991"].edges > 0)
+      Harness.assertEqual(7, worldNetworks.Azeroth.baseSpeed)
+      Harness.assertEqual(0, #worldNetworks.Azeroth.edges % 3)
+      Harness.assertEqual(1, worldNetworks.Azeroth.edges[1])
+      Harness.assertEqual(2, worldNetworks.Azeroth.edges[2])
+      Harness.assertEqual(28, worldNetworks.Azeroth.edges[3])
+      local oneForAll = io.open(ADDON_DIR .. "\\..\\OneForAll\\OneForAll.toc", "r")
+      if oneForAll then
+        oneForAll:close()
+        local books = runtime:get_world_catalog(20, 20, false)
+        local foundBook
+        for _, task in ipairs(books.tasks) do
+          if task.questID == 79092 and task.label:find("OneForAll", 1, true) then
+            foundBook = task
+            break
+          end
+        end
+        Harness.assertNotNil(foundBook)
+        Harness.assertEqual(1429, foundBook.points[1][4])
+        Harness.assertEqual(65.4, foundBook.points[1][5])
+      end
+      local snapshot = runtime:get_state(service.LoadNamedStates().lvl1human)
+      Harness.assertTrue(type(snapshot.stateExport) == "string")
+    end)
+
+    local runtime = sharedRuntime
+
+    Harness.test("offline Zephras coordinates match the observed live world", function()
+      runtime:get_state(service.LoadNamedStates().lvl1human)
+      local addon = runtime._runtime.Addon()
+      local wow = addon.Ports.Get("wow")
+      local world, point = wow.C_Map.GetWorldPosFromMapPos(2521,
+        { GetXY = function() return 0.5, 0.5 end })
+      Harness.assertEqual(2991, world)
+      local x, y = point:GetXY()
+      Harness.assertTrue(math.abs(x - 3102.0834960938) < 1)
+      Harness.assertTrue(math.abs(y - 1450) < 1)
+      local yards, source = addon.WalkNetwork.Yards(
+        { c = world, x = x, y = y }, { c = world, x = x + 100, y = y })
+      Harness.assertTrue(yards >= 100)
+      Harness.assertEqual("road-approach-estimate", source)
+      local geometry = runtime:get_world_geometry()
+      local found
+      for _, map in ipairs(geometry or {}) do
+        if map.continent == 2991 then found = true; break end
+      end
+      Harness.assertTrue(found, "the optimizer map should include Zephras geometry")
+    end)
+
+    Harness.test("real Zephras quest connects to its recorded dock and planning starts", function()
+      local state = service.LoadNamedStates().lvl1human
+      local settings = { planTarget = { mode = "allTasks" },
+        constraints = { planningHorizonLevels = 2 } }
+      local preview = runtime:get_candidates(state, { settings = settings })
+      local quest
+      for _, candidate in ipairs(preview.candidates or {}) do
+        if candidate.routeKey == "quest-accept:92460" then quest = candidate; break end
+      end
+      Harness.assertNotNil(quest, "Coming of Age should be a planning candidate")
+      Harness.assertEqual(2991, quest.point.c)
+      local addon = runtime._runtime.Addon()
+      local yards, source = addon.WalkNetwork.Yards(
+        { c = 2991, x = 1871.235050753385, y = 573.9767089044212 }, quest.point)
+      Harness.assertTrue(type(yards) == "number" and yards > 0)
+      Harness.assertEqual("road-approach-estimate", source)
+      local ship
+      for _, row in ipairs(addon.Ports.Get("mapwise").RoutePlanner:Data().ships) do
+        if row.id == "nauticus-13" then ship = row; break end
+      end
+      Harness.assertNotNil(ship, "MapWise should provide the Alliance Zephras airship")
+      local model = assert(addon.TravelTimeModel.Build({
+        mapWiseData = { nodes = {}, ships = { ship } },
+        playerFaction = "Alliance", flightPathProfile = { knownFlightPaths = {} },
+        movement = { { name = "Walk", speed = 7, cast = 0 } },
+      }))
+      local seconds = model.travelTime(ship.stops[2], quest.point)
+      local legs = model.travelPath(ship.stops[2], quest.point)
+      Harness.assertTrue(seconds < addon.TravelTimeModel.UNREACHABLE_TRAVEL_TIME)
+      Harness.assertEqual("zeppelin", legs[1].k)
+      Harness.assertEqual(0, legs[1].a.c)
+      Harness.assertEqual(2991, legs[1].b.c)
+      Harness.assertTrue(seconds > legs[1].s, "the route includes walking on Zephras")
+      local snapshot = runtime:build_plan(service.LoadNamedStates().lvl1human, {
+        captureSearchTree = true, maxExpansions = 2, settings = settings,
+      })
+      Harness.assertEqual("rebuilt", snapshot.status)
+      Harness.assertTrue(#snapshot.route > 0)
+    end)
+
+    Harness.test("reported quest locations pass travel preflight from the connected mainland", function()
+      runtime:get_state(service.LoadNamedStates().lvl1human)
+      local addon = runtime._runtime.Addon()
+      local stops = {}
+      for _, row in ipairs({
+        { 79242, "turnIns", "turnin" },
+        { 3182, "starts", "availableQuest" },
+        { 3201, "turnIns", "turnin" },
+      }) do
+        local plan = assert(addon.MasterDataCatalog.GetQuestTaskData(row[1]))
+        local point = plan[row[2]][1].positions[1]
+        stops[#stops + 1] = {
+          questID = row[1], kind = row[3], point = point,
+          routeKey = row[3] .. ":" .. row[1],
+        }
+      end
+      local origin = addon.Ports.Get("mapwise").RoutePlanner:Data().tram.b
+      local model = assert(addon.TravelTimeModel.Build({
+        mapWiseData = { nodes = {} }, playerFaction = "Alliance",
+        flightPathProfile = { knownFlightPaths = {} },
+        movement = { { name = "Walk", speed = 7, cast = 0 } },
+      }))
+      local valid, failure = addon.TravelTimeModel.ValidateStops(
+        stops, origin, model.travelTime, { fixedPoints = true })
+      Harness.assertTrue(valid, failure)
+    end)
 
     Harness.test("saved library quests collect books without misidentifying starters or purchases", function()
       local state = service.LoadNamedStates()
         .should_not_plan_to_buy_unique_item_objectives_in_AH_and_book_is_not_quest_start
       Harness.assertNotNil(state)
       local preview = runtime:get_candidates(state)
-      local pickup, otherPickup, objective
+      local heldBook, objective
       for _, candidate in ipairs(preview.candidates or {}) do
-        if candidate.routeKey == "quest-accept:79951" then pickup = candidate
-        elseif candidate.routeKey == "quest-accept:79953" then otherPickup = candidate
+        Harness.assertFalse(candidate.routeKey == "quest-accept:79951"
+          or candidate.routeKey == "quest-accept:79953",
+          "library book quests are only offered with the book in bags: " .. candidate.routeKey)
+        if candidate.routeKey == "quest-objective:79951:goal:1:1" then heldBook = candidate
         elseif candidate.routeKey == "quest-objective:79953:goal:1:1" then objective = candidate end
       end
-      Harness.assertNotNil(pickup)
-      Harness.assertNotNil(otherPickup)
-      Harness.assertEqual("Garion Wendell", pickup.point.targetName)
-      Harness.assertEqual("Garion Wendell", otherPickup.point.targetName)
+      Harness.assertNotNil(heldBook, "the held book keeps its collect step")
+      Harness.assertEqual(0, heldBook.estimatedTaskSeconds)
+      Harness.assertEqual(0, heldBook.estimatedTravelSeconds)
       local taskSnapshot = runtime:get_tasks(state)
       local foundTasks = {}
       for _, task in ipairs(taskSnapshot.tasks) do
@@ -128,22 +833,26 @@ return function(Harness)
       Harness.assertEqual("1435", tostring(objective.point.zone))
       Harness.assertTrue(math.abs(objective.point.mx - 0.614) < 0.0001)
       Harness.assertTrue(math.abs(objective.point.my - 0.224) < 0.0001)
-      local prefix = { { routeKey = objective.routeKey, hearthstone = false } }
+      -- With the held book allocated and the other book looted, both are
+      -- handed in without a pickup.
+      local prefix = {
+        { routeKey = heldBook.routeKey, hearthstone = false },
+        { routeKey = objective.routeKey, hearthstone = false },
+      }
       local afterCollection = runtime:get_candidates(state, { prefix = prefix })
-      local accept
+      local turnIns = {}
       for _, candidate in ipairs(afterCollection.candidates or {}) do
-        if candidate.routeKey == "quest-accept:79953" then accept = candidate end
+        Harness.assertFalse(candidate.routeKey == "quest-accept:79951"
+          or candidate.routeKey == "quest-accept:79953")
+        if candidate.routeKey == "quest-turnin:79951"
+          or candidate.routeKey == "quest-turnin:79953" then
+          turnIns[candidate.routeKey] = candidate
+        end
       end
-      Harness.assertNotNil(accept)
-      Harness.assertEqual("Garion Wendell", accept.point.targetName)
-      prefix[2] = { routeKey = accept.routeKey, hearthstone = false }
-      local afterAcceptance = runtime:get_candidates(state, { prefix = prefix })
-      local turnIn
-      for _, candidate in ipairs(afterAcceptance.candidates or {}) do
-        if candidate.routeKey == "quest-turnin:79953" then turnIn = candidate end
+      for _, key in ipairs({ "quest-turnin:79951", "quest-turnin:79953" }) do
+        Harness.assertNotNil(turnIns[key], key .. " should follow its collected book")
+        Harness.assertEqual("Garion Wendell", turnIns[key].point.targetName)
       end
-      Harness.assertNotNil(turnIn, "the precollected book should make the quest ready")
-      Harness.assertEqual("Garion Wendell", turnIn.point.targetName)
     end)
 
     Harness.test("saved library book objective is a future objective rather than a quest pickup", function()
@@ -157,13 +866,13 @@ return function(Harness)
       decoded.bags[215820] = nil
       local state = assert(codec.Encode(decoded))
       local preview = runtime:get_candidates(state)
-      local book, pickup
+      local book
       for _, candidate in ipairs(preview.candidates or {}) do
-        if candidate.routeKey == "quest-objective:79951:goal:1:1" then book = candidate
-        elseif candidate.routeKey == "quest-accept:79951" then
-          Harness.assertEqual("Garion Wendell", candidate.point.targetName)
-          pickup = candidate
-        end
+        if candidate.routeKey == "quest-objective:79951:goal:1:1" then book = candidate end
+        Harness.assertFalse(candidate.routeKey == "quest-accept:79951",
+          "the librarian cannot offer the quest before the book is collected")
+        Harness.assertFalse(candidate.routeKey == "quest-turnin:79951",
+          "the hand-in must wait for the book")
       end
       Harness.assertNotNil(book, "the unowned book must be available before quest acceptance")
       Harness.assertEqual("objective", book.stop.kind)
@@ -188,21 +897,17 @@ return function(Harness)
       Harness.assertTrue(ok, shown)
       Harness.assertTrue(shown)
       Harness.assertEqual("Task: Objective (future)", tooltip.lines[2])
-      Harness.assertNotNil(pickup)
-      Harness.assertEqual("availableQuest", pickup.stop.kind)
-      Harness.assertEqual("Garion Wendell", pickup.point.targetName)
-      local _, pickupLabel = addon.RouteOrdering.TaskLabels(pickup.stop)
-      Harness.assertEqual("Pick up quest", pickupLabel)
       local afterCollection = runtime:get_candidates(state, {
         prefix = { { routeKey = book.routeKey, hearthstone = false } },
       })
       for _, candidate in ipairs(afterCollection.candidates or {}) do
-        if candidate.routeKey == "quest-accept:79951" then
+        if candidate.routeKey == "quest-turnin:79951" then
           Harness.assertEqual("Garion Wendell", candidate.point.targetName)
+          Harness.assertEqual("Hand in quest (no pickup needed)", candidate.stop.objectiveText)
           return
         end
       end
-      error("the quest pickup should remain available after collecting the book")
+      error("the collected book should be handed in without a pickup")
     end)
 
     Harness.test("Lua candidate distances match live Forever world coordinates", function()
@@ -254,57 +959,76 @@ return function(Harness)
       end
     end)
 
-    Harness.test("replaying the first all-task candidate branch reaches completion", function()
-      local state = service.LoadNamedStates().lvl1human
-      local firstBranchRuntime = service.NewRuntime()
-      local settings = {
-        planTarget = { mode = "allTasks" },
-        constraints = { planningHorizonLevels = 2 },
-      }
-      local prefix = {}
-      local choices = 0
-      local preview
-      repeat
-        preview = firstBranchRuntime:get_candidates(state, {
-          settings = settings,
-          prefix = prefix,
-        })
-        if preview.complete then break end
-        local candidate = preview.candidates and preview.candidates[1]
-        Harness.assertNotNil(candidate,
-          "the first optimizer branch stopped before reaching its goal")
-        prefix[#prefix + 1] = {
-          routeKey = candidate.routeKey,
-          hearthstone = candidate.hearthstone == true,
-        }
-        choices = choices + 1
-        Harness.assertTrue(choices <= 100,
-          "the first optimizer branch exceeded the fixture's action bound")
-      until false
-
-      Harness.assertTrue(preview.complete,
-        "the first action at each node should complete this all-task fixture")
-      Harness.assertTrue(choices > 0)
+    Harness.test("dead-end state plans whole quests: children, hidden children, held items", function()
+      local state = service.LoadNamedStates()["dead-end"]
+      -- A high-level character decodes much more master data; a separate
+      -- runtime releases it for the following specs.
+      local runtime = service.NewRuntime()
+      runtime:get_state(state)
+      local addon = runtime._runtime.Addon()
+      local configure = addon.GoalQuestDiscovery.Configure
+      local seedStops, discovery
+      addon.GoalQuestDiscovery.Configure = function(api, stops, ...)
+        seedStops = stops
+        local result, err = configure(api, stops, ...)
+        discovery = result
+        return result, err
+      end
+      local ok, preview = pcall(runtime.get_candidates, runtime, state)
+      addon.GoalQuestDiscovery.Configure = configure
+      Harness.assertTrue(ok, tostring(preview))
+      local byKey = {}
+      for _, stop in ipairs(seedStops) do byKey[stop.routeKey] = stop end
+      for _, stop in ipairs(discovery.conditionalStops) do byKey[stop.routeKey] = stop end
+      local function requires(key, dependency)
+        for _, required in ipairs(byKey[key].requiredStopKeys or {}) do
+          if required == dependency then return true end
+        end
+        return false
+      end
+      -- 1190 needs repeatable child 1191, which is discovered for a quest that
+      -- is not yet available rather than only for initial parents.
+      Harness.assertNotNil(byKey["quest-turnin:1191"])
+      Harness.assertTrue(requires("quest-turnin:1190", "quest-turnin:1191"))
+      -- Questie hides 1119's child 1127, so it is not a requirement.
+      Harness.assertNotNil(byKey["quest-turnin:1119"])
+      Harness.assertFalse(requires("quest-turnin:1119", "quest-turnin:1127"))
+      -- Sweet Amber (50) gets its Truesilver Bar step even though the bar is
+      -- already in the bags; held items are allocated during the search.
+      local amber = byKey["quest-objective:50:goal:1:1"]
+      Harness.assertNotNil(amber)
+      Harness.assertEqual(6037, amber.objectiveItemID)
+      Harness.assertTrue(requires("quest-turnin:50", "quest-objective:50:goal:1:1"))
+      Harness.assertFalse(tostring(preview.searchInfo.discoveryWarning)
+        :find("excluded before planning", 1, true) ~= nil,
+        tostring(preview.searchInfo.discoveryWarning))
+      runtime, addon, seedStops, discovery, byKey, preview = nil
+      collectgarbage("collect")
     end)
 
-    Harness.test("all-task builds beyond 50 actions complete within the default depth", function()
+    Harness.test("all-task first solutions go beyond 50 actions without backtracking", function()
       local function build(taskGrouping)
         return runtime:build_plan(service.LoadNamedStates().lvl1human, {
-          captureSearchTree = true,
-          maxExpansions = 100,
+          firstSolutionOnly = true,
           settings = {
             planTarget = { mode = "allTasks" },
             constraints = { planningHorizonLevels = 2 },
             taskGrouping = taskGrouping,
+            availableQuestBlacklist = uncoveredZephrasQuests,
           },
         })
       end
-      -- Ungrouped, the route is longer than the former 50-action default.
+      -- Ungrouped, the route is longer than the former 50-action default, and
+      -- the greedy first branch reaches the goal without backtracking.
       local snapshot = build("off")
       Harness.assertEqual("rebuilt", snapshot.status, snapshot.message)
       Harness.assertEqual("bestFound", snapshot.summary.goalSearch.status)
+      Harness.assertTrue(snapshot.summary.goalSearch.firstSolutionOnly)
       Harness.assertTrue(snapshot.summary.goalSearch.partial ~= true)
       Harness.assertTrue(#snapshot.route > 50, tostring(#snapshot.route))
+      -- One expansion per action plus the root node means no backtracking.
+      Harness.assertTrue(snapshot.summary.goalSearch.expandedStates <= #snapshot.route + 1,
+        "first branch backtracked: " .. tostring(snapshot.summary.goalSearch.expandedStates))
       Harness.assertEqual(#snapshot.route + 1, #snapshot.stateSnapshots)
 
       local grouped = build(nil)
@@ -359,6 +1083,33 @@ return function(Harness)
         "reenabling mob drops must invalidate the filtered candidate cache")
     end)
 
+    Harness.test("Goretusk objective candidate uses the selected mob drop rate", function()
+      local snapshot = runtime:get_state(service.LoadNamedStates().lvl1human, {
+        actions = {
+          { type = "levelUp", level = 10 },
+          { type = "acceptQuest", questID = 22, quest = { title = "Goretusk Liver Pie" },
+            objectives = { [1] = { current = 0, required = 8, complete = false } } },
+        },
+      })
+      local preview = runtime:get_candidates(snapshot.stateExport)
+      local candidate
+      for _, row in ipairs(preview.candidates) do
+        if row.routeKey == "quest-objective:22:goal:1:1" then candidate = row; break end
+      end
+      Harness.assertNotNil(candidate)
+      Harness.assertNotNil(candidate.point.dropNPCID)
+      local addon = runtime._runtime.Addon()
+      local targets = addon.QuestieSources.MobExperienceInfo({ candidate.point.dropNPCID }, 723)
+      Harness.assertNotNil(targets[1].dropRatePercent)
+      local stop = { objectiveTaskType = "collect", mobXPRequireTargetID = true,
+        mobXPTargets = targets, point = candidate.point }
+      local multiplier = addon.QuestXPProjection.MobLevelTimeMultiplier(stop, 10)
+      local expected = 8 * 100 / targets[1].dropRatePercent * 60 * multiplier
+      Harness.assertTrue(math.abs(candidate.estimatedTaskSeconds - expected) < 0.000001,
+        "the selected source's drop rate must price the candidate")
+      Harness.assertTrue(candidate.estimatedTaskSeconds > 8 * 60)
+    end)
+
     Harness.test("Lua web planner skips unsupported pickups but routes logged quests", function()
       local state = service.LoadNamedStates().lvl1human
       local options = { settings = {
@@ -404,10 +1155,11 @@ return function(Harness)
     Harness.test("Forever hides Questie's inactive invasion and AQ War Effort quests", function()
       -- Lieutenant Nevell (NPC 16484) starts Scourge Invasion quest 9261;
       -- QuestieDB.IsDoable hides InvasionQuests and AQWarEffortQuests on Forever.
+      -- The filter is a static source rule, so one high-level character (where
+      -- event quests would fall in the planning window) plus direct database
+      -- checks covers it without scanning every saved state.
       local states = service.LoadNamedStates()
-      local names = {}
-      for name in pairs(states) do names[#names + 1] = name end
-      table.sort(names)
+      local names = { "lvl48" }
       local blacklist
       local function inactiveEvent(questID)
         return blacklist.InvasionQuests[questID] or blacklist.AQWarEffortQuests[questID]
@@ -730,8 +1482,11 @@ return function(Harness)
       local states = service.LoadNamedStates()
       local state = stateNearLevelTwo()
       local settings = {
+        -- Headless jobs ignore the in-game pause-after-first-route policy.
+        autoOptimize = false,
         planTarget = { mode = "reachLevel", level = 2 },
         constraints = { planningHorizonLevels = 1 },
+        availableQuestBlacklist = uncoveredZephrasQuests,
       }
       local cancelled = runtime:begin_plan(state, { settings = settings })
       Harness.assertFalse(cancelled.Step().done) -- Load the character.
@@ -803,21 +1558,51 @@ return function(Harness)
       Harness.assertTrue(sawProgress, "the job should report progress text")
       local plan = response.job.planSnapshot
       Harness.assertEqual("rebuilt", plan.status)
+      Harness.assertFalse(plan.settings.autoOptimize)
+      Harness.assertEqual("depthFirst", plan.summary.goalSearch.searchAlgorithm)
+      Harness.assertFalse(plan.summary.goalSearch.partial == true)
+      Harness.assertNil(plan.summary.goalSearch.firstSolutionOnly,
+        "the plan job runs branch-and-bound to completion")
       Harness.assertNil(plan.stateSnapshots[1].state.mapPosition)
       Harness.assertNotNil(plan.stateSnapshots[1].state.worldPosition)
       Harness.assertNil(plan.message:lower():find("character position is unavailable", 1, true))
       Harness.assertTrue(#plan.route > 0)
       Harness.assertEqual(#plan.route + 1, #plan.stateSnapshots)
+      -- Later steps are deltas without exports. The browser rebuilds each
+      -- step from the JSON and re-encodes it; that must match the Lua state.
+      for index = 2, #plan.stateSnapshots do
+        Harness.assertNil(plan.stateSnapshots[index].stateExport)
+        Harness.assertEqual(index - 2, plan.stateSnapshots[index].deltaFrom)
+      end
+      local jsonOutput = dofile(ADDON_DIR .. "\\offline\\json_output.lua")
+      local steps = service.ExpandStateSnapshots(plan.stateSnapshots)
+      local wireSteps = service.ExpandStateSnapshots(
+        json.decode(jsonOutput.Encode(plan)).stateSnapshots)
+      local codecNamespace = {}
+      assert(loadfile(ADDON_DIR .. "\\core\\FakeWoWState.lua"))("ToDoTracker", codecNamespace)
+      local codec = codecNamespace.FakeWoWState
+      -- JSON keeps 14 significant digits, so both sides share that rounding.
+      local function reencoded(state)
+        return assert(codec.Encode(assert(codec.Decode(assert(codec.Encode(state))))))
+      end
+      for index, snapshot in ipairs(steps) do
+        Harness.assertEqual(
+          reencoded(json.decode(jsonOutput.Encode(snapshot.state))),
+          reencoded(wireSteps[index].state),
+          "route step " .. index .. " survives the JSON delta round trip")
+      end
       status, response = api.Handle("/api/plan/events", { after = 0 }, runtime)
       Harness.assertEqual(200, status)
       Harness.assertEqual(jobID, response.jobID)
+      Harness.assertEqual(plan.summary.goalSearch.exact, response.exact,
+        "the visualizer reports whether the finished search proved optimality")
       Harness.assertTrue(#response.events >= 3,
         "the live event log includes start, progress, and finish events")
       Harness.assertEqual(1, response.events[1].sequence)
       Harness.assertEqual("started", response.events[1].type)
       Harness.assertEqual("finished",
         response.events[#response.events].type)
-      local sawProgress, sawIncumbent = false, false
+      local sawProgress, sawIncumbent, sawTimedIncumbent = false, false, false
       for _, event in ipairs(response.events) do
         if event.type == "progress" then
           sawProgress = true
@@ -825,6 +1610,12 @@ return function(Harness)
         elseif event.type == "incumbent" then
           sawIncumbent = true
           Harness.assertTrue(type(event.path) == "table")
+          if #event.path > 0 then sawTimedIncumbent = true end
+        end
+        for _, step in ipairs(event.path or {}) do
+          Harness.assertTrue(type(step.estimatedTravelSeconds) == "number")
+          Harness.assertTrue(type(step.estimatedTaskSeconds) == "number")
+          Harness.assertTrue(type(step.hearthstone) == "boolean")
         end
       end
       local eventTypes = {}
@@ -834,28 +1625,77 @@ return function(Harness)
       Harness.assertTrue(sawProgress,
         "search progress is streamed: " .. table.concat(eventTypes, ","))
       Harness.assertTrue(sawIncumbent, "new best routes are streamed")
+      Harness.assertTrue(sawTimedIncumbent, "the streamed best route includes action timings")
+      local eventResponse = response
+      status, response = api.Handle("/api/plan/map", nil, runtime)
+      Harness.assertEqual(200, status)
+      Harness.assertEqual("ready", response.status)
+      Harness.assertEqual(jobID, response.jobID)
+      Harness.assertTrue(#response.maps >= 2)
+      Harness.assertTrue(#response.tasks > 0)
+      Harness.assertEqual(plan.stateSnapshots[1].state.worldPosition.c, response.origin.c)
+      local foundRoutePoint = false
+      for _, event in ipairs(eventResponse.events) do
+        if event.type == "incumbent" then
+          for _, step in ipairs(event.path) do
+            if step.point then
+              for _, task in ipairs(response.tasks) do
+                if task.routeKey == step.routeKey then
+                  for _, point in ipairs(task.points) do
+                    if point.c == step.point.c and point.x == step.point.x and point.y == step.point.y then
+                      foundRoutePoint = true
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      Harness.assertTrue(foundRoutePoint, "the selected route uses a retained candidate location")
+      local output = dofile(ADDON_DIR .. "\\offline\\json_output.lua")
+      local decodedMap = json.decode(output.Encode(response))
+      Harness.assertTrue(json.util.IsArray(decodedMap.maps))
+      Harness.assertTrue(json.util.IsArray(decodedMap.tasks))
+      Harness.assertTrue(json.util.IsArray(decodedMap.maps[1].worldBounds))
+      local decodedEvents = json.decode(output.Encode(eventResponse)).events
+      for _, event in ipairs(decodedEvents) do
+        if event.type == "incumbent" and #event.path > 0 then
+          Harness.assertTrue(type(event.path[1].estimatedTravelSeconds) == "number")
+          Harness.assertTrue(type(event.path[1].estimatedTaskSeconds) == "number")
+        end
+      end
       status, response = api.Handle("/api/plan/events", {
-        after = response.events[1].sequence,
+        after = eventResponse.events[1].sequence,
       }, runtime)
       Harness.assertEqual(200, status)
       Harness.assertTrue(response.events[1].sequence > 1,
         "event cursors return only newer events")
       status, response = api.Handle("/api/plan/events", { after = -1 }, runtime)
       Harness.assertEqual(400, status)
-      Harness.assertEqual(2, plan.stateSnapshots[#plan.stateSnapshots].state.level)
+      Harness.assertEqual(2, steps[#steps].state.level)
       local finalStep = plan.route[#plan.route]
       Harness.assertEqual("turnin", finalStep.kind)
-      local completedLog = plan.stateSnapshots[#plan.stateSnapshots].questLog.completedEntries
+      local finalSnapshot = steps[#steps]
+      Harness.assertTrue(finalSnapshot.state.completedQuests[finalStep.questID] == true)
+      Harness.assertNil(finalSnapshot.questLog.completedEntries,
+        "route steps omit the per-step titled completed-quest list")
+      Harness.assertNil(finalSnapshot.state.recipeCatalog,
+        "route steps omit the master recipe catalog")
+      -- The quest was in the log before turn-in; the web UI takes titles and
+      -- levels for completed quests from those earlier entries.
       local turnedIn
-      for _, entry in ipairs(completedLog) do
-        if entry.questID == finalStep.questID then turnedIn = entry end
+      for _, snapshot in ipairs(steps) do
+        for _, entry in ipairs(snapshot.questLog.entries) do
+          if entry.questID == finalStep.questID then turnedIn = entry end
+        end
       end
       Harness.assertNotNil(turnedIn)
       Harness.assertNotNil(finalStep.requiredPlayerLevel)
       Harness.assertNotNil(finalStep.questLevel)
       Harness.assertEqual(turnedIn.requiredPlayerLevel, finalStep.requiredPlayerLevel)
       Harness.assertEqual(turnedIn.questLevel, finalStep.questLevel)
-      for _, snapshot in ipairs(plan.stateSnapshots) do
+      for _, snapshot in ipairs(steps) do
         local active = 0
         for _ in pairs(snapshot.state.quests) do active = active + 1 end
         Harness.assertEqual(active, #snapshot.questLog.entries)
@@ -877,6 +1717,7 @@ return function(Harness)
       local settings = {
         planTarget = { mode = "reachLevel", level = 2 },
         constraints = { planningHorizonLevels = 1 },
+        availableQuestBlacklist = uncoveredZephrasQuests,
       }
       local runtime = service.NewRuntime()
       runtime:_ensureEnvironment()
@@ -884,8 +1725,15 @@ return function(Harness)
       -- leak locals into the game's global table.
       local harness = runtime._runtime
       local buildSnapshot = harness.BuildSnapshot
+      local orderCalls = 0
       local leaked = {}
       harness.BuildSnapshot = function(...)
+        local optimizer = harness.Addon().RouteOptimizer
+        local orderStops = optimizer.OrderStops
+        optimizer.OrderStops = function(...)
+          orderCalls = orderCalls + 1
+          return orderStops(...)
+        end
         local clientMeta = getmetatable(harness.Addon().Ports.Get("wow"))
         local originalNewIndex = clientMeta.__newindex
         local writeGlobal = originalNewIndex or rawset
@@ -895,15 +1743,21 @@ return function(Harness)
         end
         local results = { pcall(buildSnapshot, ...) }
         clientMeta.__newindex = originalNewIndex
+        optimizer.OrderStops = orderStops
         if not results[1] then error(results[2], 0) end
         return unpack(results, 2)
       end
+      -- Leak and preliminary-route checks need any feasible route, not BnB.
       local ok, result = pcall(runtime.build_plan, runtime, state,
-        { settings = settings })
+        { settings = settings, firstSolutionOnly = true })
       harness.BuildSnapshot = buildSnapshot
       if not ok then error(result, 0) end
       Harness.assertEqual("rebuilt", result.status)
+      Harness.assertTrue(result.summary.goalSearch.firstSolutionOnly)
       Harness.assertTrue(#result.route > 0)
+      Harness.assertEqual(0, orderCalls, "goal search must not build a preliminary route")
+      local finalStates = service.ExpandStateSnapshots(result.stateSnapshots)
+      Harness.assertEqual(2, finalStates[#finalStates].state.level)
       for _, group in ipairs(result.unmapped or {}) do
         for _, item in ipairs(group.items or {}) do
           Harness.assertTrue(item.task == nil, "unexpected unmapped task")

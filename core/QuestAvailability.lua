@@ -65,6 +65,49 @@ function QuestAvailability.IsRepeatableQuest(quest, repeatableFlag)
     or bitContains(tonumber(quest.specialFlags), repeatableFlag)
 end
 
+-- Groups the given quests that exclude each other through Questie's
+-- exclusiveTo (in either direction, transitively). Only groups with two or
+-- more of the given quests are returned, each sorted by quest ID.
+function QuestAvailability.ExclusiveGroups(questIDs, getQuest)
+  local parent, order = {}, {}
+  for _, questID in ipairs(type(questIDs) == "table" and questIDs or {}) do
+    questID = tonumber(questID)
+    if questID and not parent[questID] then
+      parent[questID] = questID
+      order[#order + 1] = questID
+    end
+  end
+  local function root(questID)
+    while parent[questID] ~= questID do questID = parent[questID] end
+    return questID
+  end
+  for _, questID in ipairs(order) do
+    local quest = getQuest(questID)
+    for _, otherID in ipairs(type(quest) == "table" and type(quest.exclusiveTo) == "table"
+        and quest.exclusiveTo or {}) do
+      otherID = tonumber(otherID)
+      if otherID and parent[otherID] then
+        local first, second = root(questID), root(otherID)
+        if first ~= second then parent[math.max(first, second)] = math.min(first, second) end
+      end
+    end
+  end
+  local byRoot, groups = {}, {}
+  for _, questID in ipairs(order) do
+    local key = root(questID)
+    byRoot[key] = byRoot[key] or {}
+    table.insert(byRoot[key], questID)
+  end
+  for _, members in pairs(byRoot) do
+    if #members > 1 then
+      table.sort(members)
+      groups[#groups + 1] = members
+    end
+  end
+  table.sort(groups, function(first, second) return first[1] < second[1] end)
+  return groups
+end
+
 -- True when Questie's starters and finishers are the same NPCs/objects (and no
 -- item starts the quest): startedBy = { npcs, objects, items },
 -- finishedBy = { npcs, objects }.
@@ -169,6 +212,7 @@ local function eligible(provider, state, quest, options)
   if quest.hidden == true or quest.isHidden == true then return false, "hidden" end
   if completed(state, questID) or active(state, questID) then return false, "already_active_or_complete" end
   if quest.incompletePickup then return false, "incomplete_pickup" end
+  if quest.libraryMilestone then return false, "library_milestone" end
 
   local identityOK, identityReason = identityAllowed(provider, state, quest, false)
   if not identityOK then return false, identityReason end
@@ -400,6 +444,16 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
             and type(objectives) == "table" and next(objectives) == nil or nil
         end
       end
+      -- Librarian quests without objectives are reputation milestones that
+      -- complete from handing in other books; they cannot be planned.
+      local catalog = ToDo.TaskGoalCatalog
+      local starters = type(quest.startedBy) == "table" and quest.startedBy
+      if starters and type(catalog) == "table" and type(catalog.IsLibrarianStarted) == "function"
+        and catalog.IsLibrarianStarted(starters[1] or starters.NPC) then
+        local stages = libQuestieDB.Quest.GetAll(id, { "objectives" })
+        local objectives = type(stages) == "table" and stages[1]
+        quest.libraryMilestone = (type(objectives) ~= "table" or next(objectives) == nil) or nil
+      end
       if type(questieDB) == "table" and type(questieDB.IsHidden) == "function" then
         quest.hidden = questieDB.IsHidden(id) == true
       end
@@ -551,6 +605,8 @@ function QuestAvailability:EvaluatePotential(state, options)
       reason = "hidden"
     elseif quest.incompletePickup then
       reason = "incomplete_pickup"
+    elseif quest.libraryMilestone then
+      reason = "library_milestone"
     else
       allowed, reason = identityAllowed(self, state, quest, true)
     end

@@ -58,6 +58,7 @@ loadChunk(ADDON_DIR .. "\\core\\TaskGoalCatalog.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\TaskGoalReconciler.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\core\\RecipeCatalog.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\QuestieSources.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\PolestarSources.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 local polestarQuestDB = dofile(ADDON_DIR .. "\\offline\\polestar_questdb.lua")(ADDON_DIR)
@@ -217,8 +218,13 @@ for line in mapwiseToc:lines() do
 end
 mapwiseToc:close()
 ToDo.Ports.Set("mapwise", mapwise)
-local mapwiseReady, mapwiseError = mapwise.Provider:InitializeCatalogue()
-assert(mapwiseReady, mapwiseError or "MapWise could not initialize its QuestieDB catalogue")
+dofile(ADDON_DIR .. "\\offline\\mapwise_catalogue.lua").Defer(mapwise)
+-- MapWise plans need its catalogue, so build the objective fixtures when the
+-- first real-data test runs rather than while the suite registers.
+local objectiveFixturesPrepared = false
+local function prepareObjectiveFixtures()
+if objectiveFixturesPrepared then return end
+objectiveFixturesPrepared = true
 local questPlan = mapwise.QuestTargets:Plan(1382)
 assert(type(questPlan) == "table" and type(questPlan.goals) == "table"
   and type(questPlan.goals[1]) == "table" and type(questPlan.goals[1].label) == "string",
@@ -319,6 +325,7 @@ for _, questID in ipairs(objectiveQuestIDs) do
     objectivesByQuest[questID] = objectives
   end
 end
+end
 
 for _, fileName in ipairs({
   "core\\QuestSelection.lua",
@@ -373,6 +380,15 @@ ToDo.RealQuestFixture = {
 }
 
 local buildSpecs = dofile(TESTS_DIR .. "\\real_quest_1382_spec.lua")
+local registerTest = Harness.test
+Harness = setmetatable({
+  test = function(name, callback)
+    registerTest(name, function(...)
+      prepareObjectiveFixtures()
+      return callback(...)
+    end)
+  end,
+}, { __index = Harness })
 for _, spec in ipairs(buildSpecs(
   Harness,
   ToDo,
@@ -617,8 +633,8 @@ Harness.test("Real quest data: walking estimates follow the terrain network", fu
 
   local open = { c = 0, x = 90000, y = 90000 }
   local openYards, openSource = WalkNetwork.Yards(open, { c = 0, x = 90500, y = 90000 })
-  Harness.assertEqual("estimate", openSource)
-  Harness.assertEqual(500 * WalkNetwork.DETOUR_FACTOR, openYards)
+  Harness.assertNil(openYards)
+  Harness.assertStringContains(openSource, "outside")
   Harness.assertNil(WalkNetwork.Yards(riggs, { c = 1, x = riggs.x, y = riggs.y }))
 end)
 
@@ -697,13 +713,33 @@ Harness.test("Real quest data: quest-only drops are not bought or precollected",
   local book = Sources.ItemObjectiveSources(wow, 203754, nil, { "auctionHouse" })
   Harness.assertEqual(0, #book.auctionHousePoints)
   Harness.assertTrue(book.precollectable)
-  -- Offline item exports have no tooltip, so even ordinary trade goods have
-  -- no speculative purchase option until uniqueness is verified.
-  for _, itemID in ipairs({ 4611, 2589 }) do
-    local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
-    Harness.assertEqual(0, #sources.auctionHousePoints, tostring(itemID))
-    Harness.assertNotNil(sources.uniquenessWarning)
+  -- Offline item exports have no tooltip or bind data, so ordinary trade goods
+  -- such as quest 2762's Truesilver Bar (6037) are not bought unverified. A
+  -- client without tooltip uniqueness (WoW Forever) still reports bind type 0
+  -- through GetItemInfo, which confirms the item can be bought.
+  local tradeableClient = setmetatable({
+    GetItemInfo = function(itemID)
+      return "Item " .. itemID, nil, 2, 40, 0, "Trade Goods", "Metal & Stone",
+        20, "", nil, 0, 7, 7, 0
+    end,
+  }, { __index = wow })
+  for _, itemID in ipairs({ 4611, 2589, 6037 }) do
+    local unverified = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
+    Harness.assertEqual(0, #unverified.auctionHousePoints, tostring(itemID))
+    Harness.assertStringContains(
+      table.concat(unverified.fallbackDetails.auctionHouse, " "), "confirming")
   end
+  ToDo.Ports.Set("wow", tradeableClient)
+  local ok, testError = pcall(function()
+    for _, itemID in ipairs({ 4611, 2589, 6037 }) do
+      local sources = Sources.ItemObjectiveSources(
+        tradeableClient, itemID, nil, { "auctionHouse" })
+      Harness.assertTrue(#sources.auctionHousePoints > 0, tostring(itemID))
+      Harness.assertNotNil(sources.uniquenessWarning)
+    end
+  end)
+  ToDo.Ports.Set("wow", wow)
+  if not ok then error(testError, 0) end
 end)
 
 Harness.test("Real quest data: item source preferences keep only the nearest allowed source", function()
@@ -727,8 +763,8 @@ Harness.test("Real quest data: item source preferences keep only the nearest all
       questieMobDropPoints = {
         { c = 0, x = 5, y = 0, name = "Mob drop" },
       },
-      craftingPoints = {
-        { c = 0, x = 20, y = 0, name = "Crafting trainer" },
+      gatheringPoints = {
+        { c = 0, x = 20, y = 0, name = "Ore node" },
       },
       fallbackDetails = {
         auctionHouse = { "Buy the item." },
@@ -831,6 +867,7 @@ Harness.test("Real quest data: accepting quest 94316 resolves only its item obje
       goalFilters = { quests = true, turnIns = true },
       questObjectiveFallback = "all",
     })
+    wow:Emit("QUEST_LOG_UPDATE")
     ToDo.MasterDataCatalog.GetQuestTaskData = function(requestedQuestID, ...)
       requestedQuestIDs[#requestedQuestIDs + 1] = tonumber(requestedQuestID)
       return originalGetQuestTaskData(requestedQuestID, ...)
@@ -863,6 +900,8 @@ Harness.test("Real quest data: accepting quest 94316 resolves only its item obje
     local summary = eventReconciliation.summary
     Harness.assertEqual(1, #summary.questIDs)
     Harness.assertEqual(questID, summary.questIDs[1])
+    Harness.assertEqual(0, summary.unmappedTaskCount,
+      "accepting the quest must not add an unmapped duplicate hand-in")
     local itemTask
     for _, task in ipairs(summary.tasks) do
       if task.questID == questID and task.kind == "objective"

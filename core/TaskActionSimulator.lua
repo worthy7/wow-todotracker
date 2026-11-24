@@ -54,6 +54,54 @@ local function reduceAction(state, action)
   return nextState
 end
 
+function TaskActionSimulator.ItemInventoryTarget(state, task, catalog)
+  local itemID, required = tonumber(task.objectiveItemID), tonumber(task.objectiveRequired)
+  if task.inventoryTracked ~= true or not number(itemID) or not number(required)
+    or required <= 0 then return nil end
+  local reservations, total = {}, required
+  local questID = tonumber(task.questID)
+  for reservedQuestID, items in pairs(state.plannedItemReservations or {}) do
+    local otherID = tonumber(reservedQuestID)
+    local count = tonumber(lookup(items, itemID))
+    if otherID and otherID ~= questID and count and count > 0 then
+      reservations[otherID] = count
+    end
+  end
+  for reservedQuestID, count in pairs(task.inventoryReservations or {}) do
+    local otherID, amount = tonumber(reservedQuestID), tonumber(count)
+    if otherID and otherID ~= questID and amount and amount > 0
+      and not hasQuest(state.completedQuests, otherID) then
+      reservations[otherID] = math.max(reservations[otherID] or 0, amount)
+    end
+  end
+  for activeID in pairs(state.activeQuests or {}) do
+    local otherID = tonumber(activeID)
+    if otherID and otherID ~= questID then
+      local objectives = lookup(state.questObjectives, otherID)
+      local definitions = type(catalog) == "table" and lookup(catalog, otherID)
+      local reserved = 0
+      for objectiveID, progress in pairs(type(objectives) == "table" and objectives or {}) do
+        local definition = lookup(definitions, objectiveID)
+        local otherItem = type(progress) == "table" and tonumber(progress.itemID)
+          or type(definition) == "table" and tonumber(definition.itemID)
+        local count = type(progress) == "table" and tonumber(progress.required)
+        -- Active quests are allocated first: they keep the items they hold.
+        if count and type(progress) == "table" and progress.complete ~= true then
+          count = math.min(count, math.max(0, tonumber(progress.current) or 0))
+        end
+        if otherItem == itemID and count and count > 0 then
+          reserved = reserved + count
+        end
+      end
+      if reserved > 0 then
+        reservations[otherID] = math.max(reservations[otherID] or 0, reserved)
+      end
+    end
+  end
+  for _, count in pairs(reservations) do total = total + count end
+  return total, reservations
+end
+
 function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
   if type(state) ~= "table" or type(task) ~= "table" then
     return nil, nil, "A simulation state and task are required."
@@ -126,9 +174,13 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
           return nil, "A pre-quest item requirement is missing valid IDs or counts."
         end
         local progress = seededObjectives[objectiveID] or {}
+        local target = TaskActionSimulator.ItemInventoryTarget(nextState, {
+          inventoryTracked = true, questID = questID,
+          objectiveItemID = itemID, objectiveRequired = required,
+        }, catalog) or required
         local owned = tonumber(nextState.bagItems[itemID]) or 0
         progress.itemID = itemID
-        progress.current = math.min(owned, required)
+        progress.current = math.min(math.max(0, owned - (target - required)), required)
         progress.required = required
         progress.complete = progress.current >= required
         seededObjectives[objectiveID] = progress
@@ -176,7 +228,11 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
         return nil, nil, "Quest objective ID is unavailable."
       end
       local owned = tonumber(nextState.bagItems[itemID]) or 0
-      local missing = math.max(0, required - owned)
+      local target = TaskActionSimulator.ItemInventoryTarget(nextState, task, catalog) or required
+      local missing = math.max(0, target - owned)
+      if missing > 0 and task.requiresHeldItem == true then
+        return nil, nil, "The objective item must be crafted before this objective completes."
+      end
       if missing > 0 then
         local ok, reason = apply({
           type = "lootItem",
@@ -186,7 +242,9 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
         if not ok then return nil, nil, reason end
       end
       if questIsActive then
-        local current = math.min(tonumber(nextState.bagItems[itemID]) or 0, required)
+        local current = math.min(
+          math.max(0, (tonumber(nextState.bagItems[itemID]) or 0) - (target - required)),
+          required)
         local ok, reason = apply({
           type = "completeQuestObjective",
           questID = questID,
@@ -196,6 +254,10 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
         })
         if not ok then return nil, nil, reason end
       end
+      local reserved, reserveError = apply({
+        type = "reserveQuestItem", questID = questID, itemID = itemID, count = required,
+      })
+      if not reserved then return nil, nil, reserveError end
     else
       local progress = lookup(lookup(nextState.questObjectives, questID), objectiveID)
       if strictAvailability and type(progress) == "table" and progress.complete == true then
@@ -225,12 +287,71 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
     if strictAvailability and lookup(nextState.questReadyToTurnIn, questID) ~= true then
       return nil, nil, "Quest objectives are not complete."
     end
+    local requirements = task.assumedConsumedItems
+    if type(requirements) ~= "table" then
+      requirements = type(catalog) == "table" and lookup(catalog, questID) or nil
+    end
+    local counts, allOwned = {}, {}
+    for _, requirement in pairs(type(requirements) == "table" and requirements or {}) do
+      local itemID = type(requirement) == "table" and tonumber(requirement.itemID)
+      local count = type(requirement) == "table" and tonumber(requirement.required)
+      if not count and type(requirement) == "table" and requirement.objectiveID then
+        local progress = lookup(lookup(nextState.questObjectives, questID), requirement.objectiveID)
+        local definition = type(catalog) == "table"
+          and lookup(lookup(catalog, questID), requirement.objectiveID)
+        count = type(progress) == "table" and tonumber(progress.required)
+          or type(definition) == "table" and tonumber(definition.required)
+      end
+      if number(itemID) and itemID > 0 and itemID == math.floor(itemID) then
+        if number(count) and count > 0 and count == math.floor(count) then
+          counts[itemID] = (counts[itemID] or 0) + count
+        else
+          allOwned[itemID] = true
+          counts[itemID] = counts[itemID] or 0
+        end
+      end
+    end
+    local consumeItems = {}
+    for itemID, count in pairs(counts) do
+      local owned = tonumber(nextState.bagItems[itemID]) or 0
+      if strictAvailability and not allOwned[itemID] and owned < count
+        and type(nextState.captureAvailability) == "table"
+        and nextState.captureAvailability.bagItems == true then
+        return nil, nil, string.format(
+          "Quest hand-in assumes %d of item %d, but only %d are in bags.",
+          count, itemID, owned)
+      end
+      count = allOwned[itemID] and owned or math.min(count, owned)
+      if count > 0 then consumeItems[#consumeItems + 1] = { itemID = itemID, count = count } end
+    end
     local ok, reason = apply({
       type = "turnInQuest",
       questID = questID,
       xpReward = tonumber(options.xpReward) or 0,
+      consumeItems = consumeItems,
     })
     if not ok then return nil, nil, reason end
+    for activeID in pairs(nextState.activeQuests) do
+      local objectives = lookup(nextState.questObjectives, activeID)
+      local definitions = type(catalog) == "table" and lookup(catalog, activeID)
+      for objectiveID, progress in pairs(type(objectives) == "table" and objectives or {}) do
+        local definition = lookup(definitions, objectiveID)
+        local itemID = type(progress) == "table" and tonumber(progress.itemID)
+          or type(definition) == "table" and tonumber(definition.itemID)
+        local required = type(progress) == "table" and tonumber(progress.required)
+        local current = type(progress) == "table" and tonumber(progress.current)
+        if itemID and counts[itemID] and required and current then
+          local remaining = math.min(tonumber(nextState.bagItems[itemID]) or 0, required)
+          if current > remaining then
+            local updated, updateError = apply({
+              type = "completeQuestObjective", questID = tonumber(activeID),
+              objectiveID = tonumber(objectiveID), current = remaining, required = required,
+            })
+            if not updated then return nil, nil, updateError end
+          end
+        end
+      end
+    end
   elseif task.kind == "bookPickup" then
     local itemID = tonumber(task.bookItemID)
     if not itemID then return nil, nil, "Book item ID is unavailable." end
@@ -286,6 +407,33 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       return nil, nil, string.format("Class skill requires level %d.", requiredLevel)
     end
     local ok, reason = apply({ type = "learnSpell", spellID = spellID })
+    if not ok then return nil, nil, reason end
+  elseif task.kind == "craftReagent" then
+    local itemID, required = tonumber(task.objectiveItemID), tonumber(task.objectiveRequired)
+    if not number(itemID) or itemID <= 0 or not number(required) or required <= 0 then
+      return nil, nil, "Crafting reagent task is missing a valid item ID or count."
+    end
+    local missing = required - (tonumber(nextState.bagItems[itemID]) or 0)
+    if missing > 0 then
+      local ok, reason = apply({ type = "lootItem", itemID = itemID, count = missing })
+      if not ok then return nil, nil, reason end
+    end
+  elseif task.kind == "craft" then
+    local outputItemID = tonumber(task.craftOutputItemID)
+    local outputCount = tonumber(task.craftOutputCount)
+    if not number(outputItemID) or outputItemID <= 0
+      or not number(outputCount) or outputCount <= 0 then
+      return nil, nil, "Craft task is missing a valid output item."
+    end
+    for _, reagent in ipairs(type(task.craftReagents) == "table" and task.craftReagents or {}) do
+      local itemID, count = tonumber(reagent.itemID), tonumber(reagent.count)
+      if (tonumber(nextState.bagItems[itemID]) or 0) < (count or 0) then
+        return nil, nil, "Craft reagents are not in bags."
+      end
+      local ok, reason = apply({ type = "consumeItem", itemID = itemID, count = count })
+      if not ok then return nil, nil, reason end
+    end
+    local ok, reason = apply({ type = "lootItem", itemID = outputItemID, count = outputCount })
     if not ok then return nil, nil, reason end
   elseif task.kind == "dungeonEntry" or task.kind == "dungeonExit" then
     return nextState, actions

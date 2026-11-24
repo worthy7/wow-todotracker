@@ -39,6 +39,14 @@ local function loadAddonChunk(fileName, ToDo)
     and type(ToDo.DungeonTravel) ~= "table" then
     loadAddonChunk("DungeonTravel.lua", ToDo)
   end
+  if (fileName == "GoalPlanner.lua" or fileName == "RouteOptimizer.lua")
+    and type(ToDo.TravelTimeModel) ~= "table" then
+    loadAddonChunk("TravelTimeModel.lua", ToDo)
+  end
+  if (fileName == "QuestieSources.lua" or fileName == "FlowUpPlanner.lua")
+    and type(ToDo.RecipeCatalog) ~= "table" then
+    loadAddonChunk("RecipeCatalog.lua", ToDo)
+  end
   if QUESTIE_DATA_CONSUMERS[fileName] and type(ToDo.QuestieData) ~= "table" then
     loadAddonChunk("QuestieData.lua", ToDo)
   end
@@ -1061,10 +1069,21 @@ local buildMasterDataCatalogSpecs =
   dofile(TESTS_DIR .. "\\master_data_catalog_spec.lua")
 buildMasterDataCatalogSpecs(Harness, fixtures, loadAddonChunk)
 
+-- One planner runtime (and its QuestieDB/MapWise load) serves the quest-task
+-- and offline-service specs; loading is deferred until a test needs it.
+local plannerRuntime = dofile(ADDON_DIR .. "\\offline\\planner_service.lua").NewRuntime()
+
 if RUN_REAL_DATA_TESTS == true then
-  local registerRealDataTestSuite =
-    dofile(TESTS_DIR .. "\\real_data_test_suite.lua")
-  registerRealDataTestSuite(Harness)
+  -- The real-data suite builds its in-game-shaped environment while it
+  -- registers, so skip it when a name filter selects one of the other tests.
+  local filter = TEST_FILTER
+  if filter == nil or (filter:find("^Real quest data: ") or filter:find("^Real flight data: "))
+    and not filter:find("^Real quest data: Quest tasks: ") then
+    local registerRealDataTestSuite =
+      dofile(TESTS_DIR .. "\\real_data_test_suite.lua")
+    registerRealDataTestSuite(Harness)
+  end
+  dofile(TESTS_DIR .. "\\quest_task_spec.lua")(Harness, { runtime = plannerRuntime })
 else
   Harness.skip("real QuestieDB integration tests",
     "run lua tests\\run_lua.lua without --unit-only to load QuestieDB and MapWise")
@@ -1076,7 +1095,7 @@ registerFakeQuestieTestSuite(Harness, fixtures)
 
 local registerOfflineServiceSpecs =
   dofile(TESTS_DIR .. "\\offline_service_spec.lua")
-registerOfflineServiceSpecs(Harness)
+registerOfflineServiceSpecs(Harness, plannerRuntime)
 
 local registerOfflineWebServerSpecs =
   dofile(TESTS_DIR .. "\\offline_web_server_spec.lua")

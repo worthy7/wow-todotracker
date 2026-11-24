@@ -65,6 +65,7 @@ function Rules.ItemMobDetails(itemSources)
       if rank then attributes[#attributes + 1] = rank end
       details[#details + 1] = target.name
         .. (#attributes > 0 and (" (" .. table.concat(attributes, ", ") .. ")") or "")
+      if #details > 5 then return "Many enemies" end
     end
   end
   if #details == 0 then return nil end
@@ -178,8 +179,8 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
         addCandidates(category, itemSources and itemSources.questieMobDropPoints)
         addCandidates(category, itemSources and itemSources.farmingPoints)
         addCandidates(category, extraFarmingPoints)
-      else
-        addCandidates(category, itemSources and itemSources.craftingPoints)
+        -- Ore nodes the character can mine are a real source, not a chance chest.
+        addCandidates(category, itemSources and itemSources.gatheringPoints, true)
       end
       local details = {}
       local fallbackDetails = itemSources and itemSources.fallbackDetails

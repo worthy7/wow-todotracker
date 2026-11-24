@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline world quest map</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.45 "Segoe UI", sans-serif; background: #10151b; color: #e6edf3; }
+    body { max-width: 1600px; margin: auto; padding: 18px; }
+    a { color: #9ecbff; }
+    h1 { margin: 0; }
+    p { color: #b7c3cf; }
+    .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 12px 0; }
+    .pickup-sources { display: flex; flex-wrap: wrap; gap: 8px; border: 1px solid #536474; border-radius: 4px; padding: 4px 8px 8px; }
+    label { display: inline-flex; gap: 5px; align-items: center; }
+    input, select, button { background: #263b51; color: inherit; border: 1px solid #536474; border-radius: 4px; padding: 6px; font: inherit; }
+    input[type=number] { width: 65px; }
+    input[type=checkbox] { accent-color: #9ecbff; }
+    button { cursor: pointer; }
+    .layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(260px, 1fr); gap: 12px; }
+    .map-panel { position: relative; min-width: 0; overflow: hidden; }
+    canvas { width: 100%; height: 70vh; min-height: 400px; background: #132635; border: 1px solid #536474; touch-action: none; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    #route-overlay { position: absolute; z-index: 0; top: 0; left: 0; min-height: 0; border: 0; background: transparent; pointer-events: none; }
+    #hover { position: absolute; z-index: 1; left: 12px; top: 12px; max-width: min(460px, 85%); padding: 6px 9px; background: #10151b; border: 1px solid #8da1b3; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
+    #hover-area { position: absolute; z-index: 2; box-sizing: border-box; border: 1px solid white; box-shadow: 0 0 0 1px #10151b; transform: translate(-50%, -50%); pointer-events: none; }
+    aside { background: #18212b; border: 1px solid #344250; padding: 12px; max-height: 70vh; overflow: auto; }
+    aside h2 { margin-top: 0; }
+    .entry { border-top: 1px solid #344250; padding: 8px 0; overflow-wrap: anywhere; }
+    .pickup { color: #ffe078; } .turnin { color: #8bd1ff; } .objective { color: #ff9a84; }
+    .controls:not([data-color-mode="type"]) .pickup, .controls:not([data-color-mode="type"]) .turnin,
+    .controls:not([data-color-mode="type"]) .objective { color: inherit; }
+    #level-legend, #time-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+    #level-legend[hidden], #time-legend[hidden] { display: none; }
+    #level-bar { width: 180px; height: 12px; border: 1px solid #8da1b3; background: linear-gradient(to right, hsl(220, 100%, 65%), hsl(180, 100%, 65%) 18.18%, hsl(120, 100%, 65%) 45.45%, hsl(60, 100%, 65%) 72.73%, hsl(0, 100%, 65%)); }
+    #time-bar { width: 180px; height: 12px; border: 1px solid #8da1b3; background: linear-gradient(to right, hsl(120, 100%, 65%), hsl(0, 100%, 65%)); }
+    .unknown-swatch { display: inline-block; width: 12px; height: 12px; background: #d3d3d3; border: 1px solid #8da1b3; }
+    #status { min-height: 1.5em; }
+    @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } canvas { height: 55vh; } }
+  </style>
+</head>
+<body>
+  <h1>Offline world quest map</h1>
+  <p><a href="/">Scenario explorer</a> | QuestieDB quest definitions and MapWise zone outlines, not character availability. No external map service is used.</p>
+  <p>Quest pickups, turn-ins, objectives and OneForAll library books are shown wherever the data provides coordinates. Questie's statically hidden quests and repeatable quests are excluded; known PvP quests are hidden by default. Prerequisites, faction, class, current events and completion are not checked. Flight discovery, trainers and other character-specific activities are not included. Missing locations, dungeon interiors and objectives without map coordinates may be absent.</p>
+  <form id="filters" class="controls">
+    <label>Quest level <input id="min" type="number" min="1" max="100" value="1" required> to <input id="max" type="number" min="1" max="100" value="62" required></label>
+    <label><input id="unknown" type="checkbox"> Include unknown/dynamic levels</label>
+    <label><input id="include-pvp" type="checkbox"> Include known PvP quests</label>
+    <button type="submit">Load range</button>
+    <label>World <select id="world"></select></label>
+    <label>Color by <select id="color-mode"><option value="type">Task type</option><option value="level">Quest level</option><option value="time">Quest completion time</option></select></label>
+    <label><input class="kind" type="checkbox" value="pickup" checked> <span class="pickup">Pickup</span></label>
+    <label><input class="kind" type="checkbox" value="turnin" checked> <span class="turnin">Turn-in</span></label>
+    <label><input class="kind" type="checkbox" value="objective" checked> <span class="objective">Objective</span></label>
+    <fieldset class="pickup-sources">
+      <legend>Pickup sources</legend>
+      <label><input class="pickup-source" type="checkbox" value="npc" checked> NPC quest giver</label>
+      <label><input class="pickup-source" type="checkbox" value="mobItem" checked> Item: mob drop</label>
+      <label><input class="pickup-source" type="checkbox" value="object" checked> Object quest giver</label>
+      <label><input class="pickup-source" type="checkbox" value="objectItem" checked> Item: object drop</label>
+      <label><input class="pickup-source" type="checkbox" value="vendorItem" checked> Item: vendor</label>
+      <label><input class="pickup-source" type="checkbox" value="book" checked> Library book</label>
+      <label><input class="pickup-source" type="checkbox" value="other" checked> Other/unknown</label>
+    </fieldset>
+    <label><input id="walk-network" type="checkbox"> Walking network</label>
+    <label>Search <input id="search" type="search" placeholder="Quest or objective"></label>
+    <button id="reset" type="button">Reset view</button>
+  </form>
+  <div id="status" role="status">Loading quest catalog...</div>
+  <div id="level-legend" hidden><span>Level 1</span><span id="level-bar"></span><span>Level 62+</span><span><span class="unknown-swatch"></span> Unknown/dynamic</span></div>
+  <div id="time-legend" hidden><span>0 min</span><span id="time-bar"></span><span>30+ min</span><span><span class="unknown-swatch"></span> Unknown</span><span>Approximate walking plus kill and collection activity; assumes no progress and player level equal to quest level (maximum 60). No transport or character restrictions.</span></div>
+  <p id="network-legend" hidden>Cyan lines show baked walking connections; they are not detailed walking itineraries. In Eastern Kingdoms and Kalimdor, endpoints snap to quest-location nodes within 400 yards and use precomputed detour ratios. Some Eastern Kingdoms connections use reviewed roads with estimated approaches. Zephras uses reviewed road segments with uncapped estimated approaches. Uncovered or disconnected pairs have no walking estimate. The network is independent of quest filters; hover or click nodes and lines for their baked costs.</p>
+  <p>Hover over a zone or marker for its name. The square shows which markers are included; zone names refer to the cursor position. Marker details group NPCs, enemies, objects and other locations with their related quests and item sources. Only loaded, visible quest markers are represented, not all possible drops. Click for the full list. Colored arrows show estimated quest legs for markers in the square; the tooltip identifies each quest's color. These are not actual walking paths, and the estimate may use a different spawn from the hovered marker. Scroll to zoom and drag to pan. The coordinates shown are from the originating UI map; outlines are approximate.</p>
+  <div class="layout">
+    <div class="map-panel"><canvas id="map" aria-label="World quest map"></canvas><canvas id="route-overlay" aria-hidden="true"></canvas><div id="hover-area" aria-hidden="true" hidden></div><div id="hover" role="status" hidden></div></div>
+    <aside><h2>Selected locations</h2><div id="details">Click a marker to see quests at that location.</div></aside>
+  </div>
+  <script>
+    "use strict";
+    const $ = id => document.getElementById(id);
+    const canvas = $("map"), ctx = canvas.getContext("2d");
+    const routeCanvas = $("route-overlay"), routeCtx = routeCanvas.getContext("2d");
+    const hitRadius = 7, hoverArea = $("hover-area");
+    hoverArea.style.width = hoverArea.style.height = `${hitRadius * 2}px`;
+    const colors = { pickup: "#ffe078", turnin: "#8bd1ff", objective: "#ff9a84" };
+    const itineraryColors = ["#fff07c", "#73e5ff", "#ff91d2", "#a9fb84",
+      "#ffae70", "#b3a5ff", "#62f4ca", "#ff8090"];
+    function itineraryColor(index) {
+      return itineraryColors[index] || `hsl(${((index - itineraryColors.length) * 137.508) % 360}, 90%, 72%)`;
+    }
+    const names = { Azeroth: "Eastern Kingdoms", Kalimdor: "Kalimdor", "2991": "Zephras Isle" };
+    let data = null, zoom = 1, panX = 0, panY = 0, visible = [], visibleNodes = [], dragging = null;
+    function markerColor(task) {
+      if ($("color-mode").value === "type") return colors[task.kind];
+      if ($("color-mode").value === "time") {
+        const seconds = task.completionSeconds;
+        if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "#d3d3d3";
+        return `hsl(${Math.round(120 * (1 - Math.min(1, seconds / 1800)))}, 100%, 65%)`;
+      }
+      const level = task.questLevel;
+      if (typeof level !== "number" || !Number.isFinite(level) || level <= 0) return "#d3d3d3";
+      const fraction = Math.max(0, Math.min(1, (level - 1) / 61));
+      return `hsl(${Math.round(220 * (1 - fraction))}, 100%, 65%)`;
+    }
+    function updateLegend() {
+      const mode = $("color-mode").value;
+      $("filters").dataset.colorMode = mode;
+      $("level-legend").hidden = mode !== "level" || !data;
+      $("time-legend").hidden = mode !== "time" || !data;
+    }
+    function size() {
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.round(rect.width);
+      canvas.height = Math.round(rect.height);
+      routeCanvas.width = canvas.width;
+      routeCanvas.height = canvas.height;
+      routeCanvas.style.left = `${canvas.clientLeft}px`;
+      routeCanvas.style.top = `${canvas.clientTop}px`;
+      routeCanvas.style.width = `${canvas.clientWidth}px`;
+      routeCanvas.style.height = `${canvas.clientHeight}px`;
+      draw();
+    }
+    function geometry() {
+      const map = data && data.maps.find(m => m.id === $("world").value);
+      if (!map) return null;
+      const width = Math.min(canvas.width - 20, (canvas.height - 20) * map.aspect) * zoom;
+      const height = width / map.aspect;
+      return { map, width, height, x: (canvas.width - width) / 2 + panX, y: (canvas.height - height) / 2 + panY };
+    }
+    function pickupSource(point) {
+      const info = data.sourceInfo?.[point[7]];
+      if (!info) return "other";
+      if (Array.isArray(info.items) && info.items.length) {
+        return { "NPC drop": "mobItem", "object drop": "objectItem", vendor: "vendorItem" }[info.relation] || "other";
+      }
+      if (info.entityKind === "npc" && info.relation === "NPC") return "npc";
+      if (info.entityKind === "object" && info.relation === "object") return "object";
+      return info.entityKind === "book" ? "book" : "other";
+    }
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height);
+      $("hover").hidden = true;
+      hoverArea.hidden = true;
+      const g = geometry();
+      if (!g) return;
+      ctx.fillStyle = "#1d3841";
+      ctx.fillRect(g.x, g.y, g.width, g.height);
+      ctx.lineWidth = 1;
+      for (const boundary of g.map.boundaries) {
+        ctx.beginPath();
+        boundary.points.forEach((p, i) => {
+          const x = g.x + p[0] * g.width, y = g.y + p[1] * g.height;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.closePath(); ctx.fillStyle = "#375040"; ctx.fill();
+        ctx.strokeStyle = "#63806a"; ctx.stroke();
+      }
+      const network = $("walk-network").checked && g.map.walkNetwork;
+      visibleNodes = [];
+      $("network-legend").hidden = !$("walk-network").checked;
+      if (network) {
+        ctx.beginPath();
+        for (let i = 0; i < network.edges.length; i += 3) {
+          const a = (network.edges[i] - 1) * 2, b = (network.edges[i + 1] - 1) * 2;
+          ctx.moveTo(g.x + network.nodes[a] * g.width, g.y + network.nodes[a + 1] * g.height);
+          ctx.lineTo(g.x + network.nodes[b] * g.width, g.y + network.nodes[b + 1] * g.height);
+        }
+        ctx.strokeStyle = "rgba(90, 225, 235, 0.4)"; ctx.stroke();
+        for (let i = 0; i < network.nodes.length; i += 2) {
+          const x = g.x + network.nodes[i] * g.width, y = g.y + network.nodes[i + 1] * g.height;
+          if (x >= 0 && y >= 0 && x <= canvas.width && y <= canvas.height) {
+            visibleNodes.push({ x, y, id: i / 2 + 1, links: network.links[i / 2] });
+          }
+        }
+      }
+      const kinds = new Set([...document.querySelectorAll(".kind:checked")].map(e => e.value));
+      const pickupSources = new Set([...document.querySelectorAll(".pickup-source:checked")].map(e => e.value));
+      const query = $("search").value.trim().toLowerCase();
+      visible = [];
+      for (const task of data.tasks) {
+        if (!kinds.has(task.kind) || (query && !`${task.questID} ${task.title} ${task.label}`.toLowerCase().includes(query))) continue;
+        const color = markerColor(task);
+        for (const point of task.points) {
+          if (task.kind === "pickup" && !pickupSources.has(pickupSource(point))) continue;
+          if (point[0] !== g.map.id) continue;
+          const x = g.x + point[1] * g.width, y = g.y + point[2] * g.height;
+          if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) continue;
+          visible.push({ x, y, task, point });
+          ctx.fillStyle = color;
+          ctx.fillRect(x - 2, y - 2, 4, 4);
+        }
+      }
+      ctx.fillStyle = "#7ff6ff";
+      for (const node of visibleNodes) ctx.fillRect(node.x - 1.5, node.y - 1.5, 3, 3);
+      const networkStatus = $("walk-network").checked
+        ? network ? ` Walking network: ${(network.nodes.length / 2).toLocaleString()} nodes, ${(network.edges.length / 3).toLocaleString()} connections.`
+          : " No walking network for this world (restart the server if it was updated)."
+        : "";
+      const excluded = data.excluded;
+      const filterStatus = excluded
+        ? ` Excluded quests: ${excluded.hidden.toLocaleString()} Questie-hidden, ${excluded.repeatable.toLocaleString()} repeatable, ${excluded.pvp.toLocaleString()} known PvP.`
+        : " Quest filtering unavailable; restart the server.";
+      const sourceStatus = data.sourceInfo ? "" : " Entity details unavailable; restart the server.";
+      $("status").textContent = `${visible.length.toLocaleString()} visible locations. ${data.missing.toLocaleString()} source groups have no usable mapped coordinates in this range.${filterStatus}${networkStatus}${sourceStatus}`;
+    }
+    function select(x, y) {
+      const hits = visible.filter(p => inHitArea(p, x, y));
+      const nodes = visibleNodes.filter(p => inHitArea(p, x, y));
+      const details = $("details");
+      details.replaceChildren();
+      if (!hits.length && !nodes.length) { details.textContent = "No markers at this position."; return; }
+      const note = document.createElement("p");
+      note.textContent = `${hits.length} nearby location(s).`;
+      details.append(note);
+      for (const node of nodes) {
+        const entry = document.createElement("div");
+        entry.className = "entry";
+        entry.textContent = `Walking network node #${node.id}: ${node.links.length} walking-cost connection(s). Lines do not show walking paths.`;
+        details.append(entry);
+        const costs = document.createElement("div");
+        costs.textContent = node.links.map(link => `#${link.id}: ${link.yards.toLocaleString()} yd`).join(" | ") || "No connections.";
+        entry.append(costs);
+      }
+      for (const group of groupLocations(hits)) {
+        const entry = document.createElement("div");
+        entry.className = "entry";
+        entry.style.whiteSpace = "pre-wrap";
+        entry.textContent = describeLocation(group, false).join("\n");
+        details.append(entry);
+      }
+    }
+    function inHitArea(point, x, y) {
+      return Math.abs(point.x - x) <= hitRadius && Math.abs(point.y - y) <= hitRadius;
+    }
+    function drawItineraries(g, paths, connectors) {
+      routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height);
+      routeCtx.lineWidth = 2;
+      routeCtx.lineCap = "round";
+      function drawLeg(a, b) {
+        if (a[0] !== g.map.id || b[0] !== g.map.id) return;
+        const x1 = g.x + a[1] * g.width, y1 = g.y + a[2] * g.height;
+        const x2 = g.x + b[1] * g.width, y2 = g.y + b[2] * g.height;
+        const length = Math.hypot(x2 - x1, y2 - y1);
+        if (length < 0.01) return;
+        const dx = (x2 - x1) / length, dy = (y2 - y1) / length;
+        const x = x1 + (x2 - x1) * 0.6, y = y1 + (y2 - y1) * 0.6;
+        const size = Math.min(7, length * 0.4);
+        routeCtx.beginPath();
+        routeCtx.moveTo(x1, y1); routeCtx.lineTo(x2, y2);
+        routeCtx.moveTo(x - dx * size - dy * size * 0.6, y - dy * size + dx * size * 0.6);
+        routeCtx.lineTo(x, y);
+        routeCtx.lineTo(x - dx * size + dy * size * 0.6, y - dy * size - dx * size * 0.6);
+        routeCtx.stroke();
+      }
+      for (const { path, color } of paths.values()) {
+        routeCtx.strokeStyle = color;
+        for (let i = 1; i < path.length; i++) {
+          drawLeg(path[i - 1], path[i]);
+        }
+      }
+      for (const { from, to, color } of connectors) {
+        routeCtx.strokeStyle = color;
+        drawLeg(from, to);
+      }
+    }
+    function nearbyEdges(g, x, y) {
+      const network = $("walk-network").checked && g.map.walkNetwork;
+      if (!network) return { matches: [], count: 0 };
+      const radius = 4, matches = [];
+      let count = 0;
+      for (let i = 0; i < network.edges.length; i += 3) {
+        const from = network.edges[i], to = network.edges[i + 1];
+        const a = (from - 1) * 2, b = (to - 1) * 2;
+        const x1 = g.x + network.nodes[a] * g.width, y1 = g.y + network.nodes[a + 1] * g.height;
+        const x2 = g.x + network.nodes[b] * g.width, y2 = g.y + network.nodes[b + 1] * g.height;
+        if (x < Math.min(x1, x2) - radius || x > Math.max(x1, x2) + radius
+          || y < Math.min(y1, y2) - radius || y > Math.max(y1, y2) + radius) continue;
+        const dx = x2 - x1, dy = y2 - y1, length = dx * dx + dy * dy;
+        const t = length ? Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / length)) : 0;
+        const distance = (x - x1 - t * dx) ** 2 + (y - y1 - t * dy) ** 2;
+        if (distance > radius * radius) continue;
+        count++;
+        matches.push({ from, to, yards: network.edges[i + 2], distance });
+        matches.sort((a, b) => a.distance - b.distance);
+        if (matches.length > 3) matches.pop();
+      }
+      return { matches, count };
+    }
+    function formatDuration(seconds) {
+      seconds = Math.round(seconds);
+      return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+    }
+    function questTimeDescription(task) {
+      if (typeof task.completionSeconds === "number" && Number.isFinite(task.completionSeconds)
+        && task.completionSeconds >= 0 && typeof task.travelSeconds === "number"
+        && typeof task.activitySeconds === "number") {
+        return `Approx. quest completion: ${formatDuration(task.completionSeconds)} (${formatDuration(task.travelSeconds)} walking + ${formatDuration(task.activitySeconds)} activity)${task.completionApproximate ? "; some counts, drop rates or level data unavailable" : ""}`;
+      }
+      return `Quest completion estimate unavailable: ${task.travelEstimateReason || "reload after restarting the server."}`;
+    }
+    function groupLocations(hits) {
+      const groups = new Map();
+      for (const { task, point } of hits) {
+        const info = data.sourceInfo?.[point[7]] || {};
+        const kind = info.entityKind || "location";
+        const key = info.entityID != null
+          ? `${kind}:${info.entityID}`
+          : `${kind}:${point[7] || ""}:${point[3]}:${point[4]}:${point[5]}`;
+        let group = groups.get(key);
+        if (!group) {
+          group = { kind, info, name: point[6], point, locations: new Map(), directSources: new Set(), direct: new Map(), items: new Map(),
+            enemy: false, dropSource: false };
+          groups.set(key, group);
+        }
+        group.locations.set(`${point[3]}:${point[4]}:${point[5]}`, point);
+        if (info.entityKind === "npc" && info.relation === "NPC" && task.kind === "objective") group.enemy = true;
+        if (info.relation === "NPC drop") group.dropSource = true;
+        const questKey = `${task.questID}:${task.kind}:${task.label || ""}`;
+        if (Array.isArray(info.items) && info.items.length) {
+          let item = group.items.get(point[7]);
+          if (!item) {
+            item = { info, source: point[7], quests: new Map() };
+            group.items.set(point[7], item);
+          }
+          item.quests.set(questKey, task);
+        } else {
+          if (point[7]) group.directSources.add(point[7]);
+          group.direct.set(questKey, task);
+        }
+      }
+      return [...groups.values()];
+    }
+    function questDescription(task, compact) {
+      const role = { pickup: "Pickup", turnin: "Turn-in", objective: "Objective" }[task.kind] || task.kind;
+      const label = task.label && task.label !== task.kind ? ` — ${task.label}` : "";
+      const level = task.questLevel > 0 ? task.questLevel : "unknown/dynamic";
+      if (compact) return `${role}: ${task.title || "Quest"} (#${task.questID})${label} | Level ${level}${$("color-mode").value === "time" ? " | " + questTimeDescription(task) : ""}`;
+      return `${role}: ${task.title || "Quest"} (#${task.questID})${label} | Quest level: ${level}; minimum player level: ${task.requiredLevel > 0 ? task.requiredLevel : "unknown"} | ${questTimeDescription(task)}`;
+    }
+    function itemName(item) {
+      return `${item.name || "Unknown item"} (#${item.id})`;
+    }
+    function describeLocation(group, compact) {
+      const { info, point } = group;
+      const kind = group.kind === "npc" ? group.enemy ? "Enemy NPC"
+        : group.dropSource ? "Drop-source NPC" : "NPC"
+        : group.kind === "object" ? "Object"
+        : group.kind === "event" ? "Event location"
+        : group.kind === "book" ? "Book location" : "Location";
+      const name = group.name || (group.kind === "event" ? "Quest event" : "Unknown");
+      const id = info.entityID != null ? ` (#${info.entityID})` : "";
+      const subtitle = info.subName ? ` — ${info.subName}` : "";
+      const min = info.minLevel, max = info.maxLevel;
+      const levels = min > 0 || max > 0 ? ` | Level ${min > 0 ? min : max}${max > 0 && min > 0 && min !== max ? `–${max}` : ""}` : "";
+      const coords = Number.isFinite(point[4]) && Number.isFinite(point[5])
+        ? ` | Map ${point[3]}: ${point[4].toFixed(1)}, ${point[5].toFixed(1)}` : "";
+      const additional = group.locations.size - 1;
+      const showLocationDetails = !compact || group.kind !== "npc" || group.enemy || group.dropSource;
+      const locationDetails = showLocationDetails
+        ? `${levels}${coords}${additional > 0 ? ` | + ${additional} nearby location(s)` : ""}` : "";
+      const lines = [`${kind}: ${name}${id}${subtitle}${locationDetails}`];
+      if (!compact) {
+        for (const other of [...group.locations.values()].slice(1)) {
+          if (Number.isFinite(other[4]) && Number.isFinite(other[5])) {
+            lines.push(`  Also Map ${other[3]}: ${other[4].toFixed(1)}, ${other[5].toFixed(1)}`);
+          }
+        }
+      }
+      const limit = compact ? 2 : Infinity;
+      function appendLimited(values, prefix, render) {
+        const rows = [...values];
+        for (const value of rows.slice(0, limit)) lines.push(prefix + render(value));
+        if (rows.length > limit) lines.push(`${prefix}+ ${rows.length - limit} more (click for all)`);
+      }
+      appendLimited(group.direct.values(), "  ", task => questDescription(task, compact));
+      if (!compact && group.directSources.size) lines.push(`  Source: ${[...group.directSources].join("; ")}`);
+      const itemEntries = [...group.items.values()];
+      for (const item of itemEntries.slice(0, limit)) {
+        const items = item.info.items;
+        const relation = item.info.relation === "vendor" ? "Sold item"
+          : item.info.relation === "object drop" ? "Object drop" : "Item drop";
+        const via = items.length > 1 ? ` via ${items.slice(1).map(itemName).join(" → ")}` : "";
+        const rate = typeof item.info.dropRatePercent === "number"
+          ? ` (${item.info.dropRatePercent.toFixed(3)}% drop rate)`
+          : item.info.relation === "NPC drop" && items.length === 1 ? " (drop rate unavailable)" : "";
+        lines.push(`  ${relation}: ${itemName(items[0])}${via}${rate}`);
+        if (!compact) lines.push(`    Source: ${item.source}`);
+        appendLimited(item.quests.values(), "    ", task => questDescription(task, compact));
+      }
+      if (itemEntries.length > limit) lines.push(`  + ${itemEntries.length - limit} more items (click for all)`);
+      return lines;
+    }
+    function edgeDescription(edge, baseSpeed) {
+      let time = "reference time unavailable; restart the server";
+      if (typeof baseSpeed === "number" && Number.isFinite(baseSpeed) && baseSpeed > 0) {
+        time = `~${formatDuration(edge.yards / baseSpeed)} at ${baseSpeed} yd/s`;
+      }
+      return `Connection #${edge.from}–#${edge.to}: ${edge.yards.toLocaleString()} yd walking cost (${time})`;
+    }
+    function hover(x, y) {
+      const g = geometry(), tip = $("hover");
+      if (!g) { tip.hidden = true; hoverArea.hidden = true; routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height); return; }
+      hoverArea.style.left = `${x}px`;
+      hoverArea.style.top = `${y}px`;
+      hoverArea.hidden = false;
+      const px = (x - g.x) / g.width, py = (y - g.y) / g.height;
+      const zones = new Map();
+      for (const boundary of g.map.boundaries) {
+        let inside = false;
+        const points = boundary.points;
+        for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+          const a = points[i], b = points[j];
+          if ((a[1] > py) !== (b[1] > py) && px < (b[0] - a[0]) * (py - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+        }
+        if (inside) {
+          const previous = zones.get(boundary.mapID);
+          zones.set(boundary.mapID, previous ? null : (boundary.name || `Map ${boundary.mapID}`));
+        }
+      }
+      const contextLines = [...zones.values()].filter(Boolean);
+      const nodes = visibleNodes.filter(p => inHitArea(p, x, y));
+      for (const node of nodes.slice(0, 3)) contextLines.push(`Walking node #${node.id}: ${node.links.length} connections`);
+      if (nodes.length > 3) contextLines.push(`+ ${nodes.length - 3} more walking nodes`);
+      const edges = nearbyEdges(g, x, y);
+      for (const edge of edges.matches) contextLines.push(edgeDescription(edge, g.map.walkNetwork.baseSpeed));
+      if (edges.count > 3) contextLines.push(`+ ${edges.count - 3} more connections`);
+      const hits = [];
+      const quests = new Map(), paths = new Map(), chainGroups = new Map(), connectors = [];
+      for (const hit of visible) {
+        if (!inHitArea(hit, x, y)) continue;
+        hits.push(hit);
+        const id = String(hit.task.questID);
+        if (!quests.has(id)) quests.set(id, hit.task.title || "Quest");
+      }
+      let colorIndex = 0;
+      for (const id of quests.keys()) {
+        const key = data.questChains && data.questChains[id];
+        const groupKey = key == null ? `quest:${id}` : `chain:${key}`;
+        if (chainGroups.has(groupKey)) continue;
+        const chain = key != null && data.chains && data.chains[key];
+        const stages = chain && Array.isArray(chain.stages) ? chain.stages : [id];
+        const color = itineraryColor(colorIndex);
+        let mapped = 0;
+        for (const stage of stages) {
+          const stageID = String(stage), path = data.travelPaths && data.travelPaths[stageID];
+          if (Array.isArray(path) && path.length) {
+            paths.set(stageID, { path, color });
+            mapped++;
+          }
+        }
+        if (chain && Array.isArray(chain.links)) {
+          for (const [fromID, toID] of chain.links) {
+            const from = paths.get(String(fromID)), to = paths.get(String(toID));
+            if (from && to) connectors.push({ from: from.path[from.path.length - 1], to: to.path[0], color });
+          }
+        }
+        if (mapped) colorIndex++;
+        chainGroups.set(groupKey, { color, chain, mapped, total: stages.length });
+      }
+      const groups = groupLocations(hits), lines = [];
+      for (const group of groups.slice(0, 2)) lines.push(...describeLocation(group, true));
+      if (groups.length > 2) lines.push(`+ ${groups.length - 2} more entities (click for all)`);
+      lines.push(...contextLines);
+      drawItineraries(g, paths, connectors);
+      if (paths.size) lines.push(`${paths.size} estimated quest itinerary(s) shown`);
+      const missing = [...quests.keys()].filter(id => !paths.has(id)).length;
+      if (missing) lines.push(`${missing} hovered quest(s) have no estimated itinerary`);
+      for (const group of chainGroups.values()) {
+        if (!group.chain) continue;
+        lines.push(`Linked quests: ${group.mapped}/${group.total} mapped; ${group.chain.excluded || 0} excluded. Branches may be alternatives; arrows show relationships, not a playable route.`);
+      }
+      tip.textContent = lines.join("\n");
+      for (const [id, title] of quests) {
+        const key = data.questChains && data.questChains[id];
+        const group = chainGroups.get(key == null ? `quest:${id}` : `chain:${key}`);
+        if (!group.mapped) continue;
+        const legend = document.createElement("div");
+        legend.style.color = group.color;
+        legend.textContent = `↗ ${title} (#${id})`;
+        tip.append(legend);
+      }
+      tip.hidden = lines.length === 0;
+    }
+    async function load() {
+      const minLevel = Number($("min").value), maxLevel = Number($("max").value);
+      if (!Number.isInteger(minLevel) || !Number.isInteger(maxLevel) || minLevel < 1 || maxLevel > 100 || minLevel > maxLevel) {
+        $("status").textContent = "Enter a valid quest level range from 1 to 100."; return;
+      }
+      const button = $("filters").querySelector("button[type=submit]");
+      $("hover").hidden = true; hoverArea.hidden = true;
+      routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height);
+      button.disabled = true; $("status").textContent = "Loading master data; the first request can take some time...";
+      try {
+        const response = await fetch("/api/world", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ minLevel, maxLevel, includeUnknown: $("unknown").checked, includePvP: $("include-pvp").checked }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        data = result;
+        for (const map of data.maps) {
+          const network = map.walkNetwork;
+          if (!network) continue;
+          network.links = Array.from({ length: network.nodes.length / 2 }, () => []);
+          for (let i = 0; i < network.edges.length; i += 3) {
+            const [a, b, yards] = network.edges.slice(i, i + 3);
+            network.links[a - 1].push({ id: b, yards });
+            network.links[b - 1].push({ id: a, yards });
+          }
+        }
+        updateLegend();
+        const selected = $("world").value || "Azeroth";
+        $("world").replaceChildren();
+        for (const map of data.maps) {
+          const option = document.createElement("option");
+          option.value = map.id; option.textContent = names[map.id] || map.id; $("world").append(option);
+        }
+        $("world").value = data.maps.some(m => m.id === selected) ? selected : data.maps[0]?.id || "";
+        $("details").textContent = "Click a marker to see quests at that location.";
+        zoom = 1; panX = panY = 0; draw();
+      } catch (error) {
+        data = null; visible = []; visibleNodes = []; updateLegend(); ctx.clearRect(0, 0, canvas.width, canvas.height);
+        $("status").textContent = `Could not load map: ${error.message}`;
+      } finally { button.disabled = false; }
+    }
+    $("filters").addEventListener("submit", e => { e.preventDefault(); load(); });
+    $("world").addEventListener("change", () => { zoom = 1; panX = panY = 0; draw(); });
+    $("color-mode").addEventListener("change", () => { updateLegend(); draw(); });
+    $("walk-network").addEventListener("change", draw);
+    $("search").addEventListener("input", draw);
+    document.querySelectorAll(".kind").forEach(e => e.addEventListener("change", draw));
+    document.querySelectorAll(".pickup-source").forEach(e => e.addEventListener("change", () => {
+      $("details").textContent = "Click a marker to see quests at that location.";
+      draw();
+    }));
+    $("reset").addEventListener("click", () => { zoom = 1; panX = panY = 0; draw(); });
+    canvas.addEventListener("wheel", e => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
+      const next = Math.max(1, Math.min(100, zoom * (e.deltaY < 0 ? 1.25 : 0.8)));
+      const factor = next / zoom;
+      panX = x - canvas.width / 2 - (x - canvas.width / 2 - panX) * factor;
+      panY = y - canvas.height / 2 - (y - canvas.height / 2 - panY) * factor;
+      zoom = next; draw();
+    }, { passive: false });
+    canvas.addEventListener("pointerdown", e => { $("hover").hidden = true; hoverArea.hidden = true; routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height); dragging = { x: e.clientX, y: e.clientY, moved: false }; canvas.setPointerCapture(e.pointerId); });
+    canvas.addEventListener("pointermove", e => {
+      if (!dragging) {
+        const rect = canvas.getBoundingClientRect();
+        hover(e.clientX - rect.left, e.clientY - rect.top);
+        return;
+      }
+      $("hover").hidden = true;
+      const dx = e.clientX - dragging.x, dy = e.clientY - dragging.y;
+      if (Math.abs(dx) + Math.abs(dy) > 0) dragging.moved = true;
+      panX += dx; panY += dy; dragging.x = e.clientX; dragging.y = e.clientY; draw();
+    });
+    canvas.addEventListener("pointerleave", () => { $("hover").hidden = true; hoverArea.hidden = true; routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height); });
+    canvas.addEventListener("pointerup", e => {
+      if (dragging && !dragging.moved) {
+        const rect = canvas.getBoundingClientRect(); select(e.clientX - rect.left, e.clientY - rect.top);
+      }
+      dragging = null;
+    });
+    canvas.addEventListener("pointercancel", () => { dragging = null; $("hover").hidden = true; hoverArea.hidden = true; routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height); });
+    window.addEventListener("resize", size);
+    size(); load();
+  </script>
+</body>
+</html>

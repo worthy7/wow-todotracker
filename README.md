@@ -1,4 +1,4 @@
-# ToDoTracker
+#  ToDoTracker
 
 ToDoTracker is a World of Warcraft addon that plans tasks from the character's
 current state, enabled task sources, goals, and constraints. The FakeWoW
@@ -27,6 +27,21 @@ Use these terms consistently when discussing the simulator and route planner:
 Use **goal plan** for the user's configured goals and constraints, and **route**
 for the generated ordered tasks. “Plan” alone can mean either, so prefer the
 specific term.
+
+## Route targeting
+
+Bind **Target route task** under ToDoTracker in the game's key bindings. The
+button uses the current task's target names first, followed by actionable mob
+objectives and quest NPCs from the next 10 route tasks whose recorded spawn is
+within 400 yards on the same continent. Future or unavailable pickups and
+unfinished hand-ins are excluded. Object locations and dungeon-entrance
+approximations are not treated as nearby NPCs. Position data is an estimate,
+not proof that an NPC is present.
+
+The secure macro has a 255-byte limit, so not every name will necessarily fit.
+It tries names in order with `/targetexact`, without relying on nameplates.
+Updates are deferred during combat and applied afterward. The existing `tar`
+macro is synchronized if it exists, but is not required for the binding.
 
 ## State simulation architecture
 
@@ -66,24 +81,76 @@ as Auction House, vendor, or crafting sources, but may still be collected
 before a quest when the other item rules permit it. The tested Forever client
 reports item 215824 as `Unique` in its tooltip while
 `C_Item.GetItemUniquenessByID` returns the same values as ordinary linen.
-Uniqueness can be unknown while item data is unavailable. The planner excludes
-purchase and crafting alternatives until uniqueness is known, so some ordinary
-items may also lose those options. Rebuild the route after item data loads to
-recheck them. Offline state exports do not include item
-tooltips, so their uniqueness is generally unknown. OneForAll's book location
-supplies missing library-book objective coordinates. The librarian, not the
-book container, is the quest starter.
+Uniqueness can be unknown while tooltip data is unavailable. The planner still
+offers vendor and crafting alternatives for such items and notes that
+uniqueness is unverified. It offers an Auction House purchase only when client
+item data (`GetItemInfo` bind type) confirms the item is not bound; only items
+confirmed unique lose all purchase and crafting options.
+Offline state exports include neither item tooltips nor bind data, so their
+uniqueness is generally unknown and they offer no unverified purchases. OneForAll's book location
+supplies missing library-book objective coordinates. The book container is not
+a quest starter, and library-book quests have no pickup task: the librarian
+only offers them while the book is in bags and completes them in the same
+dialog, so the route collects the book, then hands it in (hand-in-only).
+A quest counts as a book hand-in when QuestieDB lists a GameObject and an NPC
+as starters, the NPC also finishes it, its single objective is an item, and
+OneForAll catalogs that item as the quest's book (or a known librarian starts
+it). This covers Garion Wendell's books and, by the identical data shape, NPC
+5497's books 84395–84402; the latter are not yet confirmed in game. A book
+quest whose book has no routeable location is listed as unmapped rather than
+offered as an impossible pickup. Librarian quests with no objectives, such as
+Friend of the Library (78150) and Greater Friend of the Library (79536,
+82208), are reputation milestones completed by handing in other books; they
+cannot be accepted and are excluded from availability (`library_milestone`).
 
 Buying a collect objective from the Auction House costs travel only, with no
 per-item activity time. Because candidate locations are chosen by travel, the
 planner also checks each Auction House candidate against the closest farm's
 travel plus farming time and buys when that is faster.
 
+For a selected mob-drop source with a known QuestieDB drop rate, collection
+time uses the remaining item count divided by that rate as the expected number
+of kills, with the existing per-kill and mob-level adjustment. Rates are
+estimates, not guarantees; if the selected mob's rate is unknown, the planner
+falls back to one activity per item. This estimates farming at the chosen
+location, not incidental kills while traveling between other tasks.
+
+World objects that drop an objective item are a last resort, used only when no
+mob drop, vendor, Auction House, crafting, or marker location exists. Generic
+random-loot chests (Solid Chest, Battered Chest, Large Iron Bound Chest and
+similar) give an item only by chance, so they are never item objective
+sources, including Polestar's fallback object locations; quest-specific chests
+such as the Duskwood Chest are kept. An item whose only sources are such
+chests (Truesilver Bar for 2762) is unmapped unless another source, such as
+the Auction House or a learned crafting recipe, is enabled.
+
+The Target Goals Quests tab's **Items:** button selects which item sources
+the planner may use: all (nearest), Auction House only, drops only, crafting
+only, or Questie sources only.
+
+Crafting uses recipes the character has learned. Recipes are captured live
+from the client each time a profession window (including Mining's smelting
+list) is open, merged per character, because the client shows one profession
+at a time; open each profession once to record it. The recipe definitions are
+master data (`recipeCatalog`); learned recipe IDs and profession skill are
+character state (`knownRecipes`, `professions`), and both travel in state
+exports. For an item objective with a learned recipe the route adds an
+optional chain: gather each missing reagent (mob drops, Auction House, or
+gathering nodes the character's skill can harvest), then craft at the
+recipe's station (for example a Forge) or anywhere when it needs none. If the
+item has no other source, the objective waits until the crafted item is held.
+Owned reagents are counted from bags. Unlearned recipes are not offered; the
+objective details note them. Not yet modeled: reagents that must themselves be
+crafted, and faction restrictions on crafting stations.
+
 Items verified as non-unique that QuestieDB lists as sold by friendly vendors are offered as a
 vendor source, whatever item-source setting is selected, and buying them also
 costs travel only. For example, the Dry Times (116) drinks route to their
 barkeeps instead of the quest's hand-in NPC. Vendor-sold quest-class items
 remain unavailable before the quest is accepted.
+When an item has more than five named enemy sources, its task title says
+"Many enemies" instead of listing them all. This only shortens the display;
+the planner retains the full source data and its separate source cards.
 
 Planning consumes already-resolved world points (`c`, `x`, `y`), not UI-map
 coordinates or client map APIs. `WoW/WorldContext.lua` owns map-to-world
@@ -101,7 +168,6 @@ Straight-line distance is only meaningful within one coordinate space; the
 travel model handles inter-continent transport instead of walking between
 unrelated spaces.
 
-Walking legs use terrain-aware yards rather than straight lines.
 `core/WalkNetworkData.lua` is a precomputed walking network for the Eastern
 Kingdoms and Kalimdor: one node per 250 yd cell of QuestieDB quest
 giver/turn-in/objective points, each linked to its nearest neighbours with the
@@ -110,9 +176,28 @@ measured length of a MapWise walking route (roads plus terrain grid).
 400 yd) and scales the straight-line distance by the network path's detour
 ratio. The builder precomputes every node pair's shortest-path detour ratio
 (quantized to 4% steps), so runtime lookups need no graph search. Pairs the
-network does not cover use a 1.6x detour factor (the median
-measured MapWise/straight-line ratio). Estimates are never shorter than the
-straight line, so the planner's straight-line lower bound stays admissible.
+network does not cover, or whose snapped nodes are disconnected, have no walking
+estimate. Estimates are never shorter than the straight line, so the planner's
+straight-line lower bound stays admissible. Some disconnected Eastern Kingdoms
+components have additional connections measured along MapWise user-reviewed
+roads, with estimated straight-line approaches to those roads; the data records
+their edge indexes in `estimatedBridges`. Other disconnected components remain
+unconnected. For Zephras (world 2991), the
+network instead stores MapWise's user-reviewed road edges and precomputed
+road distances. Each endpoint connects to the closest point on a road,
+without a distance cap; the straight-line approach to that road is an
+estimate, not a verified walk. Disconnected road components remain
+unconnected. These costs do not yet provide the road geometry as a detailed
+walking itinerary. This Zephras policy does not change the existing 400-yard
+node coverage limit for the other worlds.
+Before building a route, the planner checks selected and conditional tasks
+against walking, known transport, available Hearthstone, and reachable projected
+flight discoveries. It stops and lists tasks without a modeled connection;
+missing coverage does not establish that a task is unreachable in the game.
+Newly discovered tasks are checked during search as well. Candidate previews
+remain available for inspecting tasks, but do not produce a route. World 2991
+was observed on the tested Forever client; the airship definitions and road
+review status are MapWise data, not independently verified live routes.
 Level-goal searches also prune with an optimistic remaining-XP bound: the
 cheapest activity time (objectives valued by mob XP plus a share of their
 turn-in XP, topped up by XP grinding when offered) that could earn the XP
@@ -157,20 +242,40 @@ build, not confirmation of behavior in other dungeons or builds.
 Quests whose objectives OneForAll notes as
 outside the instance (The Deadmines' 167 and 168) are routed in the open
 world, because QuestieDB places inside and outside mobs on the same zone map.
-Rebuild the data after QuestieDB or MapWise updates with
-`lua offline\build_walk_network.lua` (about 40 minutes of MapWise
+Rebuild the quest-location data after QuestieDB or MapWise updates with
+`lua offline\build_walk_network.lua --merge core\WalkNetworkData.lua --out core\WalkNetworkData.lua`
+(about 40 minutes of MapWise
 measurement; `--continent`, `--cell`, `--radius`, `--neighbors`, and `--out`
-adjust the build). `--reuse` recomputes only the detour ratios from the
-measured edges already in the output file (about 20 seconds).
+adjust the build). `--reuse` recomputes distances from the measured edges
+already in the output file (about 20 seconds). To replace only the Zephras
+road graph without remeasuring the other worlds, use
+`lua offline\build_walk_network.lua --roads --continent 2991 --merge core\WalkNetworkData.lua --out core\WalkNetworkData.lua`.
+To find additional reviewed-road connections between disconnected Eastern
+Kingdoms components, run
+`lua offline\build_walk_network.lua --connect --continent 0 --merge core\WalkNetworkData.lua --out core\WalkNetworkData.lua`.
+This tries up to 50 nearby node pairs per component and leaves components
+disconnected when no qualifying route is found. Run it again after rebuilding
+the quest-location network if those connections are needed.
+`--merge` preserves worlds not rebuilt by the command; without it, a build
+writes only the selected data to its output, dropping Zephras from a regular
+terrain-based rebuild.
 
-Until the first goal-complete solution is published, the route list shows the
-build stages as rows: collecting tasks, the travel-time model, the initial
-nearest-first order, and (when goals are enabled) the goal search. Each row
-shows its percentage (live goal, depth, state, and prune counts for the
-search), then a check and the time it took. A nearest-first draft list
-may be shown below them, and the header and outcome label mark it as a draft
-whose goals are not checked yet. Travel-model lookups made after the hub
+Until the first search result is published, the route list shows the build
+stages as rows: collecting tasks, the travel-time model, and the goal search.
+Each row shows its percentage (live goal, depth, state, and prune counts for
+the search), then a check and the time it took. An existing route remains
+visible until a new result is found. Builds without goal search instead use
+the route ordering stage. Travel-model lookups made after the hub
 matrix pass no status text, so they do not overwrite the current phase status.
+
+In-game goal search yields at a 50 ms work checkpoint to let the client run;
+remaining-travel bounds also check during their location comparisons and tree
+construction. Individual slices can take longer and may cause visible stutters. The
+ToDoTracker Log reports cumulative goal-search timing at yields roughly every
+10 seconds and when search stops: active wall time, route-publication time
+(included in active), wait time between yields and resumes, expanded states,
+yield count, and the longest measured slice. Wait time includes pauses and
+combat suspension; these wall-clock measurements are not CPU profiling.
 
 The TomTom arrow, Blizzard waypoint, and optional MapWise route all target
 the place to walk to now: the boarding flight master, boat or zeppelin dock,
@@ -197,15 +302,106 @@ The view follows an options → Load tasks → inspect tasks → Build route flo
 During a build, the control pauses and resumes the same search; pausing keeps
 the current best route visible. Changing Target Goals options marks the loaded
 snapshot dirty and requires another load before a new build.
+If a quest already in the loaded inputs is accepted during goal search, the
+search restarts from the reconciled character state without reloading the task
+sources. The current route stays visible until a new result is found. If the
+change cannot be reconciled safely, Target Goals must be refreshed instead.
 
-The search explores routes up to 1000 actions deep, enough for long leveling
-routes such as level 1 to 23 with one Deadmines visit. When it finds a partial
-route, it shows it while continuing to look for a faster one or a complete
-route, until the search finishes or reaches the **Route search time limit**
-in Settings (default 10 minutes; 0 means no limit; a change applies to a
-running search). If the limit is reached before any route is verified, the
-ordering preview stays in the list, marked unverified.
-Complete its steps and rebuild to plan the remaining work.
+Quests are planned whole, from pickup through objectives to hand-in, before
+character state is applied. Every item objective gets its collection task even
+when the item is already in the bags; during the search, held items are
+allocated to quests (active quests first, then the planned order), and a task
+whose allocated items are already held costs nothing. If an item is later sold
+or used elsewhere, the collection task is already part of the plan. Child
+quests that a parent requires (including repeatable ones) are planned for any
+discovered quest, regardless of the level window or repeatable filters;
+children Questie marks hidden are not requirements. A discovered quest whose
+tasks need a task that cannot be planned is excluded before the search and
+named in the discovery warning, rather than leaving the search at a dead end.
+
+In **Complete all tasks**, the **Abandons** button beside Build route shows
+the recommendation count after loading tasks and jumps to the section at the
+bottom of the Quests list. It also reports when none qualify, evaluation fails,
+or tasks need reloading. The section can suggest held,
+unprogressed quests to abandon before building. A known NPC or object pickup
+must be within the configured area-sweep distance of another required loaded
+task's candidate location. Known running timed quests, unknown progress, disabled
+pickups, incomplete cached stages, and quests not currently eligible for
+reacceptance are excluded. This proximity heuristic does not guarantee a
+time saving or that the chosen route visits the nearby pickup.
+
+Each suggestion has an **Abandon** button with a confirmation dialog; quest
+progress and quest items may be lost. The addon never abandons quests without
+confirmation. Suggestions are advice only: the route never assumes a quest is
+abandoned, so it plans with every held quest. When an abandon is confirmed,
+Target Goals drops that quest's tasks, reusing cached quest stages and updating
+dependent availability without reloading tasks when possible (otherwise
+Target Goals explains why a reload is needed), and the route is marked for
+rebuilding.
+
+The planner's find box searches the displayed planned task titles and details
+without filtering the route. Typing jumps to the first match; Find Next or
+Enter advances and wraps. The Map button toggles numbered route-task markers
+on the MapWise world map; use its normal zoom and pan controls to explore.
+Hover a marker for its task, or hover a planner task to highlight its marker.
+Markers sharing a location are offset for access and do not indicate exact
+coordinates. Tasks without world locations are reported when the overlay is
+enabled; locations that cannot be projected onto the current map are not
+shown. The overlay displays planned task locations, not the actual travel
+paths between them, and requires MapWise.
+
+The search has no fixed action-depth cap. While looking for a goal-complete
+route, it can show progressively deeper simulated partial routes at
+50-decision intervals. Each decision may group
+several nearby tasks. Partial routes do not reach the goal and are not proven
+optimal. Search continues until it finishes or reaches the **Route search time
+limit** in Settings (default 10 minutes; 0 means no limit; a change applies to a
+running search). If the limit is reached before any result is found, the
+previous route remains visible, if there is one. After the search stops,
+complete the steps of a partial route and rebuild to plan the remaining work.
+
+Same-level XP gains and confirmed partial
+objective progress normally do not restart an active search.
+New candidates are replayed
+against current character state before they are shown, and marked approximate
+because the search used its original snapshot; rebuild to search from current
+state. Invalid candidates are not published. Objective completion, quest
+acceptance or turn-in, and supported inventory changes still restart the search
+from updated inputs without reloading all tasks; unchanged signals and zone
+changes do not stop it.
+
+A dead end, where no remaining task has a modelled next action, is treated as a
+planner or task-data defect. The search stops with an error instead of trying
+other orderings. The ToDoTracker Log records the depth, level and last task,
+then each remaining task with its reason: a level gate, an unfinished or
+missing prerequisite task, a full quest log (or a pickup that would trap it),
+an unavailable quest, missing
+items, or a failed simulation. Root causes are listed before tasks that only
+wait on another remaining task. The previous route stays visible.
+
+For the first route, candidate ranking gives estimated travel time a 10% bias
+to favor nearby work. Actual route estimates and comparisons use the
+unweighted travel and activity times; this is a search heuristic, not a
+guarantee that nearby quests are completed together.
+
+The saved **Auto optimize** checkbox immediately above **Build route** in
+Target Goals controls what happens after the first complete valid route:
+- **Checked** (default): keep looking for shorter valid routes.
+- **Unchecked**: publish that route and pause, retaining the search. **Resume**
+  continues from the same search position; it does not restart or pause again
+  at each improvement.
+
+The search always enforces the same prerequisites, inventory, quest-log capacity,
+level/XP simulation, travel model, grouping and mandatory pickup/hand-in pairs.
+Partial routes do not trigger this automatic pause. Changing the checkbox does
+not reload task sources: unchecking during optimization requests a pause;
+checking resumes a paused build. Manual **Pause/Resume** remains available.
+While a build is paused, **Reload tasks** (in game) or **Load tasks** (web)
+stops the paused build and reloads task data; build a new route afterwards.
+The **Quest data window** accepts -60 to 60: 0 limits quests to the player's
+level and negative values filter out quests above `player level + value`.
+Time spent paused does not consume the goal-search time budget. Existing
+cancellation and search limits still apply.
 
 The **Task grouping** button in Target Goals controls area sweeps:
 - **Clustered** (default): from any pickup, objective or hand-in, the route
@@ -218,14 +414,62 @@ The **Task grouping** button in Target Goals controls area sweeps:
   makes it much faster. Optimality is not proven. Completed quests can be held
   safely because reward XP is fixed at turn-in by the level difference, not by
   when the objectives finished.
-- **Off**: every task is planned individually.
+- **Off**: tasks are planned individually, except the mandatory same-giver
+  pickup/hand-in pairs below.
 
-Planning enforces the 40-quest log: a pickup waits until hand-ins free a slot.
-Held quests that the route never works on do not take planner slots. If they
-would overflow the real log, the build status names the first step where you
-need room and lists those quests easiest to take again first: started by an
-item in your bags, then by a quest giver the route visits, then quests without
-objective progress.
+When all of a quest's objectives can be completed before acceptance and it
+starts and ends at the same giver, the planner waits for those objectives,
+then treats pickup and immediate hand-in as one choice. Both tasks remain
+visible in order, and acceptance still needs a free quest-log slot. Quests
+with different givers or acceptance-required objectives are unchanged; actual
+hand-in-only quests still have no pickup task.
+
+Planning enforces the 40-quest log: every held quest occupies a slot, and
+pickups wait until space is available.
+When every task must be done, a pickup is also refused if accepting it would
+leave every slot held by quests that no remaining task hands in while another
+pickup still needs a slot; the route does a quest that frees its slot first.
+This is a necessary condition, not a full capacity proof. A log already held
+entirely by quests without hand-ins remains a dead-end error.
+
+Some quests exclude each other (Questie `exclusiveTo`): doing one makes the
+others unavailable, so a route cannot contain them all. Among available
+pickups, each such group keeps one quest: the character's latest choice, or
+the starter nearest the player until a choice is made. The others and their
+follow-up quests are left out, and Target Goals shows which quest was kept.
+Right-click the kept pickup in the route or Target Goals and choose **Do
+instead: …** to switch; choices are saved per character and need a task
+reload. Exclusive quests that only become available later in a chain, and
+quests needing more of a shared item than can be obtained, are still reported
+as dead-end errors.
+
+When a quest starts from an item that drops from mobs or objects, the pickup is
+that item's drop sources; NPC or object starters listed beside it are ignored.
+This matches what Questie shows in game: it draws the item droppers first and
+they fill its per-quest icon limit, so the other starters (for example Bath'rah
+for Ira's Dagger, 96137) never appear. Other starters are used only when the
+start item has no located source.
+
+Quests done at an object (books, chests, gathering items) can be guarded by
+much stronger mobs than the quest's level suggests. For each object place, the
+planner finds the highest-level hostile or neutral NPC spawned within the
+**Danger radius** (Options, default 110 yards, 0 turns it off) on the same map.
+When the object has several locations, the safest one counts. That danger
+level then applies to the whole quest:
+
+- The planning horizon uses the higher of the quest level and the danger
+  level, so a level-20 book guarded by a level-55 elite waits until the
+  character is in range.
+- Each stop at the guarded place costs an extra 60 s × (2^(danger − player
+  level) − 1). This is nothing at or above the danger level, and doubles for
+  each level below it.
+
+The route and Target Goals show the NPC responsible, for example "Danger level
+55: Karos Razok (level 55 elite) 101 yd away" for book quest 79096. QuestieDB
+"??" placeholder levels (such as Season of Discovery event bosses) are
+ignored. Neutral event NPCs and spawns just across a zone border may still
+make a place look more or less dangerous than it is in game. A radius change
+applies on the next task reload.
 
 When a quest objective has no known location, the planner can use locations
 from its other objectives as an approximate search area. This is an assumption,
@@ -237,8 +481,9 @@ accepted quests. This does not abandon the quest. Its steps, plus any steps
 that depend on them, are removed from the current route immediately. Only the
 location choices next to the gap are updated; the route is not rebuilt. If a
 build is running, it keeps the stripped route visible and its search restarts
-without the quest, so the result never depends on it. Abandoned
-quests and other out-of-order changes are removed from the route the same way.
+without the quest, so the result never depends on it. An abandon outside the
+route assumptions marks the current route for rebuilding when cached stages can
+be reconciled.
 Use **View blacklist** on the Quests tab to remove an entry.
 
 Timed quests (escorts, timed deliveries) are pinned to the top of the route
@@ -385,9 +630,15 @@ separate observation that can be run on any scenario state.
 The route window shows that metadata at the right of the "Quest log:" line:
 what the displayed list is (optimal route, best found, partial route,
 unverified preview, outdated, or still searching) and why the search stopped
-(time limit, depth limit, search/queue limit, stopped by you, no further task
-doable, or task clustering preventing a proof). Hover it for candidate and
+(time limit, depth limit, search/queue limit, stopped by you, or task
+clustering preventing a proof). A search that reaches a dead end is labeled
+"Search error · dead end". Hover it for candidate and
 state counts.
+
+For planning, identified quest objective items are assumed to be consumed at
+hand-in; actual consumption is unverified. Shared items are counted separately
+for quests whose hand-ins are still pending. If more items are needed but no
+collection task is available, the planner can report a partial route.
 
 ### Inspecting a state from a plan
 

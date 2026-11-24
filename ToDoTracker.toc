@@ -40,6 +40,7 @@ core\GoalSearchOrder.lua
 core\HearthstoneAvailability.lua
 core\GoalPlanner.lua
 core\GoalQuestDiscovery.lua
+core\RecipeCatalog.lua
 core\QuestieSources.lua
 core\PolestarSources.lua
 core\GoalXPGrind.lua

@@ -85,6 +85,16 @@ local function inventoryChange(events, itemID)
   events[#events + 1] = event("BAG_UPDATE_DELAYED", { itemID = itemID })
 end
 
+-- Accepts simulated progress and raw WoW quest-log objectives (finished,
+-- numFulfilled/numRequired) captured in a character snapshot.
+local function objectiveComplete(progress)
+  if type(progress) ~= "table" then return false end
+  if progress.complete == true or progress.finished == true then return true end
+  local current = tonumber(progress.current or progress.numFulfilled)
+  local required = tonumber(progress.required or progress.numRequired)
+  return current ~= nil and required ~= nil and required > 0 and current >= required
+end
+
 local function normalizeState(state)
   state.level = state.level == nil and 1 or tonumber(state.level)
   if not finiteNumber(state.level) or state.level < 1 or state.level ~= math.floor(state.level) then
@@ -110,6 +120,7 @@ local function normalizeState(state)
   ensureTable(state, "completedBooks")
   ensureTable(state, "questObjectives")
   ensureTable(state, "questReadyToTurnIn")
+  ensureTable(state, "plannedItemReservations")
   ensureTable(state, "bagItems")
   ensureTable(state, "bankItems")
   ensureTable(state, "skills")
@@ -191,7 +202,7 @@ function ActionState.Reduce(current, action)
       nextState.questObjectives[questID] = clone(action.objectives)
       local readyToTurnIn = true
       for _, progress in pairs(action.objectives) do
-        if type(progress) ~= "table" or progress.complete ~= true then
+        if not objectiveComplete(progress) then
           readyToTurnIn = false
           break
         end
@@ -236,6 +247,8 @@ function ActionState.Reduce(current, action)
     nextState.questObjectives[questID] = nil
     nextState.questReadyToTurnIn = shallowCopy(nextState.questReadyToTurnIn)
     nextState.questReadyToTurnIn[questID] = nil
+    nextState.plannedItemReservations = shallowCopy(nextState.plannedItemReservations)
+    nextState.plannedItemReservations[questID] = nil
     delta.quests[questID] = { active = false, completed = true }
     delta.objectives[questID] = previousObjectiveState or {}
     changed("activeQuests")
@@ -314,6 +327,15 @@ function ActionState.Reduce(current, action)
       count = count,
       questID = questID,
     }, itemID, count, questID)
+  elseif actionType == "reserveQuestItem" then
+    local questID = positiveID(action.questID, "questID")
+    local itemID = positiveID(action.itemID, "itemID")
+    local count = positiveCount(action.count, "item count")
+    nextState.plannedItemReservations = shallowCopy(nextState.plannedItemReservations)
+    local reserved = shallowCopy(nextState.plannedItemReservations[questID])
+    reserved[itemID] = math.max(tonumber(reserved[itemID]) or 0, count)
+    nextState.plannedItemReservations[questID] = reserved
+    changed("plannedItemReservations")
   elseif actionType == "lootItem" then
     local itemID = positiveID(action.itemID, "itemID")
     local count = positiveCount(action.count or 1, "item count")
@@ -394,7 +416,7 @@ function ActionState.Reduce(current, action)
     nextState.questObjectives[questID] = questObjectives
     local readyToTurnIn = true
     for _, progress in pairs(questObjectives) do
-      if type(progress) ~= "table" or progress.complete ~= true then
+      if not objectiveComplete(progress) then
         readyToTurnIn = false
         break
       end
@@ -586,92 +608,67 @@ function ActionState.QuestLogOverflow(initialCount, stops)
   return firstIndex, peak
 end
 
--- Recommends held quests to abandon when the quest log is full, each with the
--- reason. First come quests without objective progress that the route only
--- works on later (latest first): they can be taken again when the route gets
--- there. Then come quests the route never works on, easiest to take again
--- first (an item in the bags, then a quest giver the route visits), unprogressed
--- before progressed. Progressed quests the route needs are never recommended.
--- startersOf(questID) returns { npcs = {...}, objects = {...}, items = {...} }.
-function ActionState.AbandonCandidates(state, routeSteps, startersOf)
-  local firstStep, visited = {}, { npc = {}, object = {} }
-  for index, step in ipairs(routeSteps or {}) do
-    local questID = tonumber(step.questID)
-    if questID and not firstStep[questID] then firstStep[questID] = index end
-    local point = type(step.point) == "table" and step.point or nil
-    local ids = point and visited[point.locationEntityType]
-    if ids and tonumber(point.recordID) then ids[tonumber(point.recordID)] = true end
+-- Validates capacity using quest identity so only held quests can free a slot.
+-- Returns the first overflowing pickup index, peak occupancy, and the first
+-- inconsistent route issue (if any).
+function ActionState.ValidateQuestLogCapacity(activeQuestIDs, stops)
+  local held, count = {}, 0
+  for key, value in pairs(type(activeQuestIDs) == "table" and activeQuestIDs or {}) do
+    local questID
+    if value == true or value == 1 or type(value) == "table" then
+      questID = tonumber(key)
+    elseif type(value) == "number" or type(value) == "string" then
+      questID = tonumber(value)
+    end
+    if finiteNumber(questID) and questID > 0 and questID == math.floor(questID)
+      and not held[questID] then
+      held[questID] = true
+      count = count + 1
+    end
   end
-  local stepCount = #(routeSteps or {})
-  local bags = type(state.bagItems) == "table" and state.bagItems or {}
-  local objectives = type(state.questObjectives) == "table"
-    and state.questObjectives or {}
-  local candidates = {}
-  for questID, quest in pairs(type(state.activeQuests) == "table"
-    and state.activeQuests or {}) do
-    local starters = type(startersOf) == "function" and startersOf(questID) or nil
-    starters = type(starters) == "table" and starters or {}
-    local fromBags, giverOnRoute, hasGiver = false, false, false
-    for _, itemID in ipairs(starters.items or {}) do
-      if (tonumber(bags[itemID]) or 0) > 0 then fromBags = true end
-    end
-    for kind, list in pairs({ npc = starters.npcs, object = starters.objects }) do
-      for _, id in ipairs(type(list) == "table" and list or {}) do
-        hasGiver = true
-        if visited[kind][id] then giverOnRoute = true end
-      end
-    end
-    local progressed = false
-    for _, progress in pairs(type(objectives[questID]) == "table"
-      and objectives[questID] or {}) do
-      if type(progress) == "table" and (tonumber(progress.current) or 0) > 0 then
-        progressed = true
-      end
-    end
-    local first = firstStep[questID]
-    local candidate = {
-      questID = questID,
-      title = type(quest) == "table" and quest.title or nil,
-      progressed = progressed,
-      firstStep = first,
-    }
-    if first then
-      if not progressed and first > 1 and (hasGiver or fromBags) then
-        candidate.rank = 1
-        candidate.reason = string.format(
-          "No objective progress yet, and the route first works on it at step %d of %d; take it again %s.",
-          first, stepCount, fromBags and "from the item in your bags then"
-            or "from its quest giver when the route gets there")
-        candidates[#candidates + 1] = candidate
-      end
-    else
-      local details = {}
-      if fromBags then
-        candidate.rank = 2
-        details[#details + 1] = "it starts from an item in your bags"
-      elseif giverOnRoute then
-        candidate.rank = 3
-        details[#details + 1] = "its quest giver is on the route"
+
+  local peak, firstOverflowIndex, issue = count, nil, nil
+  for index, stop in ipairs(type(stops) == "table" and stops or {}) do
+    if type(stop) == "table" and stop.kind == "availableQuest" then
+      local questID = tonumber(stop.questID)
+      if not finiteNumber(questID) or questID <= 0 or questID ~= math.floor(questID) then
+        issue = issue or {
+          code = "invalidPickupQuestID",
+          index = index,
+          message = string.format("Pickup at route stop %d has no valid quest ID.", index),
+        }
+      elseif held[questID] then
+        issue = issue or {
+          code = "duplicatePickup",
+          index = index,
+          questID = questID,
+          message = string.format(
+            "Pickup for quest %d is inconsistent because the quest is already held.", questID),
+        }
       else
-        candidate.rank = 4
+        held[questID] = true
+        count = count + 1
+        if count > ActionState.MAX_QUEST_LOG_SIZE and not firstOverflowIndex then
+          firstOverflowIndex = index
+        end
+        peak = math.max(peak, count)
       end
-      if not progressed then details[#details + 1] = "no objective progress to lose" end
-      candidate.reason = "Not part of the planned route"
-        .. (#details > 0 and ("; " .. table.concat(details, "; ")) or "") .. "."
-      candidates[#candidates + 1] = candidate
+    elseif type(stop) == "table" and stop.handInOnly ~= true
+      and (stop.kind == "turnin" or stop.kind == "bookTurnIn") then
+      local function release(rawQuestID)
+        local questID = tonumber(rawQuestID)
+        if finiteNumber(questID) and held[questID] then
+          held[questID] = nil
+          count = count - 1
+        end
+      end
+      release(stop.questID or stop.bookQuestID)
+      for _, book in ipairs(type(stop.bookTasks) == "table" and stop.bookTasks or {}) do
+        if type(book) == "table" then release(book.questID or book.bookQuestID) end
+      end
     end
   end
-  table.sort(candidates, function(a, b)
-    local aGroup, bGroup = a.rank == 1 and 1 or 2, b.rank == 1 and 1 or 2
-    if aGroup ~= bGroup then return aGroup < bGroup end
-    if aGroup == 1 and a.firstStep ~= b.firstStep then
-      return a.firstStep > b.firstStep
-    end
-    if a.rank ~= b.rank then return a.rank < b.rank end
-    if a.progressed ~= b.progressed then return not a.progressed end
-    return a.questID < b.questID
-  end)
-  return candidates
+  return firstOverflowIndex, peak, issue
 end
 
 function ActionState.Emit(events, eventBus)

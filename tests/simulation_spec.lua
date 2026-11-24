@@ -149,6 +149,22 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(questReady.questReadyToTurnIn[300])
     Harness.assertTrue(readyDelta.invalidatedSources.availableQuests)
 
+    -- Captured quest logs carry raw WoW rows (finished/numFulfilled), not
+    -- simulated `complete` flags; finishing the last objective readies the quest.
+    local rawObjectives = Simulation.Create({
+      activeQuests = { [301] = true },
+      questObjectives = {
+        [301] = {
+          [1] = { finished = true, numFulfilled = 5, numRequired = 5 },
+          [2] = { numFulfilled = 0, numRequired = 1 },
+        },
+      },
+    })
+    local rawReady = Simulation.Reduce(rawObjectives, {
+      type = "completeQuestObjective", questID = 301, objectiveID = 2,
+    })
+    Harness.assertTrue(rawReady.questReadyToTurnIn[301])
+
     local flightDeltaState, _, flightDelta = Simulation.Reduce(learned, {
       type = "learnFlightPath",
       flightPathID = 16,
@@ -178,6 +194,56 @@ return function(Harness, fixtures, loadAddonChunk)
     client:AcceptQuest(41)
     Harness.assertTrue(client.quests[41])
     Harness.assertEqual(40, client.C_QuestLog.GetNumQuestLogEntries())
+  end)
+
+  Harness.test("remaining quest-log validation tracks held quest IDs", function()
+    local activeQuests = {}
+    for questID = 1, 40 do activeQuests[questID] = true end
+
+    local overflowIndex, peak, issue = ToDo.ActionState.ValidateQuestLogCapacity(
+      activeQuests, {
+        { kind = "turnin", questID = 999 },
+        { kind = "turnin", questID = 1, handInOnly = true },
+        { kind = "availableQuest", questID = 41 },
+      })
+    Harness.assertEqual(3, overflowIndex,
+      "a non-held or hand-in-only quest must not free a slot")
+    Harness.assertEqual(41, peak)
+    Harness.assertNil(issue)
+
+    overflowIndex, peak, issue = ToDo.ActionState.ValidateQuestLogCapacity(
+      activeQuests, {
+        { kind = "turnin", questID = 1 },
+        { kind = "availableQuest", questID = 41 },
+      })
+    Harness.assertNil(overflowIndex, "a held quest turn-in frees a slot")
+    Harness.assertEqual(40, peak)
+    Harness.assertNil(issue)
+
+    overflowIndex = ToDo.ActionState.ValidateQuestLogCapacity(activeQuests, {
+      { kind = "bookTurnIn", bookQuestID = 1, bookTasks = { { questID = 1 } } },
+      { kind = "availableQuest", questID = 41 },
+    })
+    Harness.assertNil(overflowIndex, "a held book quest frees exactly one slot")
+  end)
+
+  Harness.test("remaining quest-log validation reports duplicate pickups", function()
+    local overflowIndex, peak, issue = ToDo.ActionState.ValidateQuestLogCapacity(
+      { [100] = true }, {
+        { kind = "availableQuest", questID = 101 },
+        { kind = "availableQuest", questID = 101 },
+      })
+    Harness.assertNil(overflowIndex)
+    Harness.assertEqual(2, peak, "duplicate pickups must not inflate occupancy")
+    Harness.assertEqual("duplicatePickup", issue.code)
+    Harness.assertEqual(2, issue.index)
+    Harness.assertEqual(101, issue.questID)
+    Harness.assertStringContains(issue.message, "already held")
+
+    _, _, issue = ToDo.ActionState.ValidateQuestLogCapacity(
+      { [100] = true }, { { kind = "availableQuest", questID = 100 } })
+    Harness.assertEqual("duplicatePickup", issue.code)
+    Harness.assertEqual(100, issue.questID)
   end)
 
   Harness.test("QuestAvailability evaluates Questie prerequisite and character fields", function()

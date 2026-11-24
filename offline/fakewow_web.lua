@@ -10,7 +10,9 @@ local MAX_HEADER_BYTES = 16 * 1024
 local MAX_HEADER_COUNT = 100
 local INDEX_PATH = offlineDir .. "\\fakewow_web.html"
 local VISUALIZER_PATH = offlineDir .. "\\optimizer_visualizer.html"
+local WORLD_MAP_PATH = offlineDir .. "\\world_map.html"
 local RUNTIME = api.NewRuntime()
+local streamingResponseStarted = false
 
 local STATUS_TEXT = {
   [200] = "OK",
@@ -45,6 +47,41 @@ local function send(client, status, value, contentType)
     body,
   })
   client:send(response)
+end
+
+local function sendStreamingJson(client, value, version)
+  local function write(data)
+    local sent, err = client:send(data)
+    if not sent then error("Could not send JSON response: " .. tostring(err), 0) end
+  end
+  streamingResponseStarted = true
+  local chunked = version == "1.1"
+  write("HTTP/" .. version .. " 200 OK\r\n"
+    .. "Content-Type: application/json; charset=utf-8\r\n"
+    .. (chunked and "Transfer-Encoding: chunked\r\n" or "")
+    .. "X-Content-Type-Options: nosniff\r\n"
+    .. "Connection: close\r\n\r\n")
+  local parts, size = {}, 0
+  local function flush()
+    if size == 0 then return end
+    local chunk = table.concat(parts)
+    write(chunked and (string.format("%x\r\n", #chunk) .. chunk .. "\r\n") or chunk)
+    parts, size = {}, 0
+  end
+  local output = {}
+  function output:write(part)
+    local offset, length = 1, #part
+    while offset <= length do
+      local last = math.min(length, offset + 32768 - size - 1)
+      parts[#parts + 1] = offset == 1 and last == length and part or part:sub(offset, last)
+      size = size + last - offset + 1
+      if size == 32768 then flush() end
+      offset = last + 1
+    end
+  end
+  jsonOutput.EncodeTo(value, output)
+  flush()
+  if chunked then write("0\r\n\r\n") end
 end
 
 local function parseHost(value, port)
@@ -83,7 +120,7 @@ end
 local function readRequest(client)
   local requestLine, lineError = readLine(client, 8192)
   if not requestLine then return nil, lineError end
-  local method, target = requestLine:match("^(%u+)%s+(%S+)%s+HTTP/1%.[01]$")
+  local method, target, version = requestLine:match("^(%u+)%s+(%S+)%s+HTTP/(1%.[01])$")
   if not method then return nil, "Malformed HTTP request line." end
 
   local headers, headerBytes, headerCount = {}, 0, 0
@@ -133,6 +170,7 @@ local function readRequest(client)
   end
   return {
     method = method,
+    version = version,
     target = target,
     headers = headers,
     body = body,
@@ -183,11 +221,24 @@ local function handle(client, port)
       local ok, body = pcall(readVisualizer)
       if not ok then return send(client, 500, { error = tostring(body) }) end
       return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/world_map.html" then
+      local file, err = io.open(WORLD_MAP_PATH, "rb")
+      if not file then return send(client, 500, { error = tostring(err) }) end
+      local body = file:read("*a")
+      file:close()
+      return send(client, 200, body, "text/html; charset=utf-8")
     elseif path == "/api/states" then
       local ok, result = pcall(api.GetStates)
       if not ok then return send(client, 500, { error = tostring(result) }) end
       return send(client, 200, result)
     elseif path == "/api/plan/job" then
+      local status, result = api.Handle(path, nil, RUNTIME)
+      -- Finished plans carry one state snapshot per route step; stream them.
+      if status == 200 then
+        return sendStreamingJson(client, result, request.version)
+      end
+      return send(client, status, result)
+    elseif path == "/api/plan/map" then
       local status, result = api.Handle(path, nil, RUNTIME)
       return send(client, status, result)
     elseif path == "/api/plan/events" then
@@ -203,6 +254,9 @@ local function handle(client, port)
   local payload, decodeError = decodeJson(request.body)
   if decodeError then return send(client, 400, { error = decodeError }) end
   local status, result = api.Handle(path, payload, RUNTIME)
+  if path == "/api/world" and status == 200 then
+    return sendStreamingJson(client, result, request.version)
+  end
   return send(client, status, result)
 end
 
@@ -258,10 +312,13 @@ while running do
   listener:settimeout(api.HasActiveJob() and 0.02 or 1)
   local client, acceptError = listener:accept()
   if client then
+    streamingResponseStarted = false
     local ok, requestError = pcall(handle, client, actualPort)
     if not ok then
       io.stderr:write("FakeWoW Web request failed: ", tostring(requestError), "\n")
-      pcall(send, client, 500, { error = tostring(requestError) })
+      if not streamingResponseStarted then
+        pcall(send, client, 500, { error = tostring(requestError) })
+      end
     end
     client:close()
   elseif acceptError ~= "timeout" then

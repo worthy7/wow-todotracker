@@ -29,6 +29,7 @@ local questieDBDir = addonsDir .. "\\QuestieDB"
 local mapwiseDir = addonsDir .. "\\MapWise"
 local questieDir = addonsDir .. "\\Questie"
 local support = dofile(offlineDir .. "\\questie_db_support.lua")
+local routeStateDeltas = dofile(offlineDir .. "\\route_state_deltas.lua")
 
 local function fail(message)
   error(message, 0)
@@ -257,6 +258,17 @@ function Runtime:_requireIdle()
   end
 end
 
+function Runtime:get_world_catalog(minLevel, maxLevel, includeUnknown, includePvP)
+  self:_requireIdle()
+  self:_ensureEnvironment()
+  return self._runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
+end
+
+function Runtime:get_world_geometry()
+  if not self._runtime then return nil end
+  return self._runtime.WorldGeometry()
+end
+
 function Runtime:_seed(stateExport, settings)
   self:_requireIdle()
   stateExport = validateStateExport(stateExport)
@@ -323,6 +335,15 @@ function Runtime:get_tasks(stateExport, options)
   return result
 end
 
+function Runtime:get_quest_tasks(stateExport, questIDs, options)
+  options = options or {}
+  if type(questIDs) ~= "table" or #questIDs == 0 then
+    fail("At least one quest ID is required.")
+  end
+  self:_seed(stateExport, options.settings)
+  return self._runtime.GetQuestTasks(questIDs, options.maximumQuestLevel)
+end
+
 function Runtime:apply_task(stateExport, taskID, options)
   options = options or {}
   if type(taskID) ~= "string" or taskID:match("^%s*$") then
@@ -365,6 +386,13 @@ function Runtime:apply_candidate(stateExport, routeKey, hearthstone, options)
   return result
 end
 
+-- Build options become harness globals that the SearchRoute wrapper reads.
+local SEARCH_ENVIRONMENT_KEYS = {
+  "ROUTE_CAPTURE_SEARCH_TREE", "ROUTE_SEARCH_MAX_EXPANSIONS",
+  "ROUTE_SEARCH_ALGORITHM", "ROUTE_SEARCH_MAX_QUEUED_STATES",
+  "ROUTE_FIRST_SOLUTION_ONLY",
+}
+
 local function validateBuildOptions(options)
   options = options or {}
   local captureTree = options.captureSearchTree == true
@@ -388,7 +416,22 @@ local function validateBuildOptions(options)
     or maxQueuedStates < 1 or maxQueuedStates > 1000000) then
     fail("The diagnostic queue limit must be a whole number from 1 to 1,000,000.")
   end
-  return captureTree, maxExpansions, searchAlgorithm, maxQueuedStates
+  return {
+    ROUTE_CAPTURE_SEARCH_TREE = captureTree,
+    ROUTE_SEARCH_MAX_EXPANSIONS = maxExpansions,
+    ROUTE_SEARCH_ALGORITHM = searchAlgorithm,
+    ROUTE_SEARCH_MAX_QUEUED_STATES = maxQueuedStates,
+    ROUTE_FIRST_SOLUTION_ONLY = options.firstSolutionOnly == true,
+  }
+end
+
+local function applySearchEnvironment(environment, values)
+  local previous = {}
+  for _, key in ipairs(SEARCH_ENVIRONMENT_KEYS) do
+    previous[key] = environment[key]
+    environment[key] = values and values[key] or nil
+  end
+  return previous
 end
 
 local function validatePlanSnapshot(result)
@@ -398,30 +441,24 @@ local function validatePlanSnapshot(result)
     or #snapshots ~= #route + 1 then
     fail("Lua returned incomplete state snapshots for the optimized route.")
   end
-  for _, snapshot in ipairs(snapshots) do stateSnapshot(snapshot) end
+  stateSnapshot(snapshots[1])
+  for index = 2, #snapshots do
+    if not routeStateDeltas.IsDeltaEntry(snapshots[index], index) then
+      fail("Lua returned an invalid state delta for optimized route step "
+        .. (index - 1) .. ".")
+    end
+  end
   return result
 end
 
 -- Synchronous full-plan build.
 function Runtime:build_plan(stateExport, options)
   options = options or {}
-  local captureTree, maxExpansions, searchAlgorithm, maxQueuedStates =
-    validateBuildOptions(options)
+  local searchEnvironment = validateBuildOptions(options)
   self:_seed(stateExport, options.settings)
-  local environment = self._environment
-  local previousCapture = environment.ROUTE_CAPTURE_SEARCH_TREE
-  local previousLimit = environment.ROUTE_SEARCH_MAX_EXPANSIONS
-  local previousAlgorithm = environment.ROUTE_SEARCH_ALGORITHM
-  local previousQueueLimit = environment.ROUTE_SEARCH_MAX_QUEUED_STATES
-  environment.ROUTE_CAPTURE_SEARCH_TREE = captureTree
-  environment.ROUTE_SEARCH_MAX_EXPANSIONS = maxExpansions
-  environment.ROUTE_SEARCH_ALGORITHM = searchAlgorithm
-  environment.ROUTE_SEARCH_MAX_QUEUED_STATES = maxQueuedStates
+  local previous = applySearchEnvironment(self._environment, searchEnvironment)
   local ok, result = pcall(self._runtime.BuildSnapshot)
-  environment.ROUTE_CAPTURE_SEARCH_TREE = previousCapture
-  environment.ROUTE_SEARCH_MAX_EXPANSIONS = previousLimit
-  environment.ROUTE_SEARCH_ALGORITHM = previousAlgorithm
-  environment.ROUTE_SEARCH_MAX_QUEUED_STATES = previousQueueLimit
+  applySearchEnvironment(self._environment, previous)
   if not ok then fail("Could not build FakeWoW route snapshot: " .. tostring(result)) end
   return validatePlanSnapshot(result)
 end
@@ -435,20 +472,14 @@ function Runtime:begin_plan(stateExport, options)
   self:_requireIdle()
   stateExport = validateStateExport(stateExport)
   local settings = validateSettings(options.settings)
-  local captureTree, maxExpansions, searchAlgorithm, maxQueuedStates =
-    validateBuildOptions(options)
+  local searchEnvironment = validateBuildOptions(options)
   local job, stepper, environment = {}, nil, nil
   local cancelled, finished = false, false
   self._activeBuild = job
   local function finish()
     self._activeBuild = nil
     finished = true
-    if environment then
-      environment.ROUTE_CAPTURE_SEARCH_TREE = nil
-      environment.ROUTE_SEARCH_MAX_EXPANSIONS = nil
-      environment.ROUTE_SEARCH_ALGORITHM = nil
-      environment.ROUTE_SEARCH_MAX_QUEUED_STATES = nil
-    end
+    if environment then applySearchEnvironment(environment, nil) end
     if self._runtime and type(self._runtime.SetSearchEventCallback) == "function" then
       self._runtime.SetSearchEventCallback(nil)
     end
@@ -469,10 +500,7 @@ function Runtime:begin_plan(stateExport, options)
       local ok, initialized = pcall(function()
         self:_seed(stateExport, settings)
         environment = self._environment
-        environment.ROUTE_CAPTURE_SEARCH_TREE = captureTree
-        environment.ROUTE_SEARCH_MAX_EXPANSIONS = maxExpansions
-        environment.ROUTE_SEARCH_ALGORITHM = searchAlgorithm
-        environment.ROUTE_SEARCH_MAX_QUEUED_STATES = maxQueuedStates
+        applySearchEnvironment(environment, searchEnvironment)
         local callbackSet, callbackError =
           self._runtime.SetSearchEventCallback(options.onSearchEvent)
         if not callbackSet then
@@ -557,5 +585,8 @@ end
 function Service.StateSnapshot(value)
   return stateSnapshot(value)
 end
+
+-- Rebuilds full per-step snapshots from a plan's delta-encoded stateSnapshots.
+Service.ExpandStateSnapshots = routeStateDeltas.Expand
 
 return Service

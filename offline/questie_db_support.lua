@@ -6,10 +6,15 @@ for index = 1, #BASE64_ALPHABET do
   BASE64_VALUES[BASE64_ALPHABET:byte(index)] = index - 1
 end
 
+local byte, char, floor = string.byte, string.char, math.floor
+
+-- Decodes four characters into three bytes per step; QuestieDB decodes
+-- hundreds of thousands of records, so this dominates master-data load time.
 function Support.DecodeBase64(value)
   if type(value) ~= "string" then error("QuestieDB base64 input must be a string.", 2) end
-  value = value:gsub("%s", "")
+  if value:find("%s") then value = value:gsub("%s", "") end
   if #value % 4 == 1 then error("QuestieDB base64 input has an invalid length.", 2) end
+  local length = #value
   local paddingStart = value:find("=", 1, true)
   if paddingStart then
     local padding = value:sub(paddingStart)
@@ -18,24 +23,35 @@ function Support.DecodeBase64(value)
       or padding == "=" and paddingStart % 4 ~= 0 then
       error("QuestieDB base64 input has invalid padding.", 2)
     end
+    length = paddingStart - 1
   end
 
-  local output = {}
-  local accumulator, bitCount = 0, 0
-  for index = 1, #value do
-    local byte = value:byte(index)
-    if byte == 61 then
-      break
+  local values = BASE64_VALUES
+  local output, count = {}, 0
+  local full = length - length % 4
+  for index = 1, full, 4 do
+    local a, b, c, d = byte(value, index, index + 3)
+    a, b, c, d = values[a], values[b], values[c], values[d]
+    if not (a and b and c and d) then
+      error("QuestieDB base64 input contains an invalid character.", 2)
     end
-    local decoded = BASE64_VALUES[byte]
-    if decoded == nil then error("QuestieDB base64 input contains an invalid character.", 2) end
-    accumulator = accumulator * 64 + decoded
-    bitCount = bitCount + 6
-    if bitCount >= 8 then
-      bitCount = bitCount - 8
-      local divisor = 2 ^ bitCount
-      output[#output + 1] = string.char(math.floor(accumulator / divisor) % 256)
-      accumulator = accumulator % divisor
+    local n = a * 262144 + b * 4096 + c * 64 + d
+    count = count + 1
+    output[count] = char(floor(n / 65536), floor(n / 256) % 256, n % 256)
+  end
+  local rest = length - full
+  if rest > 0 then
+    local a, b, c = byte(value, full + 1, length)
+    a, b = values[a], values[b]
+    if not (a and b) or rest == 3 and values[c] == nil then
+      error("QuestieDB base64 input contains an invalid character.", 2)
+    end
+    count = count + 1
+    if rest == 2 then
+      output[count] = char(floor((a * 64 + b) / 16))
+    else
+      local n = a * 4096 + b * 64 + values[c]
+      output[count] = char(floor(n / 1024), floor(n / 4) % 256)
     end
   end
   return table.concat(output)

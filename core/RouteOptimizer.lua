@@ -345,6 +345,20 @@ function Optimizer.SetStopPoint(stop, point)
   end
 end
 
+function Optimizer.PrepareQuestXP(stops, xpState)
+  local projection = ToDo.QuestXPProjection
+  if not xpState or type(projection) ~= "table"
+    or type(projection.QuestieMultiplier) ~= "function" then return end
+  for _, stop in ipairs(stops) do
+    if stop.kind == "turnin" and Number(stop.questXPBase)
+      and Number(stop.questXPLevel) then
+      stop.questXPMultiplier = projection.QuestieMultiplier(
+        stop.questID, stop.questXPBase, stop.questXPLevel,
+        xpState.level, xpState.maxLevel)
+    end
+  end
+end
+
 -- Re-picks one stop's location for its current neighbours, e.g. after the
 -- step between them was removed. Returns true when the chosen point changed.
 function Optimizer.ReselectStopPoint(stop, before, after, travelTime)
@@ -449,17 +463,7 @@ function Optimizer.OrderStops(stops, current, options)
     return nil, false, nil, xpStateError
       or "The current player XP state is unavailable for XP-per-estimated-time routing."
   end
-  if xpState and type(xpProjection) == "table"
-    and type(xpProjection.QuestieMultiplier) == "function" then
-    for _, stop in ipairs(stops) do
-      if stop.kind == "turnin" and Number(stop.questXPBase)
-        and Number(stop.questXPLevel) then
-        stop.questXPMultiplier = xpProjection.QuestieMultiplier(
-          stop.questID, stop.questXPBase, stop.questXPLevel,
-          xpState.level, xpState.maxLevel)
-      end
-    end
-  end
+  Optimizer.PrepareQuestXP(stops, xpState)
   local timingEnabled = timingNow ~= nil
   local timingStartedAt = timingEnabled and timingNow()
   local canYieldOptimization = report and now and coroutine.running() ~= nil
@@ -556,6 +560,18 @@ function Optimizer.OrderStops(stops, current, options)
   end
   travelTime = ToDo.DungeonTravel.Wrap(travelTime)
   travelTimeForState = ToDo.DungeonTravel.Wrap(travelTimeForState)
+
+  local bindPoint, hearthstoneReady, hearthstoneReason
+  if options.readHearthstone then
+    bindPoint, hearthstoneReady, hearthstoneReason = options.readHearthstone()
+  end
+  local travelVerified, travelError = ToDo.TravelTimeModel.ValidateStops(
+    stops, current, travelTime, {
+      hearthstoneAvailable = hearthstoneReady == true,
+      hearthstoneDestination = bindPoint,
+      checkpoint = OptimizerCheckpoint,
+    })
+  if not travelVerified then return nil, false, nil, travelError end
 
   -- Ordering progress starts after the travel model, which reports its own.
   if optimizerProgressActive then
@@ -839,7 +855,6 @@ function Optimizer.OrderStops(stops, current, options)
       distanceSpeedCeiling, fastestCrossContinentTransitSeconds, walkTravelBound
   end
   local hearthstoneStartedAt = timingEnabled and timingNow()
-  local bindPoint, hearthstoneReady, hearthstoneReason = options.readHearthstone()
 
   if hearthstoneReady and #ordered > 0 then
     local bestCost, bestPrefix

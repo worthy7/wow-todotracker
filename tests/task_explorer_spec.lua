@@ -8,6 +8,68 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   loadAddonChunk("TaskExplorer.lua", ToDo)
   loadAddonChunk("TaskActionSimulator.lua", ToDo)
 
+  Harness.test("pre-build abandon suggestions use nearby loaded tasks and known zero progress", function()
+    if not ToDo.RouteSettings then loadAddonChunk("RouteSettings.lua", ToDo) end
+    local original = ToDo.QuestieSources
+    local starters = {
+      [1] = { { c = 0, x = 0, y = 0, locationEntityType = "npc", targetName = "Giver" } },
+      [2] = { { c = 0, x = -1, y = 0, locationEntityType = "npc" } },
+      [3] = { { c = 0, x = 0, y = 0, locationEntityType = "npc" } },
+      [4] = { { c = 0, x = 0, y = 0, locationEntityType = "npc" } },
+      [5] = { { c = 1, x = 200, y = 0, locationEntityType = "npc" } },
+    }
+    ToDo.QuestieSources = {
+      QuestStarterPoints = function(_, id, excludeItemSources)
+        Harness.assertTrue(excludeItemSources, "item-drop locations are not quest givers")
+        return starters[id] or {}
+      end,
+    }
+    local snapshot = {
+      planningContext = {
+        allTasksTarget = true, settings = { areaSweepYards = 200 },
+        goalState = {
+          activeQuests = { [1] = true, [2] = true, [3] = true, [4] = true, [5] = true },
+          questObjectives = {
+            [1] = { { current = 0, required = 5 } },
+            [2] = { { current = 0, required = 5 } },
+            [3] = { { current = 1, required = 5 } },
+            [4] = { { required = 5 } },
+            [5] = { { current = 0, required = 5 } },
+          },
+        },
+      },
+      tasks = {
+        { kind = "objective", questID = 1, questTitle = "Held quest",
+          points = { { c = 0, x = 1000, y = 0 } } },
+        { kind = "objective", questID = 2, questTitle = "Too far",
+          points = { { c = 0, x = 2000, y = 0 } } },
+        { kind = "objective", questID = 3, questTitle = "Progressed",
+          points = { { c = 0, x = 3000, y = 0 } } },
+        { kind = "objective", questID = 4, questTitle = "Unknown progress",
+          points = { { c = 0, x = 4000, y = 0 } } },
+        { kind = "objective", questID = 5, questTitle = "Other continent",
+          points = { { c = 0, x = 5000, y = 0 } } },
+        { kind = "availableQuest", questID = 99, questTitle = "Nearby pickup",
+          routeCandidates = { { c = 0, x = 200, y = 0 } } },
+        { kind = "objective", questID = 100, goalOptional = true,
+          points = { { c = 0, x = -1, y = 0 } } },
+      },
+    }
+    local candidates, warning = ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot)
+    Harness.assertNil(warning)
+    Harness.assertEqual(1, #candidates)
+    Harness.assertEqual(1, candidates[1].questID)
+    Harness.assertEqual(200, candidates[1].distance)
+    Harness.assertEqual("Nearby pickup", candidates[1].nearbyTask)
+    Harness.assertEqual("Giver", candidates[1].starter)
+    snapshot.planningContext.settings.areaSweepYards = 199
+    Harness.assertEqual(0, #ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot),
+      "the configured distance is inclusive and must not be exceeded")
+    snapshot.planningContext.allTasksTarget = false
+    Harness.assertEqual(0, #ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot))
+    ToDo.QuestieSources = original
+  end)
+
   Harness.test("Task Explorer combines active and future quests in one catalog", function()
     local entries = {
       { isHeader = true, title = "Test zone" },
@@ -948,7 +1010,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local createdFrames = {}
     local newFrame
     newFrame = function()
-      local frame = { scripts = {}, width = 900, shown = false }
+      local frame = { scripts = {}, width = 900, shown = false, anchors = {} }
       createdFrames[#createdFrames + 1] = frame
       function frame:SetScript(name, callback) self.scripts[name] = callback end
       function frame:SetText(text) self.text = text end
@@ -960,8 +1022,16 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:SetSize(width) self.width = width end
       function frame:SetWidth(width) self.width = width end
       function frame:SetHeight(height) self.height = height end
+      function frame:SetPoint(...) self.anchors[#self.anchors + 1] = { ... } end
+      function frame:ClearAllPoints() self.anchors = {} end
       function frame:HookScript(name, callback) self.scripts[name] = callback end
       function frame:GetWidth() return self.width end
+      function frame:GetVerticalScroll() return self.scroll or 0 end
+      function frame:GetVerticalScrollRange() return self.scrollRange end
+      function frame:SetVerticalScroll(value)
+        self.scroll = value
+        if self.scripts.OnVerticalScroll then self.scripts.OnVerticalScroll(self, value) end
+      end
       function frame:IsShown() return self.shown end
       function frame:Show() self.shown = true end
       function frame:Hide() self.shown = false end
@@ -971,7 +1041,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:GetFontString() return newFrame() end
       return setmetatable(frame, {
         __index = function(_, key)
-          if key == "mapButton" or key == "detailLabel"
+          if key == "mapButton" or key == "abandonQuestButton" or key == "detailLabel"
             or key == "detailXP" or key == "questMapButton" then
             return nil
           end
@@ -992,6 +1062,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local oldSetPlanTarget = flightToDo.RouteAnalysis.SetPlanTarget
     local oldSetPlanningHorizonLevels =
       flightToDo.RouteAnalysis.SetPlanningHorizonLevels
+    local oldSetAutoOptimize = flightToDo.RouteAnalysis.SetAutoOptimize
     local oldGoalFilters = flightToDo.GoalFilters
     local filterState = { quests = false }
     local taskLoadCount = 0
@@ -1008,6 +1079,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     end
     flightToDo.RouteAnalysis.SetPlanningHorizonLevels = function(value)
       targetOptions.constraints.planningHorizonLevels = tonumber(value)
+      return true
+    end
+    flightToDo.RouteAnalysis.SetAutoOptimize = function(enabled)
+      targetOptions.autoOptimize = enabled
       return true
     end
     flightToDo.GoalFilters = {
@@ -1029,6 +1104,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       flightPathLog = { "captured a flight path" },
       routeBuildLog = { "route build entry" },
       routeDisplays = { blizzardWaypoint = true },
+      window = { x = 1, y = 2 },
+      settingsWindow = { x = 3, y = 4 },
+      launcher = { left = 5, bottom = 6 },
     }
     local currentSettings = {
       planTarget = { mode = flightToDo.PlanTarget.ALL_TASKS, level = 60 },
@@ -1036,7 +1114,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     }
     Harness.assertTrue(flightToDo.RoutePlannerInputSnapshot.MatchesSettings(
       { settings = loadedSettings }, currentSettings),
-      "per-character flight data and diagnostics do not invalidate planner settings")
+      "per-character flight data, diagnostics and window positions do not invalidate planner settings")
     currentSettings.constraints.planningHorizonLevels = 5
     Harness.assertFalse(flightToDo.RoutePlannerInputSnapshot.MatchesSettings(
       { settings = loadedSettings }, currentSettings),
@@ -1144,6 +1222,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "Task Explorer opens before the map action")
     Harness.assertEqual(0, taskLoadCount, "opening Task Explorer does not load planner tasks")
     Harness.assertEqual("Load tasks", taskExplorerWindow.refreshButton.text)
+    Harness.assertEqual("Abandons: load tasks", taskExplorerWindow.abandonButton.text)
+    Harness.assertTrue(taskExplorerWindow.abandonButton.disabled)
     Harness.assertTrue(taskExplorerWindow.allTasksRadio.checked,
       "Target Goals starts with all tasks selected")
     taskExplorerWindow.reachLevelRadio.scripts.OnClick()
@@ -1173,6 +1253,143 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end
     end
     Harness.assertTrue(preparedTaskWasRendered, "planner-ready task is shown in Task Explorer")
+    local previousSources = flightToDo.QuestieSources
+    flightToDo.QuestieSources = {
+      QuestStarterPoints = function(_, id)
+        if id == 9001 then
+          return { { c = 0, x = 120, y = 200, locationEntityType = "npc",
+            targetName = "Quest giver" } }
+        end
+        return {}
+      end,
+    }
+    local recommendationSnapshot = {
+      tasks = loadedPlannerSnapshot.tasks,
+      planningContext = {
+        allTasksTarget = true, settings = { areaSweepYards = 200 },
+        goalState = { activeQuests = { [9001] = true },
+          questObjectives = { [9001] = { { current = 0, required = 5 } } } },
+      },
+    }
+    local previousProjectAbandons = flightToDo.GoalQuestDiscovery.ProjectAbandons
+    flightToDo.GoalQuestDiscovery.ProjectAbandons = function(snapshot, recommendations)
+      return snapshot, recommendations, {}
+    end
+    Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
+    local header, recommendation
+    for _, created in ipairs(createdFrames) do
+      if created.shown and created.text == "RECOMMENDED ABANDONS" then header = true end
+      if created.shown and created.text == "Quest giver: 20 yd from The Traveler's Handbook" then
+        recommendation = true
+      end
+    end
+    Harness.assertTrue(header, "pre-build recommendations are rendered in Target Goals")
+    Harness.assertTrue(recommendation, "the matching pickup location and nearby task are shown")
+    Harness.assertEqual("Abandons: 1 suggested", taskExplorerWindow.abandonButton.text)
+    flightToDo.TaskExplorer.SelectTab("flight")
+    taskExplorerWindow.questSearch:SetText("hidden search")
+    taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
+    taskExplorerWindow.scroll.scrollRange = 28
+    taskExplorerWindow.abandonButton.scripts.OnClick()
+    Harness.assertEqual("", taskExplorerWindow.questSearch:GetText())
+    Harness.assertEqual(28, taskExplorerWindow.scroll:GetVerticalScroll(),
+      "the abandon button scrolls to the recommendations within the scroll range")
+    taskExplorerWindow.scroll.scrollRange = nil
+    local jumpHeader, jumpRecommendation
+    for _, created in ipairs(createdFrames) do
+      if created.shown and created.text == "RECOMMENDED ABANDONS" then jumpHeader = true end
+      if created.shown and created.text == "Quest giver: 20 yd from The Traveler's Handbook" then
+        jumpRecommendation = true
+      end
+    end
+    Harness.assertTrue(jumpHeader and jumpRecommendation,
+      "the jump exposes the recommendation even from another tab and with a search active")
+    game.quests[9001] = { title = "Prepared quest" }
+    game.quests[9002] = { title = "Another quest" }
+    local selected, target, popupData, abandonCalls
+    abandonCalls = 0
+    game.C_QuestLog.SetSelectedQuest = function(id) selected = id end
+    game.C_QuestLog.SetAbandonQuest = function() target = selected end
+    game.C_QuestLog.GetAbandonQuest = function() return target end
+    game.C_QuestLog.AbandonQuest = function()
+      abandonCalls = abandonCalls + 1
+      game.quests[target] = nil
+    end
+    game.StaticPopupDialogs = {}
+    game.StaticPopup_Show = function(name, title, _, data)
+      Harness.assertEqual("TODOTRACKER_ABANDON_QUEST", name)
+      Harness.assertStringContains(title, "#9001")
+      popupData = data
+      return {}
+    end
+    local questButton
+    for _, created in ipairs(createdFrames) do
+      if created.shown and type(created.row) == "table" and created.row.abandonQuestID == 9001 then
+        questButton = created.abandonQuestButton
+        break
+      end
+    end
+    Harness.assertNotNil(questButton, "each suggested quest has an Abandon button")
+    Harness.assertTrue(questButton.shown)
+    Harness.assertTrue(questButton.width >= 60, "the Abandon label has room to display")
+    questButton.scripts.OnClick()
+    Harness.assertNotNil(popupData, "the button opens confirmation")
+    Harness.assertEqual(0, abandonCalls, "opening or cancelling the dialog cannot abandon")
+    game.C_QuestLog.GetAbandonQuest = function() return 9002 end
+    game.StaticPopupDialogs.TODOTRACKER_ABANDON_QUEST.OnAccept(nil, popupData)
+    Harness.assertEqual(0, abandonCalls, "a mismatched game target is never abandoned")
+    Harness.assertNotNil(game.quests[9002])
+    game.C_QuestLog.GetAbandonQuest = function() return target end
+    flightToDo.RoutePlannerInputSnapshot.staleReason = "Quest log changed."
+    game.StaticPopupDialogs.TODOTRACKER_ABANDON_QUEST.OnAccept(nil, popupData)
+    Harness.assertEqual(0, abandonCalls, "stale recommendations cannot be confirmed")
+    flightToDo.RoutePlannerInputSnapshot.staleReason = nil
+    game.StaticPopupDialogs.TODOTRACKER_ABANDON_QUEST.OnAccept(nil, popupData)
+    Harness.assertEqual(1, abandonCalls)
+    Harness.assertNil(game.quests[9001], "the confirmed quest is abandoned")
+    Harness.assertNotNil(game.quests[9002], "other quests are untouched")
+    popupData = nil
+    questButton.scripts.OnClick()
+    Harness.assertNil(popupData, "a missing live quest cannot open a confirmation")
+    Harness.assertStringContains(taskExplorerWindow.status.text, "no longer in the quest log")
+    game.quests[9001] = { title = "Prepared quest" }
+    game.quests[9002] = nil
+    local withRecommendations = taskExplorerWindow.content.height
+    flightToDo.RoutePlannerInputSnapshot.staleReason = "Quest log changed."
+    flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertEqual("Abandons: reload tasks", taskExplorerWindow.abandonButton.text)
+    Harness.assertTrue(taskExplorerWindow.abandonButton.disabled)
+    Harness.assertEqual(withRecommendations - 84, taskExplorerWindow.content.height,
+      "stale recommendations are removed until tasks are reloaded")
+    flightToDo.RoutePlannerInputSnapshot.staleReason = nil
+    recommendationSnapshot.planningContext.goalState.questObjectives[9001][1].current = 1
+    Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
+    Harness.assertEqual("Abandons: none", taskExplorerWindow.abandonButton.text)
+    taskExplorerWindow.abandonButton.scripts.OnClick()
+    local noneShown
+    for _, created in ipairs(createdFrames) do
+      if created.shown and created.text == "No eligible nearby quests found." then noneShown = true end
+    end
+    Harness.assertTrue(noneShown, "an empty evaluation is explained in the recommendations")
+    local previousRecommendations = flightToDo.TaskExplorer.ProjectRecommendedAbandons
+    flightToDo.TaskExplorer.ProjectRecommendedAbandons = function()
+      return nil, nil, "Quest starter locations are unavailable."
+    end
+    Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
+    Harness.assertEqual("Abandons: unavailable (warning)", taskExplorerWindow.abandonButton.text)
+    taskExplorerWindow.abandonButton.scripts.OnClick()
+    local errorShown
+    for _, created in ipairs(createdFrames) do
+      if created.shown and created.text == "Quest starter locations are unavailable." then
+        errorShown = true
+      end
+    end
+    Harness.assertTrue(errorShown, "evaluation failures are visible in the recommendation section")
+    flightToDo.TaskExplorer.ProjectRecommendedAbandons = previousRecommendations
+    taskExplorerWindow.scroll:SetVerticalScroll(0)
+    flightToDo.QuestieSources = previousSources
+    flightToDo.GoalQuestDiscovery.ProjectAbandons = previousProjectAbandons
+    Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(loadedPlannerSnapshot))
     local clickedTask
     local previousMenu = flightToDo.TaskContextMenu
     flightToDo.TaskContextMenu = {
@@ -1274,6 +1491,18 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(bookPickupWasRendered and bookTurnInWasRendered,
       "book quest IDs search pickup and turn-in tasks by OneForAll quest ID")
     Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertTrue(taskExplorerWindow.autoOptimizeCheck:GetChecked())
+    Harness.assertEqual("Auto optimize", taskExplorerWindow.autoOptimizeCheck.label.text)
+    local searchAnchor = taskExplorerWindow.autoOptimizeCheck.anchors[1]
+    Harness.assertEqual("BOTTOMLEFT", searchAnchor[1])
+    Harness.assertEqual(taskExplorerWindow.buildRouteButton, searchAnchor[2])
+    Harness.assertEqual("TOPLEFT", searchAnchor[3])
+    Harness.assertTrue(searchAnchor[5] > 0, "automatic optimization sits above Build route")
+    local scrollAnchor = taskExplorerWindow.scroll.anchors[2]
+    Harness.assertEqual(taskExplorerWindow.buildRouteButton, scrollAnchor[2])
+    Harness.assertEqual(0, scrollAnchor[4], "the checkbox does not narrow the task list")
+    Harness.assertTrue(scrollAnchor[5] > searchAnchor[5] + 22,
+      "task rows leave room for automatic optimization")
     Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
     local routeBuildCount = 0
     local routeBuildSnapshot
@@ -1325,6 +1554,16 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Resume", taskExplorerWindow.buildRouteButton.text)
     taskExplorerWindow.buildRouteButton.scripts.OnClick()
     Harness.assertEqual(1, resumeCount)
+    local loadsBeforeToggle = taskLoadCount
+    taskExplorerWindow.autoOptimizeCheck:SetChecked(false)
+    taskExplorerWindow.autoOptimizeCheck.scripts.OnClick(taskExplorerWindow.autoOptimizeCheck)
+    Harness.assertFalse(targetOptions.autoOptimize)
+    Harness.assertFalse(taskExplorerWindow.autoOptimizeCheck:GetChecked())
+    Harness.assertEqual(0, cancelCount,
+      "automatic optimization does not cancel the retained search")
+    Harness.assertEqual(loadsBeforeToggle, taskLoadCount,
+      "automatic optimization does not reload task sources")
+    Harness.assertEqual("Pause", taskExplorerWindow.buildRouteButton.text)
     filterCheck:SetChecked(false)
     filterCheck.scripts.OnClick(filterCheck)
     Harness.assertEqual(1, cancelCount,
@@ -1338,6 +1577,22 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "planning edits do not automatically start another route build")
     Harness.assertFalse(taskExplorerWindow.targetLevelInput.disabled,
       "the level target remains editable during a build")
+    buildState = { active = true, paused = true }
+    flightToDo.RouteAnalysis.CancelBuildForSettingsChange = function()
+      cancelCount = cancelCount + 1
+      buildState = { active = false }
+      return true
+    end
+    flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertFalse(taskExplorerWindow.refreshButton.disabled,
+      "tasks can be reloaded while the build is paused")
+    local cancelsBeforePausedReload = cancelCount
+    taskExplorerWindow.refreshButton.scripts.OnClick()
+    Harness.assertEqual(cancelsBeforePausedReload + 1, cancelCount,
+      "reloading tasks stops the paused build that used the old tasks")
+    Harness.assertEqual(3, taskLoadCount, "the paused reload loads tasks")
+    completePlannerInputLoad()
+    flightToDo.TaskExplorer.MarkPlannerInputsDirty()
     flightToDo.RouteAnalysis.GetBuildState = originalGetBuildState
     flightToDo.RouteAnalysis.PauseBuild = originalPauseBuild
     flightToDo.RouteAnalysis.ResumeBuild = originalResumeBuild
@@ -1347,7 +1602,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Reload + build", taskExplorerWindow.buildRouteButton.text)
     Harness.assertStringContains(taskExplorerWindow.status.text, "Reload tasks")
     taskExplorerWindow.refreshButton.scripts.OnClick()
-    Harness.assertEqual(3, taskLoadCount,
+    Harness.assertEqual(4, taskLoadCount,
       "the edited Target Goals can be reloaded after the build stops")
     completePlannerInputLoad()
     Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
@@ -1418,6 +1673,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.RouteAnalysis.SetPlanTarget = oldSetPlanTarget
     flightToDo.RouteAnalysis.SetPlanningHorizonLevels =
       oldSetPlanningHorizonLevels
+    flightToDo.RouteAnalysis.SetAutoOptimize = oldSetAutoOptimize
     flightToDo.GoalFilters = oldGoalFilters
   end)
 
@@ -1473,8 +1729,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         return { [2] = { status = "discovered" }, [3] = { status = "notDiscovered" } }
       end,
       bank = function() return { [2589] = 3 } end,
+      observedTurnIns = function() return { [308] = true } end,
     })
     Harness.assertTrue(type(snapshot) == "table", captureError)
+    Harness.assertTrue(snapshot.completedQuests[308],
+      "saved repeatable hand-ins are reported as completed")
     Harness.assertEqual(3, snapshot.bank[2589])
     Harness.assertEqual(101, snapshot.mapPosition.mapID)
     Harness.assertEqual(0.25, snapshot.mapPosition.x)
@@ -1506,6 +1765,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local sources = {}
     local captureCalls = 0
     local reconcileCalls = 0
+    local itemMobDetails = {
+      { name = "Sand Crawler", minLevel = 12, maxLevel = 14, rank = 0 },
+      { name = "Dust Howler", minLevel = 20, maxLevel = 20, rank = 1 },
+    }
     local provider = {}
     local playerState = {
       level = 1,
@@ -1565,20 +1828,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
                 kind = goal.questID == 503 and "item" or "npc",
                 itemID = goal.questID == 503 and 6011 or nil,
                 itemSources = goal.questID == 503 and {
-                  questieMobDropDetails = {
-                    {
-                      name = "Sand Crawler",
-                      minLevel = 12,
-                      maxLevel = 14,
-                      rank = 0,
-                    },
-                    {
-                      name = "Dust Howler",
-                      minLevel = 20,
-                      maxLevel = 20,
-                      rank = 1,
-                    },
-                  },
+                  questieMobDropDetails = itemMobDetails,
                 } or nil,
               },
             },
@@ -1643,6 +1893,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(2, snapshot.objectiveCatalog[503][1].required)
     Harness.assertNotNil(snapshot.objectiveCatalog[505],
       "an empty known objective list must be represented in the acceptance catalog")
+
+    for index = 3, 6 do
+      itemMobDetails[index] = { name = "Enemy " .. index }
+    end
+    local manySources, manySourcesError =
+      ToDo.TaskDiscovery.GetAvailableTasks(sources, filters)
+    Harness.assertNotNil(manySources, manySourcesError)
+    local manySourceTitle
+    for _, task in ipairs(manySources.tasks) do
+      if task.id == "quest:503:objective:1" then manySourceTitle = task.title end
+    end
+    Harness.assertEqual("Active quest: Collect two wolf fangs - Many enemies", manySourceTitle)
+    Harness.assertEqual(6, #itemMobDetails, "presentation must not truncate source data")
 
     local acceptedState, _, acceptError = ToDo.TaskActionSimulator.Apply(
       ToDo.ActionState.Create({ level = 1 }),
