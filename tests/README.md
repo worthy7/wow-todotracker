@@ -130,8 +130,72 @@ required tasks; follow-up pickups and their tasks are present but availability-
 gated until the prerequisite hand-in. The test checks the known-optimal travel
 path and records the first and first-optimal solutions. Candidate ordering is a
 search heuristic; quest-chain availability remains an exact state transition,
-and the travel-time function remains solely responsible for route cost. A separate small goal-directed test protects current-point
+and the travel-time function remains solely responsible for route cost. The
+in-game and offline planners can compare nearest/input ordering, greedy
+seeding, and a configurable delay penalty for ready quests left unhanded by a
+candidate; these change ranking only, not estimated route time. A nonzero
+minimum-improvement threshold is approximate and is not reported as an
+optimality proof. A separate small goal-directed test protects current-point
 candidate ranking for reach-level searches.
+
+The hotspot benchmark tests an opt-in ranking heuristic that precomputes
+same-continent task-point neighbors within 200 yards. It adds a configurable
+seconds-per-neighbor penalty, so isolated actions are ranked before dense
+clusters; the intended effect is to finish outliers first and then clear a
+nearby cluster in one visit. It does not change route cost or task eligibility:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua hotspot
+lua tests\benchmark_search_heuristics.lua hotspot 1 "" 10000 0,15,30,60
+```
+
+The hotspot count uses straight-line world yards, not a walking-network route,
+and does not merge multiple actions into one action. It is an experiment only;
+nearest-first remains the default.
+
+The objective-cluster benchmark compares the nearest-first baseline with
+`taskGrouping = "objectives"` at the same fixed expansion budget:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua objectives 2 "" 10000
+lua tests\benchmark_search_heuristics.lua objectives 2 "" 20000
+lua tests\benchmark_search_heuristics.lua objectives 2 "" 30000
+```
+
+It measures the best complete route found within the budget for each grouping
+mode. Objective-only ranking estimates the full entry-plus-cluster cost, using
+the shortest internal order for groups of up to ten objectives; execution still
+uses the atomic grouped branch. It excludes objectives more than five quest
+levels above the simulated player level, so nearby high-level chain objectives
+do not delay the current-level cluster.
+
+The `travel` benchmark mode repeats the off/objectives comparison with every
+task duration forced to zero in the benchmark cost model. This changes neither
+live route timing nor action eligibility; it isolates whether the grouping
+heuristic is useful when route selection considers travel only.
+
+The earlier heuristic modes can use the same diagnostic cost model by adding
+`travel` as the final argument. For example:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua penalty 6 "" 10000 "0,5,10,15,20,25" travel
+lua tests\benchmark_search_heuristics.lua ttc 2 "" 10000 travel
+lua tests\benchmark_search_heuristics.lua lookahead 2 "" 10000 travel
+lua tests\benchmark_search_heuristics.lua hotspot 4 "" 10000 "0,15,30,60" travel
+```
+
+These runs retain the normal quest-level restrictions and all other action
+eligibility rules; only estimated task duration is replaced with zero.
+
+The memo-cap benchmark compares 10,000, 50,000, and 100,000 memoized-state
+limits on the level-one fixture with mob-drop and PvP quests off and class
+skills on, using the same expansion budget. It records memo resets, memo and
+lower-bound prunes, bound gaps, route cost, and elapsed time:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua memo
+```
+
 `tests/route_search_comparison.lua` captures incumbent paths and applicable
 action-order events, then prints a reusable side-by-side path and split report
 for these synthetic search scenarios.
@@ -140,8 +204,9 @@ for these synthetic search scenarios.
 uses the real planner inside the live build coroutine. It checks first-complete
 route publication, no pause for partial routes, retained search state, resumed
 improvement and proof, live checkbox changes, and exclusion of paused time from
-the search budget. The Target Goals UI test checks the checkbox above Build
-route and changes without source reload or cancellation. A real offline build
+the search budget. The Target Goals UI test checks the Route-tab checkbox and
+changes without source reload or cancellation, including the task-source tabs.
+A real offline build
 checks that the in-game scheduling preference does not stall headless planning.
 
 The geometry boundary test loads a separate namespace without client ports or
@@ -234,18 +299,21 @@ lua tests\benchmark_optimal.lua change-description
 
 This uses the fixed `tests\benchmark_lvl1human.txt` level-1 human warrior
 snapshot, all selected quest tasks, a level-2 quest-level ceiling (one above
-the starting level), no dungeon/PvP/book/class/flight tasks, and task grouping
-off. It uses depth-first search with no expansion or depth limit. The benchmark
-rejects discovered quests above the ceiling rather than silently including
-out-of-window prerequisites. An exact result is still conditional on the
-planner's modeled tasks, travel and estimates.
+the starting level), mob-drop and PvP quests off, class skills on, and dungeon,
+book, and flight tasks off. Task grouping is off. It uses depth-first search
+with no expansion or depth limit. The `planned` record reports the loaded task
+stops, distinct quest IDs, and class-skill count. The benchmark rejects
+discovered quests above the ceiling rather than silently including out-of-window
+prerequisites. An exact result is still conditional on the planner's modeled
+tasks, travel and estimates.
 
 Each run appends JSON lines to `tests\benchmark_history.jsonl` by default;
 an optional second argument selects another history file. A `started` record
 identifies the label, Git revision, source and fixture checksums, settings,
 and QuestieDB/MapWise TOC checksums. Every improving solution is flushed as it
 is found, with expanded states, estimated route seconds, and search elapsed
-seconds (`os.clock` on the supported Windows Lua build).
+seconds (`os.clock` on the supported Windows Lua build), plus route keys for
+that incumbent so the solution progression can be inspected.
 The `finished` record identifies the first solution, best solution, first
 optimal solution and proof point. The latter two appear only if optimality
 was actually proved. An `interrupted` record marks an invalid or stopped run;
@@ -254,6 +322,93 @@ Compare only runs with the same fixture, settings and
 external data; TOC checksums do not fingerprint all external database content.
 Elapsed timings vary with hardware and load, so compare expanded states and route
 quality as well. This search can take a very long time.
+
+To capture and stop at the first partial path reaching a chosen depth, pass a
+third argument after the history path:
+
+```powershell
+lua tests\benchmark_optimal.lua depth24-sample tests\depth24-sample.jsonl 24
+```
+
+This diagnostic records the path prefix and next candidate task as
+`depth_sample`; it cancels at the first candidate after that prefix and does
+not search for or prove an optimal route. It shows the first branch reaching
+that depth, not a reconstruction of a later branch from an earlier long-running
+search.
+
+To compare search heuristics on the same level-1 Human Warrior state:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua first
+lua tests\benchmark_search_heuristics.lua budget
+```
+
+Each run compares nearest versus input ordering, depth-first/A*/Dijkstra,
+greedy seeding where applicable, ready-quest delay penalty off/on, and
+minimum-improvement thresholds of 0 or 60 seconds. `first` stops at the first
+complete route. `budget` allows 10,000 expanded states per configuration and
+records both the first route and the best route found within that budget; the
+budget includes greedy-seed work. If the search exhausts before the cap, its
+optimality status is reported separately. An optional run limit and history
+path let you smoke-test or retain separate comparisons. The expansion budget
+can also be overridden as the fourth argument.
+
+To isolate the minimum-improvement pruning threshold, use `prune`:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua prune
+```
+
+This holds depth-first nearest-first ordering, grouping off, and greedy seeding
+off while comparing 0, 60, 300, and 600 seconds of minimum improvement at the
+same expansion budget. The threshold is an allowed route-quality gap against
+the current incumbent, not a wall-clock limit; nonzero results are not proofs
+of optimality. This fixed level-one fixture is a smoke comparison, not a
+representative measure of the larger searches that revisit local areas.
+
+To compare only hand-in penalty percentages with the current best configuration
+(depth-first, nearest-first, no greedy seed, and no improvement threshold), use
+`penalty`. The default sweep is 0%, 5%, 10%, 15%, 20%, and 25%; pass a
+comma-separated percentage list as the fifth argument to customize it:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua penalty
+lua tests\benchmark_search_heuristics.lua penalty 6 tests\penalty_history.jsonl 10000 0,5,10,15,20,25
+```
+
+Penalty mode measures only the best complete route found within the expansion
+budget (`bestWithinBudget`); it does not rank configurations by first-route
+time or first-route quality.
+
+To compare the current nearest-action ordering with the opt-in quest TTC
+ordering, use `ttc`. The TTC mode estimates pickup, all pending objectives,
+and hand-in as one quest-completion tail, then compares only the best route
+found within 10,000 expansions:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua ttc
+```
+
+To compare nearest-first with the global remaining-location lookahead
+ordering, use `lookahead`:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua lookahead
+```
+
+For the longer real-data level-one-to-three split investigation, run the
+first-solution pass and then the unbounded proof pass:
+
+```powershell
+lua tests\benchmark_level3.lua level3-first first
+lua tests\benchmark_level3.lua level3-optimal optimal
+```
+
+This uses the same real `lvl1human` Human Warrior export, but permits quest
+levels through 3. It records route keys for each improving solution and the
+first divergence between the first and proven-optimal routes. The search is
+ungrouped and has no expansion or depth limit; the optimal pass may take a
+long time.
 
 For a repeatable planner benchmark with installed QuestieDB and MapWise:
 
@@ -267,7 +422,8 @@ with a one-level planning window. Its arguments are the expansion cap and
 the number of warm-runtime trials. An optional third argument selects
 `depthFirst`, `aStar`, or `dijkstra` ordering for the all-task search; an
 optional fourth argument caps its queued states; an optional fifth selects
-task grouping (`replace`, the default, or `off`). Reach-level searches remain
+task grouping (`replace`, `objectives`, or `off`; `objectives` is the planner
+default). Reach-level searches remain
 depth-first. Compare search time, queue size, expansion count, best route cost,
 and status together: a capped `bestFound` run is not an optimality proof. The
 focused Lua test checks that best-first modes prove the same exact small-case
@@ -324,9 +480,9 @@ or quest-task test then pays only the planner runtime's load (about 2 seconds).
 The `lvl1human` offline-service regressions use the saved game-shaped state
 and installed QuestieDB data. The live-coordinate regression verifies the
 user-confirmed Forever map-1429 point for Deputy Willem (north/west world
-ordering) and that his quest ranks nearest, ahead of quest 179, without
-changing the exported character position. The stepping regression accepts
-quest 33 and checks that its mapped
+ordering), that his quest ranks nearest, and that quest 179 remains at least
+15 minutes away without changing the exported character position. The stepping
+regression accepts quest 33 and checks that its mapped
 objective becomes an available candidate. The integration suite also checks
 the mapping preflight and a level-2 planner search starting just below level 2;
 it does not run the prohibitively broad all-tasks search.
@@ -384,8 +540,8 @@ the harness loads them through `offline/polestar_questdb.lua` as the
 quest-data fallback; otherwise the Polestar real-data test is reported as
 skipped. That coverage checks quest 714's Gyrochronatom, whose only located
 source is Polestar's Compact Harvest Reaper. The quest 2459 (Tallonkai's
-Jewel) sibling-objective test disables Polestar so the approximate-location
-fallback stays covered. The harness covers quest 1382's QuestieDB mob fallback, quest 96771's
+Jewel) unresolved-objective test disables Polestar so the missing location
+stays visible instead of borrowing another objective's location. The harness covers quest 1382's QuestieDB mob fallback, quest 96771's
 native WoW quest-map marker fallback when no applicable QuestieDB coordinates exist,
 and quest 92066's clearly labeled hand-in-location fallback when its Totem of Ursoc
 objective has no coordinates. It also covers
@@ -480,10 +636,14 @@ The browser, Lua runtime, and usage instructions live in
   when requested. It shows both immediately available tasks and conditional
   future tasks, with the unlocking quest identified. Changing a source filter
   reloads the snapshot; changing tabs or searching only filters its rendered
-  rows. Build route consumes that same snapshot instead of recollecting task
+  rows. The Route tab's Build route action consumes that same snapshot instead
+  of recollecting task
   sources. A changed route input, player position, or planner setting makes the
   snapshot stale; reload Target Goals before building from it. Status,
   location, progress, level, requirements, and notes have separate columns.
+  The live Route tab displays the offline-tested planner configuration rather
+  than exposing heuristic controls; configurable variants remain covered by
+  the offline benchmark scripts.
   The Location column uses planner-usable route points, and tasks without one
   appear first so missing locations are immediately visible.
 - The master catalog snapshots route-transport data without traversing the
@@ -499,8 +659,10 @@ The browser, Lua runtime, and usage instructions live in
   captured on first catalog request. Subsequent route collection consumes that
   snapshot without re-querying QuestieDB or using MapWise quest targets.
 - Opening a flight master persists its `GetAllTaxiNodes` states and node
-  metadata per character. The Flight state tab shows only captured nodes,
-  including unknown states; routing includes only captured unreachable nodes.
+  metadata per character. The Flight tab shows Kalimdor and Eastern Kingdoms
+  panels, with captured nodes placed on their continent and check, exclamation,
+  or question-mark status icons; an unobserved continent shows a large question
+  mark. Routing includes only captured unreachable nodes.
   Tests ensure MapWise/global taxi candidates cannot add rows or tasks and that
   saved positions are reused without map-wide taxi queries. A real MapWise
   network regression captures both continents from an initially empty profile,
@@ -552,11 +714,13 @@ The browser, Lua runtime, and usage instructions live in
   area sweeps are mandatory: from an anchor pickup, objective or hand-in, a
   sweep keeps doing the nearest eligible one of those within `areaSweepYards`
   (default 200) of the previous member and four times that of the anchor,
-  standing in for the single actions it covers at one depth level. The result
-  is reported as not proven optimal. `"off"` (the planner default) disables
-  grouping. The addon's Task grouping setting defaults to
-  `"replace"`. Search states are memoized by quest content, so transposed
-  hand-ins reaching the same state merge. Production search publishes
+  standing in for the single actions it covers at one depth level.
+  `taskGrouping = "objectives"` instead makes an objective anchor consume every
+  eligible objective within `areaSweepYards` of that anchor, without including
+  pickups or hand-ins. The result is reported as not proven optimal.
+  `"off"` disables grouping. The planner and addon's Task grouping setting
+  defaults to `"objectives"`. Search states are memoized by quest content,
+  so transposed hand-ins reaching the same state merge. Production search publishes
   simulated partial prefixes at 50-decision intervals while continuing toward
   a complete solution. An explicit depth limit can also publish a partial.
   A dead end (no remaining task has a modelled action) fails the search with
@@ -708,6 +872,10 @@ The browser, Lua runtime, and usage instructions live in
   dungeon/enemy/item tasks, approximate
   count fallbacks, and the optional XP-per-estimated-time route objective are
   also covered; shortest estimated travel time remains the default.
+- Minimum quest XP filtering uses Questie's XP-record level when available and
+  falls back to the quest's display level when the XP record is unavailable.
+- Quest XP projection retains the observed 50% minimum scaling floor on WoW
+  Forever while preserving the normal 60% and 80% penalties.
 - The task Nav handoff selects and pins MapWise's walking route instead of
   allowing its automatic recommendation to switch to eco, flight, or mixed.
 

@@ -659,4 +659,19 @@ return function(Harness, ToDo)
     Harness.assertEqual(1, ordered[4])
     Harness.assertEqual(101, route[1].questID)
   end)
+
+  Harness.test("goal-directed priority prefers the goal path before distance", function()
+    local route = {
+      { kind = "objective", questID = 100 },
+      { kind = "objective", questID = 200 },
+    }
+    local goalPath = ToDo.GoalSearchOrder.Priority(route, {}, 1, 60)
+    goalPath.goalMatch = 1
+    local nearbyOther = ToDo.GoalSearchOrder.Priority(route, {}, 2, 5)
+
+    Harness.assertTrue(ToDo.GoalSearchOrder.CompareGoalPriority(
+      goalPath, nearbyOther))
+    Harness.assertFalse(ToDo.GoalSearchOrder.CompareGoalPriority(
+      nearbyOther, goalPath))
+  end)
 end

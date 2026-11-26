@@ -11,6 +11,7 @@ local MAX_HEADER_COUNT = 100
 local INDEX_PATH = offlineDir .. "\\fakewow_web.html"
 local VISUALIZER_PATH = offlineDir .. "\\optimizer_visualizer.html"
 local WORLD_MAP_PATH = offlineDir .. "\\world_map.html"
+local ROLLING_TRACE_PATH = offlineDir .. "\\rolling_route_trace.json"
 local RUNTIME = api.NewRuntime()
 local streamingResponseStarted = false
 
@@ -27,6 +28,22 @@ local STATUS_TEXT = {
 
 local function trim(value)
   return value:match("^%s*(.-)%s*$")
+end
+
+local function readRollingTrace()
+  local file, err = io.open(ROLLING_TRACE_PATH, "rb")
+  if not file then return nil, err end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
+local function rollingTraceSize()
+  local file, err = io.open(ROLLING_TRACE_PATH, "rb")
+  if not file then return nil, err end
+  local size = file:seek("end")
+  file:close()
+  return size
 end
 
 local function send(client, status, value, contentType)
@@ -227,6 +244,14 @@ local function handle(client, port)
       local body = file:read("*a")
       file:close()
       return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/api/rolling-route-meta" then
+      local size, err = rollingTraceSize()
+      if not size then return send(client, 404, { error = tostring(err) }) end
+      return send(client, 200, { status = "ready", size = size })
+    elseif path == "/api/rolling-route" then
+      local body, err = readRollingTrace()
+      if not body then return send(client, 404, { error = tostring(err) }) end
+      return send(client, 200, body, "application/json; charset=utf-8")
     elseif path == "/api/states" then
       local ok, result = pcall(api.GetStates)
       if not ok then return send(client, 500, { error = tostring(result) }) end

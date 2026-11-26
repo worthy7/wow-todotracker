@@ -202,7 +202,6 @@ Q.QuestXPDetail = function(questID, playerLevel)
   if number(playerLevel) and number(level) and level > 0
     and type(projection) == "table"
     and type(projection.AdjustReward) == "function"
-    and type(projection.QuestieMultiplier) == "function"
     and type(projection.FormatDetail) == "function"
     and type(ports) == "table" and type(ports.Get) == "function" then
     local game = ports.Get("wow")
@@ -210,10 +209,7 @@ Q.QuestXPDetail = function(questID, playerLevel)
     if type(getMaxPlayerLevel) == "function" then
       local maxOK, maxLevel = pcall(getMaxPlayerLevel)
       if maxOK and number(maxLevel) then
-        local multiplier = projection.QuestieMultiplier(
-          questID, xp, level, playerLevel, maxLevel)
-        local reward = projection.AdjustReward(
-          xp, level, playerLevel, maxLevel, multiplier)
+        local reward = projection.AdjustReward(xp, level, playerLevel, maxLevel)
         if number(reward) then
           return projection.FormatDetail(xp, level, playerLevel, reward, playerLevel)
         end

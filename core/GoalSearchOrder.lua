@@ -27,6 +27,14 @@ local function comparePriority(left, right)
 end
 GoalSearchOrder.ComparePriority = comparePriority
 
+local function compareGoalPriority(left, right)
+  if left.goalMatch ~= right.goalMatch then
+    return left.goalMatch > right.goalMatch
+  end
+  return comparePriority(left, right)
+end
+GoalSearchOrder.CompareGoalPriority = compareGoalPriority
+
 -- Returns the ranking entry for a usable estimate, or nil when the stop
 -- keeps route order after the ranked stops.
 function GoalSearchOrder.Priority(route, plan, index, seconds)

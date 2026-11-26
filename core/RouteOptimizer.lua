@@ -345,20 +345,6 @@ function Optimizer.SetStopPoint(stop, point)
   end
 end
 
-function Optimizer.PrepareQuestXP(stops, xpState)
-  local projection = ToDo.QuestXPProjection
-  if not xpState or type(projection) ~= "table"
-    or type(projection.QuestieMultiplier) ~= "function" then return end
-  for _, stop in ipairs(stops) do
-    if stop.kind == "turnin" and Number(stop.questXPBase)
-      and Number(stop.questXPLevel) then
-      stop.questXPMultiplier = projection.QuestieMultiplier(
-        stop.questID, stop.questXPBase, stop.questXPLevel,
-        xpState.level, xpState.maxLevel)
-    end
-  end
-end
-
 -- Re-picks one stop's location for its current neighbours, e.g. after the
 -- step between them was removed. Returns true when the chosen point changed.
 function Optimizer.ReselectStopPoint(stop, before, after, travelTime)
@@ -463,7 +449,6 @@ function Optimizer.OrderStops(stops, current, options)
     return nil, false, nil, xpStateError
       or "The current player XP state is unavailable for XP-per-estimated-time routing."
   end
-  Optimizer.PrepareQuestXP(stops, xpState)
   local timingEnabled = timingNow ~= nil
   local timingStartedAt = timingEnabled and timingNow()
   local canYieldOptimization = report and now and coroutine.running() ~= nil

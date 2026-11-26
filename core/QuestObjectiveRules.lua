@@ -108,38 +108,6 @@ function Rules.CandidatePoint(candidate, label)
   return nil, "The candidate location has not been resolved to a world point."
 end
 
-function Rules.SiblingObjectivePoints(locations, objectiveIndex)
-  local points, seen = {}, {}
-  for _, location in ipairs(locations or {}) do
-    if location.index ~= objectiveIndex then
-      for _, source in ipairs(location.points or {}) do
-        if type(source) == "table" and Number(source.x) and Number(source.y)
-          and source.itemSourceCategory ~= "auctionHouse"
-          and source.itemSourceCategory ~= "crafting"
-          and source.itemSourceCategory ~= "vendor"
-          and (Number(source.c) or Number(source.mapID) or Number(source.zone)) then
-          local key = table.concat({
-            tostring(source.c), tostring(source.mapID or source.zone),
-            tostring(source.x), tostring(source.y),
-          }, ":")
-          if not seen[key] then
-            seen[key] = true
-            local point = {}
-            for _, field in ipairs({ "c", "x", "y", "mapID", "zone", "mx", "my",
-              "mapX", "mapY", "mapName" }) do
-              point[field] = source[field]
-            end
-            point.name = "Approximate quest objective area"
-            point.n = point.name
-            points[#points + 1] = point
-          end
-        end
-      end
-    end
-  end
-  return points
-end
-
 function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
   local selected, candidates, seen, detailsByCategory = {}, {}, {}, {}
   for _, category in ipairs(categories or {}) do selected[category] = true end

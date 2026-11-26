@@ -29,8 +29,11 @@ function GoalModel.NormalizePlan(value)
   local constraints = type(value.constraints) == "table" and value.constraints or {}
   local rawPlanningHorizon =
     tonumber(value.planningHorizonLevels or constraints.planningHorizonLevels)
+  local rawMinimumQuestXP =
+    tonumber(value.minimumQuestXPPercent or constraints.minimumQuestXPPercent)
   local normalizedConstraints = ToDo.RouteConstraints.Normalize({
     planningHorizonLevels = rawPlanningHorizon,
+    minimumQuestXPPercent = rawMinimumQuestXP,
   })
   local planningHorizonValid =
     ToDo.RouteConstraints.IsValidPlanningHorizon(rawPlanningHorizon)
@@ -38,10 +41,11 @@ function GoalModel.NormalizePlan(value)
     goals = {},
     nextID = 1,
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
+    minimumQuestXPPercent = normalizedConstraints.minimumQuestXPPercent,
   }
   local seen, warnings, maximumID = {}, {}, 0
   if value.planningHorizonLevels ~= nil and not planningHorizonValid then
-    warnings[#warnings + 1] = "An invalid saved planning horizon was reset to 4 levels."
+    warnings[#warnings + 1] = "An invalid saved planning horizon was reset to 0 levels."
   end
   for _, goal in ipairs(type(value.goals) == "table" and value.goals or {}) do
     if type(goal) == "table" then
@@ -119,9 +123,23 @@ function GoalModel.SetPlanningHorizonLevels(plan, value)
   local constraints, reason =
     ToDo.RouteConstraints.SetPlanningHorizonLevels({
       planningHorizonLevels = plan.planningHorizonLevels,
+      minimumQuestXPPercent = plan.minimumQuestXPPercent,
     }, value)
   if not constraints then return nil, reason end
   plan.planningHorizonLevels = constraints.planningHorizonLevels
+  plan.minimumQuestXPPercent = constraints.minimumQuestXPPercent
+  return plan
+end
+
+function GoalModel.SetMinimumQuestXPPercent(plan, value)
+  plan = GoalModel.NormalizePlan(plan)
+  local constraints, reason =
+    ToDo.RouteConstraints.SetMinimumQuestXPPercent({
+      planningHorizonLevels = plan.planningHorizonLevels,
+      minimumQuestXPPercent = plan.minimumQuestXPPercent,
+    }, value)
+  if not constraints then return nil, reason end
+  plan.minimumQuestXPPercent = constraints.minimumQuestXPPercent
   return plan
 end
 

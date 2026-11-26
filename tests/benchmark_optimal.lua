@@ -1,10 +1,15 @@
 -- Unbounded all-quest search on the fixed level-one human fixture.
--- Usage: lua tests\benchmark_optimal.lua LABEL [history.jsonl]
+-- Usage: lua tests\benchmark_optimal.lua LABEL [history.jsonl] [sample-depth]
 local label = arg[1]
 if type(label) ~= "string" or label:match("^%s*$") or label:match("^%-%-") then
-  error("Usage: lua tests\\benchmark_optimal.lua LABEL [history.jsonl]", 0)
+  error("Usage: lua tests\\benchmark_optimal.lua LABEL [history.jsonl] [sample-depth]", 0)
 end
-if arg[3] then error("Unexpected benchmark argument: " .. tostring(arg[3]), 0) end
+local sampleDepth = arg[3] and tonumber(arg[3]) or nil
+if arg[3] and (not sampleDepth or sampleDepth < 1
+    or sampleDepth ~= math.floor(sampleDepth)) then
+  error("The optional sample depth must be a positive integer.", 0)
+end
+if arg[4] then error("Unexpected benchmark argument: " .. tostring(arg[4]), 0) end
 
 local historyPath = arg[2] or "tests\\benchmark_history.jsonl"
 local service = require("offline.planner_service")
@@ -61,9 +66,9 @@ local settings = {
   includeDungeons = false,
   goalFilters = {
     quests = true, turnIns = true, availableQuests = true,
-    availableQuestNPC = true, availableQuestMobDrops = true,
+    availableQuestNPC = true, availableQuestMobDrops = false,
     availableQuestOther = true, pvpQuests = false, includeDungeons = false,
-    bookQuests = false, classSkills = false, flightPathsUndiscovered = false,
+    bookQuests = false, classSkills = true, flightPathsUndiscovered = false,
   },
 }
 local commit = gitLine("rev-parse --verify HEAD")
@@ -84,21 +89,97 @@ record({
   sourceChecksum = sourceFingerprint(), stateChecksum = checksum(state),
   questieTocChecksum = checksum(readFile("..\\QuestieDB\\QuestieDB_Forever.toc")),
   mapwiseTocChecksum = checksum(readFile("..\\MapWise\\MapWise.toc")),
-  settings = settings, searchAlgorithm = "depthFirst",
+  settings = settings, searchAlgorithm = "depthFirst", searchOrder = "nearest",
+  taskGrouping = "off", seedWithGreedy = false,
+  minimumImprovementSeconds = 0, readyQuestDelayPenaltyWeight = 0,
+  sampleDepth = sampleDepth,
 })
-print("Benchmark " .. runID .. ": no expansion or depth limit; history: " .. historyPath)
+local searchDescription = sampleDepth
+  and string.format("first depth-%d path sample", sampleDepth)
+  or "no expansion or depth limit"
+print("Benchmark " .. runID .. ": " .. searchDescription .. "; history: " .. historyPath)
 io.stdout:flush()
 
 local runtime = service.NewRuntime()
 runtime:get_state(state, { settings = settings })
 local addon = runtime._runtime.Addon()
 local previousSearch = addon.GoalPlanner.SearchRoute
-local metrics, searchStart, searchEnd, searchInfo
+local metrics, searchStart, searchEnd, searchInfo, plannedTasksRecorded
+local sampleRecorded = false
 addon.GoalPlanner.SearchRoute = function(route, plan, player, origin, travel, options)
+  if type(options) == "table" and options.candidatePreview then
+    return previousSearch(route, plan, player, origin, travel, options)
+  end
   if metrics then error("The benchmark unexpectedly restarted the goal search.", 0) end
-  if not options.requireAllTasks or options.taskGrouping ~= "off"
+  options = options or {}
+  options.searchAlgorithm = "depthFirst"
+  options.searchOrder = "nearest"
+  options.taskGrouping = "off"
+  options.firstSolutionOnly = false
+  options.seedWithGreedy = false
+  options.minimumImprovementSeconds = 0
+  options.readyQuestDelayPenaltyWeight = 0
+  if not options.requireAllTasks or (options.taskGrouping or "off") ~= "off"
     or options.maxDepth ~= nil or options.maxExpansions ~= nil then
-    error("The benchmark requires an unbounded, ungrouped all-task search.", 0)
+    error(string.format(
+      "The benchmark requires an unbounded, ungrouped all-task search "
+        .. "(requireAllTasks=%s, taskGrouping=%s, maxDepth=%s, maxExpansions=%s).",
+      tostring(options.requireAllTasks), tostring(options.taskGrouping),
+      tostring(options.maxDepth), tostring(options.maxExpansions)), 0)
+  end
+  if sampleDepth then
+    local previousActionCandidate = options.onActionCandidate
+    local previousShouldCancel = options.shouldCancel
+    options.onActionCandidate = function(candidate)
+      if not sampleRecorded and #(candidate.prefix or {}) >= sampleDepth then
+        local sample = {
+          depth = #candidate.prefix, expandedStates = candidate.expandedStates,
+          path = candidate.prefix,
+          task = {
+            routeKey = candidate.routeKey, kind = candidate.kind,
+            title = candidate.task,
+          },
+        }
+        record({ type = "depth_sample", sample = sample })
+        print(string.format("At depth %d after %s expansions, considering: %s (%s).",
+          sample.depth, tostring(sample.expandedStates or "?"),
+          tostring(candidate.task or candidate.routeKey),
+          tostring(candidate.routeKey)))
+        io.stdout:flush()
+        sampleRecorded = true
+      end
+      if previousActionCandidate then previousActionCandidate(candidate) end
+    end
+    options.shouldCancel = function()
+      if sampleRecorded then return true end
+      return type(previousShouldCancel) == "function" and previousShouldCancel() == true
+    end
+  end
+  if not plannedTasksRecorded then
+    local questsByID, taskKinds = {}, {}
+    for _, stop in ipairs(route or {}) do
+      local kind = tostring(stop.kind or "unknown")
+      taskKinds[kind] = (taskKinds[kind] or 0) + 1
+      local questID = tonumber(
+        stop.questID or stop.ownerQuestID or stop.plannedForAvailableQuestID)
+      if questID then
+        questsByID[questID] = stop.questTitle or stop.objectiveText or stop.name
+      end
+    end
+    local quests = {}
+    for questID, title in pairs(questsByID) do
+      quests[#quests + 1] = { questID = questID, title = title }
+    end
+    table.sort(quests, function(left, right) return left.questID < right.questID end)
+    plannedTasksRecorded = true
+    record({
+      type = "planned", plannerTaskCount = #(route or {}),
+      questCount = #quests, quests = quests, taskKinds = taskKinds,
+      classSkillCount = taskKinds.classSkill or 0,
+    })
+    print(string.format("Planning %d task stops across %d quests (%d class skills).",
+      #(route or {}), #quests, taskKinds.classSkill or 0))
+    io.stdout:flush()
   end
   local function checkLevels(stops)
     for _, stop in ipairs(stops or {}) do
@@ -124,6 +205,10 @@ addon.GoalPlanner.SearchRoute = function(route, plan, player, origin, travel, op
   local previousSolution = options.onSolution
   options.onSolution = function(result, info)
     local solution = metrics:Observe(info, os.clock() - searchStart)
+    solution.routeKeys = {}
+    for _, stop in ipairs(result or {}) do
+      solution.routeKeys[#solution.routeKeys + 1] = stop.routeKey
+    end
     record({ type = "solution", number = metrics.improvements, solution = solution })
     print(string.format("Solution %d: %d states, %.3f elapsed seconds, %.3f route seconds",
       metrics.improvements, solution.expandedStates, solution.elapsedSeconds, solution.costSeconds))
@@ -137,6 +222,12 @@ end
 
 local ok, snapshot = pcall(runtime.build_plan, runtime, state, { settings = settings })
 if not ok then
+  if sampleDepth and sampleRecorded
+      and tostring(snapshot):find("The plan build was cancelled.", 1, true) then
+    record({ type = "depth_sample_stopped", targetDepth = sampleDepth })
+    history:close()
+    return
+  end
   record({ type = "failed", error = tostring(snapshot) })
   history:close()
   error(snapshot, 0)
@@ -145,6 +236,16 @@ if not metrics or not searchEnd or type(searchInfo) ~= "table" then
   record({ type = "failed", error = "The goal search did not run." })
   history:close()
   error("The goal search did not run.", 0)
+end
+if sampleDepth then
+  if not sampleRecorded then
+    record({ type = "depth_sample_missing", targetDepth = sampleDepth })
+    history:close()
+    error("The search ended before reaching the requested sample depth.", 0)
+  end
+  record({ type = "depth_sample_stopped", targetDepth = sampleDepth })
+  history:close()
+  return
 end
 local outcome = metrics:Finish(searchInfo, searchEnd - searchStart)
 local final = snapshot.summary and snapshot.summary.goalSearch

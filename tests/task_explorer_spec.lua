@@ -281,7 +281,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local oldIdentityMasks = ToDo.GoalQuestDiscovery
     local oldQuestXPReward = ToDo.QuestieSources.QuestXPReward
     local oldMobExperienceInfo = ToDo.QuestieSources.MobExperienceInfo
-    local oldQuestieMultiplier = ToDo.QuestXPProjection.QuestieMultiplier
     local catalog = ToDo.MasterDataCatalog
     local oldObjectiveData = catalog.GetQuestObjectiveData
     local oldTaskData = catalog.GetQuestTaskData
@@ -388,7 +387,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end
       error("unexpected mob objective source")
     end
-    ToDo.QuestXPProjection.QuestieMultiplier = function() return 1 end
     catalog.GetQuestObjectiveData = function(questID)
       Harness.assertEqual(777, questID)
       return {
@@ -433,27 +431,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     ToDo.QuestieSources.QuestXPReward = oldQuestXPReward
     ToDo.QuestieSources.MobExperienceInfo = oldMobExperienceInfo
     ToDo.AvailableQuest = oldAvailableQuest
-    ToDo.QuestXPProjection.QuestieMultiplier = oldQuestieMultiplier
     catalog.GetQuestObjectiveData = oldObjectiveData
     catalog.GetQuestTaskData = oldTaskData
     ToDo.Ports.Reset()
-  end)
-
-  Harness.test("Task Explorer quest search matches ID, name, and status", function()
-    local rows = {
-      { questID = 12, quest = "Chain starter", questLevel = 60, statusText = "Future" },
-      { questID = 1022, quest = "Find the relic", questLevel = 40, statusText = "In progress" },
-      { questID = 14, quest = "Return the item", questLevel = 10, statusText = "Available now" },
-    }
-
-    Harness.assertEqual(1, #ToDo.TaskExplorer.FilterQuestRows(rows, "1022"))
-    Harness.assertEqual("Chain starter", ToDo.TaskExplorer.FilterQuestRows(rows, "60")[1].quest)
-    Harness.assertEqual("Find the relic",
-      ToDo.TaskExplorer.FilterQuestRows(rows, "RELIC")[1].quest)
-    Harness.assertEqual("Return the item",
-      ToDo.TaskExplorer.FilterQuestRows(rows, "available now")[1].quest)
-    Harness.assertEqual(rows, ToDo.TaskExplorer.FilterQuestRows(rows, "  "))
-    Harness.assertEqual(0, #ToDo.TaskExplorer.FilterQuestRows(rows, "missing"))
   end)
 
   Harness.test("Task Explorer builds pickup, objective, and end quest locations", function()
@@ -745,7 +725,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.Ports.Set("mapwise", {})
     loadAddonChunk("FlowUpPlanner.lua", flightToDo)
 
-    local rows, snapshotError = flightToDo.FlightPathKnowledge.BuildSnapshot({
+    local savedProfile = {
       nodes = {
         ["10"] = { status = "discovered", source = "taxiMap", at = 123 },
         ["11"] = { status = "notDiscovered", source = "taxiMap", at = 124 },
@@ -763,12 +743,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
           },
         },
       },
-    }, {
+    }
+    local rows, snapshotError = flightToDo.FlightPathKnowledge.BuildSnapshot(savedProfile, {
       nodes = {
         [10] = { n = "MapWise node", z = "Zone A" },
         [12] = { n = "zzOLDBolder", z = "Old Zone" },
       },
-    }, {
       taxiNodes = {
         {
           nodeID = 12,
@@ -858,7 +838,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertStringContains(text, "position=0.1200,0.3400")
   end)
 
-  Harness.test("Task Explorer flight snapshot shows saved flight-master evidence", function()
+  Harness.test("Task Explorer flight snapshot requires captured flight IDs", function()
     local flightToDo = {}
     for _, fileName in ipairs({
       "IntegrationPorts.lua",
@@ -893,7 +873,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
               states = { ["1"] = 0, ["2"] = "unknown", ["3"] = "unknown" },
               nodes = {
                 ["1"] = { name = "Zul'Gurub" },
-                ["2"] = { name = "Ashenvale" },
+                ["2"] = {
+                  name = "Ashenvale",
+                  locations = {
+                    { mapID = 1414, x = 0.25, y = 0.75 },
+                  },
+                },
                 ["3"] = { name = "Darkshore" },
               },
             },
@@ -981,12 +966,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     game.WorldMapFrame = worldMap
 
     local opened, mapWarning = flightToDo.TaskExplorer.ShowOnMap(2)
-    Harness.assertTrue(opened, mapWarning)
+    Harness.assertFalse(opened)
+    Harness.assertStringContains(mapWarning, "Taxi node was not captured")
     Harness.assertTrue(worldMap.shown)
-    Harness.assertEqual(1414, worldMap.mapID)
-    Harness.assertEqual(0.25, game.userWaypoint.x)
-    Harness.assertEqual(0.75, game.userWaypoint.y)
-    Harness.assertEqual(true, game.userWaypointTracked)
 
     local questOpened, questMapWarning =
       flightToDo.TaskExplorer.ShowPointOnMap(1414, 0.4, 0.6)
@@ -1000,11 +982,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
 
     local fallbackLocation, fallbackError =
       flightToDo.FlightPathKnowledge.FindMapLocation(43)
-    Harness.assertNil(fallbackError)
-    Harness.assertEqual(1425, fallbackLocation.mapID)
-    Harness.assertEqual(0.11, fallbackLocation.x)
-    Harness.assertEqual(0.46, fallbackLocation.y)
-    Harness.assertEqual("MapWise", fallbackLocation.source)
+    Harness.assertNil(fallbackLocation)
+    Harness.assertStringContains(fallbackError, "Taxi node was not captured")
 
     local taskExplorerWindow
     local createdFrames = {}
@@ -1014,6 +993,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       createdFrames[#createdFrames + 1] = frame
       function frame:SetScript(name, callback) self.scripts[name] = callback end
       function frame:SetText(text) self.text = text end
+      function frame:SetTexture(texture) self.texture = texture end
       function frame:GetText() return self.text end
       function frame:SetChecked(checked) self.checked = checked end
       function frame:GetChecked() return self.checked end
@@ -1245,6 +1225,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertStringContains(taskExplorerWindow.status.text, "Preparing Target Goals")
     completePlannerInputLoad()
     Harness.assertEqual("Reload tasks", taskExplorerWindow.refreshButton.text)
+    Harness.assertFalse(taskExplorerWindow.columnHeader.shown,
+      "the Quests tab does not display the planner task table")
+    Harness.assertFalse(taskExplorerWindow.scroll.shown,
+      "the Quests tab does not display the planner task table")
+    Harness.assertFalse(taskExplorerWindow.questSearch.shown,
+      "the Quests tab does not display task search")
     local preparedTaskWasRendered = false
     for _, created in ipairs(createdFrames) do
       if created.text == "Prepared quest: Defeat the target" then
@@ -1287,6 +1273,76 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(recommendation, "the matching pickup location and nearby task are shown")
     Harness.assertEqual("Abandons: 1 suggested", taskExplorerWindow.abandonButton.text)
     flightToDo.TaskExplorer.SelectTab("flight")
+    Harness.assertTrue(taskExplorerWindow.flightMap.shown,
+      "the Flight tab displays the continent map")
+    Harness.assertEqual("Kalimdor", taskExplorerWindow.flightContinents[1].title.text)
+    Harness.assertEqual("Eastern Kingdoms", taskExplorerWindow.flightContinents[2].title.text)
+    Harness.assertTrue(taskExplorerWindow.flightContinents[1].question.shown,
+      "an unobserved continent displays a question mark")
+    Harness.assertTrue(taskExplorerWindow.flightContinents[2].question.shown,
+      "both unobserved continents display a question mark")
+    game.C_Map = game.C_Map or {}
+    game.C_Map.GetMapInfo = function(mapID)
+      return ({
+        [1463] = { name = "Eastern Kingdoms" },
+        [1464] = { name = "Kalimdor" },
+        [1414] = { name = "Kalimdor" },
+        [1415] = { name = "Eastern Kingdoms" },
+      })[mapID]
+    end
+    game.Enum.FlightPathFaction = { Neutral = 0, Horde = 1, Alliance = 2 }
+    local oldGetFlightSnapshot = flightToDo.FlightPathKnowledge.GetSnapshot
+    local oldGetFlightProfile = flightToDo.FlightPathKnowledge.GetProfile
+    flightToDo.FlightPathKnowledge.GetProfile = function()
+      return {
+        continents = {
+          ["1463"] = { masters = { ["20"] = {} } },
+          ["1464"] = { masters = { ["21"] = {} } },
+        },
+      }
+    end
+    flightToDo.FlightPathKnowledge.GetSnapshot = function()
+      return {
+        {
+          id = 2001, continentID = 1464, name = "Kalimdor Master",
+          status = "discovered", faction = 2,
+          locations = { { mapID = 1464, x = 0.2, y = 0.3 } },
+        },
+        {
+          id = 2002, continentID = 1463, name = "Eastern Master",
+          status = "notDiscovered", faction = 2,
+          locations = { { mapID = 1463, x = 0.7, y = 0.6 } },
+        },
+        {
+          id = 2003, continentID = 1464, name = "Horde Master",
+          status = "discovered", faction = 1,
+          locations = { { mapID = 1464, x = 0.4, y = 0.5 } },
+        },
+        {
+          id = 2004, continentID = 1464, name = "zzOLDKalimdor Master",
+          status = "notDiscovered", faction = 2,
+          locations = { { mapID = 1464, x = 0.2, y = 0.3 } },
+        },
+      }
+    end
+    flightToDo.TaskExplorer.SelectTab("flight")
+    Harness.assertFalse(taskExplorerWindow.flightContinents[1].question.shown,
+      "the live Eastern Kingdoms map ID is resolved from the client")
+    Harness.assertFalse(taskExplorerWindow.flightContinents[2].question.shown,
+      "the live Kalimdor map ID is resolved from the client")
+    Harness.assertEqual(
+      "Interface\\RAIDFRAME\\ReadyCheck-Ready",
+      taskExplorerWindow.flightContinents[1].markers[1].iconTexture.texture)
+    Harness.assertEqual("!", taskExplorerWindow.flightContinents[2].markers[1].icon.text)
+    local secondMarker = taskExplorerWindow.flightContinents[1].markers[2]
+    Harness.assertTrue(not secondMarker or not secondMarker.shown,
+      "opposing-faction and duplicate flight masters are hidden")
+    flightToDo.FlightPathKnowledge.GetSnapshot = oldGetFlightSnapshot
+    flightToDo.FlightPathKnowledge.GetProfile = oldGetFlightProfile
+    Harness.assertFalse(taskExplorerWindow.filterPanel.shown,
+      "the Flight tab does not display task-source filters")
+    Harness.assertFalse(taskExplorerWindow.scroll.shown,
+      "the Flight tab does not display the planner task table")
     taskExplorerWindow.questSearch:SetText("hidden search")
     taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
     taskExplorerWindow.scroll.scrollRange = 28
@@ -1491,19 +1547,70 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(bookPickupWasRendered and bookTurnInWasRendered,
       "book quest IDs search pickup and turn-in tasks by OneForAll quest ID")
     Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
-    Harness.assertTrue(taskExplorerWindow.autoOptimizeCheck:GetChecked())
-    Harness.assertEqual("Auto optimize", taskExplorerWindow.autoOptimizeCheck.label.text)
-    local searchAnchor = taskExplorerWindow.autoOptimizeCheck.anchors[1]
-    Harness.assertEqual("BOTTOMLEFT", searchAnchor[1])
-    Harness.assertEqual(taskExplorerWindow.buildRouteButton, searchAnchor[2])
-    Harness.assertEqual("TOPLEFT", searchAnchor[3])
-    Harness.assertTrue(searchAnchor[5] > 0, "automatic optimization sits above Build route")
+    Harness.assertEqual("ROUTE OPTIONS", taskExplorerWindow.routingOptionsHeading.text)
+    Harness.assertStringContains(taskExplorerWindow.bestPlannerSummary.text,
+      "offline-tested route search")
+    Harness.assertEqual("Quest item sources", taskExplorerWindow.itemSourceHeading.text)
+    Harness.assertEqual("all", taskExplorerWindow.itemSourceDropdown.selectedValue)
+    Harness.assertEqual("All sources (nearest)",
+      taskExplorerWindow.itemSourceDropdown.selectedLabel)
+    Harness.assertEqual("Flight", taskExplorerWindow.tabs.flight.text)
+    Harness.assertEqual("Quests", taskExplorerWindow.tabs.quests.text)
+    Harness.assertEqual("Skills", taskExplorerWindow.tabs.skills.text)
+    Harness.assertEqual("Route", taskExplorerWindow.tabs.route.text)
+    Harness.assertTrue(taskExplorerWindow.horizonLabel.shown,
+      "quest level horizon is shown on the Quests tab")
+    Harness.assertTrue(taskExplorerWindow.questXPFilterSlider.shown,
+      "minimum quest XP is shown on the Quests tab")
+    taskExplorerWindow.tabs.flight.scripts.OnClick()
+    Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
+      "quest level horizon is hidden on the Flight tab")
+    Harness.assertFalse(taskExplorerWindow.questXPFilterSlider.shown,
+      "minimum quest XP is hidden on the Flight tab")
+    taskExplorerWindow.tabs.skills.scripts.OnClick()
+    Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
+      "quest level horizon is hidden on the Skills tab")
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
+    local horizonLabelAnchor = taskExplorerWindow.horizonLabel.anchors[1]
+    local horizonSliderAnchor = taskExplorerWindow.horizonSlider.anchors[1]
+    local questXPLabelAnchor = taskExplorerWindow.questXPFilterLabel.anchors[1]
+    local questXPSliderAnchor = taskExplorerWindow.questXPFilterSlider.anchors[1]
+    Harness.assertEqual(500, horizonLabelAnchor[4],
+      "levels-above-player remains on the right")
+    Harness.assertEqual(500, horizonSliderAnchor[4],
+      "levels-above-player slider remains on the right")
+    Harness.assertEqual(16, questXPLabelAnchor[4],
+      "minimum quest XP moves to the left")
+    Harness.assertEqual(16, questXPSliderAnchor[4],
+      "minimum quest XP slider moves to the left")
+    Harness.assertTrue(horizonSliderAnchor[5] < horizonLabelAnchor[5] - 12,
+      "the horizon slider is separated from its label")
+    local scrollTop = taskExplorerWindow.scroll.anchors[1]
+    Harness.assertEqual(taskExplorerWindow.columnHeader, scrollTop[2])
+    local scrollBottom = taskExplorerWindow.scroll.anchors[2]
+    Harness.assertEqual(taskExplorerWindow, scrollBottom[2])
+    Harness.assertEqual("BOTTOMRIGHT", scrollBottom[3])
+    Harness.assertEqual(44, scrollBottom[5],
+      "the task table ends above the bottom action controls")
     local scrollAnchor = taskExplorerWindow.scroll.anchors[2]
-    Harness.assertEqual(taskExplorerWindow.buildRouteButton, scrollAnchor[2])
-    Harness.assertEqual(0, scrollAnchor[4], "the checkbox does not narrow the task list")
-    Harness.assertTrue(scrollAnchor[5] > searchAnchor[5] + 22,
-      "task rows leave room for automatic optimization")
+    Harness.assertEqual("BOTTOMRIGHT", scrollAnchor[1])
     Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
+    taskExplorerWindow.tabs.route.scripts.OnClick()
+    Harness.assertTrue(taskExplorerWindow.routingOptionsPanel.shown,
+      "route settings are shown on their own page")
+    Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
+      "quest level horizon is hidden on the Route tab")
+    Harness.assertFalse(taskExplorerWindow.questXPFilterSlider.shown,
+      "minimum quest XP is hidden on the Route tab")
+    local routePanelAnchor = taskExplorerWindow.routingOptionsPanel.anchors[1]
+    local routePanelRightAnchor = taskExplorerWindow.routingOptionsPanel.anchors[2]
+    Harness.assertEqual(taskExplorerWindow, routePanelAnchor[2])
+    Harness.assertEqual(taskExplorerWindow, routePanelRightAnchor[2])
+    Harness.assertTrue(taskExplorerWindow.buildRouteButton.shown,
+      "the build action is at the bottom of the Route page")
+    Harness.assertTrue(taskExplorerWindow.tabs.quests.shown)
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
+    Harness.assertFalse(taskExplorerWindow.routingOptionsPanel.shown)
     local routeBuildCount = 0
     local routeBuildSnapshot
     local originalBuildRoute = flightToDo.RouteAnalysis.BuildRoute
@@ -1554,16 +1661,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Resume", taskExplorerWindow.buildRouteButton.text)
     taskExplorerWindow.buildRouteButton.scripts.OnClick()
     Harness.assertEqual(1, resumeCount)
-    local loadsBeforeToggle = taskLoadCount
-    taskExplorerWindow.autoOptimizeCheck:SetChecked(false)
-    taskExplorerWindow.autoOptimizeCheck.scripts.OnClick(taskExplorerWindow.autoOptimizeCheck)
-    Harness.assertFalse(targetOptions.autoOptimize)
-    Harness.assertFalse(taskExplorerWindow.autoOptimizeCheck:GetChecked())
-    Harness.assertEqual(0, cancelCount,
-      "automatic optimization does not cancel the retained search")
-    Harness.assertEqual(loadsBeforeToggle, taskLoadCount,
-      "automatic optimization does not reload task sources")
-    Harness.assertEqual("Pause", taskExplorerWindow.buildRouteButton.text)
     filterCheck:SetChecked(false)
     filterCheck.scripts.OnClick(filterCheck)
     Harness.assertEqual(1, cancelCount,
@@ -1643,15 +1740,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       return keys, count
     end
     local topRows, topCount = shownBulkRows()
-    Harness.assertTrue(topCount > 0 and topCount <= 20,
-      "only rows near the viewport are bound, got " .. topCount)
+    Harness.assertTrue(topCount > 0 and topCount <= 10,
+      "only ten rows near the viewport are bound, got " .. topCount)
     Harness.assertEqual(300 * 42, taskExplorerWindow.content.height,
       "the scroll child keeps the full list height")
     scrollOffset = 100 * 42
     taskExplorerWindow.scroll.scripts.OnVerticalScroll(taskExplorerWindow.scroll, scrollOffset)
     local scrolledRows, scrolledCount = shownBulkRows()
-    Harness.assertTrue(scrolledCount > 0 and scrolledCount <= 20,
-      "scrolling keeps the bound row count small, got " .. scrolledCount)
+    Harness.assertTrue(scrolledCount > 0 and scrolledCount <= 10,
+      "scrolling keeps ten or fewer rows bound, got " .. scrolledCount)
     for key in pairs(scrolledRows) do
       Harness.assertNil(topRows[key], "scrolling rebinds rows to later tasks: " .. key)
     end

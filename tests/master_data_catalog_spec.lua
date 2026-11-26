@@ -116,7 +116,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(snapshot.sources.wowTaxi)
     Harness.assertNil(snapshot.sources.books)
     Harness.assertNil(snapshot.taxiNodes)
-    Harness.assertEqual("Catalog node", snapshot.mapWiseNodes["501"].name)
+    Harness.assertNil(snapshot.mapWiseNodes)
     Harness.assertNil(snapshot.bookDefinitions)
     Harness.assertEqual(0, bookProviderReads)
 

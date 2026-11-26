@@ -7,7 +7,7 @@ end
 
 function Metrics:Observe(info, elapsedSeconds)
   local cost = info and tonumber(info.bestEstimatedSeconds or info.estimatedSeconds)
-  local expanded = info and tonumber(info.expandedStates)
+  local expanded = info and tonumber(info.totalExpandedStates or info.expandedStates)
   if not cost or not expanded or type(elapsedSeconds) ~= "number" then
     error("A solution requires its cost, expansion count, and elapsed time.", 0)
   end
@@ -22,8 +22,9 @@ function Metrics:Observe(info, elapsedSeconds)
 end
 
 function Metrics:Finish(info, elapsedSeconds)
-  if type(info) ~= "table" or type(info.expandedStates) ~= "number"
-    or type(elapsedSeconds) ~= "number" then
+  local expanded = type(info) == "table"
+    and tonumber(info.totalExpandedStates or info.expandedStates)
+  if type(info) ~= "table" or not expanded or type(elapsedSeconds) ~= "number" then
     error("The completed search requires its expansion count and elapsed time.", 0)
   end
   local proven = info.exact == true and self.best ~= nil
@@ -37,9 +38,9 @@ function Metrics:Finish(info, elapsedSeconds)
     first = self.first,
     best = self.best,
     firstOptimal = proven and self.best or nil,
-    proofExpandedStates = proven and info.expandedStates or nil,
+    proofExpandedStates = proven and expanded or nil,
     proofElapsedSeconds = proven and elapsedSeconds or nil,
-    searchedExpandedStates = info.expandedStates,
+    searchedExpandedStates = expanded,
     searchedElapsedSeconds = elapsedSeconds,
     improvements = self.improvements,
   }

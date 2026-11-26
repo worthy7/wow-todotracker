@@ -12,7 +12,6 @@ local EXTRA_OBJECTIVE_NPC_FIELDS = {
 
 local state = {
   status = "notStarted",
-  mapWiseNodes = {},
   mapWiseData = nil,
   mapWiseProvider = nil,
   sources = {
@@ -50,24 +49,6 @@ local function copyTable(source)
   return result
 end
 
-local function copyMapWiseNodes(data)
-  local nodes = {}
-  for nodeID, node in pairs(type(data) == "table" and data.nodes or {}) do
-    if type(node) == "table" then
-      nodes[tostring(nodeID)] = {
-        nodeID = tonumber(nodeID) or nodeID,
-        name = node.n,
-        zone = node.z,
-        faction = node.f,
-        continent = node.c,
-        x = node.x,
-        y = node.y,
-      }
-    end
-  end
-  return nodes
-end
-
 local function captureProviderCatalogs()
   local ports = ToDo.Ports
   local mapWise = type(ports) == "table" and ports.Get("mapwise")
@@ -77,14 +58,8 @@ local function captureProviderCatalogs()
     if dataOK and type(data) == "table" and type(data.nodes) == "table" then
       state.mapWiseData = data
       state.mapWiseProvider = mapWise
-      state.mapWiseNodes = copyMapWiseNodes(data)
       state.sources.mapWise = {
         status = "ready",
-        nodeCount = (function()
-          local count = 0
-          for _ in pairs(state.mapWiseNodes) do count = count + 1 end
-          return count
-        end)(),
       }
     else
       state.sources.mapWise.status = "unavailable"
@@ -466,7 +441,7 @@ function Catalog.GetQuestTaskData(questID)
   return plan
 end
 
-function Catalog.Initialize()
+function Catalog.Initialize(skipFlightPathReconciliation)
   if state.status ~= "notStarted" then
     return state.status ~= "failed", state.status
   end
@@ -474,7 +449,8 @@ function Catalog.Initialize()
   state.status = "loading"
   captureProviderCatalogs()
   local flightPaths = ToDo.FlightPathKnowledge
-  if type(flightPaths) == "table"
+  if skipFlightPathReconciliation ~= true
+    and type(flightPaths) == "table"
     and type(flightPaths.ReconcileTaskLevels) == "function" then
     local reconcileOK, taskLevelsOrError, taskLevelErrors =
       pcall(flightPaths.ReconcileTaskLevels)
@@ -512,7 +488,6 @@ function Catalog.GetSnapshot()
   return {
     status = state.status,
     revision = state.revision,
-    mapWiseNodes = state.mapWiseNodes,
     sources = {
       mapWise = state.sources.mapWise,
     },

@@ -11,11 +11,12 @@ local questCatalogProvider
 local questCatalogQuestie, questCatalogDB
 local getQuestCatalogProvider
 
-local TAB_ORDER = { "flight", "quests", "skills" }
+local TAB_ORDER = { "flight", "quests", "skills", "route" }
 local TAB_LABELS = {
   flight = "Flight",
   quests = "Quests",
-  skills = "Class skills",
+  skills = "Skills",
+  route = "Route",
 }
 local TAB_EMPTY_LABELS = {
   flight = "flight-path planner steps",
@@ -23,9 +24,16 @@ local TAB_EMPTY_LABELS = {
   skills = "class-skill planner steps",
 }
 local TAB_SOURCE_NOTES = {
-  flight = "Location-resolved steps from the current route-planner input snapshot",
-  quests = "Location-resolved steps from the current route-planner input snapshot",
+  flight = "Captured flight-master snapshots for this character",
+  quests = "Quest source settings used when loading planner tasks",
   skills = "Location-resolved steps from the current route-planner input snapshot",
+}
+local FLIGHT_CONTINENTS = {
+  { id = 1414, name = "Kalimdor" },
+  { id = 1415, name = "Eastern Kingdoms" },
+}
+local FLIGHT_STATUS_TEXTURES = {
+  discovered = "Interface\\RAIDFRAME\\ReadyCheck-Ready",
 }
 local STATUS_LABELS = {
   discovered = "Discovered",
@@ -39,6 +47,111 @@ local STATUS_LABELS = {
 
 local function wow()
   return type(ToDo.Ports) == "table" and ToDo.Ports.Get("wow")
+end
+
+local FLIGHT_MAP_CANDIDATES = { 1414, 1415, 1463, 1464 }
+local FLIGHT_MAP_NAMES = {
+  [1414] = "Kalimdor",
+  [1415] = "Eastern Kingdoms",
+  [1463] = "Eastern Kingdoms",
+  [1464] = "Kalimdor",
+}
+
+local function isFlightMapCandidate(mapID)
+  mapID = tonumber(mapID)
+  for _, candidate in ipairs(FLIGHT_MAP_CANDIDATES) do
+    if candidate == mapID then return true end
+  end
+  return false
+end
+
+local function continentHasMasters(continentData)
+  return type(continentData) == "table"
+    and type(continentData.masters) == "table"
+    and next(continentData.masters) ~= nil
+end
+
+local function mapName(mapID)
+  local game = wow()
+  local mapAPI = type(game) == "table" and game.C_Map
+  if type(mapAPI) == "table" and type(mapAPI.GetMapInfo) == "function" then
+    local ok, info = pcall(mapAPI.GetMapInfo, tonumber(mapID))
+    if ok and type(info) == "table" and type(info.name) == "string"
+      and info.name ~= "" then
+      return info.name
+    end
+  end
+  return FLIGHT_MAP_NAMES[tonumber(mapID)]
+end
+
+local function flightRowFactionAllowed(row)
+  if type(row) ~= "table" or row.faction == nil then return true end
+  local game = wow()
+  if type(game) ~= "table" or type(game.UnitFactionGroup) ~= "function" then
+    return true
+  end
+  local factionOK, playerFaction = pcall(game.UnitFactionGroup, "player")
+  if not factionOK or (playerFaction ~= "Alliance" and playerFaction ~= "Horde") then
+    return true
+  end
+
+  local factionEnum = type(game.Enum) == "table" and game.Enum.FlightPathFaction or nil
+  local neutralID = type(factionEnum) == "table" and factionEnum.Neutral or 0
+  local allianceID = type(factionEnum) == "table" and factionEnum.Alliance or 2
+  local hordeID = type(factionEnum) == "table" and factionEnum.Horde or 1
+  local nodeFaction = tonumber(row.faction) or row.faction
+  if nodeFaction == neutralID or nodeFaction == "Neutral" then return true end
+  if playerFaction == "Alliance" and nodeFaction == allianceID then return true end
+  if playerFaction == "Horde" and nodeFaction == hordeID then return true end
+  if type(nodeFaction) ~= "string" then return false end
+  nodeFaction = nodeFaction:upper()
+  if nodeFaction == "NEUTRAL" or nodeFaction == "N" then return true end
+  if playerFaction == "Alliance" then
+    return nodeFaction == "A" or nodeFaction == "ALLIANCE"
+  end
+  return nodeFaction == "H" or nodeFaction == "HORDE"
+end
+
+local function flightContinentDefinitions(profile)
+  local definitions = {}
+  for index, continent in ipairs(FLIGHT_CONTINENTS) do
+    definitions[index] = {
+      id = continent.id,
+      name = continent.name,
+      hasMasters = false,
+    }
+  end
+
+  local function consider(mapID, continentData)
+    mapID = tonumber(mapID)
+    if not mapID then return end
+    local name = mapName(mapID)
+    for index, continent in ipairs(definitions) do
+      if name == continent.name then
+        if not continent.hasMasters or continentHasMasters(continentData) then
+          continent.id = mapID
+          continent.hasMasters = continentHasMasters(continentData)
+        end
+        return
+      end
+    end
+  end
+
+  if type(profile) == "table" and type(profile.continents) == "table" then
+    for mapID, continentData in pairs(profile.continents) do
+      if isFlightMapCandidate(mapID) then consider(mapID, continentData) end
+    end
+  end
+  for _, mapID in ipairs(FLIGHT_MAP_CANDIDATES) do
+    consider(mapID)
+  end
+  if not definitions[1].hasMasters or not definitions[2].hasMasters then
+    for mapID, continentData in pairs(type(profile) == "table"
+      and profile.continents or {}) do
+      if not isFlightMapCandidate(mapID) then consider(mapID, continentData) end
+    end
+  end
+  return definitions
 end
 
 local function stringValue(value)
@@ -351,14 +464,10 @@ local function questXPInfo(questID, fallbackQuestLevel, activeObjectives, xpStat
   local turnIn
   if rewardXP ~= nil and finiteNumber(questLevel)
     and questLevel >= 1 and questLevel <= 100 and xpState then
-    local multiplier = type(projection.QuestieMultiplier) == "function"
-      and projection.QuestieMultiplier(
-        questID, rewardXP, questLevel, xpState.level, xpState.maxLevel) or 1
     turnIn = {
       kind = "turnin",
       questXPBase = rewardXP,
       questXPLevel = questLevel,
-      questXPMultiplier = multiplier,
     }
     stops[#stops + 1] = turnIn
   end
@@ -547,15 +656,6 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
   end
 
   local goals = type(plan.goals) == "table" and plan.goals or {}
-  local siblingLocations = {}
-  for index, goal in ipairs(goals) do
-    local points = mapPoints(goal)
-    local info = type(objectivePointInfo) == "table" and objectivePointInfo[goal]
-    if #points == 0 and type(info) == "table" then points = info.points or {} end
-    if #points > 0 then
-      siblingLocations[#siblingLocations + 1] = { index = index, points = points }
-    end
-  end
   local usedObjectives = {}
   if #goals > 0 then
     for index, goal in ipairs(goals) do
@@ -565,16 +665,9 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
         if #points == 0 and type(pointInfo) == "table" then
           points = pointInfo.points or {}
         end
-        local assumedSibling = false
-        if #points == 0 then
-          points = ToDo.QuestObjectiveRules.SiblingObjectivePoints(siblingLocations, index)
-          assumedSibling = #points > 0
-        end
         local name = questRecordLabel(goal, "Objective " .. tostring(index))
         local label = "Objective: " .. name
-        if assumedSibling then
-          label = label .. " (approximate; near another quest objective)"
-        elseif #points > 1 then
+        if #points > 1 then
           label = label .. " (" .. tostring(#points) .. " locations; Map opens the first)"
         elseif #points == 0 then
           label = label .. " (no map location)"
@@ -1111,6 +1204,7 @@ local function forceWorldMap(game, mapFrame, mapAPI, mapID)
 end
 
 local window
+local windowBuilding = false
 
 local function inCombat(game)
   local checker = type(game) == "table" and game.InCombatLockdown or InCombatLockdown
@@ -1506,13 +1600,13 @@ end
 
 Explorer.FilterQuestRows = filterQuestRows
 
-local activeTab = "flight"
+local activeTab = "quests"
 local rowFrames = {}
 local blacklistWindow
 local showBlacklist
 local ROW_HEIGHT = 42
--- Only rows near the viewport are bound to pooled frames.
-local VIEWPORT_MARGIN_ROWS = 4
+-- Only ten rows are bound to pooled frames at a time.
+local MAX_VISIBLE_ROWS = 10
 local FALLBACK_VIEW_HEIGHT = 800
 local visibleList = { rows = {} }
 local plannerRows, plannerInputSnapshot, lastWarning, lastError, lastRefreshedAt
@@ -1601,10 +1695,15 @@ local function updateTabs()
   for _, tabID in ipairs(TAB_ORDER) do
     local button = window.tabs[tabID]
     if button then
+      button:SetShown(true)
       colorText(button.label, tabID == activeTab
         and { 0.45, 0.9, 0.8 } or { 0.82, 0.85, 0.88 })
     end
   end
+end
+
+local function isRouteTab()
+  return activeTab == "route"
 end
 
 local function currentTargetGoalOptions()
@@ -1616,7 +1715,7 @@ local function currentTargetGoalOptions()
   end
   return {
     planTarget = { mode = ToDo.PlanTarget.ALL_TASKS, level = ToDo.PlanTarget.DEFAULT_LEVEL },
-    constraints = { planningHorizonLevels = 4 },
+    constraints = { planningHorizonLevels = 0, minimumQuestXPPercent = 0 },
   }
 end
 
@@ -1636,30 +1735,69 @@ end
 
 local function updateTargetOptions()
   if not window then return false end
+  local taskPage = not isRouteTab()
+  local questPage = activeTab == "quests"
   local options = currentTargetGoalOptions()
   local target = ToDo.PlanTarget.Normalize(options.planTarget)
   local constraints = ToDo.RouteConstraints.Normalize(options.constraints)
   local levelMode = target.mode == ToDo.PlanTarget.REACH_LEVEL
+  local function setSliderTitle(slider, fallback, text)
+    local title = slider.Text
+    if (type(title) == "table" or type(title) == "userdata")
+      and type(title.SetText) == "function" then
+      title:SetText(text)
+      fallback:Hide()
+    else
+      fallback:SetText(text)
+      fallback:Show()
+    end
+  end
+  local function setSliderEndLabel(slider, name, text)
+    local label = slider[name]
+    if (type(label) == "table" or type(label) == "userdata")
+      and type(label.SetText) == "function" then
+      label:SetText(text)
+    end
+  end
   window.allTasksRadio:SetChecked(not levelMode)
   window.reachLevelRadio:SetChecked(levelMode)
   if not window.targetLevelInput:HasFocus() then
     window.targetLevelInput:SetText(tostring(target.level))
   end
-  if not window.horizonInput:HasFocus() then
-    window.horizonInput:SetText(tostring(constraints.planningHorizonLevels))
+  window.horizonSlider:SetValue(constraints.planningHorizonLevels)
+  local xpPercent = constraints.minimumQuestXPPercent
+  local xpIndex = 1
+  for index, percent in ipairs(ToDo.RouteConstraints.MinimumQuestXPPercentages) do
+    if percent == xpPercent then xpIndex = index end
   end
+  window.questXPFilterSlider:SetValue(xpIndex)
+  local xpLabel =
+    xpPercent == 0 and "Minimum quest XP rate: All"
+      or "Minimum quest XP rate: " .. tostring(xpPercent) .. "%"
   if levelMode then
-    window.horizonLabel:SetText(
+    setSliderTitle(window.horizonSlider, window.horizonLabel,
       "Quest data window: automatic through level " .. tostring(target.level))
-    window.horizonInput:Hide()
+    window.horizonSlider:Hide()
+    setSliderTitle(window.questXPFilterSlider, window.questXPFilterLabel, xpLabel)
+    window.questXPFilterLabel:Hide()
+    window.questXPFilterSlider:Hide()
     window.targetDescription:SetText(
       "All task sources are considered; eligible tasks are optional, and planning stops at the target level.")
   else
-    window.horizonLabel:SetText("Quest data window: player level +")
-    window.horizonInput:Show()
+    setSliderTitle(window.horizonSlider, window.horizonLabel,
+      "Levels above player: " .. tostring(constraints.planningHorizonLevels))
+    setSliderTitle(window.questXPFilterSlider, window.questXPFilterLabel, xpLabel)
+    window.horizonLabel:Show()
+    window.questXPFilterLabel:Show()
+    window.horizonSlider:Show()
+    window.questXPFilterSlider:Show()
     window.targetDescription:SetText(
       "Every task from the selected sources is required. The route minimizes estimated total time.")
   end
+  setSliderEndLabel(window.horizonSlider, "Low", "-5")
+  setSliderEndLabel(window.horizonSlider, "High", "+5")
+  setSliderEndLabel(window.questXPFilterSlider, "Low", "All")
+  setSliderEndLabel(window.questXPFilterSlider, "High", "100%")
   if plannerSnapshotLoading then
     window.allTasksRadio:Disable()
     window.reachLevelRadio:Disable()
@@ -1669,32 +1807,47 @@ local function updateTargetOptions()
   end
   if levelMode and not plannerSnapshotLoading then window.targetLevelInput:Enable()
   else window.targetLevelInput:Disable() end
-  if levelMode or plannerSnapshotLoading then window.horizonInput:Disable()
-  else window.horizonInput:Enable() end
-  local grouping = ToDo.RouteSettings.NormalizeTaskGrouping(options.taskGrouping)
-  for _, mode in ipairs(ToDo.RouteSettings.TaskGroupingModes) do
-    if mode.id == grouping then
-      window.taskGroupingButton:SetText("Task grouping: " .. mode.label)
-    end
+  if levelMode or plannerSnapshotLoading then
+    window.horizonSlider:Disable()
+    window.questXPFilterSlider:Disable()
+  else
+    window.horizonSlider:Enable()
+    window.questXPFilterSlider:Enable()
   end
-  if plannerSnapshotLoading then window.taskGroupingButton:Disable()
-  else window.taskGroupingButton:Enable() end
   local itemSources = ToDo.RouteSettings.NormalizeQuestObjectiveFallback(
     options.questObjectiveFallback)
-  for _, option in ipairs(ToDo.RouteSettings.QuestObjectiveFallbacks) do
-    if option.id == itemSources then
-      window.itemSourcesButton:SetText("Items: " .. option.label)
+  window.itemSourceDropdown:SetSelection(itemSources)
+  window.itemSourceDropdown:SetSelectionEnabled(not plannerSnapshotLoading)
+  for _, control in ipairs({
+      window.allTasksRadio, window.reachLevelRadio, window.targetLevelInput,
+      window.targetDescription, window.editHint, window.routeOptionsPanel,
+    }) do
+    control:SetShown(taskPage)
+  end
+  window.horizonLabel:SetShown(taskPage and questPage)
+  window.horizonSlider:SetShown(taskPage and questPage and not levelMode)
+  window.questXPFilterLabel:SetShown(taskPage and questPage and not levelMode)
+  window.questXPFilterSlider:SetShown(taskPage and questPage and not levelMode)
+  local function positionGroup(parent, radios, modes, x, y)
+    local offset = x
+    for _, mode in ipairs(modes) do
+      local radio = radios[mode.id or mode.seconds]
+      radio:ClearAllPoints()
+      radio:SetPoint("TOPLEFT", parent, "TOPLEFT", offset, y)
+      offset = offset + 22 + radio.labelWidth + 10
     end
   end
-  window.itemSourcesButton:SetShown(activeTab == "quests")
-  window.itemSourcesButton:SetEnabled(not plannerSnapshotLoading)
-  window.autoOptimizeCheck:SetChecked(options.autoOptimize ~= false)
+  window.itemSourceHeading:SetShown(taskPage and activeTab == "quests")
+  window.itemSourceDropdown:SetShown(taskPage and activeTab == "quests")
+  window.routeOptionsPanel:SetHeight(52)
   return levelMode
 end
 
 local function updateGoalFilters()
   local levelMode = updateTargetOptions()
-  local options = ToDo.GoalFilters.GetExplorerOptions(activeTab)
+  local taskPage = not isRouteTab()
+  local flightPage = activeTab == "flight"
+  local options = taskPage and ToDo.GoalFilters.GetExplorerOptions(activeTab) or {}
   local perRow = 4
   local cellWidth = math.max(150, (window.filterPanel:GetWidth() - 12) / perRow)
   local rowCount = levelMode and 0 or math.max(1, math.ceil(#options / perRow))
@@ -1737,25 +1890,72 @@ local function updateGoalFilters()
 
   local filterHeight = rowCount * 24
   window.filterPanel:SetHeight(filterHeight)
-  window.filterPanel:SetShown(not levelMode)
+  window.filterPanel:SetShown(taskPage and not levelMode and not flightPage)
   window.refreshButton:ClearAllPoints()
-  window.refreshButton:SetPoint("TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -6)
-  local headerOffset = 238 + filterHeight
+  window.refreshButton:SetPoint("TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -8)
+  window.sourceNote:ClearAllPoints()
+  window.sourceNote:SetPoint("TOPLEFT", window.refreshButton, "BOTTOMLEFT", 0, -6)
+  window.sourceNote:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  window.sourceNote:SetWordWrap(true)
+  window.sourceNote:SetHeight(16)
+  window.status:ClearAllPoints()
+  window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
+  window.status:SetHeight(22)
+  window.questSearch:ClearAllPoints()
+  window.questSearch:SetPoint("TOPRIGHT", window.sourceNote, "BOTTOMRIGHT", 0, -4)
+  window.questSearchLabel:ClearAllPoints()
+  window.questSearchLabel:SetPoint("RIGHT", window.questSearch, "LEFT", -8, 0)
   window.columnHeader:ClearAllPoints()
-  window.columnHeader:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -headerOffset)
+  window.columnHeader:SetPoint("TOPLEFT", window.status, "BOTTOMLEFT", 0, -6)
   window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
   window.scroll:ClearAllPoints()
-  window.scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -(headerOffset + 24))
-  window.scroll:SetPoint("BOTTOMRIGHT", window.buildRouteButton, "TOPRIGHT", 0, 36)
+  window.scroll:SetPoint("TOPLEFT", window.columnHeader, "BOTTOMLEFT", 0, -4)
+  window.scroll:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -28, 44)
 
   for _, button in pairs(window.probeButtons) do button:Hide() end
-  window.viewBlacklistButton:SetShown(activeTab == "quests")
+  window.viewBlacklistButton:SetShown(taskPage and activeTab == "quests")
   local catalog = ToDo.MasterDataCatalog
   local snapshot = type(catalog) == "table" and catalog.GetSnapshot()
   local status = type(snapshot) == "table" and snapshot.status or "notStarted"
   window.loadAllButton:SetShown(status == "notStarted")
   window.loadAllButton:SetEnabled(status ~= "loading")
   window.loadAllButton:SetText(status == "loading" and "Loading..." or "Load all")
+  window.refreshButton:SetShown(taskPage and not flightPage)
+  window.sourceNote:SetShown(taskPage and not flightPage)
+  window.questSearch:SetShown(false)
+  window.questSearchLabel:SetShown(false)
+  local showTaskTable = taskPage and not flightPage and activeTab ~= "quests"
+  window.columnHeader:SetShown(showTaskTable)
+  window.scroll:SetShown(showTaskTable)
+  window.loadAllButton:SetShown(taskPage and not flightPage and status == "notStarted")
+  window.abandonButton:SetShown(showTaskTable)
+  window.buildRouteButton:SetShown(isRouteTab())
+  window.routePageNote:SetShown(isRouteTab())
+  window.routingOptionsPanel:SetShown(isRouteTab())
+  window.flightMap:SetShown(flightPage)
+  window.viewBlacklistButton:SetShown(taskPage and activeTab == "quests")
+  for _, control in ipairs({
+      window.allTasksRadio, window.reachLevelRadio, window.targetLevelInput,
+      window.targetDescription, window.editHint, window.routeOptionsPanel,
+    }) do
+    control:SetShown(taskPage and not flightPage)
+  end
+  if not isRouteTab() then
+    window.routePageNote:Hide()
+  else
+    window.routePageNote:SetText(
+      "Route settings control how the planner searches and evaluates the loaded tasks.")
+    window.routePageNote:Show()
+    window.status:ClearAllPoints()
+    window.status:SetPoint("TOPLEFT", window.routePageNote, "BOTTOMLEFT", 0, -4)
+    window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+    window.routingOptionsPanel:ClearAllPoints()
+    window.routingOptionsPanel:SetPoint(
+      "TOPLEFT", window, "TOPLEFT", 16, -140)
+    window.routingOptionsPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT", -16, -140)
+    window.routingOptionsPanel:SetHeight(500)
+  end
 end
 
 local function currentAbandonRecommendation(questID)
@@ -1925,7 +2125,7 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
 end
 
 local function updatePlanStatus()
-  if not window then return end
+  if not window or windowBuilding then return end
   updateTargetOptions()
   local reason
   local staleness = ToDo.RouteStaleness
@@ -2397,9 +2597,9 @@ local function layoutVisibleRows()
     and window.scroll:GetVerticalScroll())) or 0
   local viewHeight = tonumber((window.scroll:GetHeight()))
   if not viewHeight or viewHeight <= 0 then viewHeight = FALLBACK_VIEW_HEIGHT end
-  local first = math.max(1, math.floor(offset / ROW_HEIGHT) + 1 - VIEWPORT_MARGIN_ROWS)
-  local last = math.min(#rows,
-    math.ceil((offset + viewHeight) / ROW_HEIGHT) + VIEWPORT_MARGIN_ROWS)
+  local first = math.max(1, math.floor(offset / ROW_HEIGHT) + 1)
+  local last = math.min(#rows, first + MAX_VISIBLE_ROWS - 1,
+    math.ceil((offset + viewHeight) / ROW_HEIGHT))
   local slot = 0
   for index = first, last do
     slot = slot + 1
@@ -2421,8 +2621,396 @@ local function setPlannerRowsError(rowsError)
   lastRefreshedAt = nil
 end
 
+local function profileFlightRows(profile)
+  if type(profile) ~= "table" or type(profile.continents) ~= "table" then return {} end
+  local game = wow()
+  local stateEnum = type(game) == "table" and type(game.Enum) == "table"
+    and game.Enum.FlightPathState or {}
+  local currentState = type(stateEnum) == "table" and stateEnum.Current or 0
+  local reachableState = type(stateEnum) == "table" and stateEnum.Reachable or 1
+  local unreachableState = type(stateEnum) == "table" and stateEnum.Unreachable or 2
+  local rows, byID = {}, {}
+  for continentID, continentData in pairs(profile.continents) do
+    for _, snapshot in pairs(type(continentData) == "table"
+      and continentData.masters or {}) do
+      local nodeIDs = {}
+      for nodeID in pairs(type(snapshot) == "table" and snapshot.states or {}) do
+        nodeIDs[tostring(nodeID)] = nodeID
+      end
+      for nodeID in pairs(type(snapshot) == "table" and snapshot.nodes or {}) do
+        nodeIDs[tostring(nodeID)] = nodeID
+      end
+      for key, nodeID in pairs(nodeIDs) do
+        local metadata = type(snapshot) == "table" and type(snapshot.nodes) == "table"
+          and (snapshot.nodes[key] or snapshot.nodes[nodeID]) or {}
+        local saved = type(profile.nodes) == "table"
+          and (profile.nodes[key] or profile.nodes[nodeID])
+        local status = type(saved) == "table" and saved.status
+        local state = type(snapshot.states) == "table"
+          and (snapshot.states[key] or snapshot.states[nodeID])
+        if status ~= "discovered" and status ~= "notDiscovered" then
+          if state == currentState or state == reachableState then
+            status = "discovered"
+          elseif state == unreachableState then
+            status = "notDiscovered"
+          else
+            status = "unknown"
+          end
+        end
+        local row = byID[tostring(nodeID)]
+        if not row then
+          row = {
+            id = tonumber(nodeID) or nodeID,
+            continentID = tonumber(continentID),
+            name = type(metadata) == "table" and metadata.name or nil,
+            location = type(metadata) == "table" and metadata.name
+              or ("Flight path #" .. tostring(nodeID)),
+            faction = type(metadata) == "table" and metadata.faction or nil,
+            status = status,
+            storedStatus = status,
+            source = type(saved) == "table" and saved.source or "taxiMap",
+            locations = type(metadata) == "table" and metadata.locations or {},
+          }
+          byID[tostring(nodeID)] = row
+          rows[#rows + 1] = row
+        elseif row.status ~= "discovered" and status == "discovered" then
+          row.status = status
+          row.storedStatus = status
+        end
+      end
+    end
+  end
+  return rows
+end
+
+local function activeSavedFlightProfile()
+  if type(FlowUpPlannerDB) ~= "table"
+    or type(FlowUpPlannerDB.flightPathKnowledge) ~= "table" then
+    return nil
+  end
+  local game = wow()
+  local key
+  if type(game) == "table" and type(game.UnitGUID) == "function" then
+    local ok, guid = pcall(game.UnitGUID, "player")
+    if ok and type(guid) == "string" and guid ~= "" then key = guid end
+  end
+  if not key then return nil end
+  local profile = FlowUpPlannerDB.flightPathKnowledge[key]
+  return type(profile) == "table" and profile or nil
+end
+
+local function profileNodeContinents(profile)
+  local result = {}
+  if type(profile) ~= "table" or type(profile.continents) ~= "table" then return result end
+  local function collect(onlyCandidates)
+    for continentID, continentData in pairs(profile.continents) do
+      local numericID = tonumber(continentID)
+      if numericID and (not onlyCandidates or isFlightMapCandidate(numericID)) then
+        for _, snapshot in pairs(type(continentData) == "table"
+          and continentData.masters or {}) do
+          for nodeID in pairs(type(snapshot) == "table" and snapshot.states or {}) do
+            if onlyCandidates or not result[tostring(nodeID)] then
+              result[tostring(nodeID)] = numericID
+            end
+          end
+          for nodeID in pairs(type(snapshot) == "table" and snapshot.nodes or {}) do
+            if onlyCandidates or not result[tostring(nodeID)] then
+              result[tostring(nodeID)] = numericID
+            end
+          end
+        end
+      end
+    end
+  end
+  collect(true)
+  collect(false)
+  return result
+end
+
+local function renderFlightMapArt(card, mapID, width, height)
+  local game = wow()
+  local mapAPI = type(game) == "table" and game.C_Map
+  if type(mapAPI) ~= "table"
+    or type(mapAPI.GetMapArtLayers) ~= "function"
+    or type(mapAPI.GetMapArtLayerTextures) ~= "function" then
+    return false
+  end
+  local layersOK, layers = pcall(mapAPI.GetMapArtLayers, mapID)
+  if not layersOK or type(layers) ~= "table" then return false end
+  local selected
+  for index, layer in ipairs(layers) do
+    local layerWidth = tonumber(layer.layerWidth)
+    local layerHeight = tonumber(layer.layerHeight)
+    local tileWidth = tonumber(layer.tileWidth)
+    local tileHeight = tonumber(layer.tileHeight)
+    if layerWidth and layerHeight and tileWidth and tileHeight
+      and tileWidth > 0 and tileHeight > 0
+      and math.ceil(layerWidth / tileWidth) * math.ceil(layerHeight / tileHeight) <= 64
+      and (not selected or layerWidth > selected.layerWidth) then
+      selected = {
+        index = index, layerWidth = layerWidth, layerHeight = layerHeight,
+        tileWidth = tileWidth, tileHeight = tileHeight,
+      }
+    end
+  end
+  if not selected then return false end
+  local filesOK, files = pcall(mapAPI.GetMapArtLayerTextures, mapID, selected.index)
+  if not filesOK or type(files) ~= "table" then return false end
+  local mapTop, mapHeight = 38, math.max(1, height - 46)
+  local columns = math.ceil(selected.layerWidth / selected.tileWidth)
+  local rows = math.ceil(selected.layerHeight / selected.tileHeight)
+  local tileIndex = 0
+  for row = 0, rows - 1 do
+    for column = 0, columns - 1 do
+      tileIndex = tileIndex + 1
+      local file = files[tileIndex]
+      local texture = card.mapTiles[tileIndex]
+      if file then
+        if not texture then
+          texture = card:CreateTexture(nil, "ARTWORK")
+          card.mapTiles[tileIndex] = texture
+        end
+        local tileWidth = math.min(selected.tileWidth,
+          selected.layerWidth - column * selected.tileWidth)
+        local tileHeight = math.min(selected.tileHeight,
+          selected.layerHeight - row * selected.tileHeight)
+        texture:SetTexture(file)
+        texture:SetTexCoord(0, tileWidth / selected.tileWidth,
+          0, tileHeight / selected.tileHeight)
+        texture:ClearAllPoints()
+        texture:SetPoint("TOPLEFT", card, "TOPLEFT",
+          column * width / columns,
+          -(mapTop + row * mapHeight / rows))
+        texture:SetSize(
+          tileWidth / selected.layerWidth * width,
+          tileHeight / selected.layerHeight * mapHeight)
+        texture:Show()
+      elseif texture then
+        texture:Hide()
+      end
+    end
+  end
+  for index = tileIndex + 1, #card.mapTiles do card.mapTiles[index]:Hide() end
+  return true
+end
+
+local function renderFlightPage()
+  local rows, snapshotError
+  local flightState = ToDo.FlightPathKnowledge
+  if type(flightState) == "table" and type(flightState.GetSnapshot) == "function" then
+    rows, snapshotError = flightState.GetSnapshot()
+  else
+    snapshotError = "Flight-path state is unavailable."
+  end
+  rows = type(rows) == "table" and rows or {}
+  local profile = activeSavedFlightProfile()
+    or type(flightState) == "table"
+    and type(flightState.GetProfile) == "function"
+    and flightState.GetProfile() or {}
+  if #rows == 0 and type(flightState) == "table"
+    and type(flightState.BuildSnapshot) == "function" then
+    local rebuilt, rebuildError = flightState.BuildSnapshot(profile)
+    if type(rebuilt) == "table" and #rebuilt > 0 then
+      rows = rebuilt
+      snapshotError = nil
+    elseif snapshotError == nil then
+      snapshotError = rebuildError
+    end
+  end
+  if #rows == 0 then rows = profileFlightRows(profile) end
+  local continents = type(profile) == "table" and profile.continents or {}
+  local continentDefinitions = flightContinentDefinitions(profile)
+  local nodeContinents = profileNodeContinents(profile)
+  local function groupRows(candidateRows)
+    local grouped = {}
+    local groupedKeys = {}
+    local function markerKey(row)
+      local point = type(row) == "table" and type(row.locations) == "table"
+        and row.locations[1]
+      local mapID = tonumber(point and point.mapID)
+      local x = tonumber(point and point.x)
+      local y = tonumber(point and point.y)
+      if mapID and x and y then
+        return string.format("%d:%.6f:%.6f", mapID, x, y)
+      end
+      return "id:" .. tostring(row.id)
+    end
+    local function preferredRow(candidate, existing)
+      local candidateLegacy = tostring(candidate.name or ""):lower():match("^zzold") ~= nil
+      local existingLegacy = tostring(existing.name or ""):lower():match("^zzold") ~= nil
+      if candidateLegacy ~= existingLegacy then return not candidateLegacy end
+      local statusRank = { notDiscovered = 1, unknown = 2, discovered = 3 }
+      local candidateRank = statusRank[candidate.status] or 0
+      local existingRank = statusRank[existing.status] or 0
+      if candidateRank ~= existingRank then return candidateRank > existingRank end
+      return tostring(candidate.name or "") < tostring(existing.name or "")
+    end
+    for _, row in ipairs(candidateRows) do
+      if flightRowFactionAllowed(row) then
+        local continentID = tonumber(row.continentID)
+        local capturedContinentID = nodeContinents[tostring(row.id)]
+        if capturedContinentID then continentID = capturedContinentID end
+        if continentID then
+          local targetID = continentID
+          local rowContinentName = mapName(continentID)
+          for _, continent in ipairs(continentDefinitions) do
+            if rowContinentName == continent.name then
+              targetID = continent.id
+              break
+            end
+          end
+          grouped[targetID] = grouped[targetID] or {}
+          groupedKeys[targetID] = groupedKeys[targetID] or {}
+          local key = markerKey(row)
+          local existingIndex = groupedKeys[targetID][key]
+          if existingIndex then
+            local existing = grouped[targetID][existingIndex]
+            if preferredRow(row, existing) then
+              grouped[targetID][existingIndex] = row
+            end
+          else
+            groupedKeys[targetID][key] = #grouped[targetID] + 1
+            grouped[targetID][#grouped[targetID] + 1] = row
+          end
+        end
+      end
+    end
+    return grouped
+  end
+  local byContinent = groupRows(rows)
+  local visibleRows = false
+  for _, continent in ipairs(continentDefinitions) do
+    if type(byContinent[continent.id]) == "table"
+      and #byContinent[continent.id] > 0 then
+      visibleRows = true
+      break
+    end
+  end
+  if not visibleRows then
+    local fallbackRows = profileFlightRows(profile)
+    if #fallbackRows > 0 then
+      rows = fallbackRows
+      byContinent = groupRows(rows)
+    end
+  end
+  local mapWidth = math.max(1, tonumber(window.flightMap:GetWidth() or 0) or 880)
+  local mapHeight = math.max(1, tonumber(window.flightMap:GetHeight() or 0) or 560)
+  local gap = 12
+  local cardWidth = math.floor((mapWidth - gap) / 2)
+  for index, continent in ipairs(continentDefinitions) do
+    local card = window.flightContinents[index]
+    card:ClearAllPoints()
+    card:SetPoint("TOPLEFT", window.flightMap, "TOPLEFT",
+      index == 1 and 0 or cardWidth + gap, 0)
+    card:SetSize(cardWidth, mapHeight)
+    if type(card.SetBackdropColor) == "function" then
+      if index == 1 then
+        card:SetBackdropColor(0.03, 0.14, 0.10, 0.98)
+      else
+        card:SetBackdropColor(0.04, 0.08, 0.18, 0.98)
+      end
+    elseif card.bg and type(card.bg.SetColorTexture) == "function" then
+      if index == 1 then
+        card.bg:SetColorTexture(0.03, 0.14, 0.10, 0.98)
+      else
+        card.bg:SetColorTexture(0.04, 0.08, 0.18, 0.98)
+      end
+    end
+    renderFlightMapArt(card, continent.id, cardWidth, mapHeight)
+    local continentData = type(continents) == "table" and continents[tostring(continent.id)]
+      or nil
+    if type(continentData) ~= "table" and type(continents) == "table" then
+      continentData = continents[continent.id]
+    end
+    local known = continentHasMasters(continentData)
+    card.title:SetText(continent.name)
+    card.question:SetShown(not known)
+    local continentRows = byContinent[continent.id] or {}
+    card.empty:SetShown(#continentRows == 0 and known)
+    if #continentRows == 0 and known then
+      card.empty:SetText("Captured flight-master rows are unavailable.")
+    end
+    local markers = card.markers
+    for markerIndex, row in ipairs(continentRows) do
+      local marker = markers[markerIndex]
+      if not marker then
+        marker = CreateFrame("Button", nil, card)
+        local cardFrameLevel = type(card.GetFrameLevel) == "function"
+          and card:GetFrameLevel() or nil
+        cardFrameLevel = tonumber(cardFrameLevel or 0)
+        if cardFrameLevel and type(marker.SetFrameLevel) == "function" then
+          marker:SetFrameLevel(cardFrameLevel + 2)
+        end
+        marker.icon = marker:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        marker.icon:SetPoint("CENTER", marker, "CENTER", 0, 0)
+        marker.icon:SetWidth(20)
+        marker.iconTexture = marker:CreateTexture(nil, "OVERLAY")
+        marker.iconTexture:SetPoint("CENTER", marker, "CENTER", 0, 0)
+        marker.iconTexture:SetSize(16, 16)
+        marker.iconTexture:Hide()
+        marker.name = marker:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        marker.name:SetPoint("CENTER", marker, "CENTER", 0, 0)
+        marker.name:SetJustifyH("LEFT")
+        marker.name:SetWordWrap(false)
+        marker.name:Hide()
+        colorText(marker.icon, { 0.9, 0.9, 0.9 })
+        colorText(marker.name, { 1, 1, 1 })
+        marker:SetScript("OnEnter", function(self)
+          GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+          GameTooltip:AddLine(self.row.name or self.row.location or "Flight master", 1, 1, 1)
+          GameTooltip:AddLine(STATUS_LABELS[self.row.status] or "Unknown", 0.8, 0.8, 0.8)
+          GameTooltip:Show()
+        end)
+        marker:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        markers[markerIndex] = marker
+      end
+      local point = type(row.locations) == "table" and row.locations[1]
+      local x = tonumber(point and point.x)
+      local y = tonumber(point and point.y)
+      if not x or x < 0 or x > 1 then
+        x = 0.08 + ((markerIndex - 1) % 10) * 0.09
+      end
+      if not y or y < 0 or y > 1 then
+        y = 0.08 + math.floor((markerIndex - 1) / 10) * 0.08
+      end
+      marker:SetSize(22, 22)
+      marker:ClearAllPoints()
+      marker:SetPoint("TOPLEFT", card, "TOPLEFT",
+        x * cardWidth - 11, -(38 + y * math.max(1, mapHeight - 46) - 11))
+      marker.row = row
+      local iconTexture = FLIGHT_STATUS_TEXTURES[row.status]
+      if iconTexture then
+        marker.icon:SetText("")
+        marker.iconTexture:SetTexture(iconTexture)
+        marker.iconTexture:Show()
+      else
+        marker.iconTexture:Hide()
+        marker.icon:SetText(row.status == "notDiscovered" and "!" or "?")
+      end
+      marker.name:SetText(row.name or row.location or ("Flight master #" .. tostring(row.id)))
+      marker:SetScript("OnClick", function()
+        local opened, reason = Explorer.ShowOnMap(row.id)
+        if opened == false and window.status then
+          window.status:SetText(tostring(reason or "Could not open the flight-master location."))
+        end
+      end)
+      marker:Show()
+    end
+    for markerIndex = #continentRows + 1, #markers do
+      markers[markerIndex]:Hide()
+    end
+    card:Show()
+  end
+  if snapshotError and window.flightError then
+    window.flightError:SetText(tostring(snapshotError))
+    window.flightError:Show()
+  elseif window.flightError then
+    window.flightError:Hide()
+  end
+end
+
 render = function()
-  if not window then return end
+  if not window or windowBuilding then return end
   if pendingRowsSnapshot then
     if not window:IsShown() then return end
     local rows, rowsError = plannerRowsByTab(pendingRowsSnapshot)
@@ -2431,22 +3019,28 @@ render = function()
   end
   updateTabs()
   updateGoalFilters()
+  if activeTab == "flight" then
+    renderFlightPage()
+    return
+  end
+  if isRouteTab() then
+    updatePlanStatus()
+    return
+  end
   local isQuestPage = activeTab == "quests"
-  if isQuestPage then
-    window.questSearchLabel:Show()
-    window.questSearch:Show()
-  else
-    window.questSearchLabel:Hide()
-    window.questSearch:Hide()
-    window.questSearch:ClearFocus()
-  end
+  window.questSearchLabel:Hide()
+  window.questSearch:Hide()
+  window.questSearch:ClearFocus()
   window.status:ClearAllPoints()
-  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -176)
-  if isQuestPage then
-    window.status:SetPoint("RIGHT", window.questSearchLabel, "LEFT", -8, 0)
-  else
-    window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
-  end
+  window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
+  window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  window.columnHeader:ClearAllPoints()
+  window.columnHeader:SetPoint("TOPLEFT", window.status, "BOTTOMLEFT", 0, -6)
+  window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
+  window.scroll:ClearAllPoints()
+  window.scroll:SetPoint("TOPLEFT", window.columnHeader, "BOTTOMLEFT", 0, -4)
+  window.scroll:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -28, 44)
   local columns = TAB_COLUMNS[activeTab]
   local layout = layoutColumns(columns)
   updateColumnHeaders(columns, layout)
@@ -2776,18 +3370,101 @@ showBlacklist = function()
   blacklistWindow:Raise()
 end
 
+local function createRadioGroup(parent, modes, x, y, onSelect)
+  local radios = {}
+  local offset = x
+  for index, mode in ipairs(modes) do
+    local value = mode.id or mode.seconds
+    local radio = CreateFrame("CheckButton", nil, parent, "UIRadioButtonTemplate")
+    radio:SetSize(22, 22)
+    radio:SetPoint("TOPLEFT", parent, "TOPLEFT", offset, y)
+    radio.label = radio:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    radio.label:SetPoint("LEFT", radio, "RIGHT", 1, 0)
+    radio.label:SetText(mode.label)
+    local measuredWidth = type(radio.label.GetStringWidth) == "function"
+      and radio.label:GetStringWidth()
+    local labelWidth = type(measuredWidth) == "number" and measuredWidth > 0
+      and measuredWidth
+      or #mode.label * 7
+    radio.label:SetWidth(labelWidth)
+    radio.labelWidth = labelWidth
+    radio:SetScript("OnClick", function()
+      onSelect(value)
+    end)
+    radios[value] = radio
+    offset = offset + 22 + labelWidth + 10
+  end
+  return radios
+end
+
+local function createSelectionDropdown(parent, modes, width, onSelect)
+  local dropdown = CreateFrame("Frame", nil, parent, "UIDropDownMenuTemplate")
+  if type(UIDropDownMenu_SetWidth) == "function" then
+    UIDropDownMenu_SetWidth(dropdown, width)
+  end
+  if type(UIDropDownMenu_Initialize) == "function" then
+    UIDropDownMenu_Initialize(dropdown, function()
+      for _, mode in ipairs(modes) do
+        local info = UIDropDownMenu_CreateInfo()
+        info.text = mode.label
+        info.value = mode.id or mode.seconds
+        info.func = function()
+          onSelect(info.value)
+        end
+        info.checked = dropdown.selectedValue == info.value
+        UIDropDownMenu_AddButton(info)
+      end
+    end)
+  end
+  function dropdown:SetSelection(value)
+    self.selectedValue = value
+    for _, mode in ipairs(modes) do
+      if (mode.id or mode.seconds) == value then
+        self.selectedLabel = mode.label
+        break
+      end
+    end
+    if type(UIDropDownMenu_SetSelectedValue) == "function" then
+      UIDropDownMenu_SetSelectedValue(self, value)
+    end
+    if type(UIDropDownMenu_SetText) == "function" then
+      UIDropDownMenu_SetText(self, self.selectedLabel)
+    end
+  end
+  function dropdown:SetSelectionEnabled(enabled)
+    local setEnabled
+    if enabled then setEnabled = UIDropDownMenu_EnableDropDown
+    else setEnabled = UIDropDownMenu_DisableDropDown end
+    if type(setEnabled) == "function" then
+      setEnabled(self)
+    elseif type(self.Button) == "table" or type(self.Button) == "userdata" then
+      if enabled and type(self.Button.Enable) == "function" then
+        self.Button:Enable()
+      elseif not enabled and type(self.Button.Disable) == "function" then
+        self.Button:Disable()
+      end
+    elseif enabled and type(self.Enable) == "function" then
+      self:Enable()
+    elseif not enabled and type(self.Disable) == "function" then
+      self:Disable()
+    end
+  end
+  return dropdown
+end
+
 local function createWindow()
+  windowBuilding = true
   local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
   window = CreateFrame("Frame", "ToDoTrackerTaskExplorer", UIParent, template)
-  window:SetSize(900, 560)
+  window:SetSize(960, 780)
   window:SetFrameStrata("DIALOG")
   window:SetClampedToScreen(true)
   window:SetMovable(true)
   if type(window.SetResizable) == "function" then window:SetResizable(true) end
   if type(window.SetResizeBounds) == "function" then
-    window:SetResizeBounds(720, 400, 1400, 1000)
+    window:SetResizeBounds(900, 700, 1400, 1000)
   else
-    if type(window.SetMinResize) == "function" then window:SetMinResize(720, 400) end
+    if type(window.SetMinResize) == "function" then window:SetMinResize(900, 700) end
     if type(window.SetMaxResize) == "function" then window:SetMaxResize(1400, 1000) end
   end
   window:EnableMouse(true)
@@ -2812,8 +3489,13 @@ local function createWindow()
   window.tabs = {}
   for index, tabID in ipairs(TAB_ORDER) do
     local button = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-    button:SetSize(92, 24)
-    button:SetPoint("TOPLEFT", window, "TOPLEFT", 14 + (index - 1) * 98, -52)
+    local width = tabID == "skills" and 112 or 92
+    local offset = tabID == "flight" and 14
+      or tabID == "quests" and 112
+      or tabID == "skills" and 210
+      or 330
+    button:SetSize(width, 24)
+    button:SetPoint("TOPLEFT", window, "TOPLEFT", offset, -52)
     button:SetText(TAB_LABELS[tabID])
     button.label = button:GetFontString()
     button:SetScript("OnClick", function()
@@ -2877,68 +3559,41 @@ local function createWindow()
     edit:ClearFocus()
   end)
   window.horizonLabel = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  window.horizonLabel:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -106)
-  window.horizonLabel:SetWidth(210)
+  window.horizonLabel:SetPoint("TOPLEFT", window, "TOPLEFT", 500, -104)
+  window.horizonLabel:SetWidth(420)
   window.horizonLabel:SetJustifyH("LEFT")
-  window.horizonInput = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
-  window.horizonInput:SetAutoFocus(false)
-  window.horizonInput:SetNumeric(false)
-  window.horizonInput:SetMaxLetters(3)
-  window.horizonInput:SetSize(38, 22)
-  window.horizonInput:SetPoint("LEFT", window.horizonLabel, "RIGHT", 4, 0)
-  window.horizonInput:SetScript("OnEnterPressed", function(edit)
+  window.horizonSlider = CreateFrame("Slider", nil, window, "OptionsSliderTemplate")
+  window.horizonSlider:SetSize(420, 18)
+  window.horizonSlider:SetPoint("TOPLEFT", window, "TOPLEFT", 500, -128)
+  window.horizonSlider:SetMinMaxValues(-5, 5)
+  window.horizonSlider:SetValueStep(1)
+  window.horizonSlider:SetObeyStepOnDrag(true)
+  window.horizonSlider:SetScript("OnValueChanged", function(slider, value)
     markTargetGoalOptionsChanged(function()
-      return ToDo.RouteAnalysis.SetPlanningHorizonLevels(edit:GetText())
+      return ToDo.RouteAnalysis.SetPlanningHorizonLevels(math.floor(value + 0.5))
     end)
-    edit:ClearFocus()
   end)
-  window.horizonInput:SetScript("OnEditFocusLost", function(edit)
-    local constraints = currentTargetGoalOptions().constraints
-    local normalized = ToDo.RouteConstraints.Normalize(constraints)
-    if tonumber(edit:GetText()) == normalized.planningHorizonLevels then return end
-    local apply = edit:GetScript("OnEnterPressed")
-    if type(apply) == "function" then apply(edit) end
+  window.questXPFilterLabel = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.questXPFilterLabel:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -104)
+  window.questXPFilterLabel:SetWidth(420)
+  window.questXPFilterLabel:SetJustifyH("LEFT")
+  window.questXPFilterSlider = CreateFrame("Slider", nil, window, "OptionsSliderTemplate")
+  window.questXPFilterSlider:SetSize(420, 18)
+  window.questXPFilterSlider:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -128)
+  window.questXPFilterSlider:SetMinMaxValues(1, #ToDo.RouteConstraints.MinimumQuestXPPercentages)
+  window.questXPFilterSlider:SetValueStep(1)
+  window.questXPFilterSlider:SetObeyStepOnDrag(true)
+  window.questXPFilterSlider:SetScript("OnValueChanged", function(slider, value)
+    local index = math.floor(value + 0.5)
+    local percent = ToDo.RouteConstraints.MinimumQuestXPPercentages[index]
+    if percent == nil then return end
+    markTargetGoalOptionsChanged(function()
+      return ToDo.RouteAnalysis.SetMinimumQuestXPPercent(percent)
+    end)
   end)
-  window.horizonInput:SetScript("OnEscapePressed", function(edit)
-    local constraints = ToDo.RouteConstraints.Normalize(
-      currentTargetGoalOptions().constraints)
-    edit:SetText(tostring(constraints.planningHorizonLevels))
-    edit:ClearFocus()
-  end)
-  window.taskGroupingButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-  window.taskGroupingButton:SetSize(170, 22)
-  window.taskGroupingButton:SetPoint("TOPLEFT", window, "TOPLEFT", 300, -101)
-  window.taskGroupingButton:SetScript("OnClick", function()
-    markTargetGoalOptionsChanged(ToDo.RouteAnalysis.CycleTaskGrouping)
-  end)
-  window.taskGroupingButton:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Task grouping", 1, 1, 1)
-    GameTooltip:AddLine("Clustered: all objectives in one area (300 yd) are done in one visit, completed quests at a hub are handed in together, and quests are picked up with others whose objectives share an area.",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:AddLine("Off: every task is planned individually.", 0.8, 0.8, 0.8, true)
-    GameTooltip:Show()
-  end)
-  window.taskGroupingButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  window.itemSourcesButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-  window.itemSourcesButton:SetSize(210, 22)
-  window.itemSourcesButton:SetPoint("LEFT", window.taskGroupingButton, "RIGHT", 6, 0)
-  window.itemSourcesButton:SetScript("OnClick", function()
-    markTargetGoalOptionsChanged(ToDo.RouteAnalysis.CycleQuestItemSources)
-  end)
-  window.itemSourcesButton:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Quest item sources", 1, 1, 1)
-    GameTooltip:AddLine("Which acquisition methods quest item objectives may use: Questie mob/object drops, Auction Houses, and crafting with recipes captured from your profession windows.",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:AddLine("With all sources, the optimizer picks the candidate with the least added travel time.",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:Show()
-  end)
-  window.itemSourcesButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.targetDescription = window:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
-  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -131)
+  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -158)
   window.targetDescription:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.targetDescription:SetHeight(22)
   window.targetDescription:SetJustifyH("LEFT")
@@ -2946,7 +3601,7 @@ local function createWindow()
   colorText(window.targetDescription, { 0.7, 0.75, 0.8 })
   window.editHint = window:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
-  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -158)
+  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -182)
   window.editHint:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.editHint:SetHeight(34)
   window.editHint:SetJustifyH("LEFT")
@@ -2954,8 +3609,28 @@ local function createWindow()
   window.editHint:SetText(
     "You can change Target Goals during a build. Changes stop the current build; reload tasks and build again.")
   colorText(window.editHint, { 0.45, 0.9, 0.8 })
+  window.routeOptionsPanel = CreateFrame("Frame", nil, window)
+  window.routeOptionsPanel:SetPoint(
+    "TOPLEFT", window.editHint, "BOTTOMLEFT", 0, -8)
+  window.routeOptionsPanel:SetPoint("RIGHT", window, "RIGHT", -16, 0)
+  window.routeOptionsPanel:SetHeight(96)
+  window.itemSourceHeading =
+    window.routeOptionsPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  window.itemSourceHeading:SetPoint(
+    "TOPLEFT", window.routeOptionsPanel, "TOPLEFT", 16, -2)
+  window.itemSourceHeading:SetText("Quest item sources")
+  colorText(window.itemSourceHeading, { 0.45, 0.9, 0.8 })
+  window.itemSourceDropdown = createSelectionDropdown(
+    window.routeOptionsPanel, ToDo.RouteSettings.QuestObjectiveFallbacks, 240, function(value)
+      markTargetGoalOptionsChanged(function()
+        return ToDo.RouteAnalysis.SetQuestItemSources(value)
+      end)
+    end)
+  window.itemSourceDropdown:SetPoint(
+    "TOPLEFT", window.routeOptionsPanel, "TOPLEFT", 0, -22)
   window.filterPanel = CreateFrame("Frame", nil, window)
-  window.filterPanel:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -202)
+  window.filterPanel:SetPoint(
+    "TOPLEFT", window.routeOptionsPanel, "BOTTOMLEFT", 0, -10)
   window.filterPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
   window.filterChecks = {}
   window.refreshButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
@@ -3005,30 +3680,31 @@ local function createWindow()
       window.status:SetText(tostring(buildError or "Could not build from Target Goals."))
     end
   end)
-  window.autoOptimizeCheck = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
-  window.autoOptimizeCheck:SetSize(22, 22)
-  window.autoOptimizeCheck:SetPoint("BOTTOMLEFT", window.buildRouteButton, "TOPLEFT", 0, 6)
-  window.autoOptimizeCheck.label = window.autoOptimizeCheck:CreateFontString(
+  window.routingOptionsPanel = CreateFrame("Frame", nil, window)
+  window.routingOptionsPanel:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 16, -140)
+  window.routingOptionsPanel:SetPoint(
+    "TOPRIGHT", window, "TOPRIGHT", -16, -140)
+  window.routingOptionsPanel:SetHeight(500)
+  window.routingOptionsHeading = window.routingOptionsPanel:CreateFontString(
+    nil, "OVERLAY", "GameFontNormalSmall")
+  window.routingOptionsHeading:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 16, -2)
+  window.routingOptionsHeading:SetText("ROUTE OPTIONS")
+  colorText(window.routingOptionsHeading, { 0.45, 0.9, 0.8 })
+  window.bestPlannerSummary = window.routingOptionsPanel:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
-  window.autoOptimizeCheck.label:SetPoint("LEFT", window.autoOptimizeCheck, "RIGHT", 2, 0)
-  window.autoOptimizeCheck.label:SetText("Auto optimize")
-  window.autoOptimizeCheck:SetScript("OnClick", function(self)
-    local changed, reason = ToDo.RouteAnalysis.SetAutoOptimize(self:GetChecked() == true)
-    render()
-    if changed == nil then
-      window.status:SetText(tostring(reason or "Could not change automatic optimization."))
-    end
-  end)
-  window.autoOptimizeCheck:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Auto optimize", 1, 1, 1)
-    GameTooltip:AddLine("Checked: keep improving after finding a valid complete route.",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:AddLine("Unchecked: pause at the first complete route. Resume continues the same search. All requirements still apply.",
-      0.8, 0.8, 0.8, true)
-    GameTooltip:Show()
-  end)
-  window.autoOptimizeCheck:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.bestPlannerSummary:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 16, -30)
+  window.bestPlannerSummary:SetWidth(720)
+  window.bestPlannerSummary:SetJustifyH("LEFT")
+  window.bestPlannerSummary:SetJustifyV("TOP")
+  window.bestPlannerSummary:SetText(
+    "Using the offline-tested route search: objective-only grouping, depth-first search, "
+      .. "nearest-first candidates, no greedy seed, no hand-in delay penalty, exact "
+        .. "improvement checks. The nearest-first route is shown first; resume the "
+        .. "build to apply advanced optimization.")
+  colorText(window.bestPlannerSummary, { 0.82, 0.85, 0.88 })
   window.abandonButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.abandonButton:SetSize(220, 24)
   window.abandonButton:SetPoint("BOTTOMLEFT", window, "BOTTOMLEFT", 16, 12)
@@ -3038,15 +3714,15 @@ local function createWindow()
       or plannerSnapshotDirty or plannerSnapshotLoading
       or type(inputs) == "table" and inputs.staleReason then return end
     activeTab = "quests"
-    questSearchText = ""
-    window.questSearch:SetText("")
-    window.questSearch:ClearFocus()
+      questSearchText = ""
+      window.questSearch:SetText("")
+      window.questSearch:ClearFocus()
     render()
-    local offset = (#plannerRows.quests + #(plannerRows.excluded or {})) * ROW_HEIGHT
-    local range = window.scroll.GetVerticalScrollRange
-      and tonumber(window.scroll:GetVerticalScrollRange())
-    window.scroll:SetVerticalScroll(range and math.min(offset, range) or offset)
-    layoutVisibleRows()
+      local offset = (#plannerRows.quests + #(plannerRows.excluded or {})) * ROW_HEIGHT
+      local range = window.scroll.GetVerticalScrollRange
+        and tonumber(window.scroll:GetVerticalScrollRange())
+      window.scroll:SetVerticalScroll(range and math.min(offset, range) or offset)
+      layoutVisibleRows()
   end)
   window.viewBlacklistButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.viewBlacklistButton:SetSize(108, 24)
@@ -3096,20 +3772,30 @@ local function createWindow()
     precedingButton = button
   end
   window.sourceNote = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  window.sourceNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -153)
+  window.sourceNote:SetPoint("TOPLEFT", window.refreshButton, "BOTTOMLEFT", 0, -6)
   window.sourceNote:SetText(TAB_SOURCE_NOTES.flight)
+  window.sourceNote:SetWordWrap(true)
+  window.sourceNote:SetHeight(16)
   colorText(window.sourceNote, { 0.45, 0.9, 0.8 })
   window.status = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  window.status:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -176)
+  window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
   window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
-  window.status:SetHeight(24)
+  window.status:SetHeight(22)
   window.status:SetJustifyH("LEFT")
   window.status:SetWordWrap(true)
   colorText(window.status, { 0.7, 0.75, 0.8 })
+  window.routePageNote = window:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.routePageNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -84)
+  window.routePageNote:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+  window.routePageNote:SetHeight(22)
+  window.routePageNote:SetJustifyH("LEFT")
+  window.routePageNote:SetWordWrap(true)
+  colorText(window.routePageNote, { 0.7, 0.75, 0.8 })
 
   window.questSearch = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
   window.questSearch:SetSize(190, 22)
-  window.questSearch:SetPoint("TOPRIGHT", window, "TOPRIGHT", -18, -176)
+  window.questSearch:SetPoint("TOPRIGHT", window.sourceNote, "BOTTOMRIGHT", 0, -4)
   window.questSearch:SetAutoFocus(false)
   window.questSearch:SetMaxLetters(80)
   window.questSearch:SetText(questSearchText)
@@ -3129,14 +3815,15 @@ local function createWindow()
   colorText(window.questSearchLabel, { 0.7, 0.75, 0.8 })
 
   window.columnHeader = CreateFrame("Frame", nil, window)
-  window.columnHeader:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -160)
+  window.columnHeader:SetPoint("TOPLEFT", window.status, "BOTTOMLEFT", 0, -6)
   window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
   window.columnHeader:SetHeight(20)
   window.columnLabels = {}
 
   window.scroll = CreateFrame("ScrollFrame", nil, window, "UIPanelScrollFrameTemplate")
-  window.scroll:SetPoint("TOPLEFT", window, "TOPLEFT", 14, -184)
-  window.scroll:SetPoint("BOTTOMRIGHT", window.buildRouteButton, "TOPRIGHT", 0, 36)
+  window.scroll:SetPoint("TOPLEFT", window.columnHeader, "BOTTOMLEFT", 0, -4)
+  window.scroll:SetPoint(
+    "BOTTOMRIGHT", window.routingOptionsPanel, "TOPRIGHT", 0, 8)
   window.content = CreateFrame("Frame", nil, window.scroll)
   window.content:SetSize(840, 1)
   window.scroll:SetScrollChild(window.content)
@@ -3147,6 +3834,36 @@ local function createWindow()
   window.empty:SetPoint("TOPLEFT", window.content, "TOPLEFT", 8, -8)
   window.empty:SetJustifyH("LEFT")
   colorText(window.empty, { 0.7, 0.75, 0.8 })
+  window.flightMap = CreateFrame("Frame", nil, window)
+  window.flightMap:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -86)
+  window.flightMap:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 44)
+  window.flightContinents = {}
+  for index, continent in ipairs(FLIGHT_CONTINENTS) do
+    local card = CreateFrame("Frame", nil, window.flightMap)
+    createBackdrop(card)
+    card.title = card:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    card.title:SetPoint("TOP", card, "TOP", 0, -12)
+    card.title:SetText(continent.name)
+    colorText(card.title, { 0.45, 0.9, 0.8 })
+    card.question = card:CreateFontString(nil, "OVERLAY", "GameFontNormalHuge")
+    card.question:SetPoint("TOP", card, "TOP", 0, -44)
+    card.question:SetText("?")
+    card.question:SetTextColor(0.7, 0.75, 0.8)
+    card.markers = {}
+    card.mapTiles = {}
+    card.empty = card:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    card.empty:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -58)
+    card.empty:SetWidth(190)
+    card.empty:SetJustifyH("LEFT")
+    card.empty:SetTextColor(0.7, 0.75, 0.8)
+    window.flightContinents[index] = card
+  end
+  window.flightError = window.flightMap:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.flightError:SetPoint("BOTTOMLEFT", window.flightMap, "BOTTOMLEFT", 8, 4)
+  window.flightError:SetPoint("BOTTOMRIGHT", window.flightMap, "BOTTOMRIGHT", -8, 4)
+  window.flightError:SetJustifyH("LEFT")
+  colorText(window.flightError, { 0.9, 0.7, 0.4 })
 
   window.resizeGrip = CreateFrame("Button", nil, window)
   window.resizeGrip:SetSize(16, 16)
@@ -3164,6 +3881,7 @@ local function createWindow()
     if width > 0 then window.content:SetWidth(width) end
     render()
   end)
+  windowBuilding = false
 end
 
 function Explorer.Open()
@@ -3182,7 +3900,7 @@ function Explorer.UpdateRouteStatus()
 end
 
 function Explorer.SelectTab(tabID)
-  if not TAB_COLUMNS[tabID] then
+  if tabID ~= "route" and not TAB_COLUMNS[tabID] then
     return false, "Unknown Task Explorer tab: " .. tostring(tabID)
   end
   activeTab = tabID

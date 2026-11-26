@@ -345,7 +345,7 @@ return function(addon, mapwise)
       return (level and level > 0 and level >= minLevel and level <= maxLevel)
         or (includeUnknown and (not level or level <= 0))
     end
-    local function add(quest, kind, label, records)
+    local function add(quest, kind, label, records, actionKey, actionKind)
       local points = {}
       local battlegroundOnly = #records > 0
       for _, record in ipairs(records) do
@@ -358,11 +358,12 @@ return function(addon, mapwise)
       end
       if #points == 0 then missing = missing + 1; return battlegroundOnly end
       tasks[#tasks + 1] = { questID = quest.Id, title = quest.name, kind = kind,
-        label = label, questLevel = quest.level, requiredLevel = quest.requiredLevel,
+        label = label, actionKey = actionKey or kind, actionKind = actionKind or kind,
+        questLevel = quest.level, requiredLevel = quest.requiredLevel,
         points = points }
       return battlegroundOnly
     end
-    local function addEntities(quest, kind, label, entityKind, ids)
+    local function addEntities(quest, kind, label, entityKind, ids, actionKey)
       local records = {}
       for _, id in pairs(type(ids) == "table" and ids or {}) do
         if entityKind == "item" then
@@ -381,7 +382,9 @@ return function(addon, mapwise)
           end
         end
       end
-      if type(ids) == "table" and next(ids) then return add(quest, kind, label, records) end
+      if type(ids) == "table" and next(ids) then
+        return add(quest, kind, label, records, actionKey)
+      end
     end
     local database, databaseError = addon.QuestieData.Database()
     assert(database, databaseError)
@@ -465,16 +468,21 @@ return function(addon, mapwise)
         local kind = objective.Type
         local label = objective.Text or (kind .. " #" .. tostring(objective.Id or objective.RootId or "?"))
         local battlegroundOnly
+        local actionKey = "objective:" .. tostring(index)
         if kind == "monster" or kind == "object" or kind == "item" then
-          battlegroundOnly = addEntities(quest, "objective", label, kind == "monster" and "npc" or kind, { objective.Id })
+          battlegroundOnly = addEntities(quest, "objective", label,
+            kind == "monster" and "npc" or kind, { objective.Id }, actionKey)
         elseif kind == "killcredit" then
-          battlegroundOnly = addEntities(quest, "objective", label, "npc", objective.IdList or { objective.RootId })
+          battlegroundOnly = addEntities(quest, "objective", label, "npc",
+            objective.IdList or { objective.RootId }, actionKey)
         elseif kind == "spell" and objective.ItemSourceId then
-          battlegroundOnly = addEntities(quest, "objective", label, "item", { objective.ItemSourceId })
+          battlegroundOnly = addEntities(quest, "objective", label, "item",
+            { objective.ItemSourceId }, actionKey)
         elseif kind == "event" then
           local points, only = spawnPoints(objective.Coordinates)
           battlegroundOnly = add(quest, "objective", label,
-            { { points = points, battlegroundOnly = only, entityKind = "event", source = "QuestieDB: event coordinates" } })
+            { { points = points, battlegroundOnly = only, entityKind = "event", source = "QuestieDB: event coordinates" } },
+            actionKey)
         else
           missing = missing + 1
         end
@@ -483,7 +491,7 @@ return function(addon, mapwise)
         if #tasks == before then missingObjectives[quest.Id] = true end
       end
       local extras = lib.Quest.Get(id, "extraObjectives")
-      for _, extra in ipairs(type(extras) == "table" and extras or {}) do
+      for extraIndex, extra in ipairs(type(extras) == "table" and extras or {}) do
         local before = #tasks
         if type(extra) == "table" and type(extra[1]) == "table" then
           local points, only = spawnPoints(extra[1])
@@ -496,7 +504,8 @@ return function(addon, mapwise)
             end
           end
           add(quest, "objective", extra[3] or "Extra quest objective",
-            { { points = points, entityKind = "event", source = "QuestieDB: extra objective coordinates" } })
+            { { points = points, entityKind = "event", source = "QuestieDB: extra objective coordinates" } },
+            "extra:" .. tostring(extraIndex))
         end
         if #tasks == before then missingObjectives[quest.Id] = true end
       end
@@ -524,11 +533,21 @@ return function(addon, mapwise)
       local level = quest and tonumber(quest.level)
       local mapID = type(oneForAll.MAP_IDS) == "table" and oneForAll.MAP_IDS[book.zone]
       local point = projectMap(mapID, tonumber(book.x), tonumber(book.y))
+      local actionKey
+      for index, objective in ipairs(quest and quest.ObjectiveData or {}) do
+        if objective.Type == "item" and tonumber(book.itemId)
+          and tonumber(objective.Id) == tonumber(book.itemId) then
+          actionKey = "objective:" .. tostring(index)
+          break
+        end
+      end
+      actionKey = actionKey or ("book-item:" .. tostring(book.itemId or book.name or book.zone))
       add({ Id = book.questId, name = book.name, level = level,
         requiredLevel = quest and quest.requiredLevel }, "pickup",
         "Library book (OneForAll; " .. tostring(book.status or "unverified") .. ")",
         { { name = book.container or book.subzone or book.zone, points = point and { point } or {},
-          entityKind = "book", source = "OneForAll: library book coordinates" } })
+          entityKind = "book", source = "OneForAll: library book coordinates" } },
+        actionKey, "objective")
     end
     for _, book in ipairs(type(books) == "table" and books or {}) do
       if book.status ~= "not-in-forever" then
@@ -643,7 +662,13 @@ return function(addon, mapwise)
         end
       end
     end
+    local questLogCapacity = addon.ActionState
+      and tonumber(addon.ActionState.MAX_QUEST_LOG_SIZE)
+    assert(questLogCapacity and questLogCapacity > 0
+      and questLogCapacity == math.floor(questLogCapacity),
+      "The quest-log capacity is unavailable.")
     return { maps = maps, tasks = tasks, missing = missing, travelPaths = travelPaths,
-      sourceInfo = sourceInfo, excluded = excluded, questChains = questChains, chains = chains }
+      sourceInfo = sourceInfo, excluded = excluded, questChains = questChains,
+      chains = chains, questLogCapacity = questLogCapacity }
   end
 end

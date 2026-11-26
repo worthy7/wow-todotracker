@@ -558,6 +558,8 @@ local function initializeMasterData()
   -- replacing them; the production onProgress drives build yields.
   local originalSearchRoute = ToDo.GoalPlanner.SearchRoute
   local searchProfile
+  -- The core copies these options for its greedy seed; do not reapply overrides there.
+  local searchOverridesApplied = {}
   local originalApplyStop = ToDo.GoalActionModel.ApplyStop
   ToDo.GoalActionModel.ApplyStop = function(...)
     if not searchProfile then return originalApplyStop(...) end
@@ -597,7 +599,19 @@ local function initializeMasterData()
     return evaluation, errorMessage
   end
   ToDo.GoalPlanner.SearchRoute = function(route, plan, state, origin, travelTime, options)
+    if options and options[searchOverridesApplied] then
+      return originalSearchRoute(route, plan, state, origin, travelTime, options)
+    end
     options = options or {}
+    options[searchOverridesApplied] = true
+    if type(ROUTE_SEARCH_ORDER) == "string" then
+      options.searchOrder = ROUTE_SEARCH_ORDER
+    end
+    local readyQuestDelayPenaltyWeight =
+      tonumber(ROUTE_READY_QUEST_DELAY_PENALTY_WEIGHT)
+    if readyQuestDelayPenaltyWeight then
+      options.readyQuestDelayPenaltyWeight = readyQuestDelayPenaltyWeight
+    end
     if type(ROUTE_CANDIDATE_ORDER) == "string" then
       options.candidateOrder = ROUTE_CANDIDATE_ORDER
     end
@@ -613,7 +627,16 @@ local function initializeMasterData()
       local maxExpansions = tonumber(ROUTE_SEARCH_MAX_EXPANSIONS)
       if maxExpansions then options.maxExpansions = maxExpansions end
     end
-    if ROUTE_FIRST_SOLUTION_ONLY == true then options.firstSolutionOnly = true end
+    if type(ROUTE_FIRST_SOLUTION_ONLY) == "boolean" then
+      options.firstSolutionOnly = ROUTE_FIRST_SOLUTION_ONLY
+    end
+    if type(ROUTE_SEED_WITH_GREEDY) == "boolean" then
+      options.seedWithGreedy = ROUTE_SEED_WITH_GREEDY
+    end
+    local minimumImprovementSeconds = tonumber(ROUTE_MINIMUM_IMPROVEMENT_SECONDS)
+    if minimumImprovementSeconds then
+      options.minimumImprovementSeconds = minimumImprovementSeconds
+    end
     searchProfile = {
       applySeconds = 0,
       applyCalls = 0,
@@ -714,7 +737,7 @@ local function initializeMasterData()
         .. "lua_heap_kb=%.0f error=%s\n",
       tostring(info and info.status or "unknown"),
       searchElapsedSeconds,
-      tonumber(info and info.expandedStates) or 0,
+      tonumber(info and (info.totalExpandedStates or info.expandedStates)) or 0,
       tonumber(info and info.visitedStates) or 0,
       tonumber(info and info.activeStates) or 0,
       tonumber(info and info.peakActiveStates) or 0,
@@ -1065,6 +1088,26 @@ function runtime.WorldGeometry()
     runtime.worldCatalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(ToDo, mapwise)
   end
   return runtime.worldCatalog(nil, nil, nil, nil, true)
+end
+
+function runtime.WorldTransport()
+  if not masterInitialized then
+    setClient(FakeWoWClient.new())
+    applyClientOverrides()
+    initializeMasterData()
+    applyClientOverrides()
+  end
+  local routePlanner = mapwise and mapwise.RoutePlanner
+  local routeData
+  if type(routePlanner) == "table" and type(routePlanner.Data) == "function" then
+    local ok, value = pcall(routePlanner.Data, routePlanner)
+    if not ok then error(value, 0) end
+    routeData = value
+  end
+  return {
+    mapWise = routeData,
+    walking = ToDo.WalkNetworkData,
+  }
 end
 
 local function requireSeeded()

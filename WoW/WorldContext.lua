@@ -239,8 +239,9 @@ local function hasCollectedMount(game)
   if not idsOK or type(mountIDs) ~= "table" then return false end
 
   for _, mountID in ipairs(mountIDs) do
-    local info = { pcall(journal.GetMountInfoByID, mountID) }
-    if info[1] and (info[12] == true or info[12] == 1) then return true end
+    local ok, _, _, _, _, _, _, isCollected =
+      pcall(journal.GetMountInfoByID, mountID)
+    if ok and (isCollected == true or isCollected == 1) then return true end
   end
   return false
 end

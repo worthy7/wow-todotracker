@@ -50,9 +50,9 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
       end,
     },
     {
-      name = "Quest 2459 routes Tallonkai's Jewel near the other objective",
+      name = "Quest 2459 keeps Tallonkai's Jewel unresolved without a location",
       callback = function()
-        -- Disable Polestar so the test covers only the sibling fallback.
+        -- Disable Polestar so the test covers the unresolved-location path.
         local polestar = ToDo.Ports.Get("polestar")
         ToDo.Ports.Set("polestar", {})
         local ok, failure = pcall(function()
@@ -81,21 +81,21 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         fixture.objectivesByQuest[2459] = oldObjectives
         Harness.assertTrue(ok, stops)
         Harness.assertNil(collectionError)
-        Harness.assertEqual(0, missing)
-        Harness.assertEqual(0, #unmapped)
-        local boss, loot
+        Harness.assertTrue(missing > 0)
+        local boss, loot, unresolvedLoot, unresolvedTurnIn
         for _, stop in ipairs(stops) do
           if stop.kind == "objective" and stop.questObjectiveIndex == 1 then boss = stop end
           if stop.kind == "objective" and stop.questObjectiveIndex == 2 then loot = stop end
         end
+        for _, row in ipairs(unmapped) do
+          if row.task and row.task.questObjectiveIndex == 2 then unresolvedLoot = row end
+          if row.task and row.task.kind == "turnin" then unresolvedTurnIn = row end
+        end
         Harness.assertNotNil(boss)
-        Harness.assertNotNil(loot)
-        Harness.assertTrue(loot.assumedSiblingObjective)
-        Harness.assertEqual(boss.points[1].c, loot.points[1].c)
-        Harness.assertEqual(boss.points[1].x, loot.points[1].x)
-        Harness.assertEqual(boss.points[1].y, loot.points[1].y)
-        Harness.assertNil(loot.points[1].targetName)
-        Harness.assertStringContains(table.concat(loot.details, " "), "another objective")
+        Harness.assertNil(loot)
+        Harness.assertNotNil(unresolvedLoot)
+        Harness.assertNil(unresolvedLoot.task.assumedSiblingObjective)
+        Harness.assertNotNil(unresolvedTurnIn)
         local ordered, _, _, orderError = ToDo.RouteOrdering.OrderStops(
           stops, boss.points[1], mapwise.RoutePlanner, function() return 1 end,
           nil, true, true)
@@ -106,16 +106,12 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
             routedLoot = stop
           end
         end
-        Harness.assertNotNil(routedLoot)
-        Harness.assertNotNil(routedLoot.point)
-        Harness.assertStringContains(
-          ToDo.RouteAnalysis.DescribeTaskLocation(routedLoot, routedLoot.point),
-          "Approximate area")
+        Harness.assertNil(routedLoot)
 
         local future, futureMissing, futureError = ToDo.QuestObjectiveProgress.CollectStops(
           mapwise, {}, {}, function() end, { futureQuestIDs = { 2459 } })
         Harness.assertNotNil(future, futureError)
-        Harness.assertEqual(0, futureMissing)
+        Harness.assertTrue(futureMissing > 0)
         local futureLoot, futureTurnIn
         for _, stop in ipairs(future) do
           if stop.kind == "objective" and stop.questObjectiveIndex == 2 then
@@ -124,16 +120,8 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
             futureTurnIn = stop
           end
         end
-        Harness.assertNotNil(futureLoot)
-        Harness.assertTrue(futureLoot.assumedSiblingObjective)
-        Harness.assertTrue(futureLoot.futureUntilAccepted)
-        Harness.assertEqual("quest-accept:2459", futureLoot.requiredStopKeys[1])
-        Harness.assertNotNil(futureTurnIn)
-        local requiresLoot = false
-        for _, key in ipairs(futureTurnIn.requiredStopKeys or {}) do
-          if key == futureLoot.routeKey then requiresLoot = true end
-        end
-        Harness.assertTrue(requiresLoot)
+        Harness.assertNil(futureLoot)
+        Harness.assertNil(futureTurnIn)
         end)
         ToDo.Ports.Set("polestar", polestar)
         if not ok then error(failure, 0) end

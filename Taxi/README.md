@@ -172,6 +172,14 @@ also retain serializable names, faction, and map positions. MapWise may enrich
 a captured node's name or supply a fallback location, but MapWise flight nodes
 do not create state rows or route tasks. `GetTaxiNodesForMap` and map
 exploration are not used as flight-path evidence.
+The in-game Flight tab reads the captured snapshot directly, filters out
+opposing-faction nodes for the current character, and does not use MapWise to
+create or locate its displayed markers. MapWise remains available to route
+collection where a captured node needs enrichment or a location fallback.
+When an older snapshot has no saved faction metadata, the tab may query
+`GetTaxiNodesForMap` for the IDs already captured in that snapshot. This is
+metadata enrichment only: it never adds nodes, changes captured positions, or
+uses the map query as flight-path evidence.
 
 This is not yet a complete MapWise removal: the travel-time model still uses
 MapWise flight edges and durations. Native route-segment APIs have been

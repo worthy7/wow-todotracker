@@ -49,7 +49,7 @@
     <label><input id="include-pvp" type="checkbox"> Include known PvP quests</label>
     <button type="submit">Load range</button>
     <label>World <select id="world"></select></label>
-    <label>Color by <select id="color-mode"><option value="type">Task type</option><option value="level">Quest level</option><option value="time">Quest completion time</option></select></label>
+    <label>Color by <select id="color-mode"><option value="type">Task type</option><option value="level">Quest level</option><option value="time">Quest completion time</option><option value="cluster">Objective cluster</option></select></label>
     <label><input class="kind" type="checkbox" value="pickup" checked> <span class="pickup">Pickup</span></label>
     <label><input class="kind" type="checkbox" value="turnin" checked> <span class="turnin">Turn-in</span></label>
     <label><input class="kind" type="checkbox" value="objective" checked> <span class="objective">Objective</span></label>
@@ -70,6 +70,7 @@
   <div id="status" role="status">Loading quest catalog...</div>
   <div id="level-legend" hidden><span>Level 1</span><span id="level-bar"></span><span>Level 62+</span><span><span class="unknown-swatch"></span> Unknown/dynamic</span></div>
   <div id="time-legend" hidden><span>0 min</span><span id="time-bar"></span><span>30+ min</span><span><span class="unknown-swatch"></span> Unknown</span><span>Approximate walking plus kill and collection activity; assumes no progress and player level equal to quest level (maximum 60). No transport or character restrictions.</span></div>
+  <p id="cluster-legend" hidden>Nearby objective markers within 200 yards of a cluster anchor share a color. Pickup and turn-in markers retain their task-type colors. This is geographic grouping only; character-level eligibility is not applied.</p>
   <p id="network-legend" hidden>Cyan lines show baked walking connections; they are not detailed walking itineraries. In Eastern Kingdoms and Kalimdor, endpoints snap to quest-location nodes within 400 yards and use precomputed detour ratios. Some Eastern Kingdoms connections use reviewed roads with estimated approaches. Zephras uses reviewed road segments with uncapped estimated approaches. Uncovered or disconnected pairs have no walking estimate. The network is independent of quest filters; hover or click nodes and lines for their baked costs.</p>
   <p>Hover over a zone or marker for its name. The square shows which markers are included; zone names refer to the cursor position. Marker details group NPCs, enemies, objects and other locations with their related quests and item sources. Only loaded, visible quest markers are represented, not all possible drops. Click for the full list. Colored arrows show estimated quest legs for markers in the square; the tooltip identifies each quest's color. These are not actual walking paths, and the estimate may use a different spawn from the hovered marker. Scroll to zoom and drag to pan. The coordinates shown are from the originating UI map; outlines are approximate.</p>
   <div class="layout">
@@ -91,9 +92,53 @@
     }
     const names = { Azeroth: "Eastern Kingdoms", Kalimdor: "Kalimdor", "2991": "Zephras Isle" };
     let data = null, zoom = 1, panX = 0, panY = 0, visible = [], visibleNodes = [], dragging = null;
-    function markerColor(task) {
-      if ($("color-mode").value === "type") return colors[task.kind];
-      if ($("color-mode").value === "time") {
+    let objectiveClusterByPoint = new WeakMap();
+    function assignObjectiveClusters() {
+      objectiveClusterByPoint = new WeakMap();
+      const mapByID = new Map(data.maps.map(map => [map.id, map]));
+      const points = [];
+      for (const task of data.tasks) {
+        if (task.kind !== "objective") continue;
+        for (const point of task.points) {
+          const map = mapByID.get(point[0]), bounds = map && map.worldBounds;
+          if (!Array.isArray(bounds) || bounds.length < 4) continue;
+          const x = bounds[2] + point[2] * (bounds[3] - bounds[2]);
+          const y = bounds[0] + point[1] * (bounds[1] - bounds[0]);
+          if (Number.isFinite(x) && Number.isFinite(y)) points.push({ point, mapID: map.id, x, y });
+        }
+      }
+      points.sort((a, b) => a.mapID.localeCompare(b.mapID) || a.x - b.x || a.y - b.y);
+      const radius = 200, radiusSquared = radius * radius, cells = new Map();
+      let clusterCount = 0;
+      for (const position of points) {
+        const cellX = Math.floor(position.x / radius), cellY = Math.floor(position.y / radius);
+        let match = null, nearest = radiusSquared;
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            const cell = cells.get(`${position.mapID}:${cellX + dx}:${cellY + dy}`);
+            for (const cluster of cell || []) {
+              const distance = (position.x - cluster.x) ** 2 + (position.y - cluster.y) ** 2;
+              if (distance <= nearest) { nearest = distance; match = cluster; }
+            }
+          }
+        }
+        if (!match) {
+          match = { x: position.x, y: position.y, colorIndex: clusterCount++ };
+          const key = `${position.mapID}:${cellX}:${cellY}`;
+          if (!cells.has(key)) cells.set(key, []);
+          cells.get(key).push(match);
+        }
+        objectiveClusterByPoint.set(position.point, match.colorIndex);
+      }
+    }
+    function markerColor(task, point) {
+      const mode = $("color-mode").value;
+      if (mode === "type" || (mode === "cluster" && task.kind !== "objective")) return colors[task.kind];
+      if (mode === "cluster") {
+        const cluster = objectiveClusterByPoint.get(point);
+        return cluster == null ? "#d3d3d3" : `hsl(${Math.round((cluster * 137.508) % 360)}, 90%, 72%)`;
+      }
+      if (mode === "time") {
         const seconds = task.completionSeconds;
         if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "#d3d3d3";
         return `hsl(${Math.round(120 * (1 - Math.min(1, seconds / 1800)))}, 100%, 65%)`;
@@ -108,6 +153,7 @@
       $("filters").dataset.colorMode = mode;
       $("level-legend").hidden = mode !== "level" || !data;
       $("time-legend").hidden = mode !== "time" || !data;
+      $("cluster-legend").hidden = mode !== "cluster" || !data;
     }
     function size() {
       const rect = canvas.getBoundingClientRect();
@@ -181,14 +227,13 @@
       visible = [];
       for (const task of data.tasks) {
         if (!kinds.has(task.kind) || (query && !`${task.questID} ${task.title} ${task.label}`.toLowerCase().includes(query))) continue;
-        const color = markerColor(task);
         for (const point of task.points) {
           if (task.kind === "pickup" && !pickupSources.has(pickupSource(point))) continue;
           if (point[0] !== g.map.id) continue;
           const x = g.x + point[1] * g.width, y = g.y + point[2] * g.height;
           if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) continue;
           visible.push({ x, y, task, point });
-          ctx.fillStyle = color;
+          ctx.fillStyle = markerColor(task, point);
           ctx.fillRect(x - 2, y - 2, 4, 4);
         }
       }
@@ -498,6 +543,7 @@
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
         data = result;
+        assignObjectiveClusters();
         for (const map of data.maps) {
           const network = map.walkNetwork;
           if (!network) continue;

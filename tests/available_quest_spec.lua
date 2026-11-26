@@ -104,6 +104,7 @@ return function(Harness, fixtures, loadAddonChunk)
     end
 
     local libNpcRows = npcRows
+    local questXPRows = {}
     local libQuestieDB = {
       flavor = { expansion = "Era" },
       Enum = {
@@ -188,6 +189,8 @@ return function(Harness, fixtures, loadAddonChunk)
             dungeons = {},
           },
         }
+      elseif name == "QuestXP" then
+        return { db = questXPRows }
       end
     end
 
@@ -275,6 +278,7 @@ return function(Harness, fixtures, loadAddonChunk)
       oneForAll = oneForAll,
       player = player,
       libQuestieDB = libQuestieDB,
+      questXPRows = questXPRows,
     }
   end
 
@@ -300,6 +304,27 @@ return function(Harness, fixtures, loadAddonChunk)
     for _, stop in ipairs(stops or {}) do ids[stop.questID] = true end
     return ids
   end
+
+  specs[#specs + 1] = {
+    name = "available quest XP metadata comes from Questie's XP record",
+    callback = function()
+      local context = makeContext()
+      context.masterQuestRows[93585] = {
+        name = "This Light of Mine",
+        requiredLevel = 1,
+        level = 49,
+        Starts = { NPC = { 801 } },
+      }
+      context.questXPRows[93585] = { 34, 2700 }
+
+      local stops = collect(context, { availableQuestBlacklist = {} },
+        candidates({ 93585 }))
+      Harness.assertEqual(1, #stops)
+      Harness.assertEqual(49, stops[1].questLevel)
+      Harness.assertEqual(34, stops[1].questXPLevel)
+      Harness.assertEqual(2700, stops[1].questXPBase)
+    end,
+  }
 
   local function orderWithFixedStop(context, availableStops)
     local stops = {}

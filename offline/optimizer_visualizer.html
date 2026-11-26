@@ -29,9 +29,38 @@
     .file-button { display: inline-block; cursor: pointer; }
     #trace-file { display: none; }
     #status { color: #a9bacd; flex: 1 1 280px; min-width: 180px; }
-    main { flex: 1; min-height: 340px; position: relative; }
-    canvas { display: block; width: 100%; height: 100%; min-height: 340px; }
+    #route-toolbar {
+      display: flex; flex-direction: column; gap: 4px; padding: 10px 16px;
+      background: #19212c; border-bottom: 1px solid #303b49;
+    }
+    #route-toolbar[hidden] { display: none; }
+    #route-toolbar label { display: flex; align-items: center; gap: 12px; }
+    .route-range { position: relative; flex: 1; min-width: 0; height: 28px; }
+    .route-range input {
+      position: absolute; inset: 0; width: 100%; height: 28px; margin: 0;
+      pointer-events: none; background: transparent; touch-action: none;
+    }
+    .route-range input::-webkit-slider-thumb { pointer-events: all; cursor: ew-resize; }
+    .route-range input::-moz-range-thumb { pointer-events: all; cursor: ew-resize; }
+    .route-range input::-webkit-slider-runnable-track { background: transparent; }
+    .route-range input::-moz-range-track { background: transparent; }
+    main {
+      flex: 1; min-height: 340px; position: relative;
+      display: grid; grid-template-columns: minmax(0, 1fr) 290px;
+    }
+    canvas {
+      display: block; grid-column: 1; grid-row: 1;
+      width: 100%; height: 100%; min-height: 340px;
+    }
     canvas[hidden], #map-controls[hidden] { display: none; }
+    #route-panel {
+      position: relative; z-index: 2; grid-column: 2; grid-row: 1; min-height: 0;
+      display: flex; flex-direction: column; gap: 7px; padding: 10px;
+      background: #10151b; border-left: 1px solid #45566b;
+    }
+    #route-panel[hidden] { display: none; }
+    #route-steps { width: 100%; min-height: 0; flex: 1; color: #e6edf5; background: #19212c; }
+    #route-step-label { color: #a9bacd; }
     #map-hover {
       position: absolute; z-index: 1; left: 12px; top: 12px; max-width: min(460px, 85%);
       padding: 6px 9px; background: #10151b; border: 1px solid #8da1b3;
@@ -48,6 +77,8 @@
     .legend { display: flex; gap: 12px; flex-wrap: wrap; color: #a9bacd; }
     .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
     @media (max-width: 650px) {
+      main { grid-template-columns: 1fr; grid-template-rows: minmax(340px, 1fr) auto; }
+      #route-panel { grid-column: 1; grid-row: 2; min-height: 260px; border-left: 0; border-top: 1px solid #45566b; }
       footer { grid-template-columns: 1fr; }
       #metrics { text-align: left; }
     }
@@ -92,8 +123,25 @@
       <span>Horizontal edge: estimated travel + task time (30 units/min, 12 minimum); dashed = unknown</span>
     </div>
   </header>
+  <div id="route-toolbar" hidden>
+    <label>
+      <strong>Selected steps</strong>
+      <span class="route-range">
+        <input id="route-start" type="range" min="1" max="0" value="1"
+          aria-label="First selected route step">
+        <input id="route-end" type="range" min="1" max="0" value="0"
+          aria-label="Last selected route step">
+      </span>
+      <span id="route-step-label">No route loaded</span>
+    </label>
+  </div>
   <main><canvas id="graph" aria-label="Animated optimizer search graph"></canvas>
     <canvas id="route-map" hidden aria-label="Optimizer route map"></canvas>
+    <aside id="route-panel" hidden>
+      <strong>Final route</strong>
+      <label><input id="show-all-map-tasks" type="checkbox"> Show all task locations</label>
+      <select id="route-steps" size="12" aria-label="Optimizer route steps"></select>
+    </aside>
     <div id="map-hover" role="status" hidden></div></main>
   <footer>
     <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Trace playback position">
@@ -142,8 +190,16 @@
       let finishCatchup = false;
       let pollTimer = null;
       let mapView = false, mapData = null, mapRevision = 0, wantedMapRevision = 0;
+      let rollingTraceSize = null;
+      let traceStatistics = null;
+      let routeStepStart = 0;
+      let routeStepLimit = 0;
+      let rangeDrawPending = false;
+      let showAllMapTasks = true;
+      let routeOnlyTrace = false;
       let mapLoading = null, mapZoom = 1, mapPanX = 0, mapPanY = 0, mapDragging = null;
       let mapError = null, mapPoints = [], mapGeneration = 0, mapHover = null;
+      let mapPanels = [];
       let currentPath = [], bestPath = [];
 
       function routeKey(step, index) {
@@ -248,15 +304,25 @@
         if (event.type === "progress") {
           currentPath = Array.isArray(event.path) ? event.path : [];
           if (activeNode && activeNode.status === "active") activeNode.status = "explored";
-          const pathNode = getOrCreatePath(Array.isArray(event.path) ? event.path : []);
-          pathNode.status = "active";
-          activeNode = pathNode;
+          if (!routeOnlyTrace) {
+            const pathNode = getOrCreatePath(Array.isArray(event.path) ? event.path : []);
+            pathNode.status = "active";
+            activeNode = pathNode;
+          }
           latestProgress = event;
           searchStatus = "running";
-          if (!manualPan) panTo(pathNode);
+          if (!routeOnlyTrace && !manualPan) panTo(activeNode);
         } else if (event.type === "incumbent") {
           bestPath = Array.isArray(event.path) ? event.path : [];
           currentPath = bestPath;
+          if (routeOnlyTrace) {
+            latestProgress = {
+              ...latestProgress,
+              expandedStates: event.expandedStates,
+              bestEstimatedSeconds: event.bestEstimatedSeconds
+            };
+            return;
+          }
           for (const node of nodes.values()) node.incumbent = false;
           const pathNode = getOrCreatePath(
             Array.isArray(event.path) ? event.path : [],
@@ -285,6 +351,7 @@
           applyEvent(events[position]);
         }
         playbackIndex = end;
+        updateRoutePanel();
         updateControls();
         draw();
       }
@@ -300,6 +367,7 @@
         resetGraph();
         mapGeneration++;
         mapData = trace && !Array.isArray(trace) && trace.map || null;
+        traceStatistics = trace && !Array.isArray(trace) && trace.statistics || null;
         captureGap = !Array.isArray(trace) && trace?.captureGap === true;
         finishCatchup = false;
         mapError = null;
@@ -311,9 +379,105 @@
         playing = false;
         searchStatus = "replay";
         remoteStatus = "idle";
-        $("status").textContent = `Loaded ${events.length} trace event(s) from file.`;
+        const completedTrace = !Array.isArray(trace) && trace.status === "done";
+        routeOnlyTrace = completedTrace;
+        if (completedTrace) {
+          showAllMapTasks = false;
+          const showAll = $("show-all-map-tasks");
+          if (showAll) showAll.checked = false;
+          setMapView(true);
+          rebuildTo(events.length - 1);
+        }
+        $("status").textContent = `${completedTrace ? "Showing final route · " : "Loaded "}${traceSummary()}.`;
         updateControls();
         draw();
+      }
+
+      function traceSummary() {
+        if (!traceStatistics) return `${events.length} event(s)`;
+        const parts = [`${events.length} snapshots`];
+        if (Number.isFinite(traceStatistics.routeCount)) {
+          parts.push(`${traceStatistics.routeCount.toLocaleString()} route steps`);
+        }
+        if (Number.isFinite(traceStatistics.stageCount)) {
+          parts.push(`${traceStatistics.stageCount} rolling stages`);
+        }
+        return parts.join(" · ");
+      }
+
+      function routeForPanel() {
+        return bestPath.length ? bestPath : currentPath;
+      }
+
+      function updateRoutePanel() {
+        const path = routeForPanel();
+        const startSlider = $("route-start");
+        const endSlider = $("route-end");
+        const list = $("route-steps");
+        if (!startSlider || !endSlider || !list || typeof list.appendChild !== "function") return;
+        if (!path.length) {
+          routeStepStart = 0;
+          routeStepLimit = 0;
+          startSlider.max = "0";
+          startSlider.value = "0";
+          endSlider.max = "0";
+          endSlider.value = "0";
+          $("route-step-label").textContent = "No route loaded";
+          list.replaceChildren();
+          return;
+        }
+        routeStepStart = Math.max(1, Math.min(routeStepStart || 1, path.length));
+        routeStepLimit = Math.min(routeStepLimit || path.length, path.length);
+        if (routeStepStart > routeStepLimit) routeStepStart = routeStepLimit;
+        startSlider.max = String(path.length);
+        startSlider.value = String(routeStepStart);
+        endSlider.max = String(path.length);
+        endSlider.value = String(routeStepLimit);
+        $("route-step-label").textContent =
+          `Showing steps ${routeStepStart.toLocaleString()}-${routeStepLimit.toLocaleString()} `
+          + `of ${path.length.toLocaleString()}`;
+        list.replaceChildren();
+        const selected = Math.max(routeStepStart - 1, routeStepLimit - 1);
+        const listStart = Math.max(
+          routeStepStart - 1,
+          Math.min(selected - 6, routeStepLimit - 12),
+        );
+        const listEnd = Math.min(routeStepLimit, listStart + 24);
+        for (let index = listStart; index < listEnd; index += 1) {
+          const option = document.createElement("option");
+          const level = Number(path[index].questLevel);
+          const levelLabel = Number.isFinite(level) && level > 0 ? `Lv ${level}` : "Lv ?";
+          option.value = String(index + 1);
+          option.textContent = `${index + 1}. [${levelLabel}] ${path[index].task || "Travel step"}`;
+          list.appendChild(option);
+        }
+        list.value = String(routeStepLimit);
+      }
+
+      function drawAfterRangeInput() {
+        if (rangeDrawPending) return;
+        rangeDrawPending = true;
+        requestAnimationFrame(() => {
+          rangeDrawPending = false;
+          draw();
+        });
+      }
+
+      async function refreshRollingTrace() {
+        try {
+          const metaResponse = await fetch("/api/rolling-route-meta", { cache: "no-store" });
+          if (!metaResponse.ok) return;
+          const meta = await metaResponse.json();
+          if (!Number.isFinite(meta.size)) return;
+          if (rollingTraceSize === meta.size) return;
+          const traceResponse = await fetch("/api/rolling-route", { cache: "no-store" });
+          if (!traceResponse.ok) return;
+          loadEventTrace(await traceResponse.json());
+          rollingTraceSize = meta.size;
+          $("status").textContent = "Loaded rolling route; watching for regenerated output.";
+        } catch (_) {
+          // The rolling solver output is optional while the normal optimizer runs.
+        }
       }
 
       function updateControls() {
@@ -331,7 +495,7 @@
             + ` · memoized ${latestProgress.memoizedStates || 0}`
             + ` · best ${Number.isFinite(latestProgress.bestEstimatedSeconds)
               ? `${latestProgress.bestEstimatedSeconds.toFixed(1)}s` : "not found"}`
-          : `${events.length} event(s)`;
+          : traceSummary();
         if (selectedNode) {
           $("selection").textContent = `${selectedNode.task} · depth ${selectedNode.depth}`
             + ` · visited ${selectedNode.traversals || 0} time(s)`
@@ -348,7 +512,7 @@
         } else {
           $("selection").textContent = live
             ? "Live search events arrive every 10 expanded states. Playback controls affect only this view."
-            : `${events.length} event(s) · ${searchStatus}. Select a node to inspect its branch.`;
+            : `${traceSummary()} · ${searchStatus}. Select a node to inspect its branch.`;
         }
       }
 
@@ -468,24 +632,51 @@
         mapContext.clearRect(0, 0, width, height);
         const maps = Array.isArray(mapData?.maps) ? mapData.maps : [];
         const selected = $("map-continent").value;
+        const displayZoom = selected === "all" ? 1 : mapZoom;
         const visibleMaps = selected === "all" ? maps
           : maps.filter(item => String(item.continent) === selected);
         if (!visibleMaps.length) {
           mapPoints = [];
+          mapPanels = [];
           updateMapHover();
           $("map-status").textContent = mapError || (live
             ? "Waiting for candidate locations; search-event capture must be enabled."
             : "No map data in this trace; start a new captured search.");
           return;
         }
-        const panelWidth = width / visibleMaps.length;
-        const panels = visibleMaps.map((map, index) => {
-          const mapWidth = Math.max(1, Math.min(panelWidth - 20, (height - 20) * map.aspect)) * mapZoom;
-          const mapHeight = mapWidth / map.aspect;
-          const center = width / 2 + ((index + 0.5) * panelWidth - width / 2) * mapZoom + mapPanX;
-          return { map, width: mapWidth, height: mapHeight,
-            left: center - mapWidth / 2, top: (height - mapHeight) / 2 + mapPanY };
-        });
+        let panels;
+        if (selected === "all" && visibleMaps.some(map => String(map.id) === "2991")
+          && visibleMaps.some(map => map.id === "Azeroth")
+          && visibleMaps.some(map => map.id === "Kalimdor")) {
+          const byId = new Map(visibleMaps.map(map => [String(map.id), map]));
+          const mainMaps = [byId.get("Kalimdor"), byId.get("Azeroth")];
+          const island = byId.get("2991");
+          const mainHeight = height * 0.62;
+          const panelFor = (map, left, top, availableWidth, availableHeight) => {
+            const mapWidth = Math.max(1,
+              Math.min(availableWidth - 20, (availableHeight - 20) * map.aspect)) * displayZoom;
+            const mapHeight = mapWidth / map.aspect;
+            const center = left + availableWidth / 2;
+            return { map, width: mapWidth, height: mapHeight,
+              left: center - mapWidth / 2 + mapPanX,
+              top: top + (availableHeight - mapHeight) / 2 + mapPanY };
+          };
+          panels = [
+            panelFor(mainMaps[0], 0, 0, width / 2, mainHeight),
+            panelFor(mainMaps[1], width / 2, 0, width / 2, mainHeight),
+            panelFor(island, width / 4, mainHeight, width / 2, height - mainHeight),
+          ];
+        } else {
+          const panelWidth = width / visibleMaps.length;
+          panels = visibleMaps.map((map, index) => {
+            const mapWidth = Math.max(1, Math.min(panelWidth - 20, (height - 20) * map.aspect)) * displayZoom;
+            const mapHeight = mapWidth / map.aspect;
+            const center = width / 2 + ((index + 0.5) * panelWidth - width / 2) * mapZoom + mapPanX;
+            return { map, width: mapWidth, height: mapHeight,
+              left: center - mapWidth / 2, top: (height - mapHeight) / 2 + mapPanY };
+          });
+        }
+        mapPanels = panels;
         for (const panel of panels) {
           const { map, left, top } = panel, mapWidth = panel.width, mapHeight = panel.height;
           mapContext.fillStyle = "#1d3841";
@@ -525,7 +716,7 @@
         let locations = 0, unavailable = 0;
         mapPoints = [];
         const pointGroups = new Map();
-        for (const task of mapData.tasks || []) {
+        if (showAllMapTasks) for (const task of mapData.tasks || []) {
           if (!task.noLocation && !(task.points || []).some(point =>
             maps.some(candidateMap => normalized(point, candidateMap)))) unavailable++;
           for (const point of task.points || []) {
@@ -542,8 +733,8 @@
             group.tasks.push({ task, point });
           }
         }
-        function drawRoute(path, color, lineWidth, radius) {
-          let previous = mapData.origin, missing = 0;
+        function drawRoute(path, color, lineWidth, radius, connectOrigin = true) {
+          let previous = connectOrigin ? mapData.origin : null, missing = 0;
           function line(from, to, teleport) {
             const a = position(from), b = position(to);
             if (!a || !b) return;
@@ -579,10 +770,15 @@
           }
           return missing;
         }
-        const displayedBest = bestPath.length ? bestPath
-          : captureGap && Array.isArray(mapData.bestPath) ? mapData.bestPath : [];
-        const missingBest = drawRoute(displayedBest, "#45ff96", 5, 6);
-        const missingCurrent = drawRoute(currentPath, "#63d8ff", 2, 3);
+        const displayedBest = (bestPath.length ? bestPath
+          : captureGap && Array.isArray(mapData.bestPath) ? mapData.bestPath : []);
+        const routeStartIndex = Math.max(0, routeStepStart - 1);
+        const routeEndIndex = routeStepLimit || Math.max(displayedBest.length, currentPath.length);
+        const showOrigin = routeStartIndex === 0;
+        const missingBest = drawRoute(
+          displayedBest.slice(routeStartIndex, routeEndIndex), "#45ff96", 5, 6, showOrigin);
+        const missingCurrent = drawRoute(
+          currentPath.slice(routeStartIndex, routeEndIndex), "#63d8ff", 2, 3, showOrigin);
         mapContext.setLineDash([]);
         for (const group of mapPoints) {
           const colors = [...new Set(group.tasks.map(item => mapTaskType(item.task).color))];
@@ -808,18 +1004,22 @@
         draw();
       });
       $("fit").addEventListener("click", fitGraph);
-      $("map-toggle").addEventListener("click", () => {
-        mapView = !mapView;
+      function setMapView(enabled) {
+        mapView = enabled;
         if (!mapView) { mapHover = null; updateMapHover(); }
         canvas.hidden = mapView;
         mapCanvas.hidden = !mapView;
         $("map-controls").hidden = !mapView;
+        $("route-toolbar").hidden = !mapView;
+        const routePanel = $("route-panel");
+        if (routePanel) routePanel.hidden = !mapView;
         $("follow").disabled = mapView;
         $("fit").disabled = mapView;
         $("map-toggle").textContent = mapView ? "Graph view" : "Map view";
         if (mapView && wantedMapRevision > mapRevision) refreshMap();
         draw();
-      });
+      }
+      $("map-toggle").addEventListener("click", () => setMapView(!mapView));
       $("timeline").addEventListener("change", (event) => {
         playing = false;
         manualPan = true;
@@ -830,7 +1030,7 @@
         if (!file) return;
         try {
           loadEventTrace(JSON.parse(await file.text()));
-          $("status").textContent = `Replaying ${events.length} event(s) from ${file.name}.`;
+          $("status").textContent = `Replaying ${traceSummary()} from ${file.name}.`;
           searchStatus = "replay";
         } catch (error) {
           $("status").textContent = `Could not load trace: ${error.message}`;
@@ -897,8 +1097,41 @@
         mapHover = null;
         mapZoom = 1; mapPanX = 0; mapPanY = 0; draw();
       });
+      if ($("route-start")) $("route-start").addEventListener("input", (event) => {
+          routeStepStart = Number(event.target.value) || 1;
+          if (routeStepStart > routeStepLimit) routeStepLimit = routeStepStart;
+          updateRoutePanel();
+          drawAfterRangeInput();
+        });
+      if ($("route-end")) $("route-end").addEventListener("input", (event) => {
+          routeStepLimit = Number(event.target.value) || 0;
+          if (routeStepLimit < routeStepStart) routeStepStart = routeStepLimit;
+          updateRoutePanel();
+          drawAfterRangeInput();
+        });
+      if ($("route-steps")) $("route-steps").addEventListener("change", (event) => {
+          routeStepStart = Number(event.target.value) || routeStepStart;
+          routeStepLimit = routeStepStart;
+          updateRoutePanel();
+          draw();
+        });
+      if ($("show-all-map-tasks")) $("show-all-map-tasks").addEventListener("change", (event) => {
+          showAllMapTasks = event.target.checked;
+          draw();
+        });
       mapCanvas.addEventListener("wheel", (event) => {
         event.preventDefault();
+        const select = $("map-continent");
+        if (select.value === "all") {
+          const panel = mapPanels.find(item =>
+            event.offsetX >= item.left && event.offsetX <= item.left + item.width
+            && event.offsetY >= item.top && event.offsetY <= item.top + item.height);
+          if (!panel) return;
+          select.value = String(panel.map.continent);
+          mapZoom = 1;
+          mapPanX = 0;
+          mapPanY = 0;
+        }
         const next = Math.max(1, Math.min(100, mapZoom * (event.deltaY < 0 ? 1.25 : 0.8)));
         const factor = next / mapZoom;
         const x = event.offsetX - mapCanvas.clientWidth / 2;
@@ -927,6 +1160,10 @@
       mapCanvas.addEventListener("pointerleave", () => { mapHover = null; updateMapHover(); });
       mapCanvas.addEventListener("pointercancel", () => { mapDragging = null; mapHover = null; updateMapHover(); });
 
+      if (typeof setInterval === "function") {
+        refreshRollingTrace();
+        setInterval(refreshRollingTrace, 2000);
+      }
       pollEvents();
       requestAnimationFrame(animate);
     })();

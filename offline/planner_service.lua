@@ -269,6 +269,13 @@ function Runtime:get_world_geometry()
   return self._runtime.WorldGeometry()
 end
 
+function Runtime:get_world_transport()
+  if not self._runtime or type(self._runtime.WorldTransport) ~= "function" then
+    return nil, "World transport data is unavailable."
+  end
+  return self._runtime.WorldTransport()
+end
+
 function Runtime:_seed(stateExport, settings)
   self:_requireIdle()
   stateExport = validateStateExport(stateExport)
@@ -390,7 +397,9 @@ end
 local SEARCH_ENVIRONMENT_KEYS = {
   "ROUTE_CAPTURE_SEARCH_TREE", "ROUTE_SEARCH_MAX_EXPANSIONS",
   "ROUTE_SEARCH_ALGORITHM", "ROUTE_SEARCH_MAX_QUEUED_STATES",
-  "ROUTE_FIRST_SOLUTION_ONLY",
+  "ROUTE_FIRST_SOLUTION_ONLY", "ROUTE_SEED_WITH_GREEDY",
+  "ROUTE_MINIMUM_IMPROVEMENT_SECONDS", "ROUTE_SEARCH_ORDER",
+  "ROUTE_READY_QUEST_DELAY_PENALTY_WEIGHT",
 }
 
 local function validateBuildOptions(options)
@@ -399,6 +408,10 @@ local function validateBuildOptions(options)
   local maxExpansions = options.maxExpansions
   local searchAlgorithm = options.searchAlgorithm
   local maxQueuedStates = options.maxQueuedStates
+  local seedWithGreedy = options.seedWithGreedy
+  local minimumImprovementSeconds = options.minimumImprovementSeconds
+  local searchOrder = options.searchOrder
+  local readyQuestDelayPenaltyWeight = options.readyQuestDelayPenaltyWeight
   if maxExpansions ~= nil and (type(maxExpansions) ~= "number"
     or maxExpansions ~= math.floor(maxExpansions)
     or maxExpansions < 1 or maxExpansions > 1000000) then
@@ -411,10 +424,31 @@ local function validateBuildOptions(options)
     and searchAlgorithm ~= "aStar" and searchAlgorithm ~= "dijkstra" then
     fail("The search algorithm must be depthFirst, aStar, or dijkstra.")
   end
+  if searchOrder ~= nil and searchOrder ~= "nearest" and searchOrder ~= "input" then
+    fail("Candidate order must be nearest or input.")
+  end
   if maxQueuedStates ~= nil and (type(maxQueuedStates) ~= "number"
     or maxQueuedStates ~= math.floor(maxQueuedStates)
     or maxQueuedStates < 1 or maxQueuedStates > 1000000) then
     fail("The diagnostic queue limit must be a whole number from 1 to 1,000,000.")
+  end
+  if seedWithGreedy ~= nil and type(seedWithGreedy) ~= "boolean" then
+    fail("Greedy seeding must be a boolean.")
+  end
+  if minimumImprovementSeconds ~= nil
+    and (type(minimumImprovementSeconds) ~= "number"
+      or minimumImprovementSeconds ~= minimumImprovementSeconds
+      or minimumImprovementSeconds == math.huge
+      or minimumImprovementSeconds < 0) then
+    fail("Minimum improvement must be a non-negative number of seconds.")
+  end
+  if readyQuestDelayPenaltyWeight ~= nil
+    and (type(readyQuestDelayPenaltyWeight) ~= "number"
+      or readyQuestDelayPenaltyWeight ~= readyQuestDelayPenaltyWeight
+      or readyQuestDelayPenaltyWeight == math.huge
+      or readyQuestDelayPenaltyWeight < 0
+      or readyQuestDelayPenaltyWeight > 1) then
+    fail("Ready-quest delay penalty must be between 0 and 1.")
   end
   return {
     ROUTE_CAPTURE_SEARCH_TREE = captureTree,
@@ -422,6 +456,10 @@ local function validateBuildOptions(options)
     ROUTE_SEARCH_ALGORITHM = searchAlgorithm,
     ROUTE_SEARCH_MAX_QUEUED_STATES = maxQueuedStates,
     ROUTE_FIRST_SOLUTION_ONLY = options.firstSolutionOnly == true,
+    ROUTE_SEED_WITH_GREEDY = seedWithGreedy == true,
+    ROUTE_MINIMUM_IMPROVEMENT_SECONDS = minimumImprovementSeconds,
+    ROUTE_SEARCH_ORDER = searchOrder,
+    ROUTE_READY_QUEST_DELAY_PENALTY_WEIGHT = readyQuestDelayPenaltyWeight,
   }
 end
 
@@ -429,7 +467,7 @@ local function applySearchEnvironment(environment, values)
   local previous = {}
   for _, key in ipairs(SEARCH_ENVIRONMENT_KEYS) do
     previous[key] = environment[key]
-    environment[key] = values and values[key] or nil
+    environment[key] = values and values[key]
   end
   return previous
 end

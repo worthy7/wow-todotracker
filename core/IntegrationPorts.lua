@@ -215,10 +215,14 @@ function Ports.NowMilliseconds()
   return client:NowMilliseconds()
 end
 
-function Ports.After(delay, callback)
+function Ports.After(delay, callback, label)
   assert(type(delay) == "number" and delay >= 0, "timer delay must be nonnegative")
   assert(type(callback) == "function", "timer callback must be a function")
   local client = Ports.Get("wow")
   if type(client) ~= "table" or type(client.After) ~= "function" then return false end
+  local eventLog = ToDo.AddonEventLog
+  if type(eventLog) == "table" and type(eventLog.WrapTimer) == "function" then
+    callback = eventLog.WrapTimer(delay, callback, label)
+  end
   return client:After(delay, callback)
 end

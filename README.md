@@ -124,7 +124,7 @@ such as the Duskwood Chest are kept. An item whose only sources are such
 chests (Truesilver Bar for 2762) is unmapped unless another source, such as
 the Auction House or a learned crafting recipe, is enabled.
 
-The Target Goals Quests tab's **Items:** button selects which item sources
+The Target Goals Quests tab's **Quest item sources** dropdown selects which item sources
 the planner may use: all (nearest), Auction House only, drops only, crafting
 only, or Questie sources only.
 
@@ -202,9 +202,12 @@ Level-goal searches also prune with an optimistic remaining-XP bound: the
 cheapest activity time (objectives valued by mob XP plus a share of their
 turn-in XP, topped up by XP grinding when offered) that could earn the XP
 still needed. It ignores travel, so it is loose when travel dominates.
-Candidates are tried nearest-first from the current point, ranked by travel
-plus activity time; finished tasks sort last, and ranking only steers the
-search, so route costs remain exact. Published search routes reuse each
+All-task candidates are tried nearest-first from the current point. During a
+goal-directed first-solution search, actions belonging to the configured goal
+are tried before unrelated actions, then ranked by travel plus activity time.
+Normal goal searches retain nearest-first exploration. Finished tasks sort
+last, and ranking only steers the search, so route costs remain exact.
+Published search routes reuse each
 transition's projected XP and travel costs rather than replaying the route;
 explicit prefix replay remains available for offline state inspection.
 Blocked prerequisites are rechecked when their quest snapshot or completed
@@ -267,6 +270,9 @@ the search), then a check and the time it took. An existing route remains
 visible until a new result is found. Builds without goal search instead use
 the route ordering stage. Travel-model lookups made after the hub
 matrix pass no status text, so they do not overwrite the current phase status.
+By default, the first usable route is the complete task list in nearest-first
+order and the search pauses there. Resume the build to apply the advanced route
+optimization step.
 
 In-game goal search yields at a 50 ms work checkpoint to let the client run;
 remaining-travel bounds also check during their location comparisons and tree
@@ -287,6 +293,15 @@ marks the same destination. The target is re-evaluated on
 `PLAYER_CONTROL_GAINED` (landing), `ZONE_CHANGED_NEW_AREA`, and
 `PLAYER_ENTERING_WORLD`, and every display is retargeted when it changes.
 
+With the task list or a route loaded, `/todotravel <questID>` prints the live
+origin, task destination, walking segments, transport legs, and model total
+for a mapped task. This is a read-only travel diagnostic; it uses the same
+movement, flight-path, walking-network, and transport snapshots as the task
+estimate.
+Use `/todotravel status` or `/todotravel status <questID>` to compare the
+cached Nearest row estimate with a fresh travel calculation and inspect the
+movement-refresh and ordering-job state.
+
 Source preparation resolves Questie/book/map-marker locations before planning.
 XP-grind action construction also receives resolved enemy locations, separately
 from the nearby-enemy source lookup, and does not read the client or convert
@@ -298,7 +313,25 @@ including conditional future tasks. Building from that view passes the same
 snapshot into route search rather than collecting task sources again. Relevant
 input, setting, or player-position changes invalidate the snapshot and require
 Target Goals to be reloaded before it can be used.
-The view follows an options → Load tasks → inspect tasks → Build route flow.
+The view has **Flight**, **Quests**, **Skills**, and **Route** tabs. The Flight
+tab shows Kalimdor and Eastern Kingdoms as continent panels, with captured
+flight masters placed on each panel. A check mark means discovered, an
+exclamation mark means undiscovered, and a question mark means the node or
+continent has not been classified. The panel IDs are resolved from the live
+client map names, so WoW Forever map-ID variants are displayed on the correct
+continent. The Quests tab contains only quest loading
+and filtering controls; it does not display a task table or search field. The
+Skills tab shows its loaded task sources, and the Route tab shows the offline-tested
+planner configuration, with **Build route** at the bottom. The live planner
+always uses objective-only grouping, depth-first search, nearest-first
+candidates, no greedy seed, no hand-in delay penalty, exact improvement checks,
+with the nearest-first route shown first; resume the build to apply advanced
+optimization. The individual heuristic controls remain available only to
+offline benchmark experiments.
+The Quests tab also contains the quest-specific **Levels above player** and
+**Minimum quest XP rate** sliders, with the XP-rate slider on the left and the
+level-window slider on the right, plus a **Quest item sources** dropdown. These
+controls are not shown on the other tabs.
 During a build, the control pauses and resumes the same search; pausing keeps
 the current best route visible. Changing Target Goals options marks the loaded
 snapshot dirty and requires another load before a new build.
@@ -319,8 +352,8 @@ children Questie marks hidden are not requirements. A discovered quest whose
 tasks need a task that cannot be planned is excluded before the search and
 named in the discovery warning, rather than leaving the search at a dead end.
 
-In **Complete all tasks**, the **Abandons** button beside Build route shows
-the recommendation count after loading tasks and jumps to the section at the
+In **Complete all tasks**, the **Abandons** button on the task-source tabs shows the
+recommendation count after loading tasks and jumps to the section at the
 bottom of the Quests list. It also reports when none qualify, evaluation fails,
 or tasks need reloading. The section can suggest held,
 unprogressed quests to abandon before building. A known NPC or object pickup
@@ -379,23 +412,19 @@ an unavailable quest, missing
 items, or a failed simulation. Root causes are listed before tasks that only
 wait on another remaining task. The previous route stays visible.
 
-For the first route, candidate ranking gives estimated travel time a 10% bias
-to favor nearby work. Actual route estimates and comparisons use the
-unweighted travel and activity times; this is a search heuristic, not a
-guarantee that nearby quests are completed together.
+For the first route, candidate ranking favors nearby work. The default
+ready-hand-in delay penalty is off because the fixed-budget benchmarks found
+that adding it worsens route quality. Actual route estimates and comparisons
+use the unweighted travel and activity times; this is a search heuristic, not
+a guarantee that nearby quests are completed together.
 
-The saved **Auto optimize** checkbox immediately above **Build route** in
-Target Goals controls what happens after the first complete valid route:
-- **Checked** (default): keep looking for shorter valid routes.
-- **Unchecked**: publish that route and pause, retaining the search. **Resume**
-  continues from the same search position; it does not restart or pause again
-  at each improvement.
+The live planner continues searching for shorter valid routes after the first
+complete route. Manual **Pause/Resume** remains available from the build
+control, but the automatic optimization policy is fixed to the
+offline-tested behavior.
 
 The search always enforces the same prerequisites, inventory, quest-log capacity,
 level/XP simulation, travel model, grouping and mandatory pickup/hand-in pairs.
-Partial routes do not trigger this automatic pause. Changing the checkbox does
-not reload task sources: unchecking during optimization requests a pause;
-checking resumes a paused build. Manual **Pause/Resume** remains available.
 While a build is paused, **Reload tasks** (in game) or **Load tasks** (web)
 stops the paused build and reloads task data; build a new route afterwards.
 The **Quest data window** accepts -60 to 60: 0 limits quests to the player's
@@ -403,19 +432,19 @@ level and negative values filter out quests above `player level + value`.
 Time spent paused does not consume the goal-search time budget. Existing
 cancellation and search limits still apply.
 
-The **Task grouping** button in Target Goals controls area sweeps:
-- **Clustered** (default): from any pickup, objective or hand-in, the route
-  keeps doing the nearest eligible one within the **Area sweep size** (in
-  Settings; default 200 yards) of the previous, up to four times that from
-  where the sweep started. It picks up every nearby quest, does nearby
-  objectives (for example, all Deadmines objectives at once) and hands in
-  completed quests together. The order inside an area is a short walk the
-  search does not branch on; it only decides which area to visit next, which
-  makes it much faster. Optimality is not proven. Completed quests can be held
-  safely because reward XP is fixed at turn-in by the level difference, not by
-  when the objectives finished.
-- **Off**: tasks are planned individually, except the mandatory same-giver
-  pickup/hand-in pairs below.
+The live planner uses **Objectives only** grouping. An objective anchor consumes
+every eligible objective within the **Area sweep size** (in Settings; default
+200 yards) as one planner action, but only for objectives whose quest level is
+no more than five levels above the simulated player level. Higher-level
+objectives remain separate until they are reasonably level-appropriate.
+Pickups and hand-ins remain separate actions. Clustered and Off grouping remain
+available to the offline benchmark scripts for comparison, but are not exposed
+by the addon.
+
+The Route tab does not expose heuristic switches. The live addon always uses
+the configuration selected by the offline fixed-budget benchmarks; changing
+the selected target, task sources, quest level window, or objective filters
+does not alter those planner settings.
 
 When all of a quest's objectives can be completed before acceptance and it
 starts and ends at the same giver, the planner waits for those objectives,

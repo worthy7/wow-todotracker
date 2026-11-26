@@ -367,29 +367,31 @@ return function(Harness, fixtures, loadAddonChunk)
         and stop.questObjectiveIndex == 3 then patrol = stop end
       if stop.questID == 10 and stop.kind == "turnin" then turnIn = stop end
     end
-    Harness.assertNotNil(loot)
-    Harness.assertTrue(loot.assumedSiblingObjective)
-    Harness.assertEqual(2, loot.questObjectiveIndex)
-    Harness.assertEqual("collect", loot.objectiveTaskType)
-    Harness.assertEqual(2, #loot.points)
-    local byX = {}
-    for _, point in ipairs(loot.points) do
-      byX[point.x] = point
-      Harness.assertNil(point.targetName)
-      Harness.assertNil(point.recordID)
-    end
-    Harness.assertEqual(0.4, byX[120].mx)
-    Harness.assertNotNil(byX[300])
+    Harness.assertNil(loot,
+      "an objective without its own location must not borrow a sibling location")
     Harness.assertNotNil(patrol)
     Harness.assertNil(patrol.assumedSiblingObjective)
     Harness.assertEqual("Patrol", patrol.points[1].targetName)
-    Harness.assertStringContains(table.concat(loot.details, " "), "another objective")
-    Harness.assertNotNil(turnIn)
-    local requiresLoot = false
-    for _, key in ipairs(turnIn.requiredStopKeys) do
-      if key == loot.routeKey then requiresLoot = true end
+    Harness.assertNil(turnIn,
+      "a hand-in must remain unresolved while an objective has no routeable location")
+    local unresolvedLoot
+    for _, row in ipairs(unmapped) do
+      if row.task and row.task.questID == 10
+        and row.task.questObjectiveIndex == 2 then
+        unresolvedLoot = row
+      end
     end
-    Harness.assertTrue(requiresLoot)
+    Harness.assertNotNil(unresolvedLoot,
+      "the unresolved objective remains visible for location-resolution work")
+    Harness.assertNil(unresolvedLoot.task.assumedSiblingObjective)
+    local unresolvedTurnIn
+    for _, row in ipairs(unmapped) do
+      if row.task and row.task.questID == 10 and row.task.kind == "turnin" then
+        unresolvedTurnIn = row
+      end
+    end
+    Harness.assertNotNil(unresolvedTurnIn,
+      "the dependent hand-in remains visible instead of hiding the missing location")
     local unrelated
     for _, row in ipairs(unmapped) do
       if row.task and row.task.questID == 11
@@ -397,14 +399,6 @@ return function(Harness, fixtures, loadAddonChunk)
     end
     Harness.assertNotNil(unrelated, "another quest cannot supply the fallback")
     Harness.assertTrue(missing > 0)
-    local nonObjectiveSources = rules.SiblingObjectivePoints({
-      { index = 3, points = {
-        { c = 0, x = 1, y = 2, itemSourceCategory = "auctionHouse" },
-        { c = 0, x = 3, y = 4, itemSourceCategory = "crafting" },
-      } },
-    }, 2)
-    Harness.assertEqual(0, #nonObjectiveSources,
-      "auction houses and crafting locations do not identify the quest area")
   end)
 
   Harness.test("shared item progress uses only the supplied count and objective", function()

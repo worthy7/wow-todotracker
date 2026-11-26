@@ -344,6 +344,12 @@
     <div class="controls">
       <button id="load-state" type="button">Load pasted state</button>
     </div>
+    <label for="mob-difficulty">Mob difficulty scaling</label>
+    <select id="mob-difficulty">
+      <option value="normal">Normal</option>
+      <option value="flat">Flat</option>
+      <option value="hard">Hard</option>
+    </select>
     <div id="state-input-status" class="status" role="status"></div>
     <div id="input-storage-status" class="status warning" role="status" hidden></div>
     <div id="template-buttons" class="template-buttons" role="group" aria-label="Starting state templates"></div>
@@ -368,10 +374,18 @@
       <p id="target-description" class="muted"></p>
       <div class="constraint-grid">
         <label id="planning-window-control" for="planning-horizon-levels">
-          Quest data window relative to the starting level
-          <input id="planning-horizon-levels" class="constraint-input" type="number"
-            min="-60" max="60" step="1" value="4">
-          <span class="muted">For “Complete all tasks,” this limits quest data loaded for the target list. Use 0 or a negative value to keep only quests at or below the starting level.</span>
+          Levels above starting level
+          <input id="planning-horizon-levels" class="constraint-input" type="range"
+            min="-5" max="5" step="1" value="0">
+          <output id="planning-horizon-value" class="muted">0</output>
+          <span class="muted">For “Complete all tasks,” this limits the upper quest level from 5 below to 5 above the starting level.</span>
+        </label>
+        <label id="minimum-quest-xp-control" for="minimum-quest-xp">
+          Minimum quest XP
+          <input id="minimum-quest-xp" class="constraint-input" type="range"
+            min="0" max="6" step="1" value="0">
+          <output id="minimum-quest-xp-value" class="muted">All</output>
+          <span class="muted">Filters the lower quest-level side by projected XP.</span>
         </label>
         <p id="planning-window-auto" class="muted" hidden></p>
       </div>
@@ -381,6 +395,33 @@
         <div id="goal-filters" class="filter-options"></div>
       </div>
       <div class="controls">
+        <label for="search-algorithm">Search algorithm</label>
+        <select id="search-algorithm">
+          <option value="depthFirst">Greedy + branch and bound</option>
+          <option value="aStar">A* + branch and bound</option>
+          <option value="dijkstra">Dijkstra + branch and bound</option>
+        </select>
+        <label for="search-order">Candidate order</label>
+        <select id="search-order">
+          <option value="nearest">Nearest first</option>
+          <option value="input">Input order</option>
+        </select>
+        <label>
+          <input id="seed-with-greedy" type="checkbox">
+          Seed best-first search with a greedy route
+        </label>
+        <label for="ready-quest-delay-penalty">Ready hand-in delay</label>
+        <select id="ready-quest-delay-penalty">
+          <option value="0">Off</option>
+          <option value="0.1">10%</option>
+          <option value="0.25">25%</option>
+        </select>
+        <label for="minimum-improvement">Minimum improvement</label>
+        <select id="minimum-improvement">
+          <option value="0">Exact (prove optimal)</option>
+          <option value="60">1 minute (may skip better routes)</option>
+        </select>
+        <p class="muted">Hand-in delay and candidate-order controls affect search order, not route-time estimates. A nonzero minimum improvement is approximate.</p>
         <label class="search-tree-toggle muted">
           <input id="capture-search-tree" type="checkbox">
           Capture up to 1,000 trace entries
@@ -546,6 +587,7 @@
       "v2_obres_issue": "v2 objective issue",
       "wont_finish_build_issue": "Route build issue"
     };
+    const MINIMUM_QUEST_XP_VALUES = [0, 10, 20, 40, 60, 80, 100];
     const FILTER_OPTIONS = [
       { id: "quests", label: "Active quests" },
       { id: "turnIns", label: "Quest turn-ins" },
@@ -653,10 +695,18 @@
       const rawHorizon = String($("planning-horizon-levels").value ?? "").trim();
       const planningHorizonLevels = rawHorizon === "" ? NaN : Number(rawHorizon);
       if (!Number.isInteger(planningHorizonLevels)
-        || planningHorizonLevels < -60 || planningHorizonLevels > 60) {
-        return { error: "Planning horizon must be a whole number from -60 to 60." };
+        || planningHorizonLevels < -5 || planningHorizonLevels > 5) {
+        return { error: "Planning horizon must be a whole number from -5 to 5." };
       }
-      return { planningHorizonLevels };
+      const xpIndex = Number($("minimum-quest-xp").value);
+      if (!Number.isInteger(xpIndex) || xpIndex < 0
+        || xpIndex >= MINIMUM_QUEST_XP_VALUES.length) {
+        return { error: "Minimum quest XP selection is invalid." };
+      }
+      return {
+        planningHorizonLevels,
+        minimumQuestXPPercent: MINIMUM_QUEST_XP_VALUES[xpIndex],
+      };
     }
 
     function planTargetValues() {
@@ -693,6 +743,9 @@
       $("planning-horizon-levels").disabled = levelMode
         || targetLoadActive
         || planPauseRequestPending || planCancelRequestPending;
+      $("minimum-quest-xp").disabled = levelMode
+        || targetLoadActive
+        || planPauseRequestPending || planCancelRequestPending;
       $("target-level").disabled = !levelMode
         || targetLoadActive
         || planPauseRequestPending || planCancelRequestPending;
@@ -718,6 +771,7 @@
       const target = planTargetValues();
       if (target.error) throw new Error(target.error);
       settings.planTarget = target;
+      settings.mobDifficulty = $("mob-difficulty").value;
       return settings;
     }
 
@@ -735,7 +789,10 @@
       settings.constraints = {
         planningHorizonLevels: values.planningHorizonLevels
           ?? (Number.isInteger(Number(originalConstraints.planningHorizonLevels))
-            ? Number(originalConstraints.planningHorizonLevels) : 4)
+            ? Number(originalConstraints.planningHorizonLevels) : 0),
+        minimumQuestXPPercent: values.minimumQuestXPPercent
+          ?? (Number.isInteger(Number(originalConstraints.minimumQuestXPPercent))
+            ? Number(originalConstraints.minimumQuestXPPercent) : 0)
       };
       return settings;
     }
@@ -749,6 +806,8 @@
         || activePlannerSettings?.goalPlan?.constraints || {};
       const planningHorizonLevels = Number(constraints.planningHorizonLevels
         ?? activePlannerSettings?.goalPlan?.planningHorizonLevels);
+      const minimumQuestXPPercent = Number(constraints.minimumQuestXPPercent
+        ?? activePlannerSettings?.goalPlan?.minimumQuestXPPercent);
       const storedTarget = activePlannerSettings?.planTarget || {};
       const savedMode = savedInput("plan-target-mode");
       const savedLevel = savedInput("target-level");
@@ -763,8 +822,22 @@
           ? Number(storedTarget.level) : 60);
       $("planning-horizon-levels").value = savedInput("planning-horizon-levels")
         ?? (Number.isInteger(planningHorizonLevels)
-        && planningHorizonLevels >= -60 && planningHorizonLevels <= 60
-        ? planningHorizonLevels : 4);
+        && planningHorizonLevels >= -5 && planningHorizonLevels <= 5
+        ? planningHorizonLevels : 0);
+      $("planning-horizon-value").textContent =
+        String($("planning-horizon-levels").value);
+      const minimumQuestXPIndex = MINIMUM_QUEST_XP_VALUES.indexOf(
+        minimumQuestXPPercent);
+      $("minimum-quest-xp").value = savedInput("minimum-quest-xp")
+        ?? (minimumQuestXPIndex >= 0 ? minimumQuestXPIndex : 0);
+      $("minimum-quest-xp-value").textContent =
+        MINIMUM_QUEST_XP_VALUES[Number($("minimum-quest-xp").value)] === 0
+          ? "All"
+          : `${MINIMUM_QUEST_XP_VALUES[Number($("minimum-quest-xp").value)]}%`;
+      $("mob-difficulty").value = savedInput("mob-difficulty")
+        ?? (activePlannerSettings?.mobDifficulty === "flat"
+          || activePlannerSettings?.mobDifficulty === "hard"
+          ? activePlannerSettings.mobDifficulty : "normal");
       currentFilters = {
         ...DEFAULT_GOAL_FILTERS,
         ...activePlannerSettings?.goalFilters,
@@ -789,7 +862,9 @@
       const original = activePlannerSettings?.constraints
         || activePlannerSettings?.goalPlan?.constraints || {};
       const originalHorizon = Number(original.planningHorizonLevels
-        ?? activePlannerSettings?.goalPlan?.planningHorizonLevels ?? 4);
+        ?? activePlannerSettings?.goalPlan?.planningHorizonLevels ?? 0);
+      const originalMinimumQuestXP = Number(original.minimumQuestXPPercent
+        ?? activePlannerSettings?.goalPlan?.minimumQuestXPPercent ?? 0);
       const originalTarget = activePlannerSettings?.planTarget || {};
       const targetDirty = target.error
         || target.mode !== (originalTarget.mode === "reachLevel"
@@ -801,7 +876,8 @@
       constraintsDirty = Boolean(optionError)
         || targetDirty
         || target.mode !== "reachLevel"
-          && values.planningHorizonLevels !== originalHorizon;
+          && (values.planningHorizonLevels !== originalHorizon
+            || values.minimumQuestXPPercent !== originalMinimumQuestXP);
       const needsApply = Boolean(optionError) || constraintsDirty;
       const targetGoalsLoaded = loadedTargetGoalsKey !== null
         && loadedTargetGoalsKey === targetGoalsInputKey();
@@ -852,6 +928,12 @@
       $("target-level").disabled = !canEdit || !levelMode;
       $("capture-search-tree").disabled = !canEdit;
       $("capture-search-events").disabled = !canEdit;
+      $("search-algorithm").disabled = !canEdit || levelMode;
+      $("search-order").disabled = !canEdit || levelMode;
+      $("seed-with-greedy").disabled = !canEdit || levelMode;
+      $("ready-quest-delay-penalty").disabled = !canEdit || levelMode;
+      $("minimum-improvement").disabled = !canEdit || levelMode;
+      $("mob-difficulty").disabled = !canEdit || levelMode;
       $("search-expansion-limit").disabled = !canEdit
         || !$("capture-search-tree").checked;
       goalFilterInputs.forEach((input) => { input.disabled = !canEdit; });
@@ -874,6 +956,12 @@
         filters: effectiveGoalFilters(),
         captureSearchTree,
         captureSearchEvents: $("capture-search-events").checked,
+        searchAlgorithm: $("search-algorithm").value,
+        searchOrder: $("search-order").value,
+        seedWithGreedy: $("seed-with-greedy").checked,
+        readyQuestDelayPenaltyWeight: Number($("ready-quest-delay-penalty").value),
+        minimumImprovementSeconds: Number($("minimum-improvement").value),
+        mobDifficulty: $("mob-difficulty").value,
         maxExpansions: captureSearchTree ? $("search-expansion-limit").value : null
       });
     }
@@ -2704,7 +2792,14 @@
         planCancelRequestPending = false;
         const planRequest = scenarioRequest({
           captureSearchTree,
-          captureSearchEvents: $("capture-search-events").checked
+          captureSearchEvents: $("capture-search-events").checked,
+          searchAlgorithm: planTargetValues().mode === "allTasks"
+            ? $("search-algorithm").value : "depthFirst",
+          searchOrder: $("search-order").value,
+          seedWithGreedy: $("seed-with-greedy").checked,
+          readyQuestDelayPenaltyWeight: Number(
+            $("ready-quest-delay-penalty").value),
+          minimumImprovementSeconds: Number($("minimum-improvement").value)
         });
         if (captureSearchTree) {
           planRequest.maxExpansions = Number($("search-expansion-limit").value);
@@ -2791,7 +2886,18 @@
     $("stop-plan").addEventListener("click", stopActivePlan);
     $("load-state").addEventListener("click", loadPastedState);
     rememberInput("state-export-input");
-    rememberInput("planning-horizon-levels", updatePathConstraintStatus);
+    rememberInput("planning-horizon-levels", () => {
+      $("planning-horizon-value").textContent =
+        String($("planning-horizon-levels").value);
+      updatePathConstraintStatus();
+    });
+    rememberInput("minimum-quest-xp", () => {
+      const percent = MINIMUM_QUEST_XP_VALUES[
+        Number($("minimum-quest-xp").value)] || 0;
+      $("minimum-quest-xp-value").textContent =
+        percent === 0 ? "All" : `${percent}%`;
+      updatePathConstraintStatus();
+    });
     document.querySelectorAll('input[name="plan-target-mode"]').forEach((input) => {
       input.addEventListener("change", () => {
         saveInput("plan-target-mode", input.value);
@@ -2805,6 +2911,12 @@
     });
     rememberInput("capture-search-tree", updatePathConstraintStatus, true);
     rememberInput("capture-search-events", updatePathConstraintStatus, true);
+    rememberInput("search-algorithm", updatePathConstraintStatus);
+    rememberInput("search-order", updatePathConstraintStatus);
+    rememberInput("seed-with-greedy", updatePathConstraintStatus, true);
+    rememberInput("ready-quest-delay-penalty", updatePathConstraintStatus);
+    rememberInput("minimum-improvement", updatePathConstraintStatus);
+    rememberInput("mob-difficulty", updatePathConstraintStatus);
     rememberInput("search-expansion-limit", updatePathConstraintStatus);
     $("get-goals").addEventListener("click", getGoals);
     $("get-tasks").addEventListener("click", getTasks);

@@ -541,10 +541,22 @@ async function sourceFilterRegression() {
   await run("getGoals()");
   elements.get("capture-search-events").checked = true;
   elements.get("capture-search-tree").checked = false;
+  run(`
+    $("search-algorithm").value = "dijkstra";
+    $("search-order").value = "input";
+    $("seed-with-greedy").checked = false;
+    $("ready-quest-delay-penalty").value = "0.25";
+    $("minimum-improvement").value = "0";
+  `);
   await run("buildPlan()");
   const planRequest = requests.find(({ endpoint }) => endpoint === "/api/plan");
   assert.equal(planRequest.body.captureSearchEvents, true);
   assert.equal(planRequest.body.captureSearchTree, false);
+  assert.equal(planRequest.body.searchAlgorithm, "dijkstra");
+  assert.equal(planRequest.body.searchOrder, "input");
+  assert.equal(planRequest.body.seedWithGreedy, false);
+  assert.equal(planRequest.body.readyQuestDelayPenaltyWeight, 0.25);
+  assert.equal(planRequest.body.minimumImprovementSeconds, 0);
   assert.equal(planRequest.body.maxExpansions, undefined,
     "normal builds do not apply the diagnostic expansion limit");
   await run("applyCandidate(sourceNPC)");
@@ -618,7 +630,7 @@ async function inputReloadRegression() {
   const page = openPage(storage);
   for (const [id, value] of Object.entries({
     "state-export-input": "TTFW2:paste-draft",
-    "planning-horizon-levels": "6",
+    "planning-horizon-levels": "5",
     "search-expansion-limit": "4000",
     "goal-search": "scout",
     "objective-search": "meat",
@@ -656,7 +668,7 @@ async function inputReloadRegression() {
   assert.equal(reloaded.elements.get("search-expansion-limit").value, "4000");
   await reloaded.run('selectTemplate("level1", "TTFW2:fixture")');
   for (const [id, value] of Object.entries({
-    "planning-horizon-levels": "6",
+    "planning-horizon-levels": "5",
     "goal-search": "scout", "objective-search": "meat", "task-search": "wolf",
   })) assert.equal(reloaded.elements.get(id).value, value, id);
   assert.equal(reloaded.elements.has("quest-level-gap"), false);
@@ -669,7 +681,9 @@ async function inputReloadRegression() {
   await reloaded.run("getGoals()");
   const settings = requests.find(({ endpoint, body }) =>
     endpoint === "/api/state" && body.settings).body.settings;
-  assert.deepEqual(settings.constraints, { planningHorizonLevels: 6 });
+  assert.deepEqual(settings.constraints, {
+    planningHorizonLevels: 5, minimumQuestXPPercent: 0,
+  });
   assert.equal(requests.some(({ endpoint }) => endpoint === "/api/goals"), true);
   assert.equal(reloaded.elements.get("build-plan").disabled, false,
     "loading tasks for the current state and options enables route building");

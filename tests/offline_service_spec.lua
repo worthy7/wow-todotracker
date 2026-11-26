@@ -140,6 +140,7 @@ return function(Harness, sharedRuntime)
       end },
     }
     local addon = {
+      ActionState = { MAX_QUEST_LOG_SIZE = 40 },
       WalkNetworkData = { speed = 7, continents = {
         [0] = { nodes = { 50, 75, 25, 50 }, edges = { 1, 2, 80 } },
       } },
@@ -203,6 +204,31 @@ return function(Harness, sharedRuntime)
     local catalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(addon, mapwise)
     local result = catalog(5, 5, false)
     Harness.assertEqual(6, #result.tasks)
+    Harness.assertEqual(40, result.questLogCapacity)
+    Harness.assertEqual("pickup", result.tasks[1].actionKey)
+    Harness.assertEqual("pickup", result.tasks[2].actionKey)
+    Harness.assertEqual("objective:1", result.tasks[4].actionKey)
+    Harness.assertEqual("objective:2", result.tasks[5].actionKey)
+    Harness.assertEqual("pickup", result.tasks[6].kind)
+    Harness.assertEqual("objective", result.tasks[6].actionKind)
+    Harness.assertEqual("book-item:Book", result.tasks[6].actionKey)
+    local originalBookCatalog = addon.BookSources.GetCatalog
+    addon.BookSources.GetCatalog = function() return {
+      { questId = 1, itemId = 31, name = "Book", zone = "Zone",
+        x = 25, y = 50, status = "wowhead" },
+    } end
+    local matchedBookCatalog = catalog(5, 5, false)
+    addon.BookSources.GetCatalog = originalBookCatalog
+    local matchedBook
+    for _, task in ipairs(matchedBookCatalog.tasks) do
+      if task.kind == "pickup" and task.actionKind == "objective" then
+        matchedBook = task
+        break
+      end
+    end
+    Harness.assertNotNil(matchedBook)
+    Harness.assertEqual("objective:1", matchedBook.actionKey)
+    Harness.assertEqual("OneForAll: library book coordinates", matchedBook.points[1][8])
     Harness.assertEqual(1, result.missing)
     Harness.assertEqual(0.25, result.tasks[1].points[1][2])
     Harness.assertEqual(0.5, result.tasks[1].points[1][3])
@@ -495,14 +521,14 @@ return function(Harness, sharedRuntime)
   Harness.test("Lua web API validates state exports and planning horizons", function()
     local states = service.LoadNamedStates()
     local payload = json.decode('{"state":"  TTFW2:encoded-state  ","actions":[],'
-      .. '"settings":{"constraints":{"planningHorizonLevels":60}}}')
+    .. '"settings":{"constraints":{"planningHorizonLevels":5}}}')
     local state, actions, settings = api.ValidateRequest(payload)
     Harness.assertEqual("TTFW2:encoded-state", state)
     Harness.assertEqual(0, #actions)
-    Harness.assertEqual(60, settings.constraints.planningHorizonLevels)
+    Harness.assertEqual(5, settings.constraints.planningHorizonLevels)
 
     local invalid = json.decode('{"state":"TTFW2:encoded-state",'
-      .. '"settings":{"constraints":{"planningHorizonLevels":61}}}')
+      .. '"settings":{"constraints":{"planningHorizonLevels":6}}}')
     local ok, err = pcall(api.ValidateRequest, invalid)
     Harness.assertFalse(ok)
     Harness.assertEqual(400, err.status)
@@ -933,6 +959,8 @@ return function(Harness, sharedRuntime)
         "Willem should be a short walk from the exported Northshire position.")
       Harness.assertEqual("quest-accept:783", nearest.routeKey)
       Harness.assertTrue(distant.estimatedTravelSeconds > willem.estimatedTravelSeconds)
+      Harness.assertTrue(distant.estimatedTravelSeconds >= 15 * 60,
+        "Quest 179 should be at least 15 minutes from the level-1 Human Warrior.")
       Harness.assertEqual(-8940.701171875, preview.stateSnapshot.state.worldPosition.x)
       Harness.assertEqual(-129.85125732421875, preview.stateSnapshot.state.worldPosition.y)
     end)
@@ -1007,23 +1035,27 @@ return function(Harness, sharedRuntime)
     end)
 
     Harness.test("all-task first solutions go beyond 50 actions without backtracking", function()
-      local function build(taskGrouping)
+      local function build(taskGrouping, seedWithGreedy)
         return runtime:build_plan(service.LoadNamedStates().lvl1human, {
           firstSolutionOnly = true,
+          searchAlgorithm = "depthFirst",
+          seedWithGreedy = seedWithGreedy,
           settings = {
             planTarget = { mode = "allTasks" },
             constraints = { planningHorizonLevels = 2 },
             taskGrouping = taskGrouping,
             availableQuestBlacklist = uncoveredZephrasQuests,
+            seedWithGreedy = true,
           },
         })
       end
       -- Ungrouped, the route is longer than the former 50-action default, and
       -- the greedy first branch reaches the goal without backtracking.
-      local snapshot = build("off")
+      local snapshot = build("off", false)
       Harness.assertEqual("rebuilt", snapshot.status, snapshot.message)
       Harness.assertEqual("bestFound", snapshot.summary.goalSearch.status)
       Harness.assertTrue(snapshot.summary.goalSearch.firstSolutionOnly)
+      Harness.assertFalse(snapshot.summary.goalSearch.seedWithGreedy)
       Harness.assertTrue(snapshot.summary.goalSearch.partial ~= true)
       Harness.assertTrue(#snapshot.route > 50, tostring(#snapshot.route))
       -- One expansion per action plus the root node means no backtracking.
@@ -1031,12 +1063,28 @@ return function(Harness, sharedRuntime)
         "first branch backtracked: " .. tostring(snapshot.summary.goalSearch.expandedStates))
       Harness.assertEqual(#snapshot.route + 1, #snapshot.stateSnapshots)
 
-      local grouped = build(nil)
+      local grouped = build(nil, false)
       Harness.assertEqual("rebuilt", grouped.status, grouped.message)
-      Harness.assertEqual("replace", grouped.summary.goalSearch.taskGrouping)
+      Harness.assertEqual("objectives", grouped.summary.goalSearch.taskGrouping)
       Harness.assertTrue(grouped.summary.goalSearch.partial ~= true)
       Harness.assertTrue(#grouped.route > 50, tostring(#grouped.route))
       Harness.assertEqual(#grouped.route + 1, #grouped.stateSnapshots)
+
+      local seeded = runtime:build_plan(service.LoadNamedStates().lvl1human, {
+        searchAlgorithm = "aStar",
+        seedWithGreedy = true,
+        maxExpansions = 100,
+        captureSearchTree = true,
+        settings = {
+          planTarget = { mode = "allTasks" },
+          constraints = { planningHorizonLevels = 2 },
+          taskGrouping = "off",
+          availableQuestBlacklist = uncoveredZephrasQuests,
+        },
+      })
+      Harness.assertTrue(seeded.summary.goalSearch.seedWithGreedy)
+      Harness.assertTrue(seeded.summary.goalSearch.seedExpandedStates > 0)
+      Harness.assertTrue(seeded.summary.goalSearch.totalExpandedStates <= 100)
     end)
 
     Harness.test("Lua source filters exclude mob-drop starters from planner candidates", function()
@@ -1046,12 +1094,18 @@ return function(Harness, sharedRuntime)
           if candidate.stop.questID == questID then return candidate end
         end
       end
-      local status, initial = api.Handle("/api/candidates", { state = state }, runtime)
+      local baselineSettings = { constraints = { planningHorizonLevels = 4 } }
+      local status, initial = api.Handle("/api/candidates", {
+        state = state, settings = baselineSettings,
+      }, runtime)
       Harness.assertEqual(200, status, initial.error)
       Harness.assertNotNil(candidateFor(initial.candidatePreview, 91741),
         "Nibbled-On Book starts from the mob-dropped item 247834.")
       local filters = { availableQuestMobDrops = false, availableQuestNPC = true }
-      local settings = { goalFilters = filters }
+      local settings = {
+        goalFilters = filters,
+        constraints = { planningHorizonLevels = 4 },
+      }
       local excluded
       status, excluded = api.Handle("/api/candidates", {
         state = state, settings = settings,
@@ -1091,7 +1145,9 @@ return function(Harness, sharedRuntime)
             objectives = { [1] = { current = 0, required = 8, complete = false } } },
         },
       })
-      local preview = runtime:get_candidates(snapshot.stateExport)
+      local preview = runtime:get_candidates(snapshot.stateExport, {
+        settings = { constraints = { planningHorizonLevels = 4 } },
+      })
       local candidate
       for _, row in ipairs(preview.candidates) do
         if row.routeKey == "quest-objective:22:goal:1:1" then candidate = row; break end
@@ -1201,11 +1257,18 @@ return function(Harness, sharedRuntime)
       local pickup = "quest-accept:33"
       local objective = "quest-objective:33:goal:1:1"
       local turnIn = "quest-turnin:33"
-      Harness.assertTrue(hasCandidate(runtime:get_candidates(state), pickup))
+      local baselineSettings = { constraints = { planningHorizonLevels = 4 } }
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(state, {
+        settings = baselineSettings,
+      }), pickup))
       Harness.assertFalse(hasCandidate(runtime:get_candidates(state, options), pickup))
 
-      local accepted = runtime:apply_candidate(state, pickup, false)
-      Harness.assertTrue(hasCandidate(runtime:get_candidates(accepted.stateExport), objective))
+      local accepted = runtime:apply_candidate(state, pickup, false, {
+        settings = baselineSettings,
+      })
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(accepted.stateExport, {
+        settings = baselineSettings,
+      }), objective))
       local filtered = runtime:get_candidates(accepted.stateExport, options)
       Harness.assertFalse(hasCandidate(filtered, objective))
       Harness.assertNotNil(filtered.stateSnapshot.state.quests[33],
@@ -1213,14 +1276,19 @@ return function(Harness, sharedRuntime)
       Harness.assertTrue(hasCandidate(runtime:get_candidates(accepted.stateExport), objective),
         "removing the blacklist restores the active objective")
 
-      local completed = runtime:apply_candidate(accepted.stateExport, objective, false)
-      Harness.assertTrue(hasCandidate(runtime:get_candidates(completed.stateExport), turnIn))
+      local completed = runtime:apply_candidate(accepted.stateExport, objective, false, {
+        settings = baselineSettings,
+      })
+      Harness.assertTrue(hasCandidate(runtime:get_candidates(completed.stateExport, {
+        settings = baselineSettings,
+      }), turnIn))
       Harness.assertFalse(hasCandidate(runtime:get_candidates(completed.stateExport, options), turnIn))
     end)
 
     Harness.test("Lua candidate previews remain reusable across actions and explicit undo", function()
       local state = service.LoadNamedStates().lvl1human
-      local preview = runtime:get_candidates(state)
+      local baselineSettings = { constraints = { planningHorizonLevels = 4 } }
+      local preview = runtime:get_candidates(state, { settings = baselineSettings })
       local selected
       for _, candidate in ipairs(preview.candidates) do
         if candidate.routeKey == "quest-accept:33" then selected = candidate end
@@ -1230,20 +1298,26 @@ return function(Harness, sharedRuntime)
       selected.actions = {}
       preview.candidates = {}
       local filtered = runtime:get_candidates(state, {
-        settings = { goalFilters = { availableQuestNPC = false } },
+        settings = {
+          goalFilters = { availableQuestNPC = false },
+          constraints = { planningHorizonLevels = 4 },
+        },
       })
       for _, candidate in ipairs(filtered.candidates) do
         Harness.assertTrue(candidate.routeKey ~= selected.routeKey)
       end
-      runtime:get_candidates(state)
+      runtime:get_candidates(state, { settings = baselineSettings })
       local status, response = api.Handle("/api/candidate/apply", {
         state = state, routeKey = selected.routeKey, hearthstone = false,
+        settings = baselineSettings,
       }, runtime)
       Harness.assertEqual(200, status, response.error)
       local applied = response.stateSnapshot
       Harness.assertNotNil(applied.state.quests[33])
       local prefix = { { routeKey = selected.routeKey, hearthstone = false } }
-      local prefixPreview = runtime:get_candidates(state, { prefix = prefix })
+      local prefixPreview = runtime:get_candidates(state, {
+        prefix = prefix, settings = baselineSettings,
+      })
       Harness.assertTrue(prefixPreview.stateSnapshot.state.quests[33],
         "candidate-prefix replay must reproduce the selected manual step")
       local prefixObjectiveFound = false
@@ -1271,7 +1345,9 @@ return function(Harness, sharedRuntime)
       Harness.assertEqual(8, quest.objectives[1].required)
       Harness.assertEqual(selected.point.x, applied.state.worldPosition.x)
       Harness.assertEqual(selected.point.y, applied.state.worldPosition.y)
-      local nextPreview = runtime:get_candidates(applied.stateExport)
+      local nextPreview = runtime:get_candidates(applied.stateExport, {
+        settings = baselineSettings,
+      })
       local objectiveFound = false
       for _, candidate in ipairs(nextPreview.candidates) do
         Harness.assertTrue(candidate.routeKey ~= "quest-accept:33")
@@ -1282,18 +1358,22 @@ return function(Harness, sharedRuntime)
         end
       end
       Harness.assertTrue(objectiveFound, "Accepting quest 33 must preserve its next mapped objective.")
-      local undone = runtime:get_candidates(state)
+      local undone = runtime:get_candidates(state, { settings = baselineSettings })
       Harness.assertNil(undone.stateSnapshot.state.quests[33])
       Harness.assertEqual(0, #undone.stateSnapshot.questLog.entries)
-      local reapplied = runtime:apply_candidate(state, selected.routeKey, false)
+      local reapplied = runtime:apply_candidate(state, selected.routeKey, false, {
+        settings = baselineSettings,
+      })
       Harness.assertEqual(applied.stateExport, reapplied.stateExport)
       local completed = runtime:apply_candidate(
-        reapplied.stateExport, "quest-objective:33:goal:1:1", false)
+        reapplied.stateExport, "quest-objective:33:goal:1:1", false, {
+          settings = baselineSettings,
+        })
       local prefixCompleted = runtime:apply_candidate(
         state,
         "quest-objective:33:goal:1:1",
         false,
-        { prefix = prefix }
+        { prefix = prefix, settings = baselineSettings }
       )
       Harness.assertEqual(completed.state.completedQuests[33],
         prefixCompleted.state.completedQuests[33])
@@ -1305,6 +1385,7 @@ return function(Harness, sharedRuntime)
         routeKey = "quest-objective:33:goal:1:1",
         hearthstone = false,
         prefix = apiPrefix,
+        settings = baselineSettings,
       }, runtime)
       Harness.assertEqual(200, prefixStatus, prefixResponse.error)
       Harness.assertEqual(completed.state.completedQuests[33],
@@ -1348,7 +1429,9 @@ return function(Harness, sharedRuntime)
       Harness.assertTrue(json.util.IsArray(earlierLog.completedEntries))
       Harness.assertEqual(0, #earlierLog.completedEntries,
         "Ready-to-turn-in quests are not yet completed.")
-      local handedInPreview = runtime:get_candidates(handedIn.stateExport)
+      local handedInPreview = runtime:get_candidates(handedIn.stateExport, {
+        settings = baselineSettings,
+      })
       for _, candidate in ipairs(handedInPreview.candidates) do
         Harness.assertTrue(candidate.routeKey ~= "quest-accept:33"
           and candidate.routeKey ~= "quest-turnin:33"
@@ -1358,13 +1441,17 @@ return function(Harness, sharedRuntime)
       local leveled = runtime:get_state(state, {
         actions = { { type = "levelUp", level = 2 } },
       })
-      local levelTwo = runtime:get_candidates(leveled.stateExport)
+      local levelTwo = runtime:get_candidates(leveled.stateExport, {
+        settings = baselineSettings,
+      })
       local unlocked = false
       for _, candidate in ipairs(levelTwo.candidates) do
         if candidate.routeKey == "quest-accept:183" then unlocked = true end
       end
       Harness.assertTrue(unlocked, "Leveling to 2 must expose quest 183.")
-      local originalAgain = runtime:get_candidates(state)
+      local originalAgain = runtime:get_candidates(state, {
+        settings = baselineSettings,
+      })
       Harness.assertNil(originalAgain.stateSnapshot.state.completedQuests[33])
       local acceptFound = false
       local earlyQuest183
@@ -1385,8 +1472,9 @@ return function(Harness, sharedRuntime)
     Harness.test("Lua stateless API applies a task and undoes it by resending the old export",
       function()
         local states = service.LoadNamedStates()
+        local baselineSettings = { constraints = { planningHorizonLevels = 4 } }
         local status, response = api.Handle("/api/goals",
-          { state = states.lvl1human }, runtime)
+          { state = states.lvl1human, settings = baselineSettings }, runtime)
         Harness.assertEqual(200, status)
         Harness.assertTrue(#response.goalSnapshot.goals > 0)
         Harness.assertNil(response.stateSnapshot.state.quests[33])
@@ -1394,6 +1482,7 @@ return function(Harness, sharedRuntime)
         status, response = api.Handle("/api/task/apply", {
           state = states.lvl1human,
           taskID = "quest:33:accept",
+          settings = baselineSettings,
         }, runtime)
         Harness.assertEqual(200, status)
         Harness.assertEqual("quest:33:accept", response.applied.task.id)
@@ -1404,7 +1493,7 @@ return function(Harness, sharedRuntime)
         Harness.assertTrue(appliedExport ~= states.lvl1human)
 
         status, response = api.Handle("/api/candidates",
-          { state = appliedExport }, runtime)
+          { state = appliedExport, settings = baselineSettings }, runtime)
         Harness.assertEqual(200, status, response.error)
         Harness.assertTrue(type(response.stateSnapshot.state) == "table")
         local found = false
@@ -1428,8 +1517,9 @@ return function(Harness, sharedRuntime)
         Harness.assertEqual("Wolves Across the Border", entries[1].title)
 
         -- Client-side undo: resending the earlier export restores its state.
+        local baselineSettings = { constraints = { planningHorizonLevels = 4 } }
         status, response = api.Handle("/api/goals",
-          { state = states.lvl1human }, runtime)
+          { state = states.lvl1human, settings = baselineSettings }, runtime)
         Harness.assertEqual(200, status)
         Harness.assertNil(response.stateSnapshot.state.quests[33])
         local empty = json.decode(encode(response))
@@ -1508,6 +1598,10 @@ return function(Harness, sharedRuntime)
         state = state,
         settings = settings,
         captureSearchEvents = true,
+        searchOrder = "input",
+        seedWithGreedy = false,
+        readyQuestDelayPenaltyWeight = 0.25,
+        minimumImprovementSeconds = 0,
       }, runtime)
       Harness.assertEqual(200, status)
       Harness.assertEqual("running", response.job.status)
@@ -1561,6 +1655,10 @@ return function(Harness, sharedRuntime)
       Harness.assertFalse(plan.settings.autoOptimize)
       Harness.assertEqual("depthFirst", plan.summary.goalSearch.searchAlgorithm)
       Harness.assertFalse(plan.summary.goalSearch.partial == true)
+      Harness.assertEqual("input", plan.summary.goalSearch.searchOrder)
+      Harness.assertFalse(plan.summary.goalSearch.seedWithGreedy)
+      Harness.assertEqual(0.25,
+        plan.summary.goalSearch.readyQuestDelayPenaltyWeight)
       Harness.assertNil(plan.summary.goalSearch.firstSolutionOnly,
         "the plan job runs branch-and-bound to completion")
       Harness.assertNil(plan.stateSnapshots[1].state.mapPosition)

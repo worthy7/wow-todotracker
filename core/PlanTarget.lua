@@ -68,6 +68,9 @@ function PlanTarget.BuildRuntimeGoalPlan(value, constraints)
   return ToDo.GoalModel.NormalizePlan({
     goals = goals,
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
+    constraints = {
+      minimumQuestXPPercent = normalizedConstraints.minimumQuestXPPercent,
+    },
   })
 end
 

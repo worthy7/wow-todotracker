@@ -87,7 +87,8 @@ function Instance:Schedule(forceRebuild, trigger)
     self.build(forceRebuild == true, trigger)
   end
 
-  if type(self.after) ~= "function" or self.after(scheduledDelay, run) == false then
+  if type(self.after) ~= "function"
+    or self.after(scheduledDelay, run, "route refresh: " .. trigger) == false then
     run()
   end
   return "scheduled"

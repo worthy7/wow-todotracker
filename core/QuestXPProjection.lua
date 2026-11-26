@@ -14,10 +14,15 @@ local XP_TO_NEXT_LEVEL = {
 }
 
 local MAX_PLAYER_LEVEL = #XP_TO_NEXT_LEVEL + 1
+local MIN_QUEST_XP_MULTIPLIER = 5
 -- Kill time doubles for each level a mob is above the player and halves for
 -- each level below, floored because looting and walking between mobs remain.
 local MOB_LEVEL_TIME_DOUBLING_INTERVAL = 1
 local MIN_MOB_LEVEL_TIME_MULTIPLIER = 0.25
+local difficultyScaling = {
+  doublingInterval = MOB_LEVEL_TIME_DOUBLING_INTERVAL,
+  minimumMultiplier = MIN_MOB_LEVEL_TIME_MULTIPLIER,
+}
 
 local function number(value)
   return type(value) == "number" and value == value and value < math.huge
@@ -26,6 +31,16 @@ end
 local function validInteger(value, minimum, maximum)
   return number(value) and value == math.floor(value)
     and value >= minimum and value <= maximum
+end
+
+function Projection.SetDifficultyScaling(doublingInterval, minimumMultiplier)
+  if not number(doublingInterval) or doublingInterval <= 0
+    or not number(minimumMultiplier) or minimumMultiplier <= 0 then
+    return nil, "Mob difficulty scaling values must be positive numbers."
+  end
+  difficultyScaling.doublingInterval = doublingInterval
+  difficultyScaling.minimumMultiplier = minimumMultiplier
+  return true
 end
 
 function Projection.XPToNextLevel(level)
@@ -87,7 +102,7 @@ function Projection.CopyState(state)
     state.maxLevel)
 end
 
-function Projection.AdjustReward(baseXP, questLevel, playerLevel, maxLevel, multiplier)
+function Projection.AdjustReward(baseXP, questLevel, playerLevel, maxLevel)
   if not number(baseXP) or baseXP < 0 or baseXP ~= math.floor(baseXP) then
     return nil, "Questie base XP is unavailable or invalid."
   end
@@ -101,12 +116,8 @@ function Projection.AdjustReward(baseXP, questLevel, playerLevel, maxLevel, mult
     return nil, "The projected player level is unavailable or invalid."
   end
   if playerLevel == maxLevel then return 0 end
-  multiplier = multiplier == nil and 1 or multiplier
-  if not number(multiplier) or multiplier < 0 then
-    return nil, "The Questie XP multiplier is invalid."
-  end
 
-  local levelMultiplier = math.max(1,
+  local levelMultiplier = math.max(MIN_QUEST_XP_MULTIPLIER,
     math.min(10, 2 * (questLevel - playerLevel) + 20))
   local xp = baseXP * levelMultiplier / 10
   if xp <= 100 then
@@ -118,7 +129,7 @@ function Projection.AdjustReward(baseXP, questLevel, playerLevel, maxLevel, mult
   else
     xp = 50 * math.floor((xp + 25) / 50)
   end
-  return math.floor(xp * multiplier)
+  return math.floor(xp)
 end
 
 local function grayLevel(playerLevel)
@@ -212,8 +223,8 @@ local function objectiveMobXPPerKill(stop, playerLevel)
 end
 
 function Projection.MobLevelTimeScale(mobLevel, playerLevel)
-  return math.max(MIN_MOB_LEVEL_TIME_MULTIPLIER,
-    2 ^ ((mobLevel - playerLevel) / MOB_LEVEL_TIME_DOUBLING_INTERVAL))
+  return math.max(difficultyScaling.minimumMultiplier,
+    2 ^ ((mobLevel - playerLevel) / difficultyScaling.doublingInterval))
 end
 
 -- Extra time to get past stronger enemies guarding an object place: one
@@ -367,21 +378,6 @@ local function projectMobGrind(stop, state)
   return projected
 end
 
-function Projection.QuestieMultiplier(questID, baseXP, questLevel, playerLevel, maxLevel)
-  local estimate = Projection.AdjustReward(baseXP, questLevel, playerLevel, maxLevel)
-  if not number(estimate) or estimate <= 0 then return 1 end
-
-  local questie = ToDo.Ports and ToDo.Ports.Get("questie")
-  local importModule = type(questie) == "table" and questie.ImportModule
-  if type(importModule) ~= "function" then return 1 end
-  local importOK, questXP = pcall(importModule, questie, "QuestXP")
-  local getReward = type(questXP) == "table" and questXP.GetQuestLogRewardXP
-  if not importOK or type(getReward) ~= "function" then return 1 end
-  local rewardOK, reward = pcall(getReward, questXP, questID)
-  if not rewardOK or not number(reward) or reward < 0 then return 1 end
-  return reward / estimate
-end
-
 function Projection.ProjectRoute(stops, initialState)
   if type(stops) ~= "table" then
     return nil, nil, nil, "The route stops are unavailable for XP projection."
@@ -419,8 +415,7 @@ function Projection.ProjectRoute(stops, initialState)
         end
         local rewardError
         reward, rewardError = Projection.AdjustReward(
-          stop.questXPBase, stop.questXPLevel, playerLevel, state.maxLevel,
-          stop.questXPMultiplier)
+          stop.questXPBase, stop.questXPLevel, playerLevel, state.maxLevel)
         if reward == nil then return nil, nil, nil, rewardError end
       end
       totalXP = totalXP + reward

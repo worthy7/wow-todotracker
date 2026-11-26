@@ -29,7 +29,36 @@ local QUEST_OBJECTIVE_FALLBACKS = {
 }
 local TASK_GROUPING_MODES = {
   { id = "replace", label = "Clustered" },
+  { id = "objectives", label = "Objectives only" },
   { id = "off", label = "Off" },
+}
+local SEARCH_ALGORITHM_MODES = {
+  { id = "depthFirst", label = "Greedy + B&B" },
+  { id = "aStar", label = "A* + B&B" },
+  { id = "dijkstra", label = "Dijkstra + B&B" },
+}
+local SEARCH_ORDER_MODES = {
+  { id = "nearest", label = "Nearest first" },
+  { id = "input", label = "Input order" },
+}
+local TASK_LIST_ORDERING_MODES = {
+  { id = "nearest", label = "Nearest" },
+  { id = "path", label = "Path" },
+  { id = "time", label = "Time to complete" },
+}
+local READY_QUEST_DELAY_PENALTY_MODES = {
+  { id = 0, label = "Off" },
+  { id = 0.1, label = "10%" },
+  { id = 0.25, label = "25%" },
+}
+local IMPROVEMENT_MODES = {
+  { seconds = 0, label = "Exact" },
+  { seconds = 60, label = "1-minute improvement" },
+}
+local MOB_DIFFICULTY_MODES = {
+  { id = "normal", label = "Normal", doublingInterval = 1, minimumMultiplier = 0.25 },
+  { id = "flat", label = "Flat", doublingInterval = 1000000, minimumMultiplier = 1 },
+  { id = "hard", label = "Hard", doublingInterval = 0.5, minimumMultiplier = 0.25 },
 }
 
 ToDo.RouteObjective = ToDo.RouteObjective or {}
@@ -49,12 +78,89 @@ end
 Settings.SourceDefaults = sourceDefaults
 Settings.QuestObjectiveFallbacks = QUEST_OBJECTIVE_FALLBACKS
 Settings.TaskGroupingModes = TASK_GROUPING_MODES
+Settings.SearchAlgorithmModes = SEARCH_ALGORITHM_MODES
+Settings.SearchOrderModes = SEARCH_ORDER_MODES
+Settings.TaskListOrderingModes = TASK_LIST_ORDERING_MODES
+Settings.ReadyQuestDelayPenaltyModes = READY_QUEST_DELAY_PENALTY_MODES
+Settings.ImprovementModes = IMPROVEMENT_MODES
+Settings.MobDifficultyModes = MOB_DIFFICULTY_MODES
+
+local BEST_PLANNER_OPTIONS = {
+  taskGrouping = "objectives",
+  searchAlgorithm = "depthFirst",
+  searchOrder = "nearest",
+  seedWithGreedy = false,
+  readyQuestDelayPenaltyWeight = 0,
+  minimumImprovementSeconds = 0,
+  mobDifficulty = "normal",
+  autoOptimize = false,
+}
+
+function Settings.GetBestPlannerOptions()
+  local options = {}
+  for key, value in pairs(BEST_PLANNER_OPTIONS) do
+    options[key] = value
+  end
+  return options
+end
+
+function Settings.ApplyBestPlannerSettings(db)
+  if type(db) ~= "table" then return nil end
+  for key, value in pairs(BEST_PLANNER_OPTIONS) do
+    db[key] = value
+  end
+  return db
+end
 
 function Settings.NormalizeTaskGrouping(value)
   for _, option in ipairs(TASK_GROUPING_MODES) do
     if option.id == value then return value end
   end
-  return TASK_GROUPING_MODES[1].id
+  return "objectives"
+end
+
+function Settings.NormalizeSearchAlgorithm(value)
+  for _, option in ipairs(SEARCH_ALGORITHM_MODES) do
+    if option.id == value then return value end
+  end
+  return SEARCH_ALGORITHM_MODES[1].id
+end
+
+function Settings.NormalizeSearchOrder(value)
+  for _, option in ipairs(SEARCH_ORDER_MODES) do
+    if option.id == value then return value end
+  end
+  return SEARCH_ORDER_MODES[1].id
+end
+
+function Settings.NormalizeTaskListOrdering(value)
+  for _, option in ipairs(TASK_LIST_ORDERING_MODES) do
+    if option.id == value then return value end
+  end
+  return TASK_LIST_ORDERING_MODES[1].id
+end
+
+function Settings.NormalizeReadyQuestDelayPenaltyWeight(value)
+  value = tonumber(value)
+  for _, mode in ipairs(READY_QUEST_DELAY_PENALTY_MODES) do
+    if value == mode.id then return mode.id end
+  end
+  return READY_QUEST_DELAY_PENALTY_MODES[1].id
+end
+
+function Settings.NormalizeMinimumImprovementSeconds(value)
+  value = tonumber(value)
+  for _, mode in ipairs(IMPROVEMENT_MODES) do
+    if value == mode.seconds then return mode.seconds end
+  end
+  return IMPROVEMENT_MODES[1].seconds
+end
+
+function Settings.NormalizeMobDifficulty(value)
+  for _, mode in ipairs(MOB_DIFFICULTY_MODES) do
+    if mode.id == value then return value end
+  end
+  return MOB_DIFFICULTY_MODES[1].id
 end
 
 Settings.MAX_AREA_SWEEP_YARDS = 1000
@@ -164,6 +270,7 @@ function Settings.NormalizeInPlace(db)
   db.constraints = ToDo.RouteConstraints.Normalize({
     planningHorizonLevels = savedConstraints.planningHorizonLevels
       or legacyGoalPlan.planningHorizonLevels,
+    minimumQuestXPPercent = savedConstraints.minimumQuestXPPercent,
   })
   local planTarget, planTargetWarning
   if db.planTarget ~= nil then
@@ -210,7 +317,17 @@ function Settings.NormalizeInPlace(db)
   if type(db.autoOptimize) ~= "boolean" then
     db.autoOptimize = db.searchAlgorithm ~= "greedy"
   end
-  db.searchAlgorithm = nil
+  db.searchAlgorithm = Settings.NormalizeSearchAlgorithm(db.searchAlgorithm)
+  db.searchOrder = Settings.NormalizeSearchOrder(db.searchOrder)
+  db.taskListOrdering = Settings.NormalizeTaskListOrdering(db.taskListOrdering)
+  if type(db.nearestHideCompleted) ~= "boolean" then db.nearestHideCompleted = true end
+  if type(db.nearestHideFuture) ~= "boolean" then db.nearestHideFuture = true end
+  if type(db.seedWithGreedy) ~= "boolean" then db.seedWithGreedy = false end
+  db.readyQuestDelayPenaltyWeight =
+    Settings.NormalizeReadyQuestDelayPenaltyWeight(db.readyQuestDelayPenaltyWeight)
+  db.minimumImprovementSeconds =
+    Settings.NormalizeMinimumImprovementSeconds(db.minimumImprovementSeconds)
+  db.mobDifficulty = Settings.NormalizeMobDifficulty(db.mobDifficulty)
   db.areaSweepYards = Settings.NormalizeAreaSweepYards(db.areaSweepYards)
   db.goalSearchMinutes = Settings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
   db.dangerRadiusYards = Settings.NormalizeDangerRadiusYards(db.dangerRadiusYards)

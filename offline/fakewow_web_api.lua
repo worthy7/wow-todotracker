@@ -100,8 +100,20 @@ local function validateSettings(value)
     if planningHorizon ~= nil
       and (type(planningHorizon) ~= "number"
         or planningHorizon ~= math.floor(planningHorizon)
-        or planningHorizon < -60 or planningHorizon > 60) then
-      badRequest("Planning horizon must be a whole number from -60 to 60.")
+        or planningHorizon < -5 or planningHorizon > 5) then
+      badRequest("Planning horizon must be a whole number from -5 to 5.")
+    end
+    local minimumQuestXP = constraints.minimumQuestXPPercent
+    if minimumQuestXP ~= nil then
+      local valid = type(minimumQuestXP) == "number"
+        and minimumQuestXP == math.floor(minimumQuestXP)
+        and (minimumQuestXP == 0 or minimumQuestXP == 10
+          or minimumQuestXP == 20 or minimumQuestXP == 40
+          or minimumQuestXP == 60 or minimumQuestXP == 80
+          or minimumQuestXP == 100)
+      if not valid then
+        badRequest("Minimum quest XP must be one of: 0, 10, 20, 40, 60, 80, or 100 percent.")
+      end
     end
   end
   return settings
@@ -353,6 +365,35 @@ local function execute(path, payload, runtime)
     if type(captureEvents) ~= "boolean" then
       badRequest("Search-event capture must be a boolean.")
     end
+    local searchAlgorithm = payload.searchAlgorithm or "depthFirst"
+    if searchAlgorithm ~= "depthFirst" and searchAlgorithm ~= "aStar"
+      and searchAlgorithm ~= "dijkstra" then
+      badRequest("Search algorithm must be depthFirst, aStar, or dijkstra.")
+    end
+    local searchOrder = payload.searchOrder or "nearest"
+    if searchOrder ~= "nearest" and searchOrder ~= "input" then
+      badRequest("Candidate order must be nearest or input.")
+    end
+    local seedWithGreedy = payload.seedWithGreedy
+    if seedWithGreedy == nil then seedWithGreedy = searchAlgorithm == "aStar" end
+    if type(seedWithGreedy) ~= "boolean" then
+      badRequest("Greedy seeding must be a boolean.")
+    end
+    local readyQuestDelayPenaltyWeight = payload.readyQuestDelayPenaltyWeight
+    if readyQuestDelayPenaltyWeight == nil then readyQuestDelayPenaltyWeight = 0 end
+    if type(readyQuestDelayPenaltyWeight) ~= "number"
+      or readyQuestDelayPenaltyWeight ~= readyQuestDelayPenaltyWeight
+      or readyQuestDelayPenaltyWeight == math.huge
+      or readyQuestDelayPenaltyWeight < 0 or readyQuestDelayPenaltyWeight > 1 then
+      badRequest("Ready-quest delay penalty must be between 0 and 1.")
+    end
+    local minimumImprovementSeconds = payload.minimumImprovementSeconds
+    if minimumImprovementSeconds == nil then minimumImprovementSeconds = 0 end
+    if type(minimumImprovementSeconds) ~= "number"
+      or minimumImprovementSeconds ~= minimumImprovementSeconds
+      or minimumImprovementSeconds == math.huge or minimumImprovementSeconds < 0 then
+      badRequest("Minimum improvement must be a non-negative number of seconds.")
+    end
     local limit = payload.maxExpansions
     if limit ~= nil and (type(limit) ~= "number" or limit ~= math.floor(limit)
       or limit < 1 or limit > 1000000) then
@@ -365,6 +406,11 @@ local function execute(path, payload, runtime)
       settings = settings,
       captureSearchTree = capture,
       maxExpansions = limit,
+      searchAlgorithm = searchAlgorithm,
+      searchOrder = searchOrder,
+      seedWithGreedy = seedWithGreedy,
+      readyQuestDelayPenaltyWeight = readyQuestDelayPenaltyWeight,
+      minimumImprovementSeconds = minimumImprovementSeconds,
       onSearchEvent = captureEvents and function(event)
         appendSearchEvent(job.active or job.latest, event)
       end or nil,

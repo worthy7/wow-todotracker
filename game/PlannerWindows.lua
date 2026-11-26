@@ -9,6 +9,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local SetStatus = actions.SetStatus
   local InvalidateSourceTaskCounts = actions.InvalidateSourceTaskCounts
   local BuildRoute = actions.BuildRoute
+  local LoadTaskList = actions.LoadTaskList
+  local SetTaskListOrdering = actions.SetTaskListOrdering
   local StepLocation = actions.StepLocation
   local RenderOpenWindows = actions.RenderOpenWindows
   local StartSourceTaskCountRefresh = actions.StartSourceTaskCountRefresh
@@ -41,6 +43,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local routeStartGapRow
   local buildStageRows = {}
   local routeTravelRows = {}
+  local routeObjectiveRows = {}
   local routeZoneRows = {}
   local routeSourceOptionRows = {}
 
@@ -51,6 +54,74 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function SetColor(region, color)
     region:SetTextColor(color[1], color[2], color[3])
+  end
+
+  local function DisplaySteps()
+    if type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true
+      and type(read.TaskList) == "function" then
+      return read.TaskList()
+    end
+    return read.Route()
+  end
+
+  local function DisplayTaskEdges()
+    if type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true
+      and type(read.TaskListEdges) == "function" then
+      return read.TaskListEdges()
+    end
+    return ToDo.RouteOrdering.TaskEdges
+  end
+
+  local function CreateTaskListOrderingDropdown(parent)
+    local modes = ToDo.RouteSettings.TaskListOrderingModes or {
+      { id = "nearest", label = "Nearest" },
+      { id = "path", label = "Path" },
+      { id = "time", label = "Time to complete" },
+    }
+    local dropdown = CreateFrame("Frame", nil, parent, "UIDropDownMenuTemplate")
+    if type(UIDropDownMenu_SetWidth) == "function" then
+      UIDropDownMenu_SetWidth(dropdown, 118)
+    end
+    if type(UIDropDownMenu_Initialize) == "function" then
+      UIDropDownMenu_Initialize(dropdown, function()
+        for _, mode in ipairs(modes) do
+          local modeID = mode.id
+          local info = UIDropDownMenu_CreateInfo()
+          info.text = mode.label
+          info.value = modeID
+          info.func = function()
+            local changed, reason
+            if type(SetTaskListOrdering) == "function" then
+              changed, reason = SetTaskListOrdering(modeID)
+            else
+              changed, reason = false, "Ordering is unavailable."
+            end
+            if changed == false then SetStatus(tostring(reason)) end
+          end
+          info.checked = dropdown.selectedValue == modeID
+          UIDropDownMenu_AddButton(info)
+        end
+      end)
+    end
+    function dropdown:SetSelection(value)
+      self.selectedValue = value
+      for _, mode in ipairs(modes) do
+        if mode.id == value then
+          self.selectedLabel = mode.label
+          break
+        end
+      end
+      if type(UIDropDownMenu_SetSelectedValue) == "function" then
+        UIDropDownMenu_SetSelectedValue(self, value)
+      end
+      if type(UIDropDownMenu_SetText) == "function" then
+        UIDropDownMenu_SetText(self, self.selectedLabel or "Nearest")
+      end
+    end
+    dropdown:SetSelection("nearest")
+    return dropdown
   end
 
   local BUILD_STAGE_ROW_HEIGHT = 20
@@ -218,6 +289,24 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return Number(itemID) and itemID > 0 and itemID == math.floor(itemID)
   end
 
+  local function IsFutureTask(step)
+    if type(step) ~= "table" then return false end
+    return step.futureUntilAccepted == true
+      or step.futureTurnIn == true
+      or step.futureBookTurnIn == true
+      or step.nearestBlocked == true
+      or (step.futureQuestStage == true and step.kind ~= "dungeonEntry")
+  end
+
+  local function IsCompletedTask(step)
+    if type(step) ~= "table" then return false end
+    if step.objectiveSatisfied == true or step.heldItemsCovered == true then return true end
+    if step.objectiveCurrentKnown == false then return false end
+    local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+    local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+    return required and required > 0 and current and current >= required
+  end
+
   local function IgnoreTask(step, report)
     if not read.Settings() then
       report("Planner settings are unavailable.")
@@ -270,13 +359,34 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function FocusTaskRow(row)
     if not Number(row.stepIndex) then return end
-    local routed, message = RouteToStep(row.stepIndex)
+    local index = row.stepIndex
+    local taskListMode = type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true
+    local route = taskListMode and type(read.TaskList) == "function"
+        and read.TaskList()
+      or type(read.Route) == "function" and read.Route() or nil
+    local current = type(route) == "table" and route[index]
+    if type(row.step) == "table" and type(row.step.routeKey) == "string"
+      and (type(current) ~= "table" or current.routeKey ~= row.step.routeKey) then
+      index = nil
+      for candidateIndex, candidate in ipairs(route or {}) do
+        if type(candidate) == "table" and candidate.routeKey == row.step.routeKey then
+          index = candidateIndex
+          break
+        end
+      end
+    end
+    if type(route) ~= "table" or not index or not route[index] then
+      SetStatus("The task list changed; refresh the task list before navigating.")
+      return
+    end
+    local routed, message = RouteToStep(index)
     if not routed then
       SetStatus(message)
       return
     end
     SetStatus(string.format("Navigation target updated to step %d: %s. %s",
-      row.stepIndex, tostring(row.step.questTitle or "Task"), tostring(message)))
+      index, tostring(row.step.questTitle or "Task"), tostring(message)))
   end
 
   local function PickupTaskEstimate(step)
@@ -317,6 +427,10 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function RouteTaskLabels(step)
     return ToDo.RouteOrdering.TaskLabels(step, RouteTaskLocation(step))
+  end
+
+  local function RouteTaskObjectiveLabels(step)
+    return ToDo.RouteOrdering.TaskObjectiveLabels(step, RouteTaskLocation(step))
   end
 
   local routeMap = { pins = {}, enabled = false }
@@ -375,7 +489,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local cache = routeMap.cache
     local paper = mapwise.PaperAtlas and mapwise.PaperAtlas.state
     local seamless = mapwise.Seamless and mapwise.Seamless.state
-    local steps = read.Route()
+    local steps = DisplaySteps()
     if cache and not routeMap.dirty then
       if #steps ~= #cache.steps then
         routeMap.dirty = true
@@ -514,7 +628,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     routeMap.enabled = true
     routeMap.cache = nil
     local missing = 0
-    for _, step in ipairs(read.Route()) do
+    for _, step in ipairs(DisplaySteps()) do
       if step.objectiveSatisfied ~= true and not HasWorldPoint(step.point) then
         missing = missing + 1
       end
@@ -556,8 +670,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         totalSeconds = nil
       end
     end
-    local estimate = Number(totalSeconds) and totalSeconds >= 0
-      and ("~" .. DurationText(totalSeconds)) or "Time n/a"
+    local duration = Number(totalSeconds) and totalSeconds >= 0
+      and DurationText(totalSeconds) or nil
+    local estimate = duration and ("~" .. duration) or "Time n/a"
     local xp = tonumber(step.projectedXP)
     if Number(xp) and xp >= 0 then
       estimate = estimate .. " · " .. tostring(math.floor(xp + 0.5)) .. " XP"
@@ -565,8 +680,35 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return estimate
   end
 
+  local function NewObjectiveCard(parent)
+    local card = CreateFrame("Frame", nil, parent)
+    card:SetHeight(24)
+    card.bg = card:CreateTexture(nil, "BACKGROUND")
+    card.bg:SetAllPoints()
+    card.bg:SetColorTexture(0.06, 0.08, 0.1, 0.8)
+    card.stripe = card:CreateTexture(nil, "ARTWORK")
+    card.stripe:SetPoint("TOPLEFT", card, "TOPLEFT")
+    card.stripe:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT")
+    card.stripe:SetWidth(2)
+    card.icon = card:CreateTexture(nil, "ARTWORK")
+    card.icon:SetSize(16, 16)
+    card.icon:SetPoint("LEFT", card, "LEFT", 6, 0)
+    card.detail = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    card.detail:SetPoint("RIGHT", card, "RIGHT", -7, 0)
+    card.detail:SetJustifyH("RIGHT")
+    card.detail:SetWordWrap(false)
+    SetColor(card.detail, MUTED)
+    card.title = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    card.title:SetPoint("LEFT", card.icon, "RIGHT", 5, 0)
+    card.title:SetPoint("RIGHT", card.detail, "LEFT", -6, 0)
+    card.title:SetJustifyH("LEFT")
+    card.title:SetWordWrap(false)
+    return card
+  end
+
   local function NewTaskRow(parent)
     local row = CreateFrame("Frame", nil, parent)
+    row.taskRow = true
     row:EnableMouse(true)
     row:SetHeight(58)
     row:SetScript("OnMouseUp", function(self, button)
@@ -709,7 +851,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return row
   end
 
-  local SOURCE_CARD_HEIGHT, SOURCE_CARD_GAP, SOURCE_CARD_INDENT = 22, 2, 29
+  local SOURCE_CARD_HEIGHT, SOURCE_CARD_GAP, SOURCE_CARD_INDENT = 22, 2, 47
 
   local function NavigateToSourceCard(card)
     local entry = card.entry
@@ -791,6 +933,30 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function NewSourceOptionRow(parent)
     local row = CreateFrame("Frame", nil, parent)
     row.cards = {}
+    return row
+  end
+
+  local function NewObjectiveRow(parent)
+    local row = CreateFrame("Button", nil, parent)
+    row.objectiveRow = true
+    row:SetHeight(24)
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    row:SetScript("OnClick", function(self, button)
+      if button == "RightButton" then
+        ToDo.TaskContextMenu.Open(self, self.step)
+      else
+        FocusTaskRow(self)
+      end
+    end)
+    row:SetScript("OnEnter", function(self)
+      HighlightRouteMap(self.stepIndex)
+      ToDo.QuestOpening.ShowStepTooltip(self, self.step)
+    end)
+    row:SetScript("OnLeave", function()
+      HighlightRouteMap(nil)
+      GameTooltip:Hide()
+    end)
+    row.card = NewObjectiveCard(row)
     return row
   end
 
@@ -879,6 +1045,10 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
     for id, toggle in pairs(windows.settingsFrame.routeDisplayToggles or {}) do
       toggle:SetChecked(db and db.routeDisplays and db.routeDisplays[id] == true)
+      toggle:Enable()
+    end
+    for id, toggle in pairs(windows.settingsFrame.nearestVisibilityToggles or {}) do
+      toggle:SetChecked(db and db[id] == true)
       toggle:Enable()
     end
     windows.settingsFrame.autoOpenToggle:SetChecked(db and db.openOnLogin == true)
@@ -1035,8 +1205,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   -- Long routes have hundreds of rows. Render lays every item out with cached
-  -- or estimated heights; widgets are filled only near the scroll viewport.
-  local ROUTE_VIEWPORT_MARGIN = 240
+  -- or estimated heights; widgets are filled only in the ten-row viewport.
+  local ROUTE_MAX_RENDERED_ITEMS = 30
   local routeLayout = { items = {} }
   local measuredRouteItemHeights = {}
   local LayoutVisibleRouteItems
@@ -1129,9 +1299,27 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local row = AcquireRow(rows, used.task, NewTaskRow)
     row.step = step
     row.stepIndex = index
+    local taskListMode = type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true
+    local future = taskListMode and IsFutureTask(step)
+    local complete = taskListMode and IsCompletedTask(step)
+    row.taskDisabled = future or complete
+    row:SetScript("OnMouseUp", function(self, button)
+      if self.taskDisabled then
+        SetStatus(IsFutureTask(self.step)
+          and "This task is not available yet; complete its prerequisite first."
+          or "This task is already complete.")
+        return
+      end
+      if button == "RightButton" then
+        ToDo.TaskContextMenu.Open(self, self.step)
+      elseif button == "LeftButton" then
+        FocusTaskRow(self)
+      end
+    end)
     local questButtonVisible =
       IsCurrentQuestTask(step, layout.currentQuestMembership)
-    row.questButton:SetEnabled(true)
+    row.questButton:SetEnabled(not future and not complete)
     if questButtonVisible then
       row.questButton:ClearAllPoints()
       row.questButton:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -5)
@@ -1144,44 +1332,78 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
     local active = index == layout.activeStepIndex
     row.activeMarker:SetShown(active)
-    local icon = TaskSourceIcon(step)
     row.title:ClearAllPoints()
-    local rowHeight = 48
+    local rowHeight = 32
     row.category:Hide()
-    row.kindIcon:SetSize(14, 14)
-    row.kindIcon:ClearAllPoints()
-    row.kindIcon:SetPoint("LEFT", row, "LEFT", 8, 0)
-    row.kindIcon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
-    row.kindIcon:Show()
+    row.kindIcon:Hide()
     row.estimate:ClearAllPoints()
     row.estimate:SetPoint("RIGHT", row, "RIGHT", actionButtonTextOffset, 0)
     row.estimate:SetHeight(18)
     row.estimate:SetText(RouteTaskEstimate(step))
     SetColor(row.estimate, MUTED)
     row.estimate:Show()
-    row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 29, -5)
+    row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -5)
     row.title:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
     row.title:SetWordWrap(false)
     row.title:SetHeight(18)
-    local title, subtitle = RouteTaskLabels(step)
-    row.title:SetText(tostring(index) .. ". " .. title)
-    SetColor(row.title, (active or windows.frame.findIndex == index) and ACCENT or TEXT)
-    row.detail:ClearAllPoints()
-    row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
-    row.detail:SetPoint("RIGHT", row.estimate, "LEFT", -8, 0)
-    row.detail:SetText(subtitle)
-    SetColor(row.detail, MUTED)
-    local detailHeight = math.max(14, Number(row.detail:GetStringHeight())
-      and row.detail:GetStringHeight() or 0)
-    row.detail:SetHeight(detailHeight)
-    row.detail:Show()
-    rowHeight = math.max(rowHeight, 27 + detailHeight)
+    local title = RouteTaskLabels(step)
+    local completionLabel = complete
+      and "|TInterface\\RaidFrame\\ReadyCheck-Ready:14|t " .. title .. " (Complete)"
+      or title
+    row.title:SetText(tostring(index) .. ". " .. completionLabel)
+    SetColor(row.title, future and MUTED
+      or complete and OUTCOME_COLORS.good
+      or (active or windows.frame.findIndex == index) and ACCENT or TEXT)
+    row.detail:Hide()
     row:SetSize(width, rowHeight)
     local emphasized = active or windows.frame.findIndex == index
-    row.bg:SetColorTexture(emphasized and 0.09 or 0.07, emphasized and 0.15 or 0.09,
-      emphasized and 0.17 or 0.12, emphasized and 0.9 or 0.72)
+    row.bg:SetColorTexture(future and 0.05 or complete and 0.06 or emphasized and 0.09 or 0.07,
+      future and 0.07 or complete and 0.14 or emphasized and 0.15 or 0.09,
+      future and 0.09 or complete and 0.08 or emphasized and 0.17 or 0.12,
+      future and 0.5 or emphasized and 0.9 or 0.72)
     row:Show()
     return rowHeight
+  end
+
+  local function FillObjectiveRow(item, y, used)
+    local layout = routeLayout
+    local step, index = item.step, item.index
+    used.objective = used.objective + 1
+    local row = AcquireRow(routeObjectiveRows, used.objective, NewObjectiveRow)
+    row.step = step
+    row.stepIndex = index
+    local taskListMode = type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true
+    local future = taskListMode and IsFutureTask(step)
+    local complete = taskListMode and IsCompletedTask(step)
+    row:SetEnabled(not future and not complete)
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
+    row:SetSize(layout.width, 24)
+    local active = index == layout.activeStepIndex
+    local objectiveTitle, objectiveDetail = RouteTaskObjectiveLabels(step)
+    if complete then
+      objectiveTitle = "|TInterface\\RaidFrame\\ReadyCheck-Ready:14|t "
+        .. objectiveTitle .. " (Complete)"
+    end
+    local card = row.card
+    card:ClearAllPoints()
+    card:SetPoint("TOPLEFT", row, "TOPLEFT", 29, 0)
+    card:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    card.icon:SetTexture(TaskSourceIcon(step)
+      or "Interface\\Icons\\INV_Misc_QuestionMark")
+    card.title:SetText(objectiveTitle)
+    card.detail:SetText(objectiveDetail)
+    SetColor(card.title, future and MUTED or complete and OUTCOME_COLORS.good or TEXT)
+    SetColor(card.detail, MUTED)
+    card.bg:SetColorTexture(future and 0.05 or complete and 0.06 or active and 0.08 or 0.06,
+      future and 0.07 or complete and 0.14 or active and 0.13 or 0.08,
+      future and 0.09 or complete and 0.08 or active and 0.15 or 0.1,
+      future and 0.5 or 0.8)
+    card.stripe:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3],
+      complete and 0.8 or active and 0.8 or 0.35)
+    row:Show()
+    return 24
   end
 
   local function FillFollowUpRow(item, y, used)
@@ -1295,7 +1517,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   local function FillSourceOptionsRow(item, y, used)
-    local edges = ToDo.RouteOrdering.TaskEdges
+    local edges = DisplayTaskEdges()
     local options = edges and edges.sourceOptions and edges.sourceOptions[item.index]
     local entries = ToDo.RouteOrdering.ItemSourceOptionCards(
       options or {}, item.step.itemSourceItemID)
@@ -1337,6 +1559,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     travel = FillTravelRow,
     zone = FillZoneRow,
     task = FillTaskRow,
+    objective = FillObjectiveRow,
     sourceOptions = FillSourceOptionsRow,
     followUp = FillFollowUpRow,
     gap = FillGapRow,
@@ -1347,24 +1570,32 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local scroll = windows.frame.scroll
     local offset = scroll.GetVerticalScroll and scroll:GetVerticalScroll()
     local viewHeight = scroll:GetHeight()
-    local top = (Number(offset) and offset or 0) - ROUTE_VIEWPORT_MARGIN
+    local top = Number(offset) and offset or 0
     local bottom = top + (Number(viewHeight) and viewHeight or 0)
-      + 2 * ROUTE_VIEWPORT_MARGIN
-    local used = { travel = 0, zone = 0, task = 0, sourceOptions = 0, followUp = 0, gap = 0 }
+    local used = {
+      travel = 0, zone = 0, task = 0, objective = 0, sourceOptions = 0,
+      followUp = 0, gap = 0,
+    }
     -- Visible items are stacked by their measured heights so an estimate
     -- never makes neighbouring rows overlap.
     local cursor
+    local renderedItems = 0
     for _, item in ipairs(routeLayout.items) do
       if item.y > bottom then break end
       if item.y + item.height >= top then
+        if renderedItems >= ROUTE_MAX_RENDERED_ITEMS then break end
         cursor = cursor or item.y
         local height = routeItemFillers[item.kind](item, cursor, used)
         if item.key then measuredRouteItemHeights[item.key] = height end
         cursor = cursor + height + 4
+        renderedItems = renderedItems + 1
       end
     end
     for index = used.travel + 1, #routeTravelRows do routeTravelRows[index]:Hide() end
     for index = used.zone + 1, #routeZoneRows do routeZoneRows[index]:Hide() end
+    for index = used.objective + 1, #routeObjectiveRows do
+      routeObjectiveRows[index]:Hide()
+    end
     for index = used.sourceOptions + 1, #routeSourceOptionRows do
       routeSourceOptionRows[index]:Hide()
     end
@@ -1378,7 +1609,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function Render()
     local db = read.Settings()
-    local routeSteps = read.Route()
+    local routeSteps = DisplaySteps()
+    local taskListMode = type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true
     local activeStepIndex = read.ActiveStep()
     local unmappedGroups = read.Unmapped()
     local targeting = ToDo.Targeting
@@ -1438,7 +1671,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     UpdateHeader()
     StartSourceTaskCountRefresh()
     local routeTravelLegsByStep = {}
-    if not windows.frame.buildingRoute and #routeSteps > 0 then
+    if not taskListMode and not windows.frame.buildingRoute and #routeSteps > 0 then
       local firstIndex = math.max(1, math.floor(tonumber(activeStepIndex) or 1))
       while firstIndex <= #routeSteps
         and routeSteps[firstIndex].objectiveSatisfied == true do
@@ -1471,8 +1704,13 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     for _, displayStep in ipairs(displaySteps) do
       if displayStep.type ~= "zone" then displayTaskCount = displayTaskCount + 1 end
     end
-    local routeHeadingText, routeEstimateText =
-      ToDo.RouteOrdering.FormatRouteHeader(routeSteps, displayTaskCount)
+    local routeHeadingText, routeEstimateText
+    if taskListMode then
+      routeHeadingText = "NEARBY TASKS"
+    else
+      routeHeadingText, routeEstimateText =
+        ToDo.RouteOrdering.FormatRouteHeader(routeSteps, displayTaskCount)
+    end
     windows.frame.routeEstimate:ClearAllPoints()
     local routeHeaderOffset = ToDo.RouteProgress.goalSearchActive and -104 or -78
     local routeListOffset = ToDo.RouteProgress.goalSearchActive and -150 or -124
@@ -1483,10 +1721,21 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     else
       windows.frame.routeEstimate:Hide()
     end
+    if windows.frame.taskListOrdering then
+      windows.frame.taskListOrdering:SetSelection(
+        db and db.taskListOrdering or "nearest")
+      windows.frame.taskListOrdering:ClearAllPoints()
+      windows.frame.taskListOrdering:SetPoint(
+        "TOPRIGHT", windows.frame, "TOPRIGHT", -4, routeHeaderOffset - 1)
+      if taskListMode then windows.frame.taskListOrdering:Show()
+      else windows.frame.taskListOrdering:Hide() end
+    end
     windows.frame.routeHeading:ClearAllPoints()
     windows.frame.routeHeading:SetPoint("TOPLEFT", windows.frame, "TOPLEFT", 12, routeHeaderOffset)
     if routeEstimateText then
       windows.frame.routeHeading:SetPoint("RIGHT", windows.frame.routeEstimate, "LEFT", -8, 0)
+    elseif taskListMode and windows.frame.taskListOrdering then
+      windows.frame.routeHeading:SetPoint("RIGHT", windows.frame.taskListOrdering, "LEFT", -4, 0)
     else
       windows.frame.routeHeading:SetPoint("RIGHT", windows.frame, "RIGHT", -12, 0)
     end
@@ -1532,6 +1781,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if showEmptyTasks then
       windows.frame.emptyTasks:SetText(windows.frame.buildingRoute
         and "Building the route. Progress appears below."
+        or taskListMode and "No tasks match the enabled task sources."
         or (#routeSteps > 0 and "All route tasks are complete."
           or "Build a route to see its tasks here."))
       y = 42
@@ -1686,7 +1936,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     local nextStep = startGapStepIndex and routeSteps[startGapStepIndex]
-    if nextStep then startGapText, startGapLines = ToDo.RouteStartGapText(nextStep) end
+    if nextStep and not taskListMode then
+      startGapText, startGapLines = ToDo.RouteStartGapText(nextStep)
+    end
     if startGapText then
       if not routeStartGapRow then routeStartGapRow = NewRouteGapRow(windows.frame.content) end
       local gapHeight = math.max(20, startGapLines * 14 + 6)
@@ -1730,6 +1982,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       items[#items + 1] = item
       y = y + item.height + 4
     end
+      local function taskQuestKey(step)
+        if type(step) ~= "table" then return nil end
+        local questID = tonumber(step.questID or step.bookQuestID)
+        return questID and tostring(questID) or nil
+      end
+      local previousTaskQuestKey
     for index, step in ipairs(routeSteps) do
       if step.objectiveSatisfied ~= true then
         while displaySteps[displayStepIndex]
@@ -1749,10 +2007,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         end
         displayStepIndex = displayStepIndex + 1
         local stepKey = tostring(step.routeKey or index)
-        addItem({ kind = "task", key = "task:" .. stepKey,
-          step = taskDisplayStep.task, index = index }, 48)
-        if ToDo.RouteOrdering.TaskEdges
-          and ToDo.RouteOrdering.HasSourceOptions(step) then
+        local currentTaskQuestKey = taskQuestKey(step)
+        local repeatQuestHeader = taskListMode
+          and currentTaskQuestKey ~= nil
+          and currentTaskQuestKey == previousTaskQuestKey
+        if not repeatQuestHeader then
+          addItem({ kind = "task", key = "task:" .. stepKey,
+            step = taskDisplayStep.task, index = index }, 32)
+        end
+        addItem({ kind = "objective", key = "objective:" .. stepKey,
+          step = taskDisplayStep.task, index = index }, 24)
+        local displayEdges = DisplayTaskEdges()
+        local sourceOptions = displayEdges and displayEdges.sourceOptions
+          and displayEdges.sourceOptions[index]
+        if sourceOptions and #sourceOptions > 1 then
           addItem({ kind = "sourceOptions", key = "sourceOptions:" .. stepKey,
             step = step, index = index }, 3 * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP))
         end
@@ -1766,13 +2034,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             item = displaySteps[displayStepIndex].item }, 52)
           displayStepIndex = displayStepIndex + 1
         end
-        local nextIndex = nextVisibleStepIndex[index]
+        local nextIndex = not taskListMode and nextVisibleStepIndex[index]
         if nextIndex then
           local nextStep = routeSteps[nextIndex]
           addItem({ kind = "gap", key = "gap:" .. stepKey, step = step,
             nextStep = nextStep, nextIndex = nextIndex },
             nextStep.hearthstoneBefore and 34 or 20)
         end
+        previousTaskQuestKey = currentTaskQuestKey
       end
     end
     routeLayout = {
@@ -1849,7 +2118,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.header.rule:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.35)
     windows.frame.title = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     windows.frame.title:SetPoint("LEFT", windows.frame.header, "LEFT", 12, 0)
-    windows.frame.title:SetText("ToDo Tracker")
+    windows.frame.title:SetText("Task List")
     SetColor(windows.frame.title, ACCENT)
     windows.frame.close = CreateFrame("Button", nil, windows.frame, "UIPanelCloseButton")
     windows.frame.close:SetPoint("TOPRIGHT", windows.frame, "TOPRIGHT", -3, -3)
@@ -1977,6 +2246,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.routeEstimate = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.routeEstimate:SetJustifyH("RIGHT")
     SetColor(windows.frame.routeEstimate, ACCENT)
+    windows.frame.taskListOrdering = CreateTaskListOrderingDropdown(windows.frame)
+    windows.frame.taskListOrdering:SetPoint("TOPRIGHT", windows.frame, "TOPRIGHT", -4, -66)
+    windows.frame.taskListOrdering:Hide()
 
     windows.frame.findInput = CreateFrame("EditBox", nil, windows.frame, "InputBoxTemplate")
     windows.frame.findInput:SetSize(120, 20)
@@ -2153,12 +2425,64 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       windows.settingsFrame.routeDisplayToggles[option.id] = toggle
     end
 
+    windows.settingsFrame.nearestVisibilityHeading =
+      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    windows.settingsFrame.nearestVisibilityHeading:SetPoint(
+      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 280, -58)
+    windows.settingsFrame.nearestVisibilityHeading:SetText("NEAREST")
+    SetColor(windows.settingsFrame.nearestVisibilityHeading, ACCENT)
+    windows.settingsFrame.nearestVisibilityToggles = {}
+    local nearestVisibilityOptions = {
+      {
+        id = "nearestHideCompleted",
+        label = "Hide completed",
+        help = "Hide tasks that are already complete from the Nearest task list.",
+      },
+      {
+        id = "nearestHideFuture",
+        label = "Hide future",
+        help = "Hide tasks that cannot be done yet from the Nearest task list. When shown, future tasks remain faded and disabled.",
+      },
+    }
+    for optionIndex, option in ipairs(nearestVisibilityOptions) do
+      local toggle = CreateFrame("CheckButton", nil, windows.settingsFrame, "UICheckButtonTemplate")
+      toggle:SetSize(22, 22)
+      toggle:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 280,
+        -76 - (optionIndex - 1) * 28)
+      toggle.label = windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      toggle.label:SetPoint("LEFT", toggle, "RIGHT", 1, 0)
+      toggle.label:SetText(option.label)
+      SetColor(toggle.label, TEXT)
+      if toggle.SetHitRectInsets then toggle:SetHitRectInsets(0, -110, 0, 0) end
+      toggle:SetScript("OnClick", function(self)
+        local db = read.Settings()
+        db[option.id] = self:GetChecked() == true
+        if ToDo.RouteSettings.NormalizeTaskListOrdering(db.taskListOrdering) == "nearest"
+          and type(ToDo.SetTaskListOrdering) == "function" then
+          local refreshed, reason = ToDo.SetTaskListOrdering("nearest")
+          if refreshed == false then
+            SetStatus(reason or "Nearest task list could not be refreshed.")
+            return
+          end
+        end
+        SetStatus(option.label .. (db[option.id] and " enabled." or " disabled."))
+      end)
+      toggle:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:AddLine(option.label, 1, 1, 1)
+        GameTooltip:AddLine(option.help, 0.75, 0.8, 0.82, true)
+        GameTooltip:Show()
+      end)
+      toggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+      windows.settingsFrame.nearestVisibilityToggles[option.id] = toggle
+    end
+
     windows.settingsFrame.autoOpenToggle = CreateFrame("CheckButton", nil, windows.settingsFrame, "UICheckButtonTemplate")
     windows.settingsFrame.autoOpenToggle:SetSize(22, 22)
     windows.settingsFrame.autoOpenToggle:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -104)
     windows.settingsFrame.autoOpenToggle.label = windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.settingsFrame.autoOpenToggle.label:SetPoint("LEFT", windows.settingsFrame.autoOpenToggle, "RIGHT", 1, 0)
-    windows.settingsFrame.autoOpenToggle.label:SetText("Open route tasks on login")
+    windows.settingsFrame.autoOpenToggle.label:SetText("Open task list on login")
     SetColor(windows.settingsFrame.autoOpenToggle.label, TEXT)
     if windows.settingsFrame.autoOpenToggle.SetHitRectInsets then
       windows.settingsFrame.autoOpenToggle:SetHitRectInsets(0, -180, 0, 0)
@@ -2167,13 +2491,13 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       local db = read.Settings()
       db.openOnLogin = self:GetChecked() == true
       SetStatus(db.openOnLogin
-        and "Route tasks will open, build, and activate navigation on login/reload."
-        or "Route tasks will not open or build automatically on login/reload.")
+        and "The task list will open and load nearest tasks on login/reload."
+        or "The task list will not open or load automatically on login/reload.")
     end)
     windows.settingsFrame.autoOpenToggle:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine("Open route tasks on login", 1, 1, 1)
-      GameTooltip:AddLine("When enabled, ToDo Tracker opens the task window, builds a route, and applies the saved navigation options after the player enters the world.", 0.75, 0.8, 0.82, true)
+      GameTooltip:AddLine("Open task list on login", 1, 1, 1)
+      GameTooltip:AddLine("When enabled, Task List opens and loads all enabled tasks in nearest-first order after the player enters the world. Build a route separately when you want navigation.", 0.75, 0.8, 0.82, true)
       GameTooltip:Show()
     end)
     windows.settingsFrame.autoOpenToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2646,6 +2970,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     else
       windows.frame:Show()
       windows.frame:Raise()
+      local taskListMode = type(read.IsTaskListMode) == "function"
+        and read.IsTaskListMode() == true
+      if #read.Route() == 0 and not taskListMode and not windows.frame.buildingRoute
+        and type(LoadTaskList) == "function" then
+        LoadTaskList()
+      end
       Render()
     end
   end
@@ -2680,8 +3010,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.launcher:SetHighlightTexture(windows.launcher.highlight)
     windows.launcher:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-      GameTooltip:AddLine("ToDo Tracker", 1, 1, 1)
-      GameTooltip:AddLine("Click to toggle route tasks; Shift-click to toggle settings; right-drag to move.",
+      GameTooltip:AddLine("Task List", 1, 1, 1)
+      GameTooltip:AddLine("Click to toggle tasks; Shift-click to toggle settings; right-drag to move.",
         0.75, 0.8, 0.82, true)
       GameTooltip:Show()
     end)

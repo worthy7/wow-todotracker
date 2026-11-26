@@ -72,6 +72,14 @@ The in-game `settings.autoOptimize` checkbox is a live build scheduling policy,
 not another search algorithm. Headless builds continue normally regardless of
 that preference; use the plan job's pause/resume endpoints for offline control.
 
+Plan jobs also accept `searchAlgorithm` (`depthFirst`, `aStar`, or `dijkstra`),
+`searchOrder` (`nearest` or `input`), `seedWithGreedy`,
+`readyQuestDelayPenaltyWeight` (0 through 1), and
+`minimumImprovementSeconds`. The ready-quest delay penalty affects candidate
+ranking only; it never changes route-time estimates. A nonzero minimum
+improvement can prune a slightly better route and therefore does not prove
+optimality.
+
 ## Browser scenario explorer
 
 Start the local server with:
@@ -136,6 +144,98 @@ local master catalogs and can take time; broad ranges can produce large
 responses.
 World-map JSON is sent in chunks to avoid holding the entire large response
 in the server's memory at once.
+
+To export character-independent data for an external route solver, run:
+
+```powershell
+lua offline\dump_route_data.lua offline\route_data.json 1 60 false false
+```
+
+The arguments are the output path, minimum quest level, maximum quest level,
+whether to include unknown-level quests, and whether to include PvP quests.
+The dump uses the installed QuestieDB and MapWise catalogs through the shared
+Lua runtime; it does not use character availability or planner state. The
+versioned JSON contains mapped quest tasks and levels, projected points,
+precalculated per-quest travel paths, source metadata, quest-chain metadata,
+MapWise map geometry, and QuestieDB/MapWise TOC fingerprints. It can be
+cached by those fingerprints and used as input to a rolling offline solver.
+
+The offline route-template builder exports logical quest actions and produces
+the requested route chunk:
+
+```powershell
+lua offline\dump_route_data.lua offline\route_template_data.json 1 60 false false
+python offline\rolling_route_solver.py offline\route_template_data.json offline\rolling_route_chunk_001.json 0 100
+```
+
+For a one-command rebuild of both files, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File offline\build_rolling_route.ps1
+```
+
+Optional level bounds can be supplied, for example:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File offline\build_rolling_route.ps1 -MaximumLevel 3
+```
+
+The build script writes `route_template_data.json` and a numbered chunk file,
+leaving the earlier `route_data.json` and `rolling_route_trace.json` outputs
+untouched. Use `-ChunkIndex 1 -ChunkSize 100` for the second 100-stop chunk.
+The solver computes only the prefix through that chunk plus one lookahead stop,
+then emits the selected slice starting at the previous stop's location.
+Earlier chunks are deterministically recomputed and optimized the same way, so
+their files can be concatenated later. The trace's `map.bestPath` and
+incumbent event contain only the selected chunk. Use the visualizer's **Replay
+trace...** control to inspect the numbered chunk file.
+
+It allows quest levels `N` and `N+1` during rolling level `N`, then advances
+the window after no level-`N` tasks remain. It ignores character state and
+enforces logical-action ordering and exported quest-chain prerequisites.
+Alternative pickup and turn-in source rows become one action with several
+candidate locations; objective rows use stable objective keys, and OneForAll
+book locations are merged into their matching book objective rather than
+treated as quest pickups. Quest-log capacity is exported from the live model
+and enforced for the empty-log template. When capacity is tight, ready turn-ins
+are preferred; if no routeable turn-in can free a slot, the trace records a
+deferred-pickup recommendation and never inserts an automatic abandonment.
+
+The solver considers every candidate location for each logical action and uses
+baked walking ratios and exported flight, ship, and tram edges for network
+travel estimates. Walking data uses ratio-table graphs
+where available and the exported road-projection graph on Zephras Isle.
+Exported boat and zeppelin stops are modeled as transport hubs, including the
+Zephras Isle connections. If a baked walking component cannot reach a
+transport hub, straight-line walking is used only for that local last-mile
+access; the transport ride still uses its recorded route and timing.
+Unresolved legs use a straight-line fallback and are counted in
+`networkFallbackCount`; `networkFallbackReasons` breaks that count down by
+cause. The count is a candidate-cost evaluation count, not a route-leg count.
+The route starts at approximately 42,66 in Elwynn Forest, resolved through the
+nearest exported map point so the start uses the same world projection and
+walking network as the tasks. The local route order uses nearest network travel
+time, then a dependency- and capacity-safe 2-opt pass on the selected chunk.
+Activity estimates are counted once per quest in the reported completion-time
+score; because they are fixed across orderings, route ordering optimizes travel
+time. The route remains a heuristic rather than a proven optimum. The trace
+reports both full-route and chunk travel/activity totals and uses the same
+`events` and `map` shape accepted by the optimizer visualizer's **Replay
+trace...** control. Its distances are offline network estimates, not live
+planner travel times.
+
+`plannedActionCount` is the full logical-action catalog size; `routeCount` is
+the computed prefix size (including its lookahead stop),
+`remainingActionCount` counts actions not emitted in the chunk (including the
+lookahead), and `computedPrefixRemainingActionCount` counts actions not yet
+visited by the computed prefix.
+`routeComplete` stays false until the final chunk reaches the end. The
+`chunkRouteCount` and `chunkStartStop`/`chunkEndStop` fields describe the
+selected slice. Chunks are deterministic prefix builds, not a new plan seeded
+from live character state; completion-time totals describe only the computed
+prefix or selected chunk, not unbuilt future stops.
+The grouping, capacity, chunk-boundary and completion-time accounting cases
+can be run with `python -m unittest offline.test_rolling_route_solver`.
 
 The optional **Walking network** overlay shows the baked quest-location
 clusters and their baked walking-cost connections for Eastern Kingdoms and

@@ -41,6 +41,22 @@ Items are checked against loaded, optional, conditional and recovery tasks, not
 just the visible route. Changes to items used by loaded book tasks require a
 reload; failed captures are reported.
 
+The nearest Task List is an actionable frontier, not a preview of the planned
+route. It omits future quest stages, delayed turn-ins and tasks with an
+unsatisfied local prerequisite, except that objectives explicitly marked as
+pre-collectable remain actionable before their quest pickup. Confirmed
+quest-log changes reload that list, so accepting a quest replaces its pickup
+with the now-active objective tasks.
+While the player is moving, the nearest list keeps its existing order but
+refreshes each displayed travel estimate from the latest player origin on a
+throttled timer using the cached travel model. When movement stops, one
+network-aware nearest reorder runs using the final origin; path and
+time-to-complete views retain their planned-task behavior.
+The Nearest settings can opt into showing completed tasks and/or future tasks.
+Completed rows are marked complete and are not navigable; future rows remain
+faded and disabled until their prerequisites are satisfied. Both options are
+hidden by default to preserve the actionable-frontier behavior.
+
 Spell, world-entry, bind and taxi events are signals, not evidence of a change.
 During search, relevant known spells and persistent movement options are
 compared with their initial inputs. World entry also compares level, XP, bags
@@ -353,7 +369,7 @@ route hashing and UI work. Quest progress is handled through
   do not schedule a book refresh without evidence of a matching item.
 - **Reorder:** Only if a task is added, removed, or its route data changes.
 
-## Route event trace
+## Event and route trace
 
 `/todotracker log` records compact summaries for route-relevant events. It
 reports the event, inferred action, sources selected for evaluation, whether the
@@ -367,8 +383,17 @@ route UI or produce traces. No-op bag events skip route work and do not produce
 traces. Only after
 the source and route-input comparison detects a difference does the logger
 report that route ordering started. Events with no relevant state delta report
-zero route-ordering work. `/todotracker events` remains the separate raw payload
-logger.
+zero route-ordering work.
+
+`/todotracker events` opens the opt-in event timeline used for lag diagnosis.
+While the Events tab is open, the main addon event callback records the raw
+hook arguments, the interpreted state change (for example `Quest removed:
+#1234` or `item #1234 added`), the synchronous reaction result, and elapsed
+milliseconds. Timer jobs scheduled through the client timer port record their
+label, wait time, and callback work time. This is one timeline rather than a
+second event frame, so opening it does not add duplicate WoW event hooks.
+The timeline remains active for the session after it is opened; reload the UI
+before normal play when timing overhead matters.
 
 Each addon event renders open route windows at most once: in-place edits made
 while handling the event (for example several confirmed steps for one turn-in)
@@ -464,13 +489,25 @@ signals this client emits.
 
 ### The player changes zones
 
-- **Detect:** `ZONE_CHANGED_NEW_AREA`; refresh walking navigation and return
-  without invalidating an active search or hashing the route. The initial
-  travel estimate can change as the player moves.
+- **Detect:** `ZONE_CHANGED_NEW_AREA`; refresh walking navigation and, for an
+  active nearest Task List, reload its current actionable frontier from the
+  new origin.
 - **Source state:** None. Quest availability depends on quest/player state, not
   the current zone; the new origin is read when a route is next built.
-- **Evaluate / recollect / reorder:** No. A zone transition alone does not
-  change task data or rebuild the installed route.
+- **Evaluate / recollect / reorder:** No route rebuild. The nearest Task List
+  refresh is limited to its own display and does not affect path or
+  time-to-complete ordering.
+
+### The player starts or stops moving
+
+- **Detect:** `PLAYER_STARTED_MOVING` and `PLAYER_STOPPED_MOVING`.
+- **Source state:** None; the reconciled task snapshot and cached travel model
+  are reused.
+- **Evaluate / recollect / reorder:** Movement does not start planner work.
+  Stopping movement performs one exact network-based reorder from the latest
+  player position. If movement stops during an active ordering job, one final
+  reorder is queued after it completes. Other Task List modes and the installed
+  route are unchanged.
 
 ### The walk-now target may change
 

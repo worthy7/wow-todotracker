@@ -17,7 +17,8 @@ async function main() {
   const html = fs.readFileSync(path.join(__dirname, "..", "offline", "world_map.html"), "utf8");
   const elements = Object.fromEntries(["map", "filters", "min", "max", "unknown", "world",
     "search", "reset", "status", "details", "hover", "hover-area", "color-mode", "level-legend",
-    "walk-network", "network-legend", "time-legend", "route-overlay", "include-pvp"].map(id => [id, new Element()]));
+    "walk-network", "network-legend", "time-legend", "cluster-legend", "route-overlay", "include-pvp"]
+    .map(id => [id, new Element()]));
   elements.min.value = html.match(/id="min"[^>]*value="([^"]+)"/)[1];
   elements.max.value = html.match(/id="max"[^>]*value="([^"]+)"/)[1];
   elements.unknown.checked = true;
@@ -65,7 +66,7 @@ async function main() {
     },
   };
   const fixture = {
-    maps: [{ id: "Azeroth", aspect: 1, boundaries: [
+    maps: [{ id: "Azeroth", aspect: 1, worldBounds: [0, 1000, 0, 1000], boundaries: [
       { mapID: 1429, name: "Elwynn Forest", points: [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]] },
       { mapID: 1429, name: "Elwynn Forest", points: [[0.15, 0.15], [0.25, 0.15], [0.25, 0.25], [0.15, 0.25]] },
     ], walkNetwork: { nodes: [0.5, 0.5, 0.7, 0.5], edges: [1, 2, 100], baseSpeed: 7 } },
@@ -143,6 +144,14 @@ async function main() {
   elements.min.value = "3"; elements["color-mode"].listeners.change();
   assert.equal(markers[0], "hsl(60, 100%, 65%)", "time colors do not depend on level filter inputs");
   elements.min.value = "1";
+  elements["color-mode"].value = "cluster"; elements["color-mode"].listeners.change();
+  assert.equal(elements["cluster-legend"].hidden, false);
+  assert.match(html, /within 200 yards/);
+  assert.deepEqual(markers.slice(0, 2), ["#ffe078", "#8bd1ff"], "pickup and turn-in retain task-type colors");
+  assert.equal(markers[2], markers[3], "nearby objectives share a cluster color");
+  assert.equal(markers[3], markers[4], "cluster membership is anchored, not pairwise chaining");
+  assert.notEqual(markers[4], markers[5], "objectives outside the cluster radius use a different color");
+  elements["color-mode"].value = "time"; elements["color-mode"].listeners.change();
   elements.map.listeners.pointermove({ clientX: 500, clientY: 300 });
   assert.match(elements.hover.textContent, /Approx\. quest completion: 15m 0s \(5m 0s walking \+ 10m 0s activity\); some counts, drop rates or level data unavailable/);
   assert.match(elements.hover.textContent, /1 estimated quest itinerary/);

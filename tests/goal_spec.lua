@@ -17,7 +17,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
 
     local allTaskPlan = PlanTarget.BuildRuntimeGoalPlan(defaultTarget, {})
     Harness.assertEqual(0, #allTaskPlan.goals)
-    Harness.assertEqual(4, allTaskPlan.planningHorizonLevels)
+    Harness.assertEqual(0, allTaskPlan.planningHorizonLevels)
   end)
 
   loadAddonChunk("QuestXPProjection.lua", ToDo)
@@ -116,12 +116,12 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     for _, variant in ipairs({
       { grouping = "off", algorithm = "depthFirst" },
       { grouping = "replace", algorithm = "depthFirst" },
-      { grouping = "off", algorithm = "aStar" },
+      { grouping = "off", algorithm = "aStar", seedWithGreedy = true },
     }) do
       local searched, info, searchError = Planner.SearchRoute(route,
         Goals.NormalizePlan(), state, town, travel, {
           requireAllTasks = true, taskGrouping = variant.grouping, maxDepth = 3,
-          searchAlgorithm = variant.algorithm,
+          searchAlgorithm = variant.algorithm, seedWithGreedy = variant.seedWithGreedy,
         })
       Harness.assertNotNil(searched, searchError)
       Harness.assertEqual(4, #searched)
@@ -1131,7 +1131,7 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(5, updated.planningHorizonLevels)
     local invalid, invalidError = Goals.SetPlanningHorizonLevels(plan, 61)
     Harness.assertNil(invalid)
-    Harness.assertStringContains(invalidError, "whole number from -60 to 60")
+    Harness.assertStringContains(invalidError, "whole number from -5 to 5")
     local capped = Goals.PlanningLevelCeiling(updated, 59)
     Harness.assertEqual(60, capped)
 
@@ -1149,8 +1149,52 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(2, #lowExcluded)
     local atPlayer = Goals.SetPlanningHorizonLevels(plan, 0)
     Harness.assertEqual(10, Goals.PlanningLevelCeiling(atPlayer, playerTen))
-    local nothing = Goals.SetPlanningHorizonLevels(plan, -60)
-    Harness.assertEqual(0, Goals.PlanningLevelCeiling(nothing, playerTen))
+    local nothing = Goals.SetPlanningHorizonLevels(plan, -5)
+    Harness.assertEqual(5, Goals.PlanningLevelCeiling(nothing, playerTen))
+
+    local xpPlan = Goals.NormalizePlan({
+      constraints = {
+        planningHorizonLevels = 0,
+        minimumQuestXPPercent = 80,
+      },
+    })
+    local xpFiltered, xpExcluded = Planner.FilterStopsByPlanningHorizon({
+      { kind = "availableQuest", questID = 40, questLevel = 3 },
+      { kind = "availableQuest", questID = 41, questLevel = 4 },
+      { kind = "objective", questID = 42, questLevel = 3 },
+    }, xpPlan, playerTen)
+    Harness.assertEqual(2, #xpFiltered)
+    Harness.assertEqual(1, #xpExcluded)
+    Harness.assertEqual(41, xpFiltered[1].questID)
+    Harness.assertEqual(42, xpFiltered[2].questID)
+    Harness.assertStringContains(xpExcluded[1].reason, "minimum XP threshold")
+
+    local fullRatePlan = Goals.NormalizePlan({
+      constraints = {
+        planningHorizonLevels = 0,
+        minimumQuestXPPercent = 100,
+      },
+    })
+    local fullRateFiltered, fullRateExcluded = Planner.FilterStopsByPlanningHorizon({
+      {
+        kind = "availableQuest",
+        questID = 93585,
+        questLevel = 49,
+        questXPLevel = 34,
+        questXPBase = 2700,
+      },
+      {
+        kind = "availableQuest",
+        questID = 93429,
+        questLevel = 49,
+        questXPLevel = 35,
+        questXPBase = 0,
+      },
+    }, fullRatePlan, 49)
+    Harness.assertEqual(0, #fullRateFiltered)
+    Harness.assertEqual(2, #fullRateExcluded)
+    Harness.assertStringContains(fullRateExcluded[1].reason, "Quest XP level 34")
+    Harness.assertStringContains(fullRateExcluded[2].reason, "Quest XP level 35")
   end)
 
   Harness.test("reach-level target automatically loads quest data through its level", function()
@@ -2276,6 +2320,50 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertTrue(biasedInfo.exact)
   end)
 
+  Harness.test("ready quests add a small penalty to delaying their hand-in", function()
+    local origin = { c = 0, x = 0, y = 0 }
+    local state = ToDo.ActionState.Create({
+      level = 10, simulationReady = true,
+      activeQuests = { [101] = true },
+      questReadyToTurnIn = { [101] = true },
+    })
+    local route = {
+      { kind = "availableQuest", questID = 202, goalAvailabilityQuestID = 202,
+        routeKey = "pickup:202", point = { c = 0, x = 10, y = 0 },
+        estimatedTaskSeconds = 0 },
+      { kind = "turnin", questID = 101, routeKey = "turnin:101",
+        point = { c = 0, x = 10.5, y = 0 }, estimatedTaskSeconds = 0 },
+    }
+    local function firstRoute(delayPenaltyWeight)
+      local result, info, searchError = Planner.SearchRoute(route, { goals = {} },
+        state, origin, function(from, to) return math.abs(to.x - from.x) end, {
+          requireAllTasks = true,
+          firstSolutionOnly = true,
+          initialAvailability = { available = { [202] = true } },
+          readyQuestDelayPenaltyWeight = delayPenaltyWeight,
+        })
+      Harness.assertNotNil(result, searchError)
+      return result, info
+    end
+
+    local baseline, baselineInfo = firstRoute(0)
+    local preferred, preferredInfo = firstRoute(0.1)
+    Harness.assertEqual("pickup:202", baseline[1].routeKey)
+    Harness.assertEqual("turnin:101", preferred[1].routeKey)
+    Harness.assertEqual(10.5, baselineInfo.bestEstimatedSeconds)
+    Harness.assertEqual(11, preferredInfo.bestEstimatedSeconds)
+
+    local approximate, approximateInfo, approximateError =
+      Planner.SearchRoute({ route[2] }, { goals = {} }, state, origin,
+        function(from, to) return math.abs(to.x - from.x) end, {
+          requireAllTasks = true,
+          minimumImprovementSeconds = 1,
+        })
+    Harness.assertNotNil(approximate, approximateError)
+    Harness.assertFalse(approximateInfo.exact,
+      "a nonzero minimum-improvement threshold cannot prove optimality")
+  end)
+
   Harness.test("bounded goal search accounts for a ready hearthstone", function()
     local state = PlayerState.FromSnapshot({
       level = 20,
@@ -3080,6 +3168,21 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(0, info.activeStates)
     Harness.assertStringContains(searchError, "diagnostic limit")
 
+    local _, seededInfo = Planner.SearchRoute(route, plan, state,
+      { c = 0, x = 0, y = 0 }, travelTime, {
+        requireAllTasks = true,
+        searchAlgorithm = "aStar",
+        seedWithGreedy = true,
+        maxExpansions = 3,
+        seedMaxExpansions = 1,
+      })
+    Harness.assertEqual(1, seededInfo.seedExpandedStates)
+    Harness.assertEqual(3, seededInfo.maxExpansions)
+    Harness.assertEqual(seededInfo.expandedStates + 1,
+      seededInfo.totalExpandedStates)
+    Harness.assertTrue(seededInfo.totalExpandedStates <= 3,
+      "greedy seeding exceeded the total expansion budget")
+
     local incumbentRoute = {
       {
         kind = "bookTurnIn",
@@ -3197,6 +3300,28 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(2, #filtered)
     Harness.assertEqual(pickup, filtered[1])
     Harness.assertEqual(handIn, filtered[2])
+  end)
+
+  Harness.test("target candidate filtering applies the minimum quest XP rate", function()
+    local filtered = Planner.FilterStops({
+      {
+        kind = "availableQuest",
+        questID = 93429,
+        questLevel = 35,
+        questXPBase = 0,
+      },
+      {
+        kind = "availableQuest",
+        questID = 95000,
+        questLevel = 49,
+        questXPBase = 1000,
+      },
+    }, {
+      constraints = { minimumQuestXPPercent = 100 },
+    }, { level = 49, completedQuests = {} })
+
+    Harness.assertEqual(1, #filtered)
+    Harness.assertEqual(95000, filtered[1].questID)
   end)
 
   Harness.test("level goal filtering keeps every hand-in's collect objective", function()
@@ -3821,6 +3946,27 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertNotNil(wide)
     Harness.assertEqual(9, #wide)
 
+    -- Objective-only grouping combines the two nearby objectives without
+    -- absorbing their pickups or hand-ins, so the complete route fits in
+    -- eight planner actions instead of nine.
+    local objectiveCluster, objectiveInfo = search("objectives", 8)
+    Harness.assertNotNil(objectiveCluster)
+    Harness.assertEqual(9, #objectiveCluster)
+    Harness.assertTrue(objectiveInfo.groupedCandidateSkips > 0)
+    Harness.assertFalse(objectiveInfo.exact)
+
+    route[5].questLevel = 15
+    local fiveLevelCluster = search("objectives", 8)
+    Harness.assertNotNil(fiveLevelCluster)
+
+    -- A nearby objective ten levels above the player is not admitted to the
+    -- current cluster, so it remains a separate planner action.
+    route[5].questLevel = 20
+    local highLevelPartial, highLevelInfo = search("objectives", 8)
+    Harness.assertTrue(highLevelInfo.depthLimitReached)
+    Harness.assertTrue(highLevelPartial == nil or #highLevelPartial < 9)
+    route[5].questLevel = 10
+
     local partial, offInfo = search("off", 5)
     Harness.assertTrue(offInfo.depthLimitReached)
     Harness.assertTrue(partial == nil or #partial < 9)
@@ -4148,6 +4294,54 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
       inputAverage,
       nearestAverage,
       inputAverage > 0 and nearestAverage / inputAverage or 0))
+  end)
+
+  Harness.test("hotspot ordering defers a dense cluster for an isolated action", function()
+    local state = ToDo.ActionState.Create({
+      level = 1,
+      faction = "Alliance",
+      simulationReady = true,
+      activeQuests = {},
+      completedQuests = {},
+      questObjectives = {},
+      questReadyToTurnIn = {},
+    })
+    local route = {
+      {
+        kind = "availableQuest", questID = 701, questTitle = "Cluster one",
+        quest = { id = 701, name = "Cluster one" },
+        routeKey = "quest-accept:701", point = { c = 0, x = 10, y = 0 },
+      },
+      {
+        kind = "availableQuest", questID = 702, questTitle = "Cluster two",
+        quest = { id = 702, name = "Cluster two" },
+        routeKey = "quest-accept:702", point = { c = 0, x = 11, y = 0 },
+      },
+      {
+        kind = "availableQuest", questID = 703, questTitle = "Isolated",
+        quest = { id = 703, name = "Isolated" },
+        routeKey = "quest-accept:703", point = { c = 0, x = 100, y = 0 },
+      },
+    }
+    local function preview(candidateOrder)
+      local _, info, searchError = Planner.SearchRoute(route,
+        Goals.NormalizePlan(), state, { c = 0, x = 0, y = 0 },
+        function(from, to) return math.abs(to.x - from.x) end, {
+          requireAllTasks = true,
+          candidatePreview = true,
+          candidatePreviewPrefix = {},
+          candidateOrder = candidateOrder,
+          hotspotRadiusYards = 20,
+          hotspotPenaltySeconds = 100,
+        })
+      Harness.assertNil(searchError)
+      Harness.assertNotNil(info.candidatePreview)
+      return info.candidatePreview.candidates
+    end
+    local nearest = preview("nearest")
+    local hotspot = preview("hotspot")
+    Harness.assertEqual("quest-accept:701", nearest[1].routeKey)
+    Harness.assertEqual("quest-accept:703", hotspot[1].routeKey)
   end)
 
   Harness.test("task costs are repriced after a simulated level-up", function()
