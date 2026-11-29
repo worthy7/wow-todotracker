@@ -204,6 +204,20 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       end
       return nextState, actions
     end
+    local starterItemID = tonumber(task.questStarterItemID)
+      or type(task.point) == "table" and tonumber(task.point.questStarterItemID)
+    if not starterItemID and type(task.questStarterItemIDs) == "table"
+      and #task.questStarterItemIDs == 1 then
+      starterItemID = tonumber(task.questStarterItemIDs[1])
+    end
+    if starterItemID and (tonumber(nextState.bagItems[starterItemID]) or 0) < 1 then
+      local ok, reason = apply({
+        type = "lootItem",
+        itemID = starterItemID,
+        count = 1,
+      })
+      if not ok then return nil, nil, reason end
+    end
     local ok, reason = acceptQuest(options.ignoreQuestLogCapacity == true)
     if not ok then return nil, nil, reason end
   elseif task.kind == "objective" and questID then
@@ -350,38 +364,6 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
             if not updated then return nil, nil, updateError end
           end
         end
-      end
-    end
-  elseif task.kind == "bookPickup" then
-    local itemID = tonumber(task.bookItemID)
-    if not itemID then return nil, nil, "Book item ID is unavailable." end
-    if (tonumber(nextState.bagItems[itemID]) or 0) > 0
-      or (tonumber(nextState.bankItems[itemID]) or 0) > 0
-      or lookup(nextState.completedBooks, itemID) == true then
-      if strictAvailability then
-        return nil, nil, "Book is already held, banked, or handed in."
-      end
-      return nextState, actions
-    end
-    local ok, reason = apply({ type = "lootItem", itemID = itemID })
-    if not ok then return nil, nil, reason end
-  elseif task.kind == "bookTurnIn" then
-    local books = type(task.bookTasks) == "table" and task.bookTasks or {}
-    if #books == 0 then
-      books = { { itemID = task.bookItemID, questID = task.bookQuestID } }
-    end
-    local seen = {}
-    for _, book in ipairs(books) do
-      local itemID = tonumber(book.itemID or task.bookItemID)
-      if not itemID then return nil, nil, "Book item ID is unavailable." end
-      if not seen[itemID] and lookup(nextState.completedBooks, itemID) ~= true then
-        seen[itemID] = true
-        local ok, reason = apply({
-          type = "handInBook",
-          itemID = itemID,
-          questID = tonumber(book.questID or task.bookQuestID),
-        })
-        if not ok then return nil, nil, reason end
       end
     end
   elseif task.kind == "flightPath" then

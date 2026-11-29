@@ -22,10 +22,11 @@ local function HasWorldPoint(point)
   return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
 end
 
-local function ClosestPoint(stop, current, travelTime, checkpoint, closestStopPoint)
+local function ClosestPoint(
+    stop, current, travelTime, checkpoint, closestStopPoint, playerOrigin)
   if stop.noLocation then return current, 0 end
   if type(closestStopPoint) == "function" and not stop.dungeonRegionKey then
-    return closestStopPoint(stop, current, checkpoint)
+    return closestStopPoint(stop, current, checkpoint, playerOrigin)
   end
   local best, bestTime
   for _, point in ipairs(stop.points) do
@@ -510,6 +511,7 @@ function Optimizer.OrderStops(stops, current, options)
     return nil, false, nil,
       "MapWise did not provide valid world coordinates for the current player position."
   end
+  local playerOrigin = current
   local travelTime, modelError, walkingTime, travelPath, closestStopPoint,
     travelTimeForState, closestStopPointForState, distanceSpeedCeiling,
     fastestCrossContinentTransitSeconds, walkTravelBound
@@ -531,6 +533,14 @@ function Optimizer.OrderStops(stops, current, options)
   if not travelTime then
     return nil, false, nil,
       modelError or "MapWise could not build the transport-aware travel-time model."
+  end
+  local modelTravelTime = travelTime
+  travelTime = function(from, to)
+    if HasWorldPoint(from) and from.c == playerOrigin.c
+      and from.x == playerOrigin.x and from.y == playerOrigin.y then
+      return modelTravelTime(from, to, playerOrigin)
+    end
+    return modelTravelTime(from, to)
   end
   if timingEnabled then
     local unmeasuredTravelTime = travelTime
@@ -565,7 +575,7 @@ function Optimizer.OrderStops(stops, current, options)
     optimizerSliceStartedAt = now()
   end
   greedyStartedAt = timingEnabled and timingNow()
-  local origin = current
+  local origin = playerOrigin
   local remaining, ordered, orderedRouteKeys = {}, {}, {}
   local function PublishIncumbent()
     if type(onIncumbent) ~= "function" then return end
@@ -621,7 +631,8 @@ function Optimizer.OrderStops(stops, current, options)
       end
       if ready then
         local point, estimate = ClosestPoint(
-          stop, current, travelTime, OptimizerCheckpoint, closestStopPoint)
+          stop, current, travelTime, OptimizerCheckpoint, closestStopPoint,
+          playerOrigin)
         if not bestIndex or estimate < bestTime then
           bestIndex, bestPoint, bestTime = index, point, estimate
         end

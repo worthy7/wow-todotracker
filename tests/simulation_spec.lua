@@ -221,10 +221,10 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNil(issue)
 
     overflowIndex = ToDo.ActionState.ValidateQuestLogCapacity(activeQuests, {
-      { kind = "bookTurnIn", bookQuestID = 1, bookTasks = { { questID = 1 } } },
+      { kind = "turnin", questID = 1 },
       { kind = "availableQuest", questID = 41 },
     })
-    Harness.assertNil(overflowIndex, "a held book quest frees exactly one slot")
+    Harness.assertNil(overflowIndex, "a held quest frees exactly one slot")
   end)
 
   Harness.test("remaining quest-log validation reports duplicate pickups", function()
@@ -336,6 +336,66 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(result.available[110])
     Harness.assertTrue(result.available[111])
     Harness.assertFalse(result.available[112])
+  end)
+
+  Harness.test("QuestAvailability can gate chain successors until a predecessor is complete", function()
+    Harness.assertTrue(simulationLoaded, simulationLoadError)
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 107, 108 } end,
+      GetQuest = function(_, questID)
+        return ({
+          [107] = { requiredLevel = 1, nextQuestInChain = 108 },
+          [108] = { requiredLevel = 1 },
+        })[questID]
+      end,
+    }, { enforceQuestChainOrder = true })
+    local state = ToDo.ActionState.Create({ level = 1 })
+    local result = provider:Evaluate(state)
+    Harness.assertTrue(result.available[107])
+    Harness.assertFalse(result.available[108])
+    Harness.assertEqual("pre_quest_chain", result.excluded[108])
+    Harness.assertTrue(provider:EvaluatePotential(state).potential[108],
+      "chain successors remain discoverable as future tasks")
+    Harness.assertEqual(107, provider:StateInputIDs(108)[2],
+      "incremental availability tracks predecessor completion")
+
+    state.completedQuests[107] = true
+    result = provider:Evaluate(state)
+    Harness.assertTrue(result.available[108])
+    state.completedQuests[107] = nil
+    state.completedQuests[108] = true
+    result = provider:Evaluate(state)
+    Harness.assertFalse(result.available[107])
+    Harness.assertEqual("later_quest_active_or_complete", result.excluded[107])
+  end)
+
+  Harness.test("QuestAvailability can ignore max-level metadata for the all-task route", function()
+    Harness.assertTrue(simulationLoaded, simulationLoadError)
+    local provider = ToDo.QuestAvailability.New({
+      GetQuestIDs = function() return { 107, 108 } end,
+      GetQuest = function(_, questID)
+        return ({
+          [107] = {
+            requiredLevel = 1,
+            requiredMaxLevel = 1,
+            nextQuestInChain = 108,
+          },
+          [108] = { requiredLevel = 1, requiredMaxLevel = 1 },
+        })[questID]
+      end,
+    }, {
+      enforceQuestChainOrder = true,
+      ignoreRequiredMaxLevel = true,
+    })
+    local state = ToDo.ActionState.Create({ level = 20 })
+    local result = provider:Evaluate(state)
+    Harness.assertTrue(result.available[107])
+    Harness.assertFalse(result.available[108])
+    Harness.assertEqual("pre_quest_chain", result.excluded[108])
+
+    state.completedQuests[107] = true
+    result = provider:Evaluate(state)
+    Harness.assertTrue(result.available[108])
   end)
 
   Harness.test("QuestAvailability retains future quests and filters only completion and identity", function()

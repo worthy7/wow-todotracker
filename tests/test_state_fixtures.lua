@@ -6,7 +6,6 @@ return function(ToDo, fixtures)
     local plannerState, stateError = ToDo.PlayerStateProvider.FromSnapshot(snapshot, {
       level = snapshot.level,
       completedQuests = snapshot.completedQuests or {},
-      booksHandedIn = 0,
     }, snapshot.xpState)
     if not plannerState then
       error("Could not hydrate test state '" .. name .. "': " .. tostring(stateError), 0)

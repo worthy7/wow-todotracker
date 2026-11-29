@@ -14,8 +14,13 @@ local state = {
   status = "notStarted",
   mapWiseData = nil,
   mapWiseProvider = nil,
+  bankerRawPoints = nil,
+  bankerPoints = nil,
+  bankerProvider = nil,
+  bankerPointError = nil,
   sources = {
     mapWise = { status = "unavailable", nodeCount = 0 },
+    bankers = { status = "unavailable", locationCount = 0 },
   },
   warnings = {},
   warningCount = 0,
@@ -73,6 +78,73 @@ local function captureProviderCatalogs()
     addWarning("MapWise RoutePlanner.Data() is unavailable.")
   end
 
+  local provider = type(mapWise) == "table" and mapWise.Provider
+  local npcRecords = type(provider) == "table"
+      and type(provider.kinds) == "table" and provider.kinds.npc
+  if type(npcRecords) ~= "table" or type(provider.Entity) ~= "function" then
+    state.sources.bankers = {
+      status = "unavailable",
+      locationCount = 0,
+      error = "MapWise banker service catalog is unavailable.",
+    }
+    return
+  end
+
+  local rawPoints, seen = {}, {}
+  local bankerCount, missingPositionCount = 0, 0
+  for _, record in ipairs(npcRecords) do
+    local isBanker = false
+    for _, service in ipairs(type(record) == "table"
+        and type(record.services) == "table" and record.services or {}) do
+      if service == "banker" then
+        isBanker = true
+        break
+      end
+    end
+    if isBanker then
+      bankerCount = bankerCount + 1
+      local entityOK, entity = pcall(provider.Entity, provider, record)
+      if entityOK and type(entity) == "table"
+        and type(entity.positions) == "table" then
+        for _, position in ipairs(entity.positions) do
+          local mapID = tonumber(position.zone)
+          local x, y = tonumber(position.x), tonumber(position.y)
+          if mapID and mapID > 0 and x and y
+            and x >= 0 and x <= 1 and y >= 0 and y <= 1 then
+            local npcID = tonumber(record.gameId)
+              or tonumber(tostring(record.id or ""):match("^n(%d+)$"))
+            local key = table.concat({
+              tostring(npcID or record.id), tostring(mapID),
+              string.format("%.7f", x), string.format("%.7f", y),
+            }, ":")
+            if not seen[key] then
+              seen[key] = true
+              rawPoints[#rawPoints + 1] = {
+                mapID = mapID,
+                x = x,
+                y = y,
+                name = entity.name or record.name or "Banker",
+                npcID = npcID,
+                faction = entity.faction or record.faction,
+                positionSource = entity.positionSource or record.source,
+              }
+            end
+          end
+        end
+      else
+        missingPositionCount = missingPositionCount + 1
+      end
+    end
+  end
+  state.bankerRawPoints = rawPoints
+  state.bankerProvider = mapWise
+  state.sources.bankers = {
+    status = #rawPoints > 0 and "ready" or "unavailable",
+    locationCount = #rawPoints,
+    bankerCount = bankerCount,
+    missingPositionCount = missingPositionCount,
+    source = "MapWise NPC service catalog",
+  }
 end
 
 function Catalog.ResolveCurrentMapRoot(game)
@@ -441,32 +513,13 @@ function Catalog.GetQuestTaskData(questID)
   return plan
 end
 
-function Catalog.Initialize(skipFlightPathReconciliation)
+function Catalog.Initialize()
   if state.status ~= "notStarted" then
     return state.status ~= "failed", state.status
   end
 
   state.status = "loading"
   captureProviderCatalogs()
-  local flightPaths = ToDo.FlightPathKnowledge
-  if skipFlightPathReconciliation ~= true
-    and type(flightPaths) == "table"
-    and type(flightPaths.ReconcileTaskLevels) == "function" then
-    local reconcileOK, taskLevelsOrError, taskLevelErrors =
-      pcall(flightPaths.ReconcileTaskLevels)
-    if not reconcileOK then
-      addWarning("Flight-path danger levels could not be reconciled: "
-        .. tostring(taskLevelsOrError))
-    elseif type(taskLevelErrors) == "table" then
-      local unresolved = 0
-      for _ in pairs(taskLevelErrors) do unresolved = unresolved + 1 end
-      if unresolved > 0 then
-        addWarning(string.format(
-          "%d captured flight paths have unresolved danger levels; see Unmapped Tasks.",
-          unresolved))
-      end
-    end
-  end
   state.status = state.warningCount > 0 and "partial" or "ready"
   state.revision = state.revision + 1
 
@@ -490,6 +543,7 @@ function Catalog.GetSnapshot()
     revision = state.revision,
     sources = {
       mapWise = state.sources.mapWise,
+      bankers = state.sources.bankers,
     },
     warnings = state.warnings,
     warningCount = state.warningCount,
@@ -502,6 +556,51 @@ function Catalog.GetMapWiseData(provider)
   end
   if type(state.mapWiseData) == "table" then return state.mapWiseData end
   return nil, "MapWise catalog data has not been loaded."
+end
+
+function Catalog.GetBankerPoints(provider)
+  if provider ~= nil and provider ~= state.bankerProvider then
+    return nil, "The cached banker catalog belongs to a different MapWise provider."
+  end
+  if type(state.bankerPoints) == "table" then return state.bankerPoints end
+  if type(state.bankerRawPoints) ~= "table" then
+    return nil, state.sources.bankers and state.sources.bankers.error
+      or "MapWise banker locations have not been loaded."
+  end
+  local world = type(ToDo.WorldContext) == "table" and ToDo.WorldContext.World
+  if type(world) ~= "function" then
+    state.bankerPointError = "WoW map coordinate conversion is unavailable."
+    return nil, state.bankerPointError
+  end
+
+  local points = {}
+  for _, raw in ipairs(state.bankerRawPoints) do
+    local ok, point, reason = pcall(world, raw.mapID, raw.x, raw.y, raw.name)
+    if ok and type(point) == "table" then
+      point.name = raw.name
+      point.n = raw.name
+      point.bankNPCID = raw.npcID
+      point.bankFaction = raw.faction
+      point.bankLocationSource = raw.positionSource
+      point.masterDataSource = "MapWise"
+      points[#points + 1] = point
+    elseif not ok then
+      state.bankerPointError = tostring(point)
+    elseif reason then
+      state.bankerPointError = tostring(reason)
+    end
+  end
+  table.sort(points, function(left, right)
+    if left.c ~= right.c then return left.c < right.c end
+    if left.x ~= right.x then return left.x < right.x end
+    if left.y ~= right.y then return left.y < right.y end
+    return (left.bankNPCID or 0) < (right.bankNPCID or 0)
+  end)
+  state.bankerPoints = points
+  state.sources.bankers.locationCount = #points
+  state.sources.bankers.status = #points > 0 and "ready" or "unavailable"
+  state.sources.bankers.error = state.bankerPointError
+  return points
 end
 
 function Catalog.SetReadyCallback(callback)

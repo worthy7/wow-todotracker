@@ -27,12 +27,10 @@ local function captureGoalProgress(plan)
   local ports = ToDo.Ports
   local wow = type(ports) == "table" and type(ports.Get) == "function"
     and ports.Get("wow")
-  local questGoals, needsBooks, needsLevel = {}, false, false
+  local questGoals, needsLevel = {}, false
   for _, goal in ipairs(plan.goals) do
     if goal.type == ToDo.GoalModel.TYPE_QUEST then
       questGoals[tonumber(goal.target)] = true
-    elseif goal.type == ToDo.GoalModel.TYPE_BOOKS then
-      needsBooks = true
     elseif goal.type == ToDo.GoalModel.TYPE_LEVEL then
       needsLevel = true
     end
@@ -92,38 +90,6 @@ local function captureGoalProgress(plan)
     state.completedQuests = {}
   end
 
-  if needsBooks then
-    local bookSources = ToDo.BookSources
-    local rows, warning
-    if type(bookSources) == "table" and type(bookSources.GetBookStates) == "function" then
-      local ok, result, resultWarning = pcall(bookSources.GetBookStates)
-      if ok then
-        rows, warning = result, resultWarning
-      else
-        warning = "Could not read OneForAll book states: " .. tostring(result)
-      end
-    end
-    if type(rows) == "table" then
-      local count, known = 0, true
-      state.completedBooks = {}
-      for _, row in ipairs(rows) do
-        if type(row) ~= "table" or type(row.state) ~= "string" then
-          known = false
-        elseif row.state == "done" or row.state == "manual" or row.state == "questflag" then
-          count = count + 1
-          local itemID = tonumber(row.itemID)
-          if number(itemID) and itemID > 0 then state.completedBooks[itemID] = true end
-        end
-      end
-      if known then
-        state.booksHandedIn = count
-      else
-        warnings[#warnings + 1] = "One or more book hand-in states are unavailable."
-      end
-    else
-      warnings[#warnings + 1] = warning or "OneForAll book hand-in state is unavailable."
-    end
-  end
   state.captureWarning = #warnings > 0 and table.concat(warnings, " ") or nil
   return state
 end
@@ -248,8 +214,6 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
     professions = snapshot and snapshot.professions,
     professionSlots = snapshot and snapshot.professionSlots,
     classTrainerSpellsDue = snapshot and snapshot.classTrainerSpellsDue,
-    booksHandedIn = tonumber(progress.booksHandedIn),
-    completedBooks = copyNumericMap(progress.completedBooks, "completed book", warnings),
   }
   local actionState = ToDo.ActionState
   if type(actionState) ~= "table" or type(actionState.Create) ~= "function" then
@@ -269,7 +233,6 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
     bagItems = type(snapshot and snapshot.bags) == "table",
     bankItems = type(snapshot and snapshot.bank) == "table",
     position = positionKnown,
-    booksHandedIn = number(tonumber(progress.booksHandedIn)),
   }
   state.mapPosition = mapPosition
   state.worldPosition = worldPosition

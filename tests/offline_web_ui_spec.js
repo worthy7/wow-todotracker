@@ -564,10 +564,12 @@ async function sourceFilterRegression() {
     const request = requests.find((entry) => entry.endpoint === endpoint);
     assert.ok(request, `Expected ${endpoint} request`);
     assert.equal(request.body.settings.goalFilters.availableQuestMobDrops, false, endpoint);
+    assert.equal(request.body.settings.goalFilters.flightPathsUndiscovered, undefined, endpoint);
     assert.equal(request.body.settings.includeDungeons, false, endpoint);
   }
   const goalRequest = requests.find(({ endpoint }) => endpoint === "/api/goals");
   assert.equal(goalRequest.body.goalFilters.availableQuestMobDrops, false);
+  assert.equal(goalRequest.body.goalFilters.flightPathsUndiscovered, undefined);
   assert.equal(run("activePlannerSettings.goalFilters.availableQuestMobDrops"), true,
     "building requests must not mutate captured settings or history");
   assert.equal(run("currentFilters.availableQuestMobDrops"), false,

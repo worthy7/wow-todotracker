@@ -45,6 +45,7 @@ function Constraints.Normalize(value)
       and planningHorizonLevels or DEFAULT_PLANNING_HORIZON_LEVELS,
     minimumQuestXPPercent = validMinimumQuestXP
       and minimumQuestXPPercent or DEFAULT_MINIMUM_QUEST_XP_PERCENT,
+    applyQuestFiltersToQuestLog = value.applyQuestFiltersToQuestLog == true,
   }
 end
 
@@ -73,6 +74,15 @@ function Constraints.SetMinimumQuestXPPercent(value, minimumQuestXPPercent)
     return nil, Constraints.MINIMUM_QUEST_XP_ERROR
   end
   updated.minimumQuestXPPercent = minimumQuestXPPercent
+  return updated
+end
+
+function Constraints.SetApplyQuestFiltersToQuestLog(value, apply)
+  if type(apply) ~= "boolean" then
+    return nil, "Quest-log filter scope must be a boolean."
+  end
+  local updated = Constraints.Normalize(value)
+  updated.applyQuestFiltersToQuestLog = apply
   return updated
 end
 

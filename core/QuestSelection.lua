@@ -18,6 +18,7 @@ function Selection.Select(rows, options)
   rows = type(rows) == "table" and rows or {}
   local goalFilters = type(options.goalFilters) == "table" and options.goalFilters or {}
   local objectives, turnIns = {}, {}
+  local seenQuestIDs = {}
   local stats = {
     excludedDungeons = 0,
     dungeonUnknown = 0,
@@ -33,9 +34,11 @@ function Selection.Select(rows, options)
       stats.failedQuests = stats.failedQuests + 1
     elseif type(quest) == "table" and type(quest.id) == "number"
       and (quest.complete == false or quest.complete == true)
+      and not seenQuestIDs[quest.id]
       and not (type(options.questBlacklist) == "table"
         and (options.questBlacklist[quest.id] ~= nil
           or options.questBlacklist[tostring(quest.id)] ~= nil)) then
+      seenQuestIDs[quest.id] = true
       local isPvP
       if type(options.pvpStatus) == "function" then
         isPvP = options.pvpStatus(quest.id)

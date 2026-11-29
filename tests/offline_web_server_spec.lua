@@ -47,6 +47,8 @@ return function(Harness)
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
       clientFor("GET /api/plan/map HTTP/1.1\r\n"
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /route_map.js HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
     }
     local accepted = 0
     local listener = {
@@ -83,6 +85,8 @@ return function(Harness)
     Harness.assertStringContains(responses[5], "Offline world quest map")
     Harness.assertStringContains(responses[6], "HTTP/1.1 200 OK")
     Harness.assertStringContains(responses[6], '"status":"idle"')
+    Harness.assertStringContains(responses[7], "HTTP/1.1 200 OK")
+    Harness.assertStringContains(responses[7], "function createView")
   end)
 
   Harness.test("Lua web server streams world map responses in bounded chunks", function()

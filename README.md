@@ -31,12 +31,13 @@ specific term.
 ## Route targeting
 
 Bind **Target route task** under ToDoTracker in the game's key bindings. The
-button uses the current task's target names first, followed by actionable mob
-objectives and quest NPCs from the next 10 route tasks whose recorded spawn is
-within 400 yards on the same continent. Future or unavailable pickups and
-unfinished hand-ins are excluded. Object locations and dungeon-entrance
-approximations are not treated as nearby NPCs. Position data is an estimate,
-not proof that an NPC is present.
+button follows the currently focused/navigated route or task-list entry, using
+that task's target names first. Nearby additions are limited to the same quest
+(up to 10 other tasks) when the focused task has a quest ID; tasks without a
+quest ID use the next 10 entries. Future or unavailable pickups and unfinished
+hand-ins are excluded. Object locations and dungeon-entrance approximations
+are not treated as nearby NPCs. Position data is an estimate, not proof that
+an NPC is present.
 
 The secure macro has a 255-byte limit, so not every name will necessarily fit.
 It tries names in order with `/targetexact`, without relying on nameplates.
@@ -67,41 +68,26 @@ weapons/armor that drop from NPCs or objects, are treated as quest-only drops
 when no vendor sells them, for example quest 719's Ryedol's Lucky Pick and
 Shadow Hunter Knife. They get no Auction House option and are never collected
 before the quest is accepted. Crafted objective gear has no drop source and
-stays eligible. Quest-class items and items the client reports as
-bind-on-pickup or quest-bound are also excluded from the Auction House.
+stays eligible. Auction House eligibility and precollection use QuestieDB item
+classes, flags, and drop/vendor records only; the planner does not query live
+item metadata or tooltips. Quest-class, `QUEST_ITEM`, `NO_AUCTION`, quest-only,
+and object-only non-reagent items are excluded. Other items are assumed
+auctionable, including crafted quest items such as Lesser Troll's Blood Elixir
+(3388). This deterministic fallback can include an item that is not actually
+listed or whose client-only binding/uniqueness is not represented by QuestieDB.
 Items looted only from world objects (no vendor, NPC, or container source) are
 quest-only too unless they are trade goods/reagents (item class 5 or 7), since
 QuestieDB often mislabels such quest loot as consumables (for example quest
-2438's Emerald Dreamcatcher). Object-only books (class 15/1) are BoP: no Auction
-House option, but they can still be picked up in advance. The WoW Forever client
-has no global `GetItemInfo`, so live bind and class checks use
-`C_Item.GetItemInfo` (observed bind type 4 = quest-bound for 8048, 13703, 22434).
-Items identified as unique by the localized client tooltip are not offered
-as Auction House, vendor, or crafting sources, but may still be collected
-before a quest when the other item rules permit it. The tested Forever client
-reports item 215824 as `Unique` in its tooltip while
-`C_Item.GetItemUniquenessByID` returns the same values as ordinary linen.
-Uniqueness can be unknown while tooltip data is unavailable. The planner still
-offers vendor and crafting alternatives for such items and notes that
-uniqueness is unverified. It offers an Auction House purchase only when client
-item data (`GetItemInfo` bind type) confirms the item is not bound; only items
-confirmed unique lose all purchase and crafting options.
-Offline state exports include neither item tooltips nor bind data, so their
-uniqueness is generally unknown and they offer no unverified purchases. OneForAll's book location
-supplies missing library-book objective coordinates. The book container is not
-a quest starter, and library-book quests have no pickup task: the librarian
-only offers them while the book is in bags and completes them in the same
-dialog, so the route collects the book, then hands it in (hand-in-only).
-A quest counts as a book hand-in when QuestieDB lists a GameObject and an NPC
-as starters, the NPC also finishes it, its single objective is an item, and
-OneForAll catalogs that item as the quest's book (or a known librarian starts
-it). This covers Garion Wendell's books and, by the identical data shape, NPC
-5497's books 84395–84402; the latter are not yet confirmed in game. A book
-quest whose book has no routeable location is listed as unmapped rather than
-offered as an impossible pickup. Librarian quests with no objectives, such as
-Friend of the Library (78150) and Greater Friend of the Library (79536,
-82208), are reputation milestones completed by handing in other books; they
-cannot be accepted and are excluded from availability (`library_milestone`).
+2438's Emerald Dreamcatcher). Object-only loot is not bought or precollected.
+Client-only uniqueness and binding restrictions are intentionally not used to
+suppress sources because they are unavailable to offline planning and
+regression tests. Bookgiver quests use the ordinary QuestieDB quest pipeline;
+the only Bookgiver-specific behavior is the optional filter matching NPC
+starter IDs 211022 and 211033. When an NPC is both starter and finisher, the
+generic quest pipeline uses that NPC for pickup, even if QuestieDB also lists
+an object starter. A listed item starter is accepted only when its QuestieDB
+`startQuest` field matches that quest, and a valid item starter takes
+precedence over NPC starters.
 
 Buying a collect objective from the Auction House costs travel only, with no
 per-item activity time. Because candidate locations are chosen by travel, the
@@ -114,6 +100,45 @@ of kills, with the existing per-kill and mob-level adjustment. Rates are
 estimates, not guarantees; if the selected mob's rate is unknown, the planner
 falls back to one activity per item. This estimates farming at the chosen
 location, not incidental kills while traveling between other tasks.
+Task List's "Fastest objective completion" ordering compares travel and
+estimated work for available item sources, including known bank stock,
+partial bank-plus-source plans, point-specific drop rates, and learned
+crafting recipes with their reagent work. **Other options** reveals slower
+source plans and their breakdowns. Turn off **Include activity** in Settings >
+Quests to rank by travel only. "Time to complete" includes estimated quest
+activity time by default and estimates all remaining objectives and the
+hand-in.
+The separate "Time to complete quest chain" ordering extends a quest's
+remaining completion estimate through its linked next quests, including travel
+from each hand-in to the next pickup. It reuses cached per-quest routes and
+refreshes the inter-quest travel legs when the player's position changes.
+Outside Path mode, the Task List groups visible rows by quest for display while
+leaving the ordered task snapshot unchanged. A quest's position follows its
+first pending row in the selected ordering, with its hand-in displayed after
+its other rows. **Groups** optionally adds Zone, Level, and Status headers.
+When those headers are enabled, each quest appears once under the header path
+of its next pending row; its other rows stay with it even when their individual
+zones or statuses differ. Quest rows use their Questie quest level;
+flight-path tasks use the nearest hostile NPC level already resolved for that
+task. Use the Up/Down controls to choose header nesting order. Path mode ignores
+these display groups and continues to show the planner's route order.
+Status groups classify available or future work as Available, unfinished
+accepted objectives as In progress, and satisfied objectives or ready hand-ins
+as Complete.
+For partially completed quests, enabling **Options > Filter > Task: Completed**
+or **Task: Future** keeps those steps alongside the quest's other steps;
+completed steps do not add time to the remaining-completion estimate.
+
+The Task List's **Zone Prep** button opens a separate window: choose a zone to
+see full-width task cards for incoming quests whose pickup is in another zone
+and whose objectives are in the selected zone. The cards show the pickup as
+**Pick up before arrival** and the in-zone objectives as **Do here**. Local-only
+quests, pickups inside the selected zone, and hand-ins there are omitted. These
+cards are a display projection, not extra planner actions.
+Prerequisite-blocked future quests are labeled **Blocked · prerequisites**.
+Zone Prep uses mapped task locations from the loaded planner snapshot,
+including its enabled source filters and planning window; it does not claim to
+enumerate every quest in the Questie catalog.
 
 World objects that drop an objective item are a last resort, used only when no
 mob drop, vendor, Auction House, crafting, or marker location exists. Generic
@@ -124,9 +149,11 @@ such as the Duskwood Chest are kept. An item whose only sources are such
 chests (Truesilver Bar for 2762) is unmapped unless another source, such as
 the Auction House or a learned crafting recipe, is enabled.
 
-The Target Goals Quests tab's **Quest item sources** dropdown selects which item sources
-the planner may use: all (nearest), Auction House only, drops only, crafting
-only, or Questie sources only.
+The Settings window's Quests tab has a **Quest item sources** dropdown with
+independent checkboxes for AH, mob, craft, and vendor sources. Any checked
+combination may be used to satisfy an item objective; unchecking all sources
+disables item-source fallbacks. Its task-source filters are shared by every
+Task List ordering, including Reach Level.
 
 Crafting uses recipes the character has learned. Recipes are captured live
 from the client each time a profession window (including Mining's smelting
@@ -139,9 +166,15 @@ optional chain: gather each missing reagent (mob drops, Auction House, or
 gathering nodes the character's skill can harvest), then craft at the
 recipe's station (for example a Forge) or anywhere when it needs none. If the
 item has no other source, the objective waits until the crafted item is held.
-Owned reagents are counted from bags. Unlearned recipes are not offered; the
-objective details note them. Not yet modeled: reagents that must themselves be
-crafted, and faction restrictions on crafting stations.
+Owned reagent counts use the character bag-snapshot reader, keeping crafting
+progress consistent with the inventory state used by the planner. In Task List,
+the craft is nested under its quest item objective and each reagent is nested
+under its craft step; the route planner still keeps these executable stops
+separate. Once the objective item is held, its optional craft and reagent tasks
+are no longer needed. Unlearned
+recipes are not offered; the objective details note them. Not yet modeled:
+reagents that must themselves be crafted, and faction restrictions on
+crafting stations.
 
 Items verified as non-unique that QuestieDB lists as sold by friendly vendors are offered as a
 vendor source, whatever item-source setting is selected, and buying them also
@@ -188,6 +221,9 @@ road distances. Each endpoint connects to the closest point on a road,
 without a distance cap; the straight-line approach to that road is an
 estimate, not a verified walk. Disconnected road components remain
 unconnected. These costs do not yet provide the road geometry as a detailed
+For nearest-first route ordering, player-origin walking legs up to 400 yd use
+straight-line distance instead of a network detour; longer legs and
+task-to-task legs keep the network estimate. These costs do not yet provide the road geometry as a detailed
 walking itinerary. This Zephras policy does not change the existing 400-yard
 node coverage limit for the other worlds.
 Before building a route, the planner checks selected and conditional tasks
@@ -300,45 +336,85 @@ movement, flight-path, walking-network, and transport snapshots as the task
 estimate.
 Use `/todotravel status` or `/todotravel status <questID>` to compare the
 cached Nearest row estimate with a fresh travel calculation and inspect the
-movement-refresh and ordering-job state.
+movement-resort and ordering-job state.
 
-Source preparation resolves Questie/book/map-marker locations before planning.
+Hover a Task List quest row for the approximate remaining time through
+unfinished objectives and hand-in, including pickup when needed. When Questie
+reward data is available, the tooltip also shows the quest XP adjusted for the
+current player level and the estimated XP per hour from that quest reward.
+
+Source preparation resolves Questie and map-marker locations before planning.
 XP-grind action construction also receives resolved enemy locations, separately
 from the nearby-enemy source lookup, and does not read the client or convert
 coordinates. The existing game build coordinator still orchestrates these
 adapters for both clients; this is not yet a fully stateless coordinator.
 
-The in-game Target Goals view renders a prepared planner-input snapshot,
-including conditional future tasks. Building from that view passes the same
-snapshot into route search rather than collecting task sources again. Relevant
-input, setting, or player-position changes invalidate the snapshot and require
-Target Goals to be reloaded before it can be used.
-The view has **Flight**, **Quests**, **Skills**, and **Route** tabs. The Flight
-tab shows Kalimdor and Eastern Kingdoms as continent panels, with captured
-flight masters placed on each panel. A check mark means discovered, an
-exclamation mark means undiscovered, and a question mark means the node or
-continent has not been classified. The panel IDs are resolved from the live
-client map names, so WoW Forever map-ID variants are displayed on the correct
-continent. The Quests tab contains only quest loading
-and filtering controls; it does not display a task table or search field. The
-Skills tab shows its loaded task sources, and the Route tab shows the offline-tested
-planner configuration, with **Build route** at the bottom. The live planner
-always uses objective-only grouping, depth-first search, nearest-first
-candidates, no greedy seed, no hand-in delay penalty, exact improvement checks,
-with the nearest-first route shown first; resume the build to apply advanced
-optimization. The individual heuristic controls remain available only to
-offline benchmark experiments.
-The Quests tab also contains the quest-specific **Levels above player** and
-**Minimum quest XP rate** sliders, with the XP-rate slider on the left and the
-level-window slider on the right, plus a **Quest item sources** dropdown. These
-controls are not shown on the other tabs.
-During a build, the control pauses and resumes the same search; pausing keeps
-the current best route visible. Changing Target Goals options marks the loaded
-snapshot dirty and requires another load before a new build.
+The in-game Settings window combines general addon settings and planner
+configuration. Its **General**, **Flight**, **Quests**, **Skills**, **Nav**,
+**Route**, and **Debug** tabs replace the
+former separate settings and Target Goals windows. General contains startup
+and catalog-loading preferences. Nav
+contains route-navigation displays and automatic route rebuilds; Route contains
+the route search time limit. Quests contains task-time estimation controls,
+including activity time and danger radius, plus the Quest abandon suggestion
+radius used by Task Explorer. Debug contains
+the FakeWoW state export. The Flight tab shows Kalimdor
+and Eastern Kingdoms as continent panels, with captured flight masters placed
+on each panel. A check mark means discovered, an exclamation mark means
+undiscovered, and a question mark means the node or continent has not been
+classified. The panel IDs are resolved from live client map names, so WoW
+Forever map-ID variants appear on the correct continent. The Quests tab
+contains the Available Quests loading switch, quest-specific **Levels above
+player** and **Minimum quest XP rate** sliders, and the **Quest item sources**
+multi-select dropdown; **Also apply to current quest log** extends both sliders
+to accepted quests. By default, the XP filter applies to available quests and the level
+window also covers their future stages; neither filters quests already in the
+log. Quest objectives and turn-ins load together. An available quest's pickup,
+future objectives, and hand-in follow the Available Quests source switch as
+one chain; current quest-log filters do not hide those future stages. When the
+Task List is active, changing loading or planning settings reloads it using
+its selected ordering; choose **Path** only when you want to build a route.
+During a load, task-option changes cancel and restart data capture; sort-only
+changes reuse in-progress inputs and apply the latest ordering. Choosing
+**Path** during travel estimation cancels that estimate and builds from the
+captured inputs. Future prerequisite tasks are included in the initial Task
+List snapshot; **Options > Filter > Task: Future** only controls whether they
+are shown. Mutually exclusive available quests appear as separate chains in
+the non-Path Task List; Path planning still selects one. Accepting either
+choice removes the competing chain and makes the accepted quest's stages
+current. The Quests tab
+does not display a task table or search field. The Skills tab shows its loaded
+task sources. The Task List's **Options > Filter** menu combines available
+quest starter/type filters (NPC, mob drops, PvP, bookgiver, dungeon, or other)
+prefixed **Available:** with completed/future row filters prefixed **Task:**.
+These filters are display-only: changing them neither reloads nor reorders
+tasks. **Options > Sort** contains the task ordering choices. The gear button
+is the single Settings entry point in the Task List header. The **Re-sort after
+running** checkbox is in the main **Options** menu; it toggles movement-based
+re-sorting without reopening Settings.
+
+Choose **Path** in **Options > Sort** to run the full planner.
+The planner uses a prepared input snapshot, including conditional future
+tasks, and passes that same snapshot into route search rather than recollecting
+task sources. Relevant input, setting, or player-position changes invalidate
+the snapshot and require tasks to be reloaded before a new path can start. The
+first complete route is shown in the Task List. On the Route tab, **Improve
+path** controls whether the planner continues optimizing after finding that
+route; when it is off, the first route is retained. The Route tab also exposes
+pause/resume controls while a Path build is active. The live planner uses
+depth-first search, nearest-first candidates, no greedy seed, no hand-in delay
+penalty, and exact improvement checks. It searches each task stop individually;
+source-point clustering remains a pre-search step. Individual heuristic
+controls remain available only to offline benchmark experiments.
+Changing Settings options marks the loaded snapshot dirty and requires tasks
+to be reloaded before another Path build.
+Catalog and task-list load failures keep the UI status concise; their detailed
+error messages are written to the ToDoTracker Log. Use `/todotracker log` to
+open it and copy the diagnostic text.
 If a quest already in the loaded inputs is accepted during goal search, the
 search restarts from the reconciled character state without reloading the task
 sources. The current route stays visible until a new result is found. If the
-change cannot be reconciled safely, Target Goals must be refreshed instead.
+change cannot be reconciled safely, tasks must be reloaded instead.
 
 Quests are planned whole, from pickup through objectives to hand-in, before
 character state is applied. Every item objective gets its collection task even
@@ -352,25 +428,29 @@ children Questie marks hidden are not requirements. A discovered quest whose
 tasks need a task that cannot be planned is excluded before the search and
 named in the discovery warning, rather than leaving the search at a dead end.
 
-In **Complete all tasks**, the **Abandons** button on the task-source tabs shows the
-recommendation count after loading tasks and jumps to the section at the
-bottom of the Quests list. It also reports when none qualify, evaluation fails,
-or tasks need reloading. The section can suggest held,
-unprogressed quests to abandon before building. A known NPC or object pickup
-must be within the configured area-sweep distance of another required loaded
-task's candidate location. Known running timed quests, unknown progress, disabled
-pickups, incomplete cached stages, and quests not currently eligible for
-reacceptance are excluded. This proximity heuristic does not guarantee a
-time saving or that the chosen route visits the nearby pickup.
+In **Complete all tasks**, the Task List's **Abandon Quests** button opens a
+separate window suggesting accepted quests with confirmed zero objective
+progress whose known NPC or object pickup is within
+the configured Quest abandon suggestion radius of an objective or hand-in for
+another quest in the quest log. Quest levels are not compared. The window shows
+the level of both the suggested quest and the nearby quest work
+as context for planning your quest order; a higher-level nearby quest alone
+does not imply that the lower-level quest should be abandoned.
+Known running timed quests, unknown progress, disabled pickups, incomplete
+cached stages, and quests not currently eligible for reacceptance are excluded.
+Suggestions are withheld when their nearby supporting quest is itself another
+eligible abandon suggestion, so one suggestion cannot depend on abandoning
+another.
+This proximity heuristic does not guarantee a time saving or that the chosen
+route visits the nearby pickup.
 
 Each suggestion has an **Abandon** button with a confirmation dialog; quest
 progress and quest items may be lost. The addon never abandons quests without
 confirmation. Suggestions are advice only: the route never assumes a quest is
-abandoned, so it plans with every held quest. When an abandon is confirmed,
-Target Goals drops that quest's tasks, reusing cached quest stages and updating
-dependent availability without reloading tasks when possible (otherwise
-Target Goals explains why a reload is needed), and the route is marked for
-rebuilding.
+abandoned, so it plans with every held quest. When an abandon is confirmed, the loaded planning snapshot drops that quest's
+tasks, reusing cached quest stages and updating dependent availability without
+reloading tasks when possible (otherwise Settings explains why a reload is
+needed), and the route is marked for rebuilding.
 
 The planner's find box searches the displayed planned task titles and details
 without filtering the route. Typing jumps to the first match; Find Next or
@@ -424,7 +504,8 @@ control, but the automatic optimization policy is fixed to the
 offline-tested behavior.
 
 The search always enforces the same prerequisites, inventory, quest-log capacity,
-level/XP simulation, travel model, grouping and mandatory pickup/hand-in pairs.
+level/XP simulation, travel model, source-point clustering and mandatory
+pickup/hand-in pairs.
 While a build is paused, **Reload tasks** (in game) or **Load tasks** (web)
 stops the paused build and reloads task data; build a new route afterwards.
 The **Quest data window** accepts -60 to 60: 0 limits quests to the player's
@@ -432,14 +513,12 @@ level and negative values filter out quests above `player level + value`.
 Time spent paused does not consume the goal-search time budget. Existing
 cancellation and search limits still apply.
 
-The live planner uses **Objectives only** grouping. An objective anchor consumes
-every eligible objective within the **Area sweep size** (in Settings; default
-200 yards) as one planner action, but only for objectives whose quest level is
-no more than five levels above the simulated player level. Higher-level
-objectives remain separate until they are reasonably level-appropriate.
-Pickups and hand-ins remain separate actions. Clustered and Off grouping remain
-available to the offline benchmark scripts for comparison, but are not exposed
-by the addon.
+The planner searches nearby task stops individually; it does not combine
+spatially close pickups, objectives or hand-ins into one search action.
+Objective source points are still clustered before search, reducing redundant
+location candidates without changing the number of planner actions. The
+**Quest abandon suggestion radius** setting is used only by Task Explorer's
+pre-build abandon recommendations.
 
 The Route tab does not expose heuristic switches. The live addon always uses
 the configuration selected by the offline fixed-budget benchmarks; changing
@@ -465,8 +544,8 @@ Some quests exclude each other (Questie `exclusiveTo`): doing one makes the
 others unavailable, so a route cannot contain them all. Among available
 pickups, each such group keeps one quest: the character's latest choice, or
 the starter nearest the player until a choice is made. The others and their
-follow-up quests are left out, and Target Goals shows which quest was kept.
-Right-click the kept pickup in the route or Target Goals and choose **Do
+follow-up quests are left out, and Settings shows which quest was kept.
+Right-click the kept pickup in the route or Settings and choose **Do
 instead: …** to switch; choices are saved per character and need a task
 reload. Exclusive quests that only become available later in a chain, and
 quests needing more of a shared item than can be obtained, are still reported
@@ -479,7 +558,7 @@ they fill its per-quest icon limit, so the other starters (for example Bath'rah
 for Ira's Dagger, 96137) never appear. Other starters are used only when the
 start item has no located source.
 
-Quests done at an object (books, chests, gathering items) can be guarded by
+Quests done at an object or gathering point can be guarded by
 much stronger mobs than the quest's level suggests. For each object place, the
 planner finds the highest-level hostile or neutral NPC spawned within the
 **Danger radius** (Options, default 110 yards, 0 turns it off) on the same map.
@@ -487,14 +566,14 @@ When the object has several locations, the safest one counts. That danger
 level then applies to the whole quest:
 
 - The planning horizon uses the higher of the quest level and the danger
-  level, so a level-20 book guarded by a level-55 elite waits until the
+  level, so a level-20 object quest guarded by a level-55 elite waits until the
   character is in range.
 - Each stop at the guarded place costs an extra 60 s × (2^(danger − player
   level) − 1). This is nothing at or above the danger level, and doubles for
   each level below it.
 
-The route and Target Goals show the NPC responsible, for example "Danger level
-55: Karos Razok (level 55 elite) 101 yd away" for book quest 79096. QuestieDB
+The route and Settings show the NPC responsible, for example "Danger level
+55: Karos Razok (level 55 elite) 101 yd away" for object quest 79096. QuestieDB
 "??" placeholder levels (such as Season of Discovery event bosses) are
 ignored. Neutral event NPCs and spawns just across a zone border may still
 make a place look more or less dangerous than it is in game. A radius change
@@ -502,9 +581,9 @@ applies on the next task reload.
 
 When a quest objective has no known location, the planner can use locations
 from its other objectives as an approximate search area. This is an assumption,
-not a confirmed location; the route and Target Goals identify it as approximate.
+not a confirmed location; the route and Settings identify it as approximate.
 
-Right-click a quest task in the route or Target Goals and select **Blacklist
+Right-click a quest task in the route or Settings and select **Blacklist
 quest** to exclude all its stages, including objectives and turn-ins for
 accepted quests. This does not abandon the quest. Its steps, plus any steps
 that depend on them, are removed from the current route immediately. Only the
@@ -778,8 +857,9 @@ through explicit readers. The planner passes that capture into
 encodes and decodes exports. Character reads include quest-log snapshots through
 `C_QuestLog`, inventory through `C_Container` (bank containers are scanned only
 while the bank is open and saved per character as the last seen bank contents;
-bag items needed by the loaded Target Goals get a "Do not sell" tooltip section
-and a chat warning if sold to a merchant, see `game/QuestItemKeep.lua`),
+bag items needed by loaded Task List, optional, and conditional quest tasks get
+a "Do not sell" tooltip section and a chat warning if sold to a merchant,
+regardless of Task List display filters (see `game/QuestItemKeep.lua`),
 level/class/XP and known-spell
 or profession APIs, position through `C_Map`, taxi data through `C_TaxiMap`,
 and the bind location through `GetBindLocation`. Other ports expose Questie
@@ -809,8 +889,9 @@ QuestieDB objective for that quest
 matched a Polestar objective. Polestar never overrides QuestieDB data, only
 live-frame Polestar spawns are used, and its points and details are labelled
 "Polestar" in Task Explorer. Bookgiver quests are ordinary Questie quests.
-The Quests filters can include or exclude quests started by NPC 211022 or
-211033 without querying a separate book catalog.
+The Task List's Available: Bookgiver filter is display-only and matches quests
+started by NPC 211022 or 211033. It does not create separate pickup or
+objective tasks; quest stages and locations come from the normal pipeline.
 
 `RouteEventPolicy.ShouldRefresh` currently returns false for event-driven
 evaluations. A changed taxi capture, an enabled open-on-login build, catalog

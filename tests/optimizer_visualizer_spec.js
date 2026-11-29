@@ -82,6 +82,9 @@ const canvasContext = new Proxy({}, {
 const page = fs.readFileSync(
   path.join(__dirname, "..", "offline", "optimizer_visualizer.html"), "utf8"
 );
+const routeMapScript = fs.readFileSync(
+  path.join(__dirname, "..", "offline", "route_map.js"), "utf8"
+);
 const script = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 const elements = new Map();
 const speed = new Element("speed");
@@ -174,6 +177,8 @@ const context = vm.createContext({
   console,
 });
 
+vm.runInContext(routeMapScript, context);
+context.ToDoRouteMap = context.window.ToDoRouteMap;
 vm.runInContext(script, context);
 
 async function main() {

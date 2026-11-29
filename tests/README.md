@@ -1,66 +1,200 @@
 # ToDoTracker automated tests
 
-## Run
+## Routine regression checks
 
-From the `ToDoTracker` repository root, run the standard FakeWoW/Lua suite
-directly with the installed Lua 5.1 interpreter:
+From the repository root, run the fast FakeWoW/unit regression suite with the
+installed Lua 5.1 interpreter:
 
 ```powershell
 lua tests\run_lua.lua
 ```
 
-To run one Lua test by its exact registered name:
+The default run does not load QuestieDB/MapWise integration data, run broad
+catalog audits, or perform performance benchmarks. Keep this command fast; if
+it becomes slow, narrow or split the test rather than normalizing a long
+regression run.
+
+To run one focused test by its exact registered name:
 
 ```powershell
 lua tests\run_lua.lua "action provider exposes one fake quest action at each stage"
 ```
 
 Each `PASS`/`FAIL` line ends with its elapsed time when a test takes at least
-one second, so slow tests are easy to spot.
+one second. Prefer this focused command while iterating on a change.
+
+## Opt-in functional integration
+
+Use installed QuestieDB/MapWise data only when the change or diagnosis needs
+real catalog records or integration between the offline service and shared
+planner logic:
+
+```powershell
+lua tests\run_lua.lua --integration
+lua tests\run_lua.lua --integration --lua-test "Real quest data: <exact test name>"
+```
+
+The unfiltered integration run is intentionally opt-in and includes a full
+branch-and-bound level-two plan-job scenario. Prefer the focused filter above;
+do not run the unfiltered integration suite as a routine regression check.
+
+`--quest-tasks [questID ...]` is a focused data-backed diagnostic and enables
+the required data automatically. `--quest-task-coverage` is a broad catalog
+audit, not a routine regression command. `--fakewow-state FILE` replays a
+provided export and also enables integration data. `--unit-only` remains as a
+compatibility alias for the default fast run.
+
+To profile the actual Task List load and nearest-ordering path for a named
+state in `offline/states.json`, run:
+
+```powershell
+lua tests\run_lua.lua --profile-task-list-state freezing_walking
+```
+
+This opt-in profile requires the installed QuestieDB/MapWise integration data.
+It forces nearest ordering, uses the host CPU clock through FakeWoW, drains the
+load/travel/order timers, and prints catalog/load/ordering CPU time, the slowest
+timer-callback CPU time and stage (including snapshot/travel/ordering maxima),
+the existing ordering breakdown, and source/ordered task counts. Future
+prerequisite-task collection is part of the planner-input snapshot and its load
+timings, rather than a separate post-order collection.
+
+The **Options > Re-sort after running** checkbox checks player movement every
+0.5 seconds and re-runs the selected Task List ordering after the player moves
+20 yards from the last sort origin. It uses the current task snapshot and
+travel model; it does not recollect task data. Checks stop when movement stops,
+and the next threshold is measured from the latest ordering origin.
+
+The separate Task List estimate-refresh operation can still update estimates
+incrementally. Runtime `Task-list estimate refresh` diagnostics include
+long-estimate progress and periodic timings for estimate work, full sorting,
+edge/index updates, and window rendering. Coalesced render diagnostics separate
+window and Task Explorer time, report filled viewport rows separately from full
+route-layout items, and split preparation, widget filling, and optional
+route-map redraw time. Progressive full-window renders are coalesced to at
+most one per second; the list still fills only the visible widget rows that
+intersect the scroll viewport. The full route layout metadata is retained for
+grouping and scrollbar extent, but offscreen row widgets are not filled. The
+event log measures event-handler work; these refreshes run in separate timer
+callbacks.
+
+**Recipe-state caveat:** the named-state profile initializes from
+`snapshot.plannerSettings` but does not seed the export's separate
+`recipeCatalog`, `knownRecipes`, or `professions` into the recipe catalog and
+saved character state. A state export may contain recipe data that this profile
+does not use, so verify those inputs before interpreting craft alternatives.
+Progress such as `collecting source point` or `checking drop target` is direct
+item-source estimation before craft alternatives are evaluated; recipe data
+does not explain time spent in those stages.
+
+## Manual interface checks
+
+Do not treat mock-frame or browser automation as acceptance for human-visible
+interface behavior. Layout, rendering, labels, click/scroll behavior, and
+other presentation changes require a person to inspect the actual browser or
+WoW UI. Keep automated tests focused on the underlying state, data, and
+planning behavior consumed by the interface.
+
+## Performance and search diagnostics
+
+Benchmarks and experimental search probes are separate opt-in workflows; they
+are not part of routine regression testing. Run them only when investigating
+performance or when explicitly requested. For all-task planner search work,
+read the [planner-search research log](./PLANNER_SEARCH_RESEARCH.md) and follow
+the [planner-search research skill](../.github/skills/planner-search-research/SKILL.md)
+so measurements remain comparable.
+
+The Task List ownership benchmark compares copy-on-write, indexed mirrored
+source/order rows, and one canonical task-record set with an ordered array of
+references. It checks final task data, visible-row checksums, and reference
+identity as well as setup and per-event time:
+
+```powershell
+lua tests\benchmark_task_list_ownership.lua [eventsPerSample] [rounds]
+```
 
 Route tests that only need a valid route, its dependencies, or its first greedy
 branch pass `firstSolutionOnly = true` to `build_plan`. The search stops at its
 first verified route and reports `summary.goalSearch.firstSolutionOnly`. Only
 `Lua plan job builds a level-two plan with progress updates` runs a full
-branch-and-bound search. It checks streamed incumbents and exact completion,
-which give the timing between the first and optimal solutions. Dead-path checks
+branch-and-bound search; run it only through the opt-in integration suite when
+that exact job-completion behavior is under investigation. Dead-path checks
 such as missing keys and dependency cycles use the static
 `GoalQuestDiscovery.ReachableRouteKeys` check and do not need a search.
 
 The `running search reconciles expected progress and compares character signals`
 test covers live route replay during quest progress, inventory increases and
-decreases, both bank-transfer event orders, spell and movement changes, world
-entry, and deferred flight-master snapshots during search. The loaded-quest
-acceptance test checks that search continues without recollecting sources.
-The early simulated-prefix test checks that search publishes a usable first
-action before reaching the configured partial-route interval, then continues.
-`abandon suggestions are not assumed; a confirmed abandon updates Target Goals`
-covers planning with held quests, then the abandon-and-reaccept workflow.
-`task edges preserve location-free actions and report missing locations` checks
-that restored routes can display location-free tasks without calling the travel
-model with missing points; genuinely missing locations remain unavailable.
-Quest-event tests cover changes coalesced into a general log update. Planner
-tests cover pickup and spell-dependent availability, and conservative item
-consumption at hand-in. Shared item requirements are counted separately even
-when collected before either quest is accepted; a route is partial if already
-complete quests share too few items and no collection task remains.
+decreases, XP gains and level-ups, both bank-transfer event orders, spell and
+movement changes, world entry, and deferred flight-master snapshots during
+search. The loaded-quest acceptance test checks that search continues without
+recollecting sources. The early simulated-prefix test checks that search
+publishes a usable first action before reaching the configured partial-route
+interval, then continues. `abandon suggestions are not assumed; a confirmed
+abandon updates Target Goals` covers planning with held quests, then the
+abandon-and-reaccept workflow. Task Explorer abandon recommendations only use
+objective and hand-in locations from other accepted quests as proximity
+anchors; unaccepted pickup tasks do not qualify. `task edges preserve
+location-free actions and report missing locations` checks that restored routes
+can display location-free tasks without calling the travel model with missing
+points; genuinely missing locations remain unavailable.
+The nearest Task List quest-acceptance and learned-skill regressions verify that
+the live Task List source records are updated and reordered without recollecting
+all task sources or mutating planner snapshots. Confirmed quest acceptance also
+publishes the completed pickup and newly actionable quest tasks immediately in
+the existing order while the selected ordering is recalculated asynchronously.
+Quest-readiness coverage verifies that only the changed quest's current
+objective/turn-in source is collected and repositioned; it does not reload
+available quests or unrelated task sources.
+The Task List Options > Filter regression verifies that Completed, Future,
+available-quest categories, and Other options only change visibility and
+rerender; they do not collect or reorder tasks. Future prerequisite tasks are
+included in the task-list snapshot before the filters are applied, without
+duplicating stages already present through an available quest chain.
+Bag-progress coverage verifies that obtaining a crafted quest item retires its
+optional craft and reagent rows, including with Completed visibility enabled,
+and that losing the item restores the chain. Quest-objective progress coverage
+also verifies that completed steps remain available to the Task List's
+Completed visibility filter without re-entering actionable ordering. The
+Truesilver Bar fixture also verifies that a task reload preserves completed
+objectives from both partially completed quests and quests awaiting turn-in.
+Nearest-task ranking and quest-completion route estimates coarsen candidate
+locations to a 500-yard radius only for those estimates; stored task points
+remain unchanged, and other modes' per-task location scoring keeps its source
+precision.
+Quest-event route traces label synchronous handler time separately from a
+scheduled Task List refresh; the ordering completion diagnostic breaks that
+refresh into queued wait, refresh preparation, ordering startup wait, ordering
+wall time, and end-to-end time. Quest-event tests cover changes coalesced into a
+general log update. Planner tests cover pickup and spell-dependent availability,
+and conservative item consumption at hand-in. Shared item requirements are
+counted separately even when collected before either quest is accepted; a
+route is partial if already complete quests share too few items and no
+collection task remains.
+
+Task-list ordering completion diagnostics separate candidate-estimate wall
+time from dependency-graph, dependency-index, and heap work. They also report
+the slowest source task's candidate clustering, item-source planning, and
+individual travel-time call timings, helping distinguish a slow single estimate
+from the final heap ordering.
 
 Fully precollectable quests that start and end at the same giver wait until
 their objectives are met, then pickup and hand-in form one search choice.
 Both steps remain in the playable route, with their own costs and normal
-quest-log capacity checks. This applies with task grouping off as well as on;
-different-giver, mixed-objective and unmapped quests retain separate stages.
-True hand-in-only quests (repeatable same-giver quests and library books)
-omit pickup; route input assembly drops the pickups they replace. The
-same-giver planner regression covers adjacency, replay, inventory, capacity,
-depth and candidate previews; the real Pearl Diving (705) case checks
-database-backed pairing.
+quest-log capacity checks. Different-giver, mixed-objective and unmapped quests
+retain separate stages.
+True hand-in-only quests (for example repeatable same-giver quests) omit
+pickup; route input assembly drops the pickups they replace. The same-giver
+planner regression covers adjacency, replay, inventory, capacity, depth and
+candidate previews; the real Pearl Diving (705) case checks database-backed
+pairing.
 
 **Fast quest-task regressions.**
 `tests\quest_task_spec.lua` seeds a saved state and runs the build's own
 quest pickup, future-stage and route-input collection for only the listed
-quest IDs, then asserts on the resulting tasks. The full suite gives these cases
-and the offline-service specs one shared planner runtime, so QuestieDB/MapWise
+quest IDs, then asserts on the resulting tasks. It also checks Task List-only
+future stages for prerequisite-blocked quests without adding them to planner
+stops. The full integration suite gives these cases and the offline-service specs one
+shared planner runtime, so QuestieDB/MapWise
 load once. QuestieDB decodes only the records a case reads, and MapWise's
 whole-database catalogue is built only if something reads it (see
 `offline\mapwise_catalogue.lua`), so a `--quest-tasks` run takes about 2
@@ -70,19 +204,39 @@ cases, or only those covering given quest IDs:
 ```powershell
 lua tests\run_lua.lua --quest-tasks
 lua tests\run_lua.lua --quest-tasks 78127 705
+lua tests\run_lua.lua --quest-tasks 79096 97263
 ```
 
-Current cases: library book 78127 (no pickup; book looted, hand-in replayed
-through the simulator), 79951/79953 in their saved state, every book hand-in
-quest in `lvl1human`, same-giver pairing for 705, objective-less library
-milestone quests (78150, 79536, 82208, 97286) that get no pickup or hand-in,
-and quest 249, which has the
-book data shape without book evidence and so is not a book hand-in. Ira's
-Dagger (96137) checks that a dropped start item takes precedence over the
-extra NPC starter listed beside it. Book quest 79096 checks that an object
-place takes the level of the strongest hostile NPC within the danger radius
-(Karos Razok, 55), for its planning horizon and time cost. The
-default full run includes them.
+Current cases: quest 78127 verifies that pickup and hand-in share the librarian
+NPC; quest 78124 verifies that the collectible objective keeps its QuestieDB
+object location and that the object is not a quest pickup;
+quest 79953 verifies an item-only objective does not replace that starter;
+quest 1579 verifies its unindexed fishing location routes its sole item objective;
+quest 705 checks same-giver pairing; and the bookgiver filter is limited to
+QuestieDB NPC starter IDs 211022 and 211033. Ira's Dagger (96137) checks that
+a dropped start item takes precedence over an extra NPC starter. Quest 79096
+checks that an object place takes the level of the strongest hostile NPC
+within the danger radius (Karos Razok, 55), for its planning horizon and time
+cost. Quest 79236 verifies that an uncompleted prerequisite does not hide its
+precollectable objective or future hand-in from the Task List. The full
+integration run includes them.
+Quest 97263 verifies that factionless Boborus Overvolt does not create an
+object-starter danger estimate.
+Quest 2771 verifies that Mithril Bar progress comes from the bag snapshot
+instead of a stale targeted count, that 16 held bars cover a 12-bar recipe,
+and that missing recipe-catalog data is explained on the quest objective.
+
+The catalog-wide objective coverage audit uses the `lvl50` state, All Tasks,
+zero minimum quest XP, and a 60-level horizon. It expands all QuestieDB quest
+IDs as future quests, requires every planned objective to have a routeable
+task, and prints the largest gap reasons and examples:
+
+```powershell
+lua tests\run_lua.lua --quest-task-coverage
+```
+
+The audit fails while any objective lacks a route. It does not treat an
+explicit gap or a location-free placeholder as a successful route.
 
 For fast planner checks, these focused tests use synthetic starting states and
 fake quest/task candidates without loading QuestieDB:
@@ -153,26 +307,15 @@ The hotspot count uses straight-line world yards, not a walking-network route,
 and does not merge multiple actions into one action. It is an experiment only;
 nearest-first remains the default.
 
-The objective-cluster benchmark compares the nearest-first baseline with
-`taskGrouping = "objectives"` at the same fixed expansion budget:
+Planner search treats each task stop as an individual action. Runtime area
+sweeps and objective-only task grouping have been removed; source-point
+clustering remains a pre-search step that reduces redundant location candidates
+without combining planner actions.
 
-```powershell
-lua tests\benchmark_search_heuristics.lua objectives 2 "" 10000
-lua tests\benchmark_search_heuristics.lua objectives 2 "" 20000
-lua tests\benchmark_search_heuristics.lua objectives 2 "" 30000
-```
-
-It measures the best complete route found within the budget for each grouping
-mode. Objective-only ranking estimates the full entry-plus-cluster cost, using
-the shortest internal order for groups of up to ten objectives; execution still
-uses the atomic grouped branch. It excludes objectives more than five quest
-levels above the simulated player level, so nearby high-level chain objectives
-do not delay the current-level cluster.
-
-The `travel` benchmark mode repeats the off/objectives comparison with every
+The `travel` benchmark mode repeats the ungrouped all-task search with every
 task duration forced to zero in the benchmark cost model. This changes neither
-live route timing nor action eligibility; it isolates whether the grouping
-heuristic is useful when route selection considers travel only.
+live route timing nor action eligibility; compare it with a `taskAndTravel`
+run to isolate the effect of task duration on route selection.
 
 The earlier heuristic modes can use the same diagnostic cost model by adding
 `travel` as the final argument. For example:
@@ -194,6 +337,122 @@ lower-bound prunes, bound gaps, route cost, and elapsed time:
 
 ```powershell
 lua tests\benchmark_search_heuristics.lua memo
+```
+
+The `frames` benchmark compares the ordinary DFS node allocations with an
+experimental pool that reuses one node table per active recursion depth. Both
+arms use the same level-one fixture, nearest-first ordering, memo limit, and
+expansion budget; the result records the selected route, elapsed time, frame
+count, and frame reuse count. Elapsed `os.clock()` CPU time is the primary
+measure; heap samples are diagnostic only. This tests DFS node storage only,
+not memo-table capacity or cluster-transition caching:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua frames 4 "" 250000
+```
+
+The four runs use A-B-B-A order (ordinary, pooled, pooled, ordinary) to reduce
+run-order drift.
+
+The opt-in `actions` mode uses the existing `onActionCandidate` callback to
+stream aggregate counts by stable route key and action kind. It separates
+candidates considered before the first solution, after the first solution, and
+since the latest incumbent improvement:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua actions 1 "" 200000
+```
+
+These are eligible candidate considerations after cost estimation, not
+successful branch entries or per-action CPU timings. This instrumented run is
+for search-shape diagnosis; do not compare its elapsed time with ordinary
+benchmark timings.
+
+The opt-in `branches` mode counts action states that actually enter expansion,
+grouped by action, predecessor route key, and source/destination map-zone IDs.
+This excludes candidates that were considered but never entered, and is still
+a branch-frequency diagnostic rather than a CPU-time profile:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua branches 1 "" 200000
+```
+
+Like `actions`, this instrumentation is for search-shape diagnosis; do not
+compare its elapsed time with ordinary benchmark timings.
+
+The experimental `region` benchmark adds a coarse `stayWithinRegion` gate:
+while an eligible unfinished action has a point in the current point's
+`zone` value, actions with a different value are suppressed. Once no eligible
+local action remains, the search may move to any other region. These values
+are source map IDs carried by route points, not a validated adjacency graph or
+travel-network nodes. The gate is intentionally approximate, so its result is
+never reported as an optimality proof; compare task coverage and route cost
+against the ordinary run:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua region 1 "" 200000
+```
+
+This is a benchmark-only prototype, not a live-planner setting. It does not
+add explicit travel actions or change production route behavior.
+
+## Persisted best-route template
+
+The `long` benchmark mode appends every improving route to
+`tests\best_route_incumbents.jsonl`, flushes each record immediately, and
+atomically updates `game\BestRouteData.lua` plus
+`tests\best_route_latest.json` whenever it beats the currently saved cost:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua long 1 "tests\best_route_long_history.jsonl" 1000000
+```
+
+The versioned template records its fixture, state checksum, search settings,
+cost, route keys, and selected points. In-game all-task builds reconcile those
+keys with current route tasks, append newly current tasks, and pass the result
+through the existing live-state route validation before publishing it. The
+template is a provisional candidate and can break ties in nearest-order
+all-task search; current task eligibility, objective progress, and
+selected-location checks remain authoritative. Reload the UI (`/reload`) to
+load a generated update.
+
+The incumbent files survive an interrupted search, but they are not a search
+checkpoint: restarting `long` starts a fresh DFS from the beginning. The
+serialized DFS stack and memoized state are not restored, and the fresh search
+does not import the saved route as a planner bound. The addon continues to use
+the best route template already saved, and replaces it only when a later run
+finds a lower estimated cost.
+
+The iterative DFS microbenchmark exhaustively visits every permutation of ten
+independent stops. It compares recursive node allocation, recursive
+preallocated frames, and an iterative preallocated frame stack in A-B-C-C-B-A
+order. All modes must produce the same expanded-node count, leaf count, best
+cost, and route. This isolates search control flow and DFS-node storage; it
+does not model planner action-state transitions or their allocations:
+
+```powershell
+lua tests\benchmark_iterative_dfs.lua
+```
+
+The done-mask microbenchmark compares the planner's byte-string completion set
+with a numeric mask for ten independent stops. It runs byte-string/numeric/
+numeric/byte-string (A-B-B-A). Both arms use the same recursive search and
+preallocated frames, exhaust the same tree, and verify identical results. It
+isolates completion-bit lookup/update cost; Lua's garbage collector remains
+enabled:
+
+```powershell
+lua tests\benchmark_done_mask.lua
+```
+
+The multiword done-mask benchmark compares byte strings with a reversible,
+preallocated 32-bit-word mask for eight stops spread across a 2,000-task
+universe. It uses A-B-B-A order and verifies identical exhaustive-search
+results. It includes stable mask-key encoding, but not full planner-state key
+construction or memo pruning:
+
+```powershell
+lua tests\benchmark_multiword_done_mask.lua
 ```
 
 `tests/route_search_comparison.lua` captures incumbent paths and applicable
@@ -227,36 +486,29 @@ estimated approach to the recorded road network, and a bounded route build.
 The mainland preflight test covers the reported Loch Modan and Arathi quest
 locations connected via reviewed-road bridges with estimated approaches.
 The real quest 2398 test checks that a hand-in whose finisher is inside a
-dungeon gets an "Enter <dungeon>" step that the hand-in requires. Dungeon
-traversal is charged on an explicit exit, not the entry. OneForAll's quest
-mapping is preferred; otherwise the step uses QuestieDB's entrance under a
-`questie:<dungeonID>` key. Pickups work the same way when
-the starter, or the mob dropping the starter item, is inside a dungeon (for
-example The Unsent Letter, 373, from VanCleef): the pickup requires the
-dungeon's entry step, so it is planned during the dungeon visit.
+dungeon carries Questie's entrance points as region metadata and does not
+create a separate entry task. The travel planner derives the "Enter
+<dungeon>" leg and its 40-minute cost from that region when routing into it;
+exiting adds no traversal cost. OneForAll's quest mapping is preferred;
+otherwise QuestieDB supplies the entrance under a `questie:<dungeonID>` key.
+Pickups work the same way when the starter, or the mob dropping the starter
+item, is inside a dungeon (for example The Unsent Letter, 373, from VanCleef):
+the pickup itself carries the region metadata and is grouped/planned as dungeon
+work. Route headers and Task List zone grouping label the tasks as
+`Dungeon: <name>`; the entrance remains only a travel anchor.
 Quest 704 also exercises acceptance with both objective and hand-in sources
 enabled: it must produce one hand-in at Prospector Ironband, without a
 duplicate unmapped hand-in, both before and after the objectives are complete.
 
-The default Lua run includes the unit, FakeQuestie, real QuestieDB, and offline
-service integration tests. Use `--unit-only` to skip tests that load the
-installed QuestieDB and MapWise data:
+The integration run also registers real-data service tests. The default
+`lua tests\run_lua.lua` command does not load these; use `--integration` or the
+focused data-backed commands above when needed.
 
-```powershell
-lua tests\run_lua.lua --unit-only
-```
-
-For the browser's coordinate presentation checks, use Node.js (no npm packages):
-
-```powershell
-node tests\offline_web_ui_spec.js
-node tests\world_map_spec.js
-node tests\optimizer_visualizer_spec.js
-```
-
-The world-map tests cover state-independent quest pickup, turn-in, item-source
-and event locations and their provenance, level and per-location pickup-source
-filtering, API validation, zone and marker hover, map marker selection,
+The world-map diagnostics cover state-independent quest pickup, turn-in,
+item-source and event locations and their provenance, level and per-location
+pickup-source filtering, API validation, zone and marker data, and map
+coordinates. For user-visible presentation, verify the actual browser manually;
+these diagnostics are not a substitute for human inspection.
 walking-network projection, line hover and overlay interaction, completion-time
 colors and walking/activity breakdowns, selected mob drop rates, unknown-rate
 fallbacks and vendor purchases, grouped NPC/enemy/object details, associated
@@ -264,6 +516,12 @@ item and quest ordering, duplicate markers and container provenance,
 hovered quest and linked-chain arrows, including out-of-range branches, cycles,
 excluded and unmapped stages, shared chain colors, static hidden/repeatable/PvP
 exclusions, and real QuestieDB quests against the installed MapWise geometry.
+They also exercise selecting a route-analysis center and rendering both
+outside-to-inside and inside-to-outside quest-stage transitions. The zone graph
+marks the Northshire/Elwynn start, exposes directed zone changes, and lists
+cross-zone quests in quest-level order. `route_crossings_spec.js` checks the
+shared geometry, transition classification, graph model, and command-line
+Markdown output.
 
 The offline web UI test also checks that reach-level mode hides manual task
 filters, sends every source as enabled, and automatically scopes quest data
@@ -299,10 +557,11 @@ lua tests\benchmark_optimal.lua change-description
 
 This uses the fixed `tests\benchmark_lvl1human.txt` level-1 human warrior
 snapshot, all selected quest tasks, a level-2 quest-level ceiling (one above
-the starting level), mob-drop and PvP quests off, class skills on, and dungeon,
-book, and flight tasks off. Task grouping is off. It uses depth-first search
-with no expansion or depth limit. The `planned` record reports the loaded task
-stops, distinct quest IDs, and class-skill count. The benchmark rejects
+the starting level), mob-drop and PvP quests off, class skills on, librarian-
+started quests off, and dungeon and flight tasks off. It searches each route
+stop individually, using
+depth-first search with no expansion or depth limit. The `planned` record
+reports the loaded task stops, distinct quest IDs, and class-skill count. The benchmark rejects
 discovered quests above the ceiling rather than silently including out-of-window
 prerequisites. An exact result is still conditional on the planner's modeled
 tasks, travel and estimates.
@@ -421,9 +680,7 @@ The benchmark runs the `lvl1human` level-two and all-selected-tasks targets
 with a one-level planning window. Its arguments are the expansion cap and
 the number of warm-runtime trials. An optional third argument selects
 `depthFirst`, `aStar`, or `dijkstra` ordering for the all-task search; an
-optional fourth argument caps its queued states; an optional fifth selects
-task grouping (`replace`, `objectives`, or `off`; `objectives` is the planner
-default). Reach-level searches remain
+optional fourth argument caps its queued states. Reach-level searches remain
 depth-first. Compare search time, queue size, expansion count, best route cost,
 and status together: a capped `bestFound` run is not an optimality proof. The
 focused Lua test checks that best-first modes prove the same exact small-case
@@ -431,8 +688,24 @@ route and report queue-limit interruptions. These modes are diagnostic only;
 the measured `lvl1human` case currently favors depth-first search, so it remains
 the production default.
 
-The Deadmines benchmark compares route quality for `lvl1human` at a fixed
-search-node budget:
+Before benchmarking search, verify the Deadmines target data and direct costs:
+
+```powershell
+lua tests\audit_deadmines_targets.lua
+```
+
+This audit stops before search expansion. It checks that quests 166, 214,
+2040, and 92753 have objectives carrying Deadmines region metadata, quest 373's
+pickup carries the same region, and quests 167 and 168 remain outside-instance
+tunnel work.
+It prints each target's direct travel and activity estimates from the fixture's
+player position, and checks that a level-1 Deadmines objective retains its
+level-scaled activity cost. The dungeon model adds a fixed 40-minute entry
+cost; interior objectives are anchored to the entrance, so this is not an
+estimate of travel between individual interior targets.
+
+The Deadmines search benchmark compares route quality for `lvl1human` at a
+fixed search-node budget:
 
 ```powershell
 lua tests\benchmark_deadmines.lua [expansions=2000] [cpuBudgetSeconds=120]
@@ -444,13 +717,15 @@ routes:
 - **level**: reach level 23 with a one-level horizon. Skipping The Deadmines
   is fine; the score is the best route's estimated seconds.
 - **all**: every task within a 22-level horizon. The best route must turn in
-  all seven Deadmines quests; the score is its estimated seconds.
+  all seven Deadmines quests in one Deadmines entry; the score is its estimated
+  seconds.
 
-Deadmines entries are reported for both. It passes (exit code 0) when both
-searches find a route and the all-tasks route completes The Deadmines. Setup
-(about 25 seconds) is not counted. With 200 yd area sweeps and 2000 nodes the
-best costs were 103,796 (level, about 34 s) and 210,736 (all, about 10 s),
-against 113,246 and 226,321 for the previous per-kind 300 yd bundles.
+Deadmines entries are reported for both. Setup is not counted. The all-tasks
+benchmark fails unless every Deadmines quest is turned in during exactly one
+entry. This search has recently timed out at its 120-second budget before
+finding a route with the default objective-cluster/nearest ranking, so the
+target audit above is the focused way to validate locations and costs
+independently of search performance.
 
 Travel-time route ordering also runs a dependency-aware exact
 stop-order search for routes of at most 12 located stops, capped at 100,000
@@ -469,13 +744,12 @@ To run one test by its exact registered name, pass the name directly or use
 
 ```powershell
 lua tests\run_lua.lua "action provider exposes one fake quest action at each stage"
-lua tests\run_lua.lua --lua-test "Lua service exposes quest objective after accepting its quest"
+lua tests\run_lua.lua --integration --lua-test "Real quest data: Quest 1175 uses objective-text kill counts for XP"
 ```
 
-A name filter skips registering the real-data suite unless the name starts
-with `Real quest data: ` or `Real flight data: ` (quest-task cases excepted),
-since that suite builds its environment while registering. A filtered offline
-or quest-task test then pays only the planner runtime's load (about 2 seconds).
+The real-data suite is registered only with `--integration`. Filtered runs are
+preferred to loading all integration cases when one data-backed behavior is
+under investigation.
 
 The `lvl1human` offline-service regressions use the saved game-shaped state
 and installed QuestieDB data. The live-coordinate regression verifies the
@@ -488,7 +762,7 @@ the mapping preflight and a level-2 planner search starting just below level 2;
 it does not run the prohibitively broad all-tasks search.
 
 ```powershell
-lua tests\run_lua.lua --lua-test "Lua service exposes quest objective after accepting its quest"
+lua tests\run_lua.lua --integration --lua-test "Real quest data: Quest 1175 uses objective-text kill counts for XP"
 ```
 
 Tests initialize their own state with the shared Lua fixtures:
@@ -632,18 +906,23 @@ The browser, Lua runtime, and usage instructions live in
   When taxi map APIs need the shared vector mixin, diagnostics also record the
   `Blizzard_SharedXML` load outcome and whether `Vector2DMixin` is installed
   directly in the API caller's environment.
-- The Target Goals view loads one location-resolved planner-input snapshot only
-  when requested. It shows both immediately available tasks and conditional
-  future tasks, with the unlocking quest identified. Changing a source filter
-  reloads the snapshot; changing tabs or searching only filters its rendered
-  rows. The Route tab's Build route action consumes that same snapshot instead
-  of recollecting task
-  sources. A changed route input, player position, or planner setting makes the
-  snapshot stale; reload Target Goals before building from it. Status,
-  location, progress, level, requirements, and notes have separate columns.
-  The live Route tab displays the offline-tested planner configuration rather
-  than exposing heuristic controls; configurable variants remain covered by
-  the offline benchmark scripts.
+- The unified Settings window has General, Flight, Quests, Skills, Nav, Route,
+  and Debug tabs. Startup/catalog preferences, navigation, route search and
+  grouping, task-time estimation, and FakeWoW export controls stay in their
+  corresponding tabs. The Task List's Show menu filters completed and future
+  rows at render time without changing task sources or order. It loads one
+  location-resolved planner-input snapshot only when
+  requested, showing immediately available and conditional future tasks with
+  the unlocking quest identified. Available-quest source filters apply to
+  pickups and their future objectives/hand-ins as one chain; current quest-log
+  filters do not hide those future stages. Source filters apply to every Task
+  List ordering, including Reach Level. Changing planner options marks the snapshot
+  stale; reload tasks before selecting Path. Path consumes that same snapshot
+  instead of recollecting task sources. Status, location, progress, level,
+  requirements, and notes have separate columns. The live Route tab displays
+  the offline-tested planner configuration rather than exposing heuristic
+  controls; configurable variants remain covered by the offline benchmark
+  scripts.
   The Location column uses planner-usable route points, and tasks without one
   appear first so missing locations are immediately visible.
 - The master catalog snapshots route-transport data without traversing the
@@ -701,25 +980,17 @@ The browser, Lua runtime, and usage instructions live in
   level-up, movement, profession/class training, and flight-path learning
   actions. Each action emits WoW-shaped events after the projected state
   changes, then recollects tasks and reorders a route.
-- Persisted all/any goal plans for reaching a level, completing a quest, or
-  handing in a book count. The planner hydrates an `ActionState` from the live
-  character snapshot, including quest objectives, bags, bank, flight paths,
-  book counts, and XP where needed. It simulates quest acceptance/objectives/
-  turn-ins, book pickup/hand-in, and level transitions in a depth-first
+- Persisted all/any goal plans for reaching a level or completing a quest.
+  The planner hydrates an `ActionState` from the live character snapshot,
+  including quest objectives, bags, bank, flight paths, and XP where needed.
+  It simulates quest acceptance/objectives/turn-ins and level transitions in a depth-first
   branch-and-bound shortest-estimated-time search over the collected candidate
   stops, including an available Hearthstone as an optional single-use travel
   leg. Production search has no fixed depth limit; tests and other callers can
-  still set the goal planner's `maxDepth` option explicitly. With
-  `taskGrouping = "replace"`
-  area sweeps are mandatory: from an anchor pickup, objective or hand-in, a
-  sweep keeps doing the nearest eligible one of those within `areaSweepYards`
-  (default 200) of the previous member and four times that of the anchor,
-  standing in for the single actions it covers at one depth level.
-  `taskGrouping = "objectives"` instead makes an objective anchor consume every
-  eligible objective within `areaSweepYards` of that anchor, without including
-  pickups or hand-ins. The result is reported as not proven optimal.
-  `"off"` disables grouping. The planner and addon's Task grouping setting
-  defaults to `"objectives"`. Search states are memoized by quest content,
+  still set the goal planner's `maxDepth` option explicitly. Each route stop is
+  searched as an individual action. Dynamic area-sweep grouping is not used;
+  source-point clustering remains a pre-search step. Search states are
+  memoized by quest content,
   so transposed hand-ins reaching the same state merge. Production search publishes
   simulated partial prefixes at 50-decision intervals while continuing toward
   a complete solution. An explicit depth limit can also publish a partial.
@@ -764,7 +1035,7 @@ The browser, Lua runtime, and usage instructions live in
   replaceable Questie and QuestieDB ports; `Compare()` reports differences
   against a supplied live available-ID set.
 - Quest 78124's Questie item-starter coordinates survive task-plan collection,
-  and the book-quest filter affects only quests started by NPC 211022 or 211033.
+  and the bookgiver filter affects only quests started by NPC 211022 or 211033.
 - Quest objective completion and inventory-backed item progress; each objective's
   candidate locations are grouped within a 100-yard anchor radius.
 - QuestieDB extra-objective mob references and Questie NPC spawn records supply
@@ -780,11 +1051,13 @@ The browser, Lua runtime, and usage instructions live in
   drops and that an already-active chapter is not added twice. Quest 1022
   verifies an unaccepted objective plan shares stable route keys with its live
   tasks after acceptance.
-- Quest-objective, quest-acceptance, quest-turn-in, item, book, skill, recipe,
+- Quest-objective, quest-acceptance, quest-turn-in, item, skill, recipe,
   and already-planned flight-path events update existing route tasks in place;
   completed tasks are hidden and the optimizer's original ordering is
   preserved. Quest acceptance activates only its preplanned objective and
-  hand-in stages, and quest completion activates an already-planned hand-in.
+  hand-in stages, and quest completion activates an already-planned hand-in
+  in both the live task rows and the planner snapshot used by subsequent list
+  refreshes.
   FakeWoW action sequences verify acceptance, numbered objective progress,
   completion, and turn-in events reconcile only the affected quest without a
   full quest-log scan or route rebuild.
@@ -797,9 +1070,9 @@ The browser, Lua runtime, and usage instructions live in
   pickups until a slot is free. A future hand-in
   with unresolved prerequisites stays visible as blocked instead of becoming
   navigable.
-- Quest-related task buttons resolve quest IDs for objective, available-quest,
-  book-pickup, and grouped book-turn-in tasks, using the modern quest-details
-  API with a quest-log selection fallback.
+- Quest-related task buttons resolve quest IDs for objective, available-quest
+  and turn-in tasks, using the modern quest-details API with a quest-log
+  selection fallback.
 - Secure route targeting keeps current-task names first and includes eligible
   nearby mob and quest-NPC spawn identities from the next 10 tasks. Tests cover
   the 400-yard boundary, alternate spawns, unavailable or blocked tasks,
@@ -824,30 +1097,31 @@ The browser, Lua runtime, and usage instructions live in
   vendors, such as quest 719's Ryedol's Lucky Pick and Shadow Hunter Knife)
   have no Auction House option and are not precollectable; vendor-sold
   MULTI_DROP items and crafted objective gear stay precollectable.
-- Localized unique-item tooltips suppress vendor, Auction House and crafting
-  alternatives without blocking farming or precollection. A saved-state
-  candidate sweep checks library books 79951 and 79953: neither offers a
-  pickup, the book already in bags can be handed in at once, and the other
-  book is collected at its catalogued location before its hand-in-only turn-in
-  at the librarian. A copy of the saved state with book 215820 removed
-  verifies that its Scrolls location is a future objective, including the
-  route label and tooltip, and that the hand-in follows collection.
+- Auction House eligibility uses QuestieDB item flags and sources without
+  querying client item metadata; ordinary and crafted objectives, including
+  Lesser Troll's Blood Elixir (3388), use the fallback unless QuestieDB marks
+  them non-auctionable.
 - Buying a collect objective from the Auction House costs no activity time, and
   the goal action cost picks an Auction House candidate over the travel-closest
   farm when its travel beats the farm's travel plus farming time.
 - QuestieDB dungeon entrances adopt the OneForAll key when the dungeon names
   match (ignoring a leading "The"), so a quest mapped only by QuestieDB and one
-  mapped by OneForAll share a single `dungeon-entry:<key>` step. Wing-split
-  instances such as Scarlet Monastery keep separate QuestieDB keys.
-- Dungeon work uses travel regions rather than selectable entry/exit actions.
-  Entering costs 40 minutes, leaving adds no traversal cost, and a later
-  re-entry costs another 40 minutes. Tests cover interior pickups, starting
-  and finishing inside, repeat visits, dynamic discovery, hearthstone, replay,
-  and displayed entry/exit travel guidance.
+  mapped by OneForAll share a dungeon region descriptor, not a synthetic
+  `dungeon-entry:<key>` task. Wing-split instances such as Scarlet Monastery
+  keep separate QuestieDB keys.
+- Dungeon identity and entrance anchors belong to the quest task; the travel
+  planner derives entry/exit legs from that metadata. Entry costs 40 minutes,
+  leaving adds no traversal cost, and a later re-entry costs another 40
+  minutes. Interior objective activity is estimated from its mob levels and
+  collection drop rates, scaling with simulated player level independently of
+  the entry charge. Tests cover interior pickups, starting and finishing inside,
+  repeat visits, dynamic discovery, hearthstone, replay, and displayed
+  entry/exit travel guidance.
 - Quest items sold only by vendors (Dry Times, 116) get vendor-category
   objective stops with no activity time, not the quest hand-in fallback.
-- A travel model built inside the route-build coroutine skips work-slice yields
-  when it is later reused from a quest event handler outside a coroutine.
+- Travel-model setup and hub-matrix construction yield in bounded work slices
+  when built in a route-build coroutine; later quest-event lookups do not yield
+  outside a coroutine.
 - Flight, boat, zeppelin, and tram travel rows are reconstructed from ToDo's
   local transit graph and current player position, without consuming
   `MapWise.RouteUI:Itinerary()`; completed flight legs disappear after arrival.
@@ -856,9 +1130,8 @@ The browser, Lua runtime, and usage instructions live in
   estimates do not display MapWise itinerary details.
 - Profession cap eligibility after level changes using fake WoW and QuestieDB
   data; switching master-data endpoints invalidates source caches.
-- Final route ordering changes when travel-time costs change, book turn-ins
-  have no dependency on future pickups, and route refresh events arriving
-  during an in-progress build survive the handoff.
+- Final route ordering changes when travel-time costs change, and route refresh
+  events arriving during an in-progress build survive the handoff.
 - Questie player-level XP scaling and rounding, projected level-ups that reduce
   later turn-in rewards, including a nearby kill objective that would level the
   player before an already-completed level-25 quest: XP-per-time routing
@@ -904,14 +1177,14 @@ client is strict: missing WoW APIs do not fall through to real client globals.
 | `questie` | `ImportModule(name)` for static policy (QuestieQuestBlacklist, QuestieDB tag corrections, DropDB) and TrackerData/Phasing/QuestXP, plus the `API` readiness surface |
 | `questieDB` | LibQuestieDB quest/NPC/object/item master data, ZoneDB support data, and contract support |
 | `mapwise` | Transport data; experimental refinement uses MapWise movement and walk-plan results |
-| `oneForAll` | Book ownership and trainer/profession master data |
+| `oneForAll` | World/dungeon metadata, reagent sources, and trainer/profession master data |
 
 ## Player actions and projected route API
 
 - `ToDo.ActionState.Create(seed)` creates an isolated player snapshot.
 - `ToDo.ActionState.Reduce(state, action)` returns a new snapshot plus
   ordered WoW-shaped event records. Supported action types are `acceptQuest`,
-  `turnInQuest`, `handInBook`, `lootItem`, `consumeItem`, `setBagCount`,
+  `turnInQuest`, `lootItem`, `consumeItem`, `setBagCount`,
   `moveToBank`, `levelUp`, `move`, `setCombat`, `train`, and `learnFlightPath`.
   The planner also uses `reserveQuestItem` internally for projected inventory.
   The fake WoW client applies these same transitions before publishing
@@ -941,11 +1214,11 @@ client is strict: missing WoW APIs do not fall through to real client globals.
   recollects tasks, and optimizes again so newly unlocked chain quests enter
   the route. Supply `collectTasks(state, availability)` and
   `optimize(stops, state, availability)` callbacks; the production available
-  quest and book collectors accept projected-state input. The loop never
+  quest collector accepts projected-state input. The loop never
   writes to live player state or calls MapWise's visible route UI.
 
 The test suite includes an end-to-end simulation through the production
-available-quest collector, book collector, and route optimizer, plus a
+available-quest collector and route optimizer, plus a
 projected profession trainer task and a flight-path-dependent ordering case.
 It also uses the actual MapWise flight graph to exercise first-continent capture,
 walking to a newly catalogued flight master, and state-dependent taxi routing.

@@ -2,6 +2,7 @@ local _, ToDo = ...
 
 local Settings = {}
 ToDo.RouteSettings = Settings
+Settings.OFFLINE_QUEST_ROUTE_PROFILE = "northshire-human-quest-level-travel-v1"
 
 local sourceDefaults = {
   quests = true,
@@ -12,25 +13,35 @@ local sourceDefaults = {
   bookQuests = true,
   turnIns = true,
   pvpQuests = true,
-  flightPathsUndiscovered = false,
   classSkills = false,
+}
+local alwaysEnabledGoalFilters = {
+  quests = true,
+  availableQuestNPC = true,
+  availableQuestMobDrops = true,
+  availableQuestOther = true,
+  bookQuests = true,
+  turnIns = true,
+  pvpQuests = true,
+}
+local taskListAvailableFilterModes = {
+  { id = "npc", label = "NPC", legacy = "availableQuestNPC" },
+  { id = "mobDrops", label = "Mob drops", legacy = "availableQuestMobDrops" },
+  { id = "pvp", label = "PvP", legacy = "pvpQuests" },
+  { id = "bookQuests", label = "Bookgiver", legacy = "bookQuests" },
+  { id = "dungeons", label = "Dungeons", legacy = "includeDungeons" },
+  { id = "other", label = "Other", legacy = "availableQuestOther" },
 }
 local routeDisplayDefaults = {
   blizzardWaypoint = true,
   mapWiseRoute = false,
   tomTomArrow = false,
 }
-local QUEST_OBJECTIVE_FALLBACKS = {
-  { id = "all", label = "All sources (nearest)", categories = { "auctionHouse", "farming", "crafting" } },
-  { id = "auction_house", label = "Auction House only", categories = { "auctionHouse" } },
-  { id = "farming", label = "Mob/object drops only", categories = { "farming" } },
-  { id = "crafting", label = "Crafting only", categories = { "crafting" } },
-  { id = "none", label = "Questie sources only", categories = {} },
-}
-local TASK_GROUPING_MODES = {
-  { id = "replace", label = "Clustered" },
-  { id = "objectives", label = "Objectives only" },
-  { id = "off", label = "Off" },
+local QUEST_OBJECTIVE_SOURCE_MODES = {
+  { id = "auctionHouse", label = "AH" },
+  { id = "farming", label = "Mob" },
+  { id = "crafting", label = "Craft" },
+  { id = "vendor", label = "Vendor" },
 }
 local SEARCH_ALGORITHM_MODES = {
   { id = "depthFirst", label = "Greedy + B&B" },
@@ -42,10 +53,44 @@ local SEARCH_ORDER_MODES = {
   { id = "input", label = "Input order" },
 }
 local TASK_LIST_ORDERING_MODES = {
-  { id = "nearest", label = "Nearest" },
-  { id = "path", label = "Path" },
-  { id = "time", label = "Time to complete" },
+  {
+    id = "nearest",
+    label = "Fastest objective completion",
+    description = "Orders by estimated travel plus work for the fastest available way to complete "
+      .. "the next objective, including partial bank stock and source-specific drop rates. "
+      .. "With Include activity off, source ranking is travel only.",
+  },
+  {
+    id = "travel",
+    label = "Nearest",
+    description = "Orders by the shortest estimated travel time to the next task location, "
+      .. "ignoring objective work and activity time.",
+  },
+  {
+    id = "path",
+    label = "Path",
+    description = "Builds a full planner route from the enabled task sources. The first usable route is "
+      .. "shown in the Task List; enable Auto-improve to keep searching for faster routes.",
+  },
+  {
+    id = "time",
+    label = "Time to complete",
+    description = "Orders by estimated time remaining to finish each quest, including travel and estimated "
+      .. "work through objectives and hand-in. Completed parts are excluded; estimates update as you move.",
+  },
+  {
+    id = "chain",
+    label = "Time to complete quest chain",
+    description = "Orders by estimated time from each quest through the final linked quest, including travel "
+      .. "from each hand-in to the next pickup. Per-quest completion routes are reused when available.",
+  },
 }
+local TASK_LIST_GROUP_MODES = {
+  { id = "zone", label = "Zone" },
+  { id = "requiredLevel", label = "Level" },
+  { id = "status", label = "Status" },
+}
+local DEFAULT_TASK_LIST_GROUP_ORDER = { "zone", "requiredLevel", "status" }
 local READY_QUEST_DELAY_PENALTY_MODES = {
   { id = 0, label = "Off" },
   { id = 0.1, label = "10%" },
@@ -68,32 +113,66 @@ ToDo.RouteObjective.Normalize = function()
   return ToDo.RouteObjective.TRAVEL_TIME
 end
 
-function Settings.NormalizeQuestObjectiveFallback(value)
-  for _, option in ipairs(QUEST_OBJECTIVE_FALLBACKS) do
-    if option.id == value then return value end
+function Settings.NormalizeQuestObjectiveSources(value)
+  local selected = {}
+  if type(value) == "table" then
+    for _, mode in ipairs(QUEST_OBJECTIVE_SOURCE_MODES) do
+      local enabled = value[mode.id] == true
+      if not enabled then
+        for _, source in ipairs(value) do
+          if source == mode.id then
+            enabled = true
+            break
+          end
+        end
+      end
+      selected[mode.id] = enabled
+    end
+    return selected
   end
-  return "all"
+
+  local legacySelections = {
+    all = { auctionHouse = true, farming = true, crafting = true, vendor = true },
+    auction_house = { auctionHouse = true, vendor = true },
+    farming = { farming = true, vendor = true },
+    crafting = { crafting = true, vendor = true },
+    none = { farming = true, vendor = true },
+  }
+  local legacy = legacySelections[value] or legacySelections.all
+  for _, mode in ipairs(QUEST_OBJECTIVE_SOURCE_MODES) do
+    selected[mode.id] = legacy[mode.id] == true
+  end
+  return selected
+end
+
+function Settings.QuestObjectiveSourceCategories(value)
+  local selected = Settings.NormalizeQuestObjectiveSources(value)
+  local categories = {}
+  for _, mode in ipairs(QUEST_OBJECTIVE_SOURCE_MODES) do
+    if selected[mode.id] then categories[#categories + 1] = mode.id end
+  end
+  return categories
 end
 
 Settings.SourceDefaults = sourceDefaults
-Settings.QuestObjectiveFallbacks = QUEST_OBJECTIVE_FALLBACKS
-Settings.TaskGroupingModes = TASK_GROUPING_MODES
+Settings.AlwaysEnabledGoalFilters = alwaysEnabledGoalFilters
+Settings.TaskListAvailableFilterModes = taskListAvailableFilterModes
+Settings.QuestObjectiveSourceModes = QUEST_OBJECTIVE_SOURCE_MODES
 Settings.SearchAlgorithmModes = SEARCH_ALGORITHM_MODES
 Settings.SearchOrderModes = SEARCH_ORDER_MODES
 Settings.TaskListOrderingModes = TASK_LIST_ORDERING_MODES
+Settings.TaskListGroupModes = TASK_LIST_GROUP_MODES
 Settings.ReadyQuestDelayPenaltyModes = READY_QUEST_DELAY_PENALTY_MODES
 Settings.ImprovementModes = IMPROVEMENT_MODES
 Settings.MobDifficultyModes = MOB_DIFFICULTY_MODES
 
 local BEST_PLANNER_OPTIONS = {
-  taskGrouping = "objectives",
   searchAlgorithm = "depthFirst",
   searchOrder = "nearest",
   seedWithGreedy = false,
   readyQuestDelayPenaltyWeight = 0,
   minimumImprovementSeconds = 0,
   mobDifficulty = "normal",
-  autoOptimize = false,
 }
 
 function Settings.GetBestPlannerOptions()
@@ -110,13 +189,6 @@ function Settings.ApplyBestPlannerSettings(db)
     db[key] = value
   end
   return db
-end
-
-function Settings.NormalizeTaskGrouping(value)
-  for _, option in ipairs(TASK_GROUPING_MODES) do
-    if option.id == value then return value end
-  end
-  return "objectives"
 end
 
 function Settings.NormalizeSearchAlgorithm(value)
@@ -138,6 +210,48 @@ function Settings.NormalizeTaskListOrdering(value)
     if option.id == value then return value end
   end
   return TASK_LIST_ORDERING_MODES[1].id
+end
+
+function Settings.IsTravelTaskListOrdering(value)
+  return value == "nearest" or value == "travel"
+end
+
+function Settings.GetTaskListOrderingLabel(value)
+  for _, mode in ipairs(TASK_LIST_ORDERING_MODES) do
+    if mode.id == value then return mode.label end
+  end
+  return "Source order"
+end
+
+function Settings.NormalizeTaskListGroupOrder(value)
+  local order, seen = {}, {}
+  if type(value) == "table" then
+    for _, id in ipairs(value) do
+      for _, mode in ipairs(TASK_LIST_GROUP_MODES) do
+        if id == mode.id and not seen[id] then
+          order[#order + 1] = id
+          seen[id] = true
+          break
+        end
+      end
+    end
+  end
+  for _, id in ipairs(DEFAULT_TASK_LIST_GROUP_ORDER) do
+    if not seen[id] then
+      order[#order + 1] = id
+      seen[id] = true
+    end
+  end
+  return order
+end
+
+function Settings.NormalizeTaskListGroupBy(value)
+  local groupBy = type(value) == "table" and value or {}
+  local normalized = {}
+  for _, mode in ipairs(TASK_LIST_GROUP_MODES) do
+    normalized[mode.id] = groupBy[mode.id] == true
+  end
+  return normalized
 end
 
 function Settings.NormalizeReadyQuestDelayPenaltyWeight(value)
@@ -163,13 +277,45 @@ function Settings.NormalizeMobDifficulty(value)
   return MOB_DIFFICULTY_MODES[1].id
 end
 
-Settings.MAX_AREA_SWEEP_YARDS = 1000
+Settings.DEFAULT_NEARBY_TASK_RADIUS_YARDS = 200
+Settings.MAX_NEARBY_TASK_RADIUS_YARDS = 1000
 
--- Whole yards from 1 to the maximum; nil leaves the planner's default.
-function Settings.NormalizeAreaSweepYards(value)
+-- Whole yards from 1 to the maximum; nil leaves the default.
+function Settings.NormalizeNearbyTaskRadiusYards(value)
   value = tonumber(value)
   if not value or value ~= value or value < 1 then return nil end
-  return math.min(Settings.MAX_AREA_SWEEP_YARDS, math.floor(value))
+  return math.min(Settings.MAX_NEARBY_TASK_RADIUS_YARDS, math.floor(value))
+end
+
+Settings.DEFAULT_TASK_LIST_ORDERING_WORK_BUDGET_MS = 30
+Settings.MIN_TASK_LIST_ORDERING_WORK_BUDGET_MS = 1
+Settings.MAX_TASK_LIST_ORDERING_WORK_BUDGET_MS = 100
+Settings.DEFAULT_TASK_LIST_ORDERING_TIMER_DELAY_MS = 0
+Settings.MIN_TASK_LIST_ORDERING_TIMER_DELAY_MS = 0
+Settings.MAX_TASK_LIST_ORDERING_TIMER_DELAY_MS = 1000
+
+local function normalizeMilliseconds(value, default, minimum, maximum)
+  value = tonumber(value)
+  if not value or value ~= value or value == math.huge or value == -math.huge then
+    return default
+  end
+  return math.max(minimum, math.min(maximum, math.floor(value + 0.5)))
+end
+
+function Settings.NormalizeTaskListOrderingWorkBudgetMS(value)
+  return normalizeMilliseconds(
+    value,
+    Settings.DEFAULT_TASK_LIST_ORDERING_WORK_BUDGET_MS,
+    Settings.MIN_TASK_LIST_ORDERING_WORK_BUDGET_MS,
+    Settings.MAX_TASK_LIST_ORDERING_WORK_BUDGET_MS)
+end
+
+function Settings.NormalizeTaskListOrderingTimerDelayMS(value)
+  return normalizeMilliseconds(
+    value,
+    Settings.DEFAULT_TASK_LIST_ORDERING_TIMER_DELAY_MS,
+    Settings.MIN_TASK_LIST_ORDERING_TIMER_DELAY_MS,
+    Settings.MAX_TASK_LIST_ORDERING_TIMER_DELAY_MS)
 end
 
 Settings.DEFAULT_GOAL_SEARCH_MINUTES = 10
@@ -197,15 +343,40 @@ end
 
 function Settings.EffectiveGoalFilters(planTarget, filters, includeDungeons)
   filters = type(filters) == "table" and filters or {}
-  local target = ToDo.PlanTarget.Normalize(planTarget)
-  local includeAllSources = target.mode == ToDo.PlanTarget.REACH_LEVEL
   local effective = {}
   for id in pairs(sourceDefaults) do
-    effective[id] = includeAllSources or filters[id] == nil
+    effective[id] = filters[id] == nil
       and sourceDefaults[id] or filters[id] == true
   end
-  effective.includeDungeons = includeAllSources or includeDungeons ~= false
+  effective.includeDungeons = includeDungeons ~= false
   return effective
+end
+
+function Settings.IsAvailableQuestCategoriesVisible(categories, filters)
+  filters = type(filters) == "table" and filters or {}
+  local anyEnabled, hasClassification = false, false
+  for _, option in ipairs(taskListAvailableFilterModes) do
+    if filters[option.id] ~= false then anyEnabled = true end
+    if type(categories) == "table" and categories[option.id] == true then
+      hasClassification = true
+    end
+  end
+  if not anyEnabled then return false end
+  if type(categories) ~= "table" or not hasClassification then
+    return filters.other ~= false
+  end
+  for _, option in ipairs(taskListAvailableFilterModes) do
+    if filters[option.id] ~= false and categories[option.id] == true then
+      return true
+    end
+  end
+  return false
+end
+
+function Settings.IsAvailableQuestVisible(task, filters)
+  if type(task) ~= "table" or task.kind ~= "availableQuest" then return true end
+  return Settings.IsAvailableQuestCategoriesVisible(
+    task.availableQuestCategories, filters)
 end
 
 -- The caller owns this table (working settings or the addon's saved variables).
@@ -230,17 +401,29 @@ function Settings.NormalizeInPlace(db)
       end
     end
   end
-  local legacyFlightMode = legacyGoalFilters.flightPaths
-  if legacyFlightMode == nil then legacyFlightMode = legacySources.flightPaths end
-  local legacyFlightEnabled = legacyGoalFilters.flightPathsUndiscovered
-  if type(legacyFlightEnabled) ~= "boolean" then
-    legacyFlightEnabled = legacySources.flightPathsUndiscovered == true
+  local availableFilters = type(db.taskListAvailableFilters) == "table"
+    and db.taskListAvailableFilters or {}
+  for _, option in ipairs(taskListAvailableFilterModes) do
+    if type(availableFilters[option.id]) ~= "boolean" then
+      local legacyValue
+      if option.legacy == "includeDungeons" then
+        legacyValue = db.includeDungeons
+      else
+        legacyValue = db.goalFilters[option.legacy]
+      end
+      if type(legacyValue) == "boolean" then
+        availableFilters[option.id] = legacyValue
+      else
+        availableFilters[option.id] = true
+      end
+    end
   end
-  if legacyFlightMode == "off" then
-    db.goalFilters.flightPathsUndiscovered = false
-  elseif legacyFlightMode == "required" or legacyFlightMode == "optional" then
-    db.goalFilters.flightPathsUndiscovered = legacyFlightEnabled
+  db.taskListAvailableFilters = availableFilters
+  for id in pairs(alwaysEnabledGoalFilters) do
+    db.goalFilters[id] = true
   end
+  db.includeDungeons = true
+  db.goalFilters.flightPathsUndiscovered = nil
   db.goalFilters.flightPaths = nil
   db.goalFilters.flightPathsUnconfirmed = nil
   for _, id in ipairs({
@@ -248,7 +431,6 @@ function Settings.NormalizeInPlace(db)
       "cookingSkill", "cookingRecipes", "fishingSkill", "fishingRecipes",
       "profession1Skill", "profession1Recipes", "profession2Skill",
       "profession2Recipes",
-      "books", "bookPickups", "bookTurnIns",
     }) do
     db.goalFilters[id] = nil
   end
@@ -271,6 +453,7 @@ function Settings.NormalizeInPlace(db)
     planningHorizonLevels = savedConstraints.planningHorizonLevels
       or legacyGoalPlan.planningHorizonLevels,
     minimumQuestXPPercent = savedConstraints.minimumQuestXPPercent,
+    applyQuestFiltersToQuestLog = savedConstraints.applyQuestFiltersToQuestLog,
   })
   local planTarget, planTargetWarning
   if db.planTarget ~= nil then
@@ -312,23 +495,43 @@ function Settings.NormalizeInPlace(db)
   db.questObjectiveClusterRadius = ToDo.QuestObjectiveRules.NormalizeClusterRadius(
     db.questObjectiveClusterRadius)
   if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
-  db.questObjectiveFallback = Settings.NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
-  db.taskGrouping = Settings.NormalizeTaskGrouping(db.taskGrouping)
-  if type(db.autoOptimize) ~= "boolean" then
-    db.autoOptimize = db.searchAlgorithm ~= "greedy"
+  local itemSources = db.questObjectiveSources
+  if type(itemSources) ~= "table" then
+    itemSources = db.questObjectiveFallback
   end
+  db.questObjectiveSources = Settings.NormalizeQuestObjectiveSources(itemSources)
+  db.questObjectiveFallback = nil
+  db.taskGrouping = nil
+  if type(db.autoOptimize) ~= "boolean" then db.autoOptimize = false end
   db.searchAlgorithm = Settings.NormalizeSearchAlgorithm(db.searchAlgorithm)
   db.searchOrder = Settings.NormalizeSearchOrder(db.searchOrder)
   db.taskListOrdering = Settings.NormalizeTaskListOrdering(db.taskListOrdering)
+  db.taskListGroupOrder = Settings.NormalizeTaskListGroupOrder(db.taskListGroupOrder)
+  db.taskListGroupBy = Settings.NormalizeTaskListGroupBy(db.taskListGroupBy)
   if type(db.nearestHideCompleted) ~= "boolean" then db.nearestHideCompleted = true end
   if type(db.nearestHideFuture) ~= "boolean" then db.nearestHideFuture = true end
+  if type(db.nearestHideOtherOptions) ~= "boolean" then
+    db.nearestHideOtherOptions = true
+  end
+  if type(db.taskListEstimateActivityTime) ~= "boolean" then
+    db.taskListEstimateActivityTime = true
+  end
+  if type(db.taskListResortAfterMovement) ~= "boolean" then
+    db.taskListResortAfterMovement = false
+  end
+  db.taskListOrderingWorkBudgetMS =
+    Settings.NormalizeTaskListOrderingWorkBudgetMS(db.taskListOrderingWorkBudgetMS)
+  db.taskListOrderingTimerDelayMS =
+    Settings.NormalizeTaskListOrderingTimerDelayMS(db.taskListOrderingTimerDelayMS)
   if type(db.seedWithGreedy) ~= "boolean" then db.seedWithGreedy = false end
   db.readyQuestDelayPenaltyWeight =
     Settings.NormalizeReadyQuestDelayPenaltyWeight(db.readyQuestDelayPenaltyWeight)
   db.minimumImprovementSeconds =
     Settings.NormalizeMinimumImprovementSeconds(db.minimumImprovementSeconds)
   db.mobDifficulty = Settings.NormalizeMobDifficulty(db.mobDifficulty)
-  db.areaSweepYards = Settings.NormalizeAreaSweepYards(db.areaSweepYards)
+  db.nearbyTaskRadiusYards = Settings.NormalizeNearbyTaskRadiusYards(
+    db.nearbyTaskRadiusYards or db.areaSweepYards)
+  db.areaSweepYards = nil
   db.goalSearchMinutes = Settings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
   db.dangerRadiusYards = Settings.NormalizeDangerRadiusYards(db.dangerRadiusYards)
   db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}

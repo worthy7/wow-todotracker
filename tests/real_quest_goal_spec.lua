@@ -1,6 +1,69 @@
 return function(Harness, ToDo, questieDB, mapwise, testStates)
   return {
     {
+      name = "Questie scaling quests use the effective simulated player level",
+      callback = function()
+        local database = ToDo.QuestieData.Database()
+        for _, questID in ipairs({ 97029, 93161 }) do
+          local quest = database.GetQuest(questID)
+          Harness.assertNotNil(quest, "QuestieDB quest #" .. questID)
+          Harness.assertEqual(-1, tonumber(quest.questLevel))
+          Harness.assertEqual(1, tonumber(quest.requiredLevel))
+          Harness.assertEqual(1, database.GetEffectiveQuestLevel(questID, 1))
+          Harness.assertEqual(50, database.GetEffectiveQuestLevel(questID, 50))
+        end
+
+        local quest = database.GetQuest(93161)
+        local estimated = {
+          kind = "availableQuest",
+          questID = 93161,
+          questLevel = -1,
+          questRequiredLevel = tonumber(quest.requiredLevel),
+        }
+        ToDo.RouteAnalysis.ResolveMissingQuestLevel(estimated, 60)
+        Harness.assertEqual(60, estimated.questLevel,
+          "the nearest hostile estimate takes precedence over player scaling and required level")
+        Harness.assertEqual("nearestHostileNPC", estimated.questLevelSource)
+        local inWindow = ToDo.GoalPlanner.FilterStopsByPlanningHorizon(
+          { estimated }, { planningHorizonLevels = 4 },
+          { level = 50, captureAvailability = { level = true } })
+        Harness.assertEqual(0, #inWindow,
+          "a level-60 estimate is excluded from a level-50 + 4 planning window")
+
+        local requiredFallback = {
+          kind = "availableQuest",
+          questID = 93161,
+          questLevel = -1,
+          questRequiredLevel = tonumber(quest.requiredLevel),
+        }
+        ToDo.RouteAnalysis.ResolveMissingQuestLevel(requiredFallback)
+        Harness.assertEqual(1, requiredFallback.questLevel)
+        Harness.assertEqual("requiredPlayerLevel", requiredFallback.questLevelSource)
+
+        local unknown = { kind = "availableQuest", questID = 93161, questLevel = -1 }
+        local future = {
+          kind = "objective",
+          questID = 93161,
+          plannedForAvailableQuestID = 93161,
+          futureQuestStage = true,
+          questLevel = -1,
+        }
+        ToDo.RouteAnalysis.ResolveMissingQuestLevel(unknown)
+        Harness.assertTrue(unknown.questLevelUnknown)
+        Harness.assertNil(unknown.questLevel)
+        local taskListOnly = {}
+        ToDo.RouteAnalysis.AppendUnknownQuestLevelTaskListStops(
+          taskListOnly, { unknown, future })
+        Harness.assertEqual(0, #ToDo.GoalPlanner.FilterStopsByPlanningHorizon(
+          { unknown, future }, { planningHorizonLevels = 4 },
+          { level = 50, captureAvailability = { level = true } }))
+        Harness.assertEqual(2, #taskListOnly)
+        Harness.assertTrue(future.questLevelUnknown)
+        Harness.assertNil(future.questLevel)
+        Harness.assertTrue(future.taskListOnlyUnknownLevel)
+      end,
+    },
+    {
       name = "Quest 348 route discovers and completes child quest 349 first",
       callback = function()
         local stateFixture =
@@ -222,7 +285,7 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
       end,
     },
     {
-      name = "Quest 78124 book container is an objective rather than a quest starter",
+      name = "Quest 78124 starts and hands in at its bookgiver, retaining objective locations",
       callback = function()
         local questID, objectID, itemID = 78124, 409496, 209843
         local startedBy = questieDB.Quest.Get(questID, "startedBy")
@@ -232,18 +295,36 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
           if tonumber(id) == objectID then objectListed = true end
         end
         Harness.assertTrue(objectListed, "Questie also lists the book container as a starter")
+        Harness.assertFalse(ToDo.QuestieSources.IsPrecollectableItem(itemID),
+          "the object-only objective follows generic collection eligibility")
 
         local plan, planError = ToDo.MasterDataCatalog.GetQuestTaskData(questID)
         Harness.assertTrue(type(plan) == "table", planError)
-        local librarianFound = false
+        local startNPCID, handInNPCID
+        local objectStarterFound = false
         for _, starter in ipairs(plan.starts or {}) do
-          if starter.name == "Garion Wendell" then librarianFound = true end
+          if starter.name == "Garion Wendell" then
+            for _, point in ipairs(starter.positions or {}) do
+              startNPCID = tonumber(point.recordID)
+            end
+          end
           for _, point in ipairs(starter.positions or {}) do
-            Harness.assertFalse(tonumber(point.recordID) == objectID,
-              "the book container is not a quest pickup")
+            if tonumber(point.recordID) == objectID then objectStarterFound = true end
           end
         end
-        Harness.assertTrue(librarianFound)
+        for _, turnIn in ipairs(plan.turnIns or {}) do
+          if turnIn.name == "Garion Wendell" then
+            for _, point in ipairs(turnIn.positions or {}) do
+              handInNPCID = tonumber(point.recordID)
+            end
+          end
+        end
+        Harness.assertEqual(211033, startNPCID,
+          "quest pickup is at the shared NPC starter")
+        Harness.assertEqual(startNPCID, handInNPCID,
+          "quest pickup and hand-in use the same NPC")
+        Harness.assertFalse(objectStarterFound,
+          "the collectible book object is not a quest pickup location")
         local bookObjectiveFound = false
         for _, goal in ipairs(plan.goals or {}) do
           if tonumber(goal.itemID) == itemID then
@@ -506,6 +587,8 @@ return function(Harness, ToDo, questieDB, mapwise, testStates)
               kind = "objective",
               questID = outsideWindowQuest.id,
               questLevel = outsideWindowQuest.questLevel,
+              futureQuestStage = true,
+              plannedForAvailableQuestID = outsideWindowQuest.id,
             },
           }, { planningHorizonLevels = 4 }, state)
         Harness.assertEqual(5, maximumQuestLevel)

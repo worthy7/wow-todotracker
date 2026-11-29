@@ -8,12 +8,35 @@ local function stopCount(data)
 end
 
 local function futureStageSource(stop)
-  if stop.kind == "availableQuest" or stop.handInOnly == true then return "availableQuests" end
+  if stop.futureQuestStage == true
+    or stop.kind == "availableQuest" or stop.handInOnly == true then
+    return "availableQuests"
+  end
   if stop.kind == "objective" or stop.kind == "dungeonEntry"
     or stop.futureTurnIn == true then
     return "quests"
   end
   if stop.kind == "turnin" then return "turnIns" end
+end
+
+function Inputs.AppendUniqueTasksByRouteKey(tasks, additions)
+  local seenRouteKeys = {}
+  for _, task in ipairs(tasks) do
+    if type(task.routeKey) == "string" then
+      seenRouteKeys[task.routeKey] = true
+    end
+  end
+
+  local added = 0
+  for _, task in ipairs(additions) do
+    local routeKey = type(task) == "table" and task.routeKey
+    if type(routeKey) ~= "string" or not seenRouteKeys[routeKey] then
+      tasks[#tasks + 1] = task
+      if type(routeKey) == "string" then seenRouteKeys[routeKey] = true end
+      added = added + 1
+    end
+  end
+  return added
 end
 
 function Inputs.UnmappedQuestStarters(diagnostics)
@@ -28,7 +51,11 @@ function Inputs.UnmappedQuestStarters(diagnostics)
     if reason then
       ToDo.QuestStopCollector.AddUnmapped(rows, "Available quests",
         diagnostic.questTitle or ("Quest #" .. tostring(diagnostic.questID)), reason,
-        { kind = "availableQuest", questID = diagnostic.questID })
+        {
+          kind = "availableQuest",
+          questID = diagnostic.questID,
+          availableQuestCategories = diagnostic.availableQuestCategories,
+        })
       rows[#rows].diagnostics = diagnostic
     end
   end
@@ -37,22 +64,30 @@ end
 
 function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
   local stops, unmapped, warnings = {}, {}, {}
+  local alternativePickups = {}
   local missing = 0
   local addUnmapped = ToDo.QuestStopCollector.AddUnmapped
   for _, source in ipairs(sources) do
     if source.enabled then
       local data, reason = readSource(source.id, source.title, function()
-        local collected, count, warning, rows = source.collect()
-        if type(collected) ~= "table" then return nil, warning or source.unavailable end
+        local collected, count, warning, rows, alternatives = source.collect()
+        if type(collected) ~= "table" then
+          return nil, type(count) == "string" and count or warning or source.unavailable
+        end
+        if source.id == "availableQuests" and alternatives ~= nil
+          and type(alternatives) ~= "table" then
+          return nil, "Available-quest alternative tasks are malformed."
+        end
         return { stops = collected, missing = count or 0, warning = warning,
-          unmapped = rows or {} }
+          unmapped = rows or {},
+          alternatives = source.id == "availableQuests" and alternatives or {} }
       end, stopCount)
       if not data and not source.warningOnly then return nil, reason end
       if data then
         for _, stop in ipairs(data.stops) do
           local filter = source.id
           if source.filter then filter = source.filter(stop) end
-          if stop.kind == "dungeonEntry" or filter and isEnabled(filter) then
+          if filter and isEnabled(filter) then
             stops[#stops + 1] = stop
           end
         end
@@ -67,6 +102,14 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
             unmapped[#unmapped + 1] = row
           else
             filteredRows = filteredRows + 1
+          end
+        end
+        for _, stop in ipairs(data.alternatives) do
+          local filter = source.id
+          if source.filter then filter = source.filter(stop) end
+          if type(stop) == "table" and stop.kind == "availableQuest"
+            and filter and isEnabled(filter) then
+            alternativePickups[#alternativePickups + 1] = stop
           end
         end
         -- Filtered-out unmapped tasks are excluded, not missing.
@@ -86,7 +129,28 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
   for _, stop in ipairs(stops) do
     if stop.kind == "availableQuest" then pickups[#pickups + 1] = stop end
   end
-  local stages, _, warning, stageUnmapped = attachFutureStages(pickups, stops)
+  local allPickups = {}
+  for _, stop in ipairs(pickups) do allPickups[#allPickups + 1] = stop end
+  for _, stop in ipairs(alternativePickups) do allPickups[#allPickups + 1] = stop end
+  local stages, _, warning, stageUnmapped = attachFutureStages(allPickups, stops)
+  local alternativeQuestChoices = {}
+  for _, stop in ipairs(alternativePickups) do
+    local questID = tonumber(stop.questID)
+    local chosenQuestID = tonumber(stop.exclusiveWithQuestID)
+    if questID and chosenQuestID then
+      alternativeQuestChoices[questID] = chosenQuestID
+    end
+  end
+  local alternativeStages, seenAlternativeStops, seenAlternativeRouteKeys = {}, {}, {}
+  local function addAlternativeStage(stop)
+    if type(stop) ~= "table" then return end
+    if seenAlternativeStops[stop] then return end
+    local routeKey = stop.routeKey
+    if type(routeKey) == "string" and seenAlternativeRouteKeys[routeKey] then return end
+    seenAlternativeStops[stop] = true
+    if type(routeKey) == "string" then seenAlternativeRouteKeys[routeKey] = true end
+    alternativeStages[#alternativeStages + 1] = stop
+  end
   if type(stages) == "table" then
     -- Pickups omitted from the staged result became hand-in-only turn-ins or
     -- were withdrawn, so they must not stay in the route as separate accepts.
@@ -108,8 +172,15 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
       -- the dungeon still require them.
       local newEntry = stop.kind == "dungeonEntry" and not entryKeys[stop.routeKey]
       if newEntry then entryKeys[stop.routeKey] = true end
-      if stop.futureQuestStage or newEntry then
-        local filter = futureStageSource(stop)
+      local alternativeQuestID =
+        tonumber(stop.plannedForAvailableQuestID or stop.questID)
+      local chosenQuestID = alternativeQuestChoices[alternativeQuestID]
+      if chosenQuestID then
+        stop.exclusiveAlternative = true
+        stop.exclusiveWithQuestID = chosenQuestID
+        addAlternativeStage(stop)
+      elseif stop.futureQuestStage or newEntry then
+        local filter = newEntry and "availableQuests" or futureStageSource(stop)
         if newEntry or not filter or isEnabled(filter) then stops[#stops + 1] = stop end
       end
     end
@@ -119,25 +190,33 @@ function Inputs.Collect(sources, readSource, isEnabled, attachFutureStages)
     local earlier = warnings.availableQuests
     warnings.availableQuests = earlier and (earlier .. " " .. warning) or warning
   end
-  return { stops = stops, unmapped = unmapped, missing = missing, warnings = warnings }
+  for _, stop in ipairs(alternativePickups) do
+    addAlternativeStage(stop)
+  end
+  return {
+    stops = stops,
+    alternativeStops = alternativeStages,
+    unmapped = unmapped,
+    missing = missing,
+    warnings = warnings,
+  }
 end
 
 local DANGER_DETAIL_PREFIX = "Danger level"
 
--- Map locations of a stop that is only object places (books, chests,
+-- Map locations of a stop that is only object places (chests,
 -- interactable objects); stops with any NPC or enemy point are fought or
 -- talked to, and their own levels already describe them.
 local function objectPlaceLocations(stop)
   local points = type(stop.points) == "table" and stop.points or {}
   if #points == 0 then return nil end
-  local objectStop = stop.kind == "bookPickup"
-  if not objectStop and stop.kind ~= "availableQuest" and stop.kind ~= "objective" then
+  if stop.kind ~= "availableQuest" and stop.kind ~= "objective" then
     return nil
   end
   local locations = {}
   for _, point in ipairs(points) do
     if type(point) ~= "table" then return nil end
-    if not objectStop and point.locationEntityType ~= "object" then return nil end
+    if point.locationEntityType ~= "object" then return nil end
     local mapID, x, y = tonumber(point.zone), tonumber(point.mx), tonumber(point.my)
     if mapID and x and y then
       locations[#locations + 1] = { mapID = mapID, x = x * 100, y = y * 100 }
@@ -147,8 +226,7 @@ local function objectPlaceLocations(stop)
 end
 
 local function questKey(stop)
-  local questID = tonumber(stop.plannedForAvailableQuestID or stop.questID
-    or stop.bookQuestID)
+  local questID = tonumber(stop.plannedForAvailableQuestID or stop.questID)
   return questID and ("quest:" .. questID) or nil
 end
 

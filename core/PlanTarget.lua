@@ -70,6 +70,7 @@ function PlanTarget.BuildRuntimeGoalPlan(value, constraints)
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
     constraints = {
       minimumQuestXPPercent = normalizedConstraints.minimumQuestXPPercent,
+      applyQuestFiltersToQuestLog = normalizedConstraints.applyQuestFiltersToQuestLog,
     },
   })
 end

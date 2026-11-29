@@ -2,7 +2,25 @@ local _, ToDo = ...
 ToDo = ToDo or {}
 ToDo.Targeting = ToDo.Targeting or {}
 
-function ToDo.Targeting.InitializeButton(api, onUpdate, inCombat)
+function ToDo.Targeting.SetWatcherActive(active)
+  local watcher = ToDo.Targeting.watcher
+  if not watcher then return false, "The target watcher is unavailable." end
+  local shouldRun = active == true
+  local onUpdate = ToDo.Targeting.watcherOnUpdate or ToDo.Targeting.OnUpdate
+  if shouldRun and type(onUpdate) ~= "function" then
+    return false, "The target watcher update function is unavailable."
+  end
+  if ToDo.Targeting.watcherActive == shouldRun then return true end
+  watcher:SetScript("OnUpdate", shouldRun and onUpdate or nil)
+  ToDo.Targeting.watcherActive = shouldRun
+  if not shouldRun then
+    watcher.targetElapsed = 0
+    watcher.targetPosition = nil
+  end
+  return true
+end
+
+function ToDo.Targeting.InitializeButton(api, onUpdate, inCombat, watcherActive)
   if ToDo.Targeting.button then return true end
   if inCombat then return false, "Cannot create the target button while in combat." end
   if type(api) ~= "table" or type(api.CreateFrame) ~= "function" then
@@ -15,9 +33,14 @@ function ToDo.Targeting.InitializeButton(api, onUpdate, inCombat)
   button:SetAttribute("macrotext", "/stopmacro")
   button:Hide()
   local watcher = api.CreateFrame("Frame", nil, api.UIParent)
-  watcher:SetScript("OnUpdate", onUpdate)
+  local updateHandler = type(onUpdate) == "function" and onUpdate
+    or ToDo.Targeting.OnUpdate
+  local active = watcherActive ~= false and type(updateHandler) == "function"
+  watcher:SetScript("OnUpdate", active and updateHandler or nil)
   api["BINDING_NAME_CLICK ToDoTrackerTargetButton:LeftButton"] = "Target route task"
   ToDo.Targeting.button, ToDo.Targeting.watcher = button, watcher
+  ToDo.Targeting.watcherOnUpdate, ToDo.Targeting.watcherActive =
+    updateHandler, active
   ToDo.Targeting.buttonBody = "/stopmacro"
   return true
 end

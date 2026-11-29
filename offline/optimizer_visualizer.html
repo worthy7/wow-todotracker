@@ -148,6 +148,7 @@
     <div id="metrics">No search events yet</div>
     <div id="selection">Open this page before or during a build to watch the search. Playback controls affect only the visualization.</div>
   </footer>
+  <script src="/route_map.js"></script>
   <script>
     (() => {
       "use strict";
@@ -210,18 +211,6 @@
         return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
       }
 
-      function mapTaskType(task) {
-        switch (task.kind) {
-          case "availableQuest": case "bookPickup": return { label: "Pickup", color: "#ffd166" };
-          case "objective": return { label: "Objective", color: "#e8a1ff" };
-          case "turnin": case "bookTurnIn": return { label: "Hand-in", color: "#ff9955" };
-          case "dungeonEntry": return { label: "Dungeon entry", color: "#b7c8dc" };
-          case "flightPath": return { label: "Flight path", color: "#b7c8dc" };
-          case "classSkill": return { label: "Class skill", color: "#b7c8dc" };
-          default: return { label: task.kind || "Other task", color: "#b7c8dc" };
-        }
-      }
-
       function updateMapHover() {
         const tip = $("map-hover");
         if (!mapView || !mapHover) { tip.hidden = true; return; }
@@ -232,7 +221,7 @@
           for (const item of hit.tasks) {
             const { task, point } = item;
             if (lines.length) lines.push("");
-            lines.push(`${mapTaskType(task).label}: ${task.task || task.routeKey || "Task"}`
+            lines.push(`${ToDoRouteMap.taskStyle(task).label}: ${task.task || task.routeKey || "Task"}`
               + (task.questID != null ? ` (quest #${task.questID})` : ""));
             if (task.objectiveText && task.objectiveText !== task.task) lines.push(`Objective: ${task.objectiveText}`);
             if (point.targetName || task.targetName) lines.push(`Target: ${point.targetName || task.targetName}`);
@@ -577,8 +566,7 @@
         for (const map of maps) {
           const option = document.createElement("option");
           option.value = String(map.continent);
-          option.textContent = map.id === "Azeroth" ? "Eastern Kingdoms"
-            : map.id === "2991" ? "Zephras Isle" : map.id;
+          option.textContent = ToDoRouteMap.mapLabel(map);
           select.append(option);
         }
         select.value = previous === "all" || !maps.some(map => String(map.continent) === previous)
@@ -632,10 +620,9 @@
         mapContext.clearRect(0, 0, width, height);
         const maps = Array.isArray(mapData?.maps) ? mapData.maps : [];
         const selected = $("map-continent").value;
-        const displayZoom = selected === "all" ? 1 : mapZoom;
-        const visibleMaps = selected === "all" ? maps
-          : maps.filter(item => String(item.continent) === selected);
-        if (!visibleMaps.length) {
+        const view = ToDoRouteMap.createView(
+          maps, selected, width, height, mapZoom, mapPanX, mapPanY);
+        if (!view) {
           mapPoints = [];
           mapPanels = [];
           updateMapHover();
@@ -644,81 +631,15 @@
             : "No map data in this trace; start a new captured search.");
           return;
         }
-        let panels;
-        if (selected === "all" && visibleMaps.some(map => String(map.id) === "2991")
-          && visibleMaps.some(map => map.id === "Azeroth")
-          && visibleMaps.some(map => map.id === "Kalimdor")) {
-          const byId = new Map(visibleMaps.map(map => [String(map.id), map]));
-          const mainMaps = [byId.get("Kalimdor"), byId.get("Azeroth")];
-          const island = byId.get("2991");
-          const mainHeight = height * 0.62;
-          const panelFor = (map, left, top, availableWidth, availableHeight) => {
-            const mapWidth = Math.max(1,
-              Math.min(availableWidth - 20, (availableHeight - 20) * map.aspect)) * displayZoom;
-            const mapHeight = mapWidth / map.aspect;
-            const center = left + availableWidth / 2;
-            return { map, width: mapWidth, height: mapHeight,
-              left: center - mapWidth / 2 + mapPanX,
-              top: top + (availableHeight - mapHeight) / 2 + mapPanY };
-          };
-          panels = [
-            panelFor(mainMaps[0], 0, 0, width / 2, mainHeight),
-            panelFor(mainMaps[1], width / 2, 0, width / 2, mainHeight),
-            panelFor(island, width / 4, mainHeight, width / 2, height - mainHeight),
-          ];
-        } else {
-          const panelWidth = width / visibleMaps.length;
-          panels = visibleMaps.map((map, index) => {
-            const mapWidth = Math.max(1, Math.min(panelWidth - 20, (height - 20) * map.aspect)) * displayZoom;
-            const mapHeight = mapWidth / map.aspect;
-            const center = width / 2 + ((index + 0.5) * panelWidth - width / 2) * mapZoom + mapPanX;
-            return { map, width: mapWidth, height: mapHeight,
-              left: center - mapWidth / 2, top: (height - mapHeight) / 2 + mapPanY };
-          });
-        }
-        mapPanels = panels;
-        for (const panel of panels) {
-          const { map, left, top } = panel, mapWidth = panel.width, mapHeight = panel.height;
-          mapContext.fillStyle = "#1d3841";
-          mapContext.fillRect(left, top, mapWidth, mapHeight);
-          for (const boundary of map.boundaries || []) {
-            mapContext.beginPath();
-            boundary.points.forEach((point, index) => {
-              const x = left + point[0] * mapWidth, y = top + point[1] * mapHeight;
-              if (index === 0) mapContext.moveTo(x, y); else mapContext.lineTo(x, y);
-            });
-            mapContext.closePath();
-            mapContext.fillStyle = "#375040"; mapContext.fill();
-            mapContext.strokeStyle = "#63806a"; mapContext.lineWidth = 1; mapContext.stroke();
-          }
-          mapContext.fillStyle = "#e6edf5";
-          mapContext.font = "12px system-ui, sans-serif";
-          mapContext.fillText(map.id === "Azeroth" ? "Eastern Kingdoms"
-            : map.id === "2991" ? "Zephras Isle" : map.id, left + 6, top + 16);
-        }
-        function normalized(point, candidateMap) {
-          if (!point || point.c !== candidateMap.continent
-            || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
-          const bounds = candidateMap.worldBounds;
-          const west = (point.y - bounds[0]) / (bounds[1] - bounds[0]);
-          const north = (point.x - bounds[2]) / (bounds[3] - bounds[2]);
-          if (!Number.isFinite(west) || !Number.isFinite(north) || west < 0 || west > 1 || north < 0 || north > 1) return null;
-          return { west, north };
-        }
-        function position(point) {
-          for (const panel of panels) {
-            const p = normalized(point, panel.map);
-            if (p) return { x: panel.left + p.west * panel.width,
-              y: panel.top + p.north * panel.height };
-          }
-          return null;
-        }
+        mapPanels = view.panels;
+        view.drawBackground(mapContext);
+        const position = view.position;
         let locations = 0, unavailable = 0;
         mapPoints = [];
         const pointGroups = new Map();
         if (showAllMapTasks) for (const task of mapData.tasks || []) {
           if (!task.noLocation && !(task.points || []).some(point =>
-            maps.some(candidateMap => normalized(point, candidateMap)))) unavailable++;
+            maps.some(candidateMap => ToDoRouteMap.normalized(point, candidateMap)))) unavailable++;
           for (const point of task.points || []) {
             const p = position(point);
             if (!p) continue;
@@ -733,55 +654,22 @@
             group.tasks.push({ task, point });
           }
         }
-        function drawRoute(path, color, lineWidth, radius, connectOrigin = true) {
-          let previous = connectOrigin ? mapData.origin : null, missing = 0;
-          function line(from, to, teleport) {
-            const a = position(from), b = position(to);
-            if (!a || !b) return;
-            mapContext.setLineDash(teleport ? [6, 4] : from.c !== to.c ? [2, 5] : []);
-            mapContext.beginPath(); mapContext.moveTo(a.x, a.y); mapContext.lineTo(b.x, b.y);
-            mapContext.strokeStyle = color; mapContext.lineWidth = lineWidth; mapContext.stroke();
-            const dx = b.x - a.x, dy = b.y - a.y, length = Math.hypot(dx, dy);
-            if (length > 12) {
-              const x = a.x + dx * 0.6, y = a.y + dy * 0.6, ux = dx / length, uy = dy / length;
-              mapContext.setLineDash([]);
-              mapContext.beginPath(); mapContext.moveTo(x - ux * 6 - uy * 3, y - uy * 6 + ux * 3);
-              mapContext.lineTo(x, y); mapContext.lineTo(x - ux * 6 + uy * 3, y - uy * 6 - ux * 3);
-              mapContext.stroke();
-            }
-          }
-          for (const step of path) {
-            if (step.noLocation) continue;
-            if (!step.point || !Number.isFinite(step.point.c)
-              || !Number.isFinite(step.point.x) || !Number.isFinite(step.point.y)) {
-              previous = null; missing++; continue;
-            }
-            if (step.hearthstone) {
-              line(previous, mapData.hearthstone, true);
-              previous = mapData.hearthstone;
-            }
-            line(previous, step.point, false);
-            const p = position(step.point);
-            if (p) {
-              mapContext.beginPath(); mapContext.arc(p.x, p.y, radius, 0, Math.PI * 2);
-              mapContext.fillStyle = color; mapContext.fill();
-            }
-            previous = step.point;
-          }
-          return missing;
-        }
         const displayedBest = (bestPath.length ? bestPath
           : captureGap && Array.isArray(mapData.bestPath) ? mapData.bestPath : []);
         const routeStartIndex = Math.max(0, routeStepStart - 1);
         const routeEndIndex = routeStepLimit || Math.max(displayedBest.length, currentPath.length);
         const showOrigin = routeStartIndex === 0;
-        const missingBest = drawRoute(
-          displayedBest.slice(routeStartIndex, routeEndIndex), "#45ff96", 5, 6, showOrigin);
-        const missingCurrent = drawRoute(
-          currentPath.slice(routeStartIndex, routeEndIndex), "#63d8ff", 2, 3, showOrigin);
+        const drawPath = (path, color, lineWidth, radius) => view.drawPath(mapContext, path, {
+          color, lineWidth, radius, connectOrigin: showOrigin,
+          origin: mapData.origin, hearthstone: mapData.hearthstone,
+        }).missing;
+        const missingBest = drawPath(
+          displayedBest.slice(routeStartIndex, routeEndIndex), "#45ff96", 5, 6);
+        const missingCurrent = drawPath(
+          currentPath.slice(routeStartIndex, routeEndIndex), "#63d8ff", 2, 3);
         mapContext.setLineDash([]);
         for (const group of mapPoints) {
-          const colors = [...new Set(group.tasks.map(item => mapTaskType(item.task).color))];
+          const colors = [...new Set(group.tasks.map(item => ToDoRouteMap.taskStyle(item.task).color))];
           colors.forEach((color, index) => {
             mapContext.fillStyle = color;
             mapContext.fillRect(group.x - 4 + 8 * index / colors.length, group.y - 4, 8 / colors.length, 8);

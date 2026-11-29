@@ -53,119 +53,78 @@ return function(Harness, options)
     return false
   end
 
-  -- A book hand-in quest is never accepted: the book is collected (before
-  -- the quest exists) and handed in, and the quest never takes a log slot.
-  local function assertBookHandIn(result, questID, expected)
-    local tasks = questTasks(result, questID)
-    local label = "quest " .. questID
-    Harness.assertNil(tasks.pickup, label .. " must not ask for a quest pickup")
-    Harness.assertNil(tasks.unmapped, label .. " should be routeable")
-    Harness.assertEqual(1, #tasks.objectives, label .. " book objective")
-    local book = tasks.objectives[1]
-    Harness.assertTrue(book.preQuestCollectible, label .. " book is precollectable")
-    Harness.assertEqual(expected.itemID, book.objectiveItemID)
-    if expected.bookAt then
-      Harness.assertEqual(expected.bookAt, book.points[1].targetName)
-    end
-    Harness.assertEqual("farming", book.points[1].itemSourceCategory,
-      label .. " book must be looted, not bought")
-    local turnIn = tasks.turnIn
-    Harness.assertNotNil(turnIn, label .. " hand-in")
-    Harness.assertTrue(turnIn.handInOnly, label .. " hand-in is hand-in-only")
-    Harness.assertNil(turnIn.futureUntilAccepted)
-    Harness.assertEqual("Hand in quest (no pickup needed)", turnIn.objectiveText)
-    Harness.assertTrue(contains(turnIn.requiredStopKeys, book.routeKey),
-      label .. " hand-in waits for the book")
-    Harness.assertFalse(contains(turnIn.requiredStopKeys,
-      "quest-accept:" .. questID), label .. " hand-in must not wait for a pickup")
-    if expected.handInAt then
-      Harness.assertEqual(expected.handInAt, turnIn.points[1].targetName)
-    end
-    return book, turnIn
-  end
-
-  -- Replays book then hand-in through the planner's simulator, and checks
-  -- the hand-in cannot happen before the book is in bags.
-  local function assertBookReplay(questID, book, turnIn)
-    local addon = sharedRuntime()._runtime.Addon()
-    local simulator = addon.TaskActionSimulator
-    local state = sharedRuntime()._runtime.GetState()
-    local strict = { strictAvailability = true }
-    local early = simulator.Apply(state, turnIn, nil, strict)
-    Harness.assertNil(early, "hand-in must not succeed without the book")
-    local withBook, _, bookError = simulator.Apply(state, book, nil, strict)
-    Harness.assertNotNil(withBook, bookError)
-    Harness.assertFalse(withBook.activeQuests[questID] ~= nil,
-      "collecting the book must not accept the quest")
-    local done, _, turnInError = simulator.Apply(withBook, turnIn, nil, strict)
-    Harness.assertNotNil(done, turnInError)
-    Harness.assertTrue(done.completedQuests[questID] == true)
-    Harness.assertNil(done.activeQuests[questID])
-    Harness.assertEqual(0, tonumber(done.bagItems[book.objectiveItemID]) or 0)
-  end
-
   local cases = {
     {
-      -- User-reported: Garion only offers The Dalaran Digest with the book in
-      -- bags; it cannot be accepted beforehand.
-      name = "library book 78127 is collected and handed in without a pickup",
-      state = "should_be_book_quest_first",
+      name = "bookgiver quest pickup and hand-in use the shared NPC giver",
+      state = "lvl1human",
       questIDs = { 78127 },
       run = function(result)
-        local book, turnIn = assertBookHandIn(result, 78127, {
-          itemID = 209844, bookAt = "Dalaran Digest", handInAt = "Garion Wendell",
-        })
-        assertBookReplay(78127, book, turnIn)
+        local tasks = questTasks(result, 78127)
+        local pickup = tasks.pickup
+        Harness.assertNotNil(pickup, "quest 78127 has an ordinary quest pickup")
+        Harness.assertTrue(#pickup.points > 0)
+        local firstPoint = pickup.points[1].point or pickup.points[1]
+        Harness.assertEqual("npc", firstPoint.locationEntityType)
+        Harness.assertEqual("Garion Wendell", firstPoint.targetName)
+        Harness.assertNil(pickup.handInOnly)
+        local turnIn = tasks.turnIn
+        Harness.assertNotNil(turnIn, "quest 78127 has its ordinary hand-in")
+        local sameLocation = false
+        for _, pickupPoint in ipairs(pickup.points) do
+          pickupPoint = pickupPoint.point or pickupPoint
+          for _, turnInPoint in ipairs(turnIn.points) do
+            turnInPoint = turnInPoint.point or turnInPoint
+            if pickupPoint.c == turnInPoint.c and pickupPoint.x == turnInPoint.x
+              and pickupPoint.y == turnInPoint.y then
+              sameLocation = true
+              break
+            end
+          end
+          if sameLocation then break end
+        end
+        Harness.assertTrue(sameLocation, "quest pickup shares its hand-in location")
+        local addon = sharedRuntime()._runtime.Addon()
+        local points = addon.QuestieSources.QuestStarterPoints(
+          addon.Ports.Get("wow"), 78127)
+        Harness.assertTrue(#points > 0)
+        for _, point in ipairs(points) do
+          Harness.assertEqual("npc", point.locationEntityType)
+          Harness.assertEqual(211033, point.recordID)
+        end
       end,
     },
     {
-      name = "library books 79951 and 79953 are looted, not bought, and need no pickup",
-      state = "should_not_plan_to_buy_unique_item_objectives_in_AH_and_book_is_not_quest_start",
-      questIDs = { 79951, 79953 },
-      run = function(result)
-        local book = assertBookHandIn(result, 79953,
-          { itemID = 215824, handInAt = "Garion Wendell" })
-        Harness.assertEqual("1435", tostring(book.points[1].zone))
-        Harness.assertTrue(math.abs(book.points[1].mx - 0.614) < 0.0001)
-        Harness.assertTrue(math.abs(book.points[1].my - 0.224) < 0.0001)
-        -- 79951's book is already in bags: the whole quest keeps its collect
-        -- step, which the held book satisfies, so losing the book restores it.
-        local ready = questTasks(result, 79951)
-        Harness.assertNil(ready.pickup)
-        Harness.assertEqual(1, #ready.objectives)
-        Harness.assertTrue(ready.objectives[1].heldItemCompletes)
-        Harness.assertTrue(ready.turnIn.handInOnly)
-        Harness.assertEqual(ready.objectives[1].routeKey,
-          (ready.turnIn.requiredStopKeys or {})[1])
-        Harness.assertEqual("Garion Wendell", ready.turnIn.points[1].targetName)
-      end,
-    },
-    {
-      -- Every book hand-in QuestieDB shape: OneForAll-catalogued books at
-      -- Garion and at NPC 5497, plus uncatalogued librarian quest 81951.
-      name = "every book hand-in quest omits its pickup",
+      name = "Auction House fallback routes an item without overriding its object starter",
       state = "lvl1human",
-      questIDs = {
-        78124, 78127, 78142, 78143, 78145, 78146, 78147, 78148, 78149,
-        79091, 79092, 79093, 79094, 79095, 79096, 79097, 79535,
-        79947, 79948, 79949, 79950, 79951, 79952, 79953,
-        81947, 81949, 81951, 81952, 81953, 81954, 81955, 81956,
-        84395, 84396, 84397, 84398, 84399, 84400, 84401, 84402,
-      },
+      questIDs = { 79953 },
       run = function(result)
-        Harness.assertEqual(0, #result.unavailableQuestIDs,
-          "unavailable: " .. table.concat(result.unavailableQuestIDs, ","))
-        for _, questID in ipairs({
-          78124, 78127, 78142, 78143, 78145, 78146, 78147, 78148, 78149,
-          79091, 79092, 79093, 79094, 79095, 79096, 79097, 79535,
-          79947, 79948, 79949, 79950, 79951, 79952, 79953,
-          81947, 81949, 81951, 81952, 81953, 81954, 81955, 81956,
-          84395, 84396, 84397, 84398, 84399, 84400, 84401, 84402,
-        }) do
-          local quest = sharedRuntime()._runtime.Addon().QuestieData.Database()
-            .GetQuest(questID)
-          local objective = quest.ObjectiveData[1]
-          assertBookHandIn(result, questID, { itemID = objective.Id })
+        local tasks = questTasks(result, 79953)
+        Harness.assertNotNil(tasks.pickup)
+        local firstPoint = tasks.pickup.points[1].point or tasks.pickup.points[1]
+        Harness.assertEqual("object", firstPoint.locationEntityType)
+        Harness.assertTrue(#tasks.objectives > 0,
+          "the item objective gets the QuestieDB Auction House fallback")
+        local objective = tasks.objectives[1]
+        Harness.assertTrue(type(objective.points) == "table" and #objective.points > 0)
+        local objectivePoint = objective.points[1].point or objective.points[1]
+        Harness.assertEqual("auctionHouse", objectivePoint.itemSourceCategory)
+        Harness.assertNil(tasks.unmapped)
+      end,
+    },
+    {
+      name = "Gaffer Jacks uses its QuestieDB fishing location",
+      state = "lvl50",
+      questIDs = { 1579 },
+      run = function(result)
+        local tasks = questTasks(result, 1579)
+        Harness.assertEqual(1, #tasks.objectives)
+        Harness.assertTrue(#tasks.objectives[1].points > 0,
+          "the sole item objective uses its unindexed QuestieDB special location")
+        for _, row in ipairs(result.unmapped or {}) do
+          local task = type(row) == "table" and row.task
+          Harness.assertFalse(type(task) == "table"
+            and task.kind == "objective" and tonumber(task.questID) == 1579,
+            "quest 1579's item objective must not remain unmapped")
         end
       end,
     },
@@ -178,7 +137,6 @@ return function(Harness, options)
       run = function(result)
         local tasks = questTasks(result, 705)
         Harness.assertNotNil(tasks.pickup)
-        Harness.assertNil(tasks.pickup.bookHandIn)
         Harness.assertEqual("quest-turnin:705", tasks.pickup.pairedTurnInKey)
         Harness.assertNotNil(tasks.turnIn)
         Harness.assertNil(tasks.turnIn.handInOnly)
@@ -186,36 +144,60 @@ return function(Harness, options)
       end,
     },
     {
-      -- User-reported: Greater Friend of the Library (79536) and its siblings
-      -- have no objectives; they complete from handing in other books and
-      -- cannot be accepted, so neither a pickup nor a hand-in is planned.
-      name = "objective-less library milestone quests are never planned",
-      state = "lvl48",
-      questIDs = { 78150, 79536, 82208, 97286 },
+      name = "Quest 4161 requires pre-quest objectives before pickup",
+      state = "lvl50",
+      questIDs = { 4161 },
       run = function(result)
-        for _, questID in ipairs({ 78150, 79536, 82208, 97286 }) do
-          local tasks = questTasks(result, questID)
-          Harness.assertNil(tasks.pickup, "quest " .. questID .. " must not ask for a pickup")
-          Harness.assertNil(tasks.turnIn, "quest " .. questID .. " must not plan a hand-in")
-          Harness.assertEqual(0, #tasks.objectives)
+        local tasks = questTasks(result, 4161)
+        Harness.assertNotNil(tasks.pickup)
+        local preQuestObjectives = {}
+        for _, objective in ipairs(tasks.objectives) do
+          if objective.preQuestCollectible then
+            preQuestObjectives[#preQuestObjectives + 1] = objective
+          end
         end
-        Harness.assertTrue(contains(result.unavailableQuestIDs, 79536))
+        Harness.assertTrue(#preQuestObjectives > 0,
+          "Quest 4161 should expose its pre-quest collectible objective")
+        for _, objective in ipairs(preQuestObjectives) do
+          Harness.assertTrue(contains(tasks.pickup.requiredStopKeys, objective.routeKey),
+            "pickup must require objective " .. tostring(objective.routeKey))
+        end
       end,
     },
     {
-      -- 249 has the book quest's starter shape (object + finisher NPC, one
-      -- item objective) but no book evidence, so it stays an ordinary quest.
-      name = "book-shaped quest without book evidence is not a book hand-in",
+      name = "bookgiver filter matches only QuestieDB NPC starter IDs",
       state = "lvl1human",
-      questIDs = { 78127 },
+      questIDs = { 78127, 249 },
       run = function()
         local addon = sharedRuntime()._runtime.Addon()
-        Harness.assertFalse(addon.BookSources.IsBookHandInQuest(249))
-        Harness.assertTrue(addon.BookSources.IsBookHandInQuest(78127))
-        Harness.assertTrue(addon.BookSources.IsBookHandInQuest(84395))
-        Harness.assertTrue(addon.BookSources.IsBookHandInQuest(81951))
+        local database = addon.QuestieData.Database()
+        Harness.assertTrue(addon.TaskGoalCatalog.IsBookQuest(
+          78127, database.GetQuest(78127), database))
+        Harness.assertFalse(addon.TaskGoalCatalog.IsBookQuest(
+          249, database.GetQuest(249), database))
       end,
     },
+  }
+
+  cases[#cases + 1] = {
+    name = "Quest 97263 ignores factionless Boborus as a danger source",
+    state = "lvl1human",
+    questIDs = { 97263 },
+    run = function(result)
+      local pickup = questTasks(result, 97263).pickup
+      Harness.assertNotNil(pickup)
+      local point = pickup.points[1].point or pickup.points[1]
+      Harness.assertEqual("object", point.locationEntityType)
+      Harness.assertEqual("Misplaced Packages", point.name)
+      local addon = sharedRuntime()._runtime.Addon()
+      local applied, applyError =
+        addon.RouteInputs.ApplyDangerLevels({ pickup }, "Alliance", 20)
+      Harness.assertTrue(applied, applyError)
+      local dangerSource = pickup.dangerSource
+      Harness.assertFalse(type(dangerSource) == "table"
+        and tonumber(dangerSource.npcID) == 274917,
+        "factionless Boborus must not create a danger estimate")
+    end,
   }
 
   cases[#cases + 1] = {
@@ -241,23 +223,26 @@ return function(Harness, options)
   }
 
   cases[#cases + 1] = {
-    -- The Great Silver Deceiver (2762): Truesilver Bar has no reliable drop,
-    -- so it is smelted. The chain only exists once the character knows the
-    -- recipe; gathering ore and the Forge visit are optional planner steps.
-    name = "Truesilver Bar objective is smelted only with a learned recipe",
+    -- The Great Silver Deceiver (2762): Truesilver Bar has an Auction House
+    -- fallback. Smelting is an optional alternative once the recipe is known.
+    name = "Truesilver Bar objectives remain visible through partial and completed states",
     state = "lvl48",
     questIDs = { 2762 },
     run = function()
       local rt = sharedRuntime()
       local addon = rt._runtime.Addon()
-      local function collectActive(learned, oreHeld)
+      local function collectActive(learned, oreHeld, readyToTurnIn)
         local state = assert(addon.FakeWoWState.Decode(states.lvl48))
-        state.quests[2762] = { active = true }
+        state.quests[2762] = { active = true, complete = readyToTurnIn == true }
+        state.questReadyToTurnIn = state.questReadyToTurnIn or {}
+        state.questReadyToTurnIn[2762] = readyToTurnIn == true or nil
         state.questObjectives[2762] = {
           { index = 1, type = "item", text = "Mithril Bar: 1/1",
             numRequired = 1, numFulfilled = 1, finished = true },
-          { index = 2, type = "item", text = "Truesilver Bar: 0/1",
-            numRequired = 1, numFulfilled = 0, finished = false },
+          { index = 2, type = "item",
+            text = readyToTurnIn and "Truesilver Bar: 1/1" or "Truesilver Bar: 0/1",
+            numRequired = 1, numFulfilled = readyToTurnIn and 1 or 0,
+            finished = readyToTurnIn == true },
         }
         state.bags[6037] = nil
         state.bags[7911] = oreHeld
@@ -269,16 +254,26 @@ return function(Harness, options)
         state.knownRecipes = learned and { [10098] = true } or {}
         state.professions = { [186] = { name = "Mining", skill = 230, maxSkill = 300 } }
         rt:_seed(assert(addon.FakeWoWState.Encode(state)))
-        local stops = assert(addon.QuestObjectiveProgress.CollectStops(
-          addon.Ports.Get("mapwise"), { 2762 }, {}, function() end))
-        local byKind = {}
+        local stops, _, _, unmapped = addon.QuestObjectiveProgress.CollectStops(
+          addon.Ports.Get("mapwise"),
+          readyToTurnIn and {} or { 2762 },
+          readyToTurnIn and { 2762 } or {}, function() end)
+        assert(stops)
+        local byKind = { objectives = {} }
         for _, stop in ipairs(stops) do
           if tonumber(stop.questID) == 2762 then
-            Harness.assertNil(byKind[stop.kind], "duplicate " .. stop.kind)
-            byKind[stop.kind] = stop
+            if stop.kind == "objective" then
+              local objectiveIndex = tonumber(stop.questObjectiveIndex)
+              Harness.assertNil(byKind.objectives[objectiveIndex],
+                "duplicate quest objective " .. tostring(objectiveIndex))
+              byKind.objectives[objectiveIndex] = stop
+            else
+              Harness.assertNil(byKind[stop.kind], "duplicate " .. stop.kind)
+              byKind[stop.kind] = stop
+            end
           end
         end
-        return byKind, stops
+        return byKind, stops, unmapped
       end
       local function assertNoChest(stop)
         for _, point in ipairs(stop.points or {}) do
@@ -287,17 +282,26 @@ return function(Harness, options)
         end
       end
 
-      local unlearned = collectActive(false)
-      Harness.assertNotNil(unlearned.objective)
+      local unlearned, _, unlearnedUnmapped = collectActive(false)
+      Harness.assertTrue(unlearned.objectives[1].objectiveSatisfied,
+        "completed steps from a partially completed quest remain in the task snapshot")
+      local unlearnedObjective = unlearned.objectives[2]
+      Harness.assertNotNil(unlearnedObjective,
+        "the unlearned Truesilver Bar objective uses the Auction House fallback")
+      Harness.assertTrue(#unlearnedObjective.points > 0)
+      Harness.assertEqual("auctionHouse", unlearnedObjective.points[1].itemSourceCategory)
+      Harness.assertEqual(0, #unlearnedUnmapped)
       Harness.assertNil(unlearned.craft, "an unlearned recipe must not be offered")
       Harness.assertNil(unlearned.craftReagent)
-      assertNoChest(unlearned.objective)
 
       local learned, stops = collectActive(true)
+      local completedObjective = learned.objectives[1]
       local objective, reagent, craft =
-        learned.objective, learned.craftReagent, learned.craft
-      Harness.assertTrue(objective.requiresHeldItem, "objective waits for the bar")
-      Harness.assertTrue(objective.noLocation)
+        learned.objectives[2], learned.craftReagent, learned.craft
+      Harness.assertTrue(completedObjective.objectiveSatisfied)
+      Harness.assertNil(objective.noLocation)
+      Harness.assertTrue(#objective.points > 0)
+      Harness.assertEqual("auctionHouse", objective.points[1].itemSourceCategory)
       assertNoChest(objective)
       Harness.assertEqual(7911, reagent.objectiveItemID)
       Harness.assertEqual("Gather Truesilver Ore x1 for Smelt Truesilver",
@@ -309,6 +313,11 @@ return function(Harness, options)
       Harness.assertEqual("Forge", craft.points[1].targetName)
       Harness.assertEqual(6037, craft.craftOutputItemID)
 
+      local readyToTurnIn = collectActive(false, nil, true)
+      Harness.assertTrue(readyToTurnIn.objectives[1].objectiveSatisfied)
+      Harness.assertTrue(readyToTurnIn.objectives[2].objectiveSatisfied,
+        "completed objective rows remain available while the accepted quest awaits turn-in")
+
       -- Replay the collected chain: the bar exists only after ore is
       -- gathered and smelted, and then the quest objective completes.
       local simulator = addon.TaskActionSimulator
@@ -316,7 +325,9 @@ return function(Harness, options)
       local state = addon.ActionState.Create({
         level = 48, simulationReady = true, activeQuests = { [2762] = true },
       })
-      Harness.assertNil((simulator.Apply(state, objective, catalog)))
+      local gatheredByItemSource = assert(simulator.Apply(state, objective, catalog))
+      Harness.assertEqual(1, gatheredByItemSource.bagItems[6037],
+        "the selected Auction House source can satisfy the objective directly")
       Harness.assertNil((simulator.Apply(state, craft, catalog)))
       local gathered = assert(simulator.Apply(state, reagent, catalog))
       Harness.assertEqual(1, gathered.bagItems[7911])
@@ -328,6 +339,136 @@ return function(Harness, options)
       local withOre = collectActive(true, 1)
       Harness.assertNil(withOre.craftReagent, "held ore needs no gathering step")
       Harness.assertNotNil(withOre.craft)
+    end,
+  }
+
+  cases[#cases + 1] = {
+    name = "quest 2771 shows Mithril Bar progress and explains missing recipes",
+    state = "lvl50",
+    questIDs = { 2771 },
+    run = function()
+      local rt = sharedRuntime()
+      local addon = rt._runtime.Addon()
+      local function withStaleBarCount(callback)
+        local game = addon.Ports.Get("wow")
+        local getItemCount = game.GetItemCount
+        game.GetItemCount = function(itemID, includeBank)
+          if tonumber(itemID) == 3860 then return 0 end
+          return getItemCount(itemID, includeBank)
+        end
+        local ok, first, second, third = pcall(callback)
+        game.GetItemCount = getItemCount
+        if not ok then error(first) end
+        return first, second, third
+      end
+      local function collect(withRecipe)
+        local state = assert(addon.FakeWoWState.Decode(states.lvl50))
+        state.quests[2771] = { active = true }
+        state.questObjectives[2771] = {
+          { index = 1, type = "item", text = "Mithril Coif: 0/2",
+            numRequired = 2, numFulfilled = 0 },
+          { index = 2, type = "item", text = "Ornate Mithril Shoulder: 0/1",
+            numRequired = 1, numFulfilled = 0 },
+        }
+        state.bags[3860] = 8
+        state.recipeCatalog = withRecipe and { [99001] = {
+          name = "Mithril Coif",
+          professionID = 164,
+          professionName = "Blacksmithing",
+          outputItemID = 7931,
+          outputQuantity = 1,
+          reagents = { { itemID = 3860, count = 10 } },
+          tools = { "Forge" },
+        } } or {}
+        state.knownRecipes = withRecipe and { [99001] = true } or {}
+        rt:_seed(assert(addon.FakeWoWState.Encode(state)))
+        local function collectStops()
+          return addon.QuestObjectiveProgress.CollectStops(
+            addon.Ports.Get("mapwise"), { 2771 }, {}, function() end)
+        end
+        local stops, missing, reason
+        if withRecipe then
+          stops, missing, reason = withStaleBarCount(collectStops)
+        else
+          stops, missing, reason = collectStops()
+        end
+        Harness.assertNotNil(stops, reason)
+        Harness.assertEqual(0, missing)
+        return stops
+      end
+
+      local noRecipe = collect(false)
+      local coifObjective
+      for _, stop in ipairs(noRecipe) do
+        if stop.kind == "objective" and stop.objectiveItemID == 7931 then
+          coifObjective = stop
+        end
+      end
+      Harness.assertNotNil(coifObjective)
+      local hasRecipeHint = false
+      for _, detail in ipairs(coifObjective.details or {}) do
+        if detail:find("No recorded recipe makes this item", 1, true) then
+          hasRecipeHint = true
+        end
+      end
+      Harness.assertTrue(hasRecipeHint,
+        "the task should explain why no crafting progress is shown")
+
+      local withRecipe = collect(true)
+      local mithrilBars, coifCraft, coifObjective
+      for _, stop in ipairs(withRecipe) do
+        if stop.kind == "objective" and stop.objectiveItemID == 7931 then
+          coifObjective = stop
+        elseif stop.kind == "craft" and stop.craftOutputItemID == 7931 then
+          coifCraft = stop
+        elseif stop.kind == "craftReagent" and tonumber(stop.questID) == 2771
+          and tonumber(stop.objectiveItemID) == 3860 then
+          mithrilBars = stop
+        end
+      end
+      Harness.assertNotNil(coifObjective)
+      Harness.assertNotNil(coifCraft)
+      Harness.assertNotNil(mithrilBars,
+        "a learned Coif recipe should expose its Mithril Bar ingredient")
+      Harness.assertEqual(coifObjective.routeKey, coifCraft.parentRouteKey)
+      Harness.assertEqual(coifCraft.routeKey, mithrilBars.parentRouteKey)
+      Harness.assertEqual(8, mithrilBars.objectiveCurrent)
+      Harness.assertEqual(20, mithrilBars.objectiveRequired)
+      Harness.assertEqual("8/20", mithrilBars.progressText)
+
+      local state = assert(addon.FakeWoWState.Decode(states.lvl50))
+      state.quests[2771] = { active = true }
+      state.questObjectives[2771] = {
+        { index = 1, type = "item", text = "Mithril Coif: 0/1",
+          numRequired = 1, numFulfilled = 0 },
+      }
+      state.bags[3860] = 16
+      state.recipeCatalog = { [99002] = {
+        name = "Mithril Coif",
+        professionID = 164,
+        professionName = "Blacksmithing",
+        outputItemID = 7931,
+        outputQuantity = 1,
+        reagents = { { itemID = 3860, count = 12 } },
+        tools = { "Forge" },
+      } }
+      state.knownRecipes = { [99002] = true }
+      rt:_seed(assert(addon.FakeWoWState.Encode(state)))
+      local enoughBars = withStaleBarCount(function()
+        return addon.QuestObjectiveProgress.CollectStops(
+          addon.Ports.Get("mapwise"), { 2771 }, {}, function() end)
+      end)
+      local missingBars, enoughBarsCraft
+      for _, stop in ipairs(enoughBars) do
+        if stop.kind == "craftReagent" and tonumber(stop.objectiveItemID) == 3860 then
+          missingBars = stop
+        elseif stop.kind == "craft" and stop.craftOutputItemID == 7931 then
+          enoughBarsCraft = stop
+        end
+      end
+      Harness.assertNil(missingBars,
+        "16 held bars cover the 12-bar recipe despite a stale targeted count")
+      Harness.assertNotNil(enoughBarsCraft)
     end,
   }
 
@@ -353,6 +494,16 @@ return function(Harness, options)
         local pickup = (first.pickup or second.pickup)
         Harness.assertEqual(1, #pickup.exclusiveAlternatives)
         Harness.assertEqual(droppedID, pickup.exclusiveAlternatives[1].questID)
+        local displayedAlternative
+        for _, stop in ipairs(collected.alternativeStops or {}) do
+          if stop.kind == "availableQuest" and tonumber(stop.questID) == droppedID then
+            displayedAlternative = stop
+            break
+          end
+        end
+        Harness.assertNotNil(displayedAlternative,
+          "the Task List display includes the mutually exclusive pickup")
+        Harness.assertEqual(keptID, displayedAlternative.exclusiveWithQuestID)
         return keptID, droppedID, pickup
       end
       local autoID, otherID, autoPickup = kept(result)
@@ -385,11 +536,22 @@ return function(Harness, options)
       local pickup = questTasks(result, 96137).pickup
       Harness.assertNotNil(pickup, "quest 96137 needs a pickup")
       Harness.assertTrue(#pickup.points > 0)
+      Harness.assertEqual(1, #pickup.questStarterItemIDs)
+      local starterItemID = pickup.questStarterItemIDs[1]
       for _, point in ipairs(pickup.points) do
         Harness.assertEqual("Lost Stalker", point.targetName,
           "the pickup is the dropped Ira's Dagger, not an NPC starter")
+        Harness.assertEqual(starterItemID, point.questStarterItemID)
       end
       local addon = sharedRuntime()._runtime.Addon()
+      local accepted, actions, simulationError = addon.TaskActionSimulator.Apply(
+        addon.ActionState.Create({ level = 48 }), pickup, nil,
+        { strictAvailability = true })
+      Harness.assertNotNil(accepted, simulationError)
+      Harness.assertEqual("lootItem", actions[1].type)
+      Harness.assertEqual(starterItemID, actions[1].itemID)
+      Harness.assertEqual("acceptQuest", actions[2].type)
+      Harness.assertEqual(1, accepted.bagItems[starterItemID])
       for _, questID in ipairs({ 96137, 79362 }) do
         local points = addon.QuestieSources.QuestStarterPoints(addon.Ports.Get("wow"), questID)
         Harness.assertTrue(#points > 0)
@@ -443,6 +605,91 @@ return function(Harness, options)
       addon.RouteInputs.ApplyDangerLevels(stops, "Alliance", 0)
       Harness.assertNil(objective.dangerLevel, "a 0 yd radius turns danger off")
       Harness.assertNil(turnIn.questDangerLevel)
+    end,
+  }
+  cases[#cases + 1] = {
+    name = "prerequisite-blocked quest 79236 retains its precollected objective and hand-in",
+    state = "lvl48",
+    questIDs = { 79236 },
+    run = function()
+      local rt = sharedRuntime()
+      local addon = rt._runtime.Addon()
+      local progressCount = 0
+      local beforeItems, collectError
+      local collection = coroutine.create(function()
+        return addon.AvailableQuest.CollectPrerequisiteBlockedTasks(
+          { 79236 }, nil, nil, nil, function()
+            progressCount = progressCount + 1
+            coroutine.yield()
+          end)
+      end)
+      while coroutine.status(collection) ~= "dead" do
+        local resumed, result, reason = coroutine.resume(collection)
+        Harness.assertTrue(resumed, tostring(result))
+        if coroutine.status(collection) == "dead" then
+          beforeItems, collectError = result, reason
+        end
+      end
+      Harness.assertNotNil(beforeItems, collectError)
+      Harness.assertTrue(progressCount > 0,
+        "prerequisite-blocked collection yields at progress checkpoints")
+      local before = questTasks(beforeItems, 79236)
+      Harness.assertNotNil(before.pickup)
+      Harness.assertTrue(before.pickup.futureQuestStage)
+      Harness.assertNotNil(before.objectives[1], "the future objective should be collected")
+      local itemID = tonumber(before.objectives[1].objectiveItemID
+        or before.objectives[1].itemSourceItemID)
+      Harness.assertNotNil(itemID, "the precollectable objective should identify its item")
+
+      local state = assert(addon.FakeWoWState.Decode(states.lvl48))
+      state.bags = state.bags or {}
+      state.bags[itemID] = 1
+      rt:_seed(assert(addon.FakeWoWState.Encode(state)))
+      local collected, errorMessage =
+        addon.AvailableQuest.CollectPrerequisiteBlockedTasks({ 79236 })
+      Harness.assertNotNil(collected, errorMessage)
+      local tasks = questTasks(collected, 79236)
+      Harness.assertNotNil(tasks.pickup)
+      Harness.assertNotNil(tasks.objectives[1],
+        "the already-held objective remains visible as a completed future step")
+      Harness.assertTrue(tasks.objectives[1].heldItemCompletes)
+      local handIn = tasks.turnIn
+      for _, row in ipairs(collected.unmapped or {}) do
+        local task = type(row) == "table" and row.task
+        if type(task) == "table" and task.kind == "turnin"
+          and tonumber(task.questID) == 79236 then
+          handIn = handIn or task
+        end
+      end
+      Harness.assertNotNil(handIn, "the future hand-in remains visible")
+      Harness.assertTrue(handIn.futureTurnIn or handIn.futureQuestStage)
+    end,
+  }
+  cases[#cases + 1] = {
+    name = "Quest 1003 resolves its object hand-in from QuestieDB without Polestar",
+    state = "long_estimating_latest",
+    questIDs = { 1003 },
+    run = function()
+      local addon = sharedRuntime()._runtime.Addon()
+      local previousPolestar = addon.Ports.Get("polestar")
+      addon.Ports.Set("polestar", {})
+      local ok, err = pcall(function()
+        local plan, planError = addon.MasterDataCatalog.GetQuestTaskData(1003)
+        Harness.assertNotNil(plan, planError)
+        Harness.assertEqual(1, #plan.turnIns)
+        Harness.assertEqual(17185, tonumber(plan.turnIns[1].id))
+        Harness.assertEqual("Buzzbox 525", plan.turnIns[1].name)
+        local point = plan.turnIns[1].positions[1]
+        Harness.assertNotNil(point)
+        Harness.assertEqual("object", point.locationEntityType)
+        Harness.assertEqual(17185, tonumber(point.recordID))
+        Harness.assertEqual("Buzzbox 525", point.targetName)
+        Harness.assertEqual(1439, tonumber(point.zone))
+        Harness.assertTrue(math.abs(point.mx - 0.4139) < 0.0001)
+        Harness.assertTrue(math.abs(point.my - 0.8056) < 0.0001)
+      end)
+      addon.Ports.Set("polestar", previousPolestar)
+      if not ok then error(err, 0) end
     end,
   }
 

@@ -278,7 +278,7 @@ return function(addon, mapwise)
               point = { recordID = mobID, itemSourceCategory = instant and "vendor" or nil },
             }
             local seconds, estimateError =
-              projection.EstimateStopTaskSeconds(stop, activity.playerLevel, false)
+              projection.EstimateStopTaskSeconds(stop, activity.playerLevel)
             assert(seconds, estimateError)
             activitySeconds = activitySeconds + seconds
             local rate = targets[1] and tonumber(targets[1].dropRatePercent)
@@ -454,15 +454,38 @@ return function(addon, mapwise)
         return { kind = kind, itemID = kind == "collect" and tonumber(objective.Id) or nil,
           count = count and count > 0 and count or nil, playerLevel = level }
       end
-      for _, relation in ipairs({
-        { "pickup", quest.Starts },
-        { "turnin", quest.Finisher },
-      }) do
-        local kind, sources = relation[1], relation[2]
-        addEntities(quest, kind, kind, "npc", sources.NPC)
-        addEntities(quest, kind, kind, "object", sources.GameObject)
-        addEntities(quest, kind, kind, "item", sources.Item)
+      local starts = quest.Starts or {}
+      local objectStarters = type(starts.GameObject) == "table" and starts.GameObject or {}
+      local itemStarters, unknownItemStarter = {}, false
+      for _, itemID in pairs(type(starts.Item) == "table" and starts.Item or {}) do
+        local itemData = lib.Item.GetAll(tonumber(itemID), { "startQuest" })
+        local startQuest = type(itemData) == "table" and tonumber(itemData[1])
+        if startQuest == tonumber(quest.Id) then
+          itemStarters[#itemStarters + 1] = itemID
+        elseif startQuest == nil then
+          unknownItemStarter = true
+        end
       end
+      local sharedNPCGivers = {}
+      local questAvailability = addon.QuestAvailability
+      if #itemStarters == 0 and not unknownItemStarter
+        and type(questAvailability) == "table"
+        and type(questAvailability.SharedNPCGiverIDs) == "function" then
+        sharedNPCGivers = questAvailability.SharedNPCGiverIDs(
+          starts.NPC, quest.Finisher and quest.Finisher.NPC)
+      end
+      if #sharedNPCGivers > 0 then
+        addEntities(quest, "pickup", "pickup", "npc", sharedNPCGivers)
+      else
+        local hasNonNPCStarter = next(objectStarters) ~= nil or #itemStarters > 0
+        if not hasNonNPCStarter and not unknownItemStarter then
+          addEntities(quest, "pickup", "pickup", "npc", starts.NPC)
+        end
+        addEntities(quest, "pickup", "pickup", "object", objectStarters)
+      end
+      addEntities(quest, "pickup", "pickup", "item", itemStarters)
+      addEntities(quest, "turnin", "turnin", "npc", quest.Finisher.NPC)
+      addEntities(quest, "turnin", "turnin", "object", quest.Finisher.GameObject)
       for index, objective in ipairs(quest.ObjectiveData or {}) do
         local before = #tasks
         local kind = objective.Type
@@ -526,38 +549,6 @@ return function(addon, mapwise)
         if reason then exclude(id, reason) else addQuest(id, quest); prepared[id] = true end
       end
     end
-    local oneForAll = addon.Ports.Get("oneForAll")
-    local bookSources = addon.BookSources
-    local books = bookSources and bookSources.GetCatalog()
-    local function addBook(book, quest)
-      local level = quest and tonumber(quest.level)
-      local mapID = type(oneForAll.MAP_IDS) == "table" and oneForAll.MAP_IDS[book.zone]
-      local point = projectMap(mapID, tonumber(book.x), tonumber(book.y))
-      local actionKey
-      for index, objective in ipairs(quest and quest.ObjectiveData or {}) do
-        if objective.Type == "item" and tonumber(book.itemId)
-          and tonumber(objective.Id) == tonumber(book.itemId) then
-          actionKey = "objective:" .. tostring(index)
-          break
-        end
-      end
-      actionKey = actionKey or ("book-item:" .. tostring(book.itemId or book.name or book.zone))
-      add({ Id = book.questId, name = book.name, level = level,
-        requiredLevel = quest and quest.requiredLevel }, "pickup",
-        "Library book (OneForAll; " .. tostring(book.status or "unverified") .. ")",
-        { { name = book.container or book.subzone or book.zone, points = point and { point } or {},
-          entityKind = "book", source = "OneForAll: library book coordinates" } },
-        actionKey, "objective")
-    end
-    for _, book in ipairs(type(books) == "table" and books or {}) do
-      if book.status ~= "not-in-forever" then
-        local quest = database.GetQuest(book.questId)
-        local level = quest and tonumber(quest.level)
-        if inRange(level) and not excludedIDs[book.questId] and not exclusion(book.questId, quest) then
-          addBook(book, quest)
-        end
-      end
-    end
     local visibleCount, visibleMissing = #tasks, missing
     local visibleExcluded = { hidden = excluded.hidden, repeatable = excluded.repeatable, pvp = excluded.pvp }
     local graph, visited, extraIDs = chainLinks(), {}, {}
@@ -604,11 +595,6 @@ return function(addon, mapwise)
         local key = tostring(stages[1])
         chains[key] = { stages = stages, links = links, excluded = blockedCount }
         for _, id in ipairs(stages) do questChains[tostring(id)] = key end
-      end
-    end
-    for _, book in ipairs(type(books) == "table" and books or {}) do
-      if book.status ~= "not-in-forever" and extraIDs[book.questId] then
-        addBook(book, database.GetQuest(book.questId))
       end
     end
     missing, excluded = visibleMissing, visibleExcluded
@@ -667,8 +653,21 @@ return function(addon, mapwise)
     assert(questLogCapacity and questLogCapacity > 0
       and questLogCapacity == math.floor(questLogCapacity),
       "The quest-log capacity is unavailable.")
+    local zoneNames = {}
+    if type(mapwise.Locale) == "table" and type(mapwise.Locale.DataField) == "function" then
+      for _, task in ipairs(tasks) do
+        for _, point in ipairs(task.points or {}) do
+          local mapID = tonumber(point[4])
+          local key = mapID and tostring(mapID)
+          if key and not zoneNames[key] then
+            local name = mapwise.Locale:DataField("maps", mapID)
+            if type(name) == "string" and name ~= "" then zoneNames[key] = name end
+          end
+        end
+      end
+    end
     return { maps = maps, tasks = tasks, missing = missing, travelPaths = travelPaths,
       sourceInfo = sourceInfo, excluded = excluded, questChains = questChains,
-      chains = chains, questLogCapacity = questLogCapacity }
+      chains = chains, questLogCapacity = questLogCapacity, zoneNames = zoneNames }
   end
 end

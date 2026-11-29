@@ -252,6 +252,8 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
             "quest 13 pickup depends on quest 12 hand-in")
           Harness.assertTrue(requiresStop(plannedPickups[14], "quest-turnin:13"),
             "quest 14 pickup depends on quest 13 hand-in")
+          Harness.assertEqual(12, plannedPickups[13].questChainPredecessorID)
+          Harness.assertEqual(13, plannedPickups[14].questChainPredecessorID)
           Harness.assertNil(plannedPickups[13].plannedForAvailableQuestID,
             "a future pickup is not mistaken for one of its own objective stages")
           Harness.assertTrue(routeIndexes[turnIns[12]] < routeIndexes[plannedPickups[13]],
@@ -424,7 +426,7 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
             { id = 1, type = ToDo.GoalModel.TYPE_QUEST, target = 705 },
           } }, state, pickup.point, function(from, to)
             return math.abs(to.x - from.x) + math.abs(to.y - from.y)
-          end, { maxDepth = 2, taskGrouping = "off" })
+          end, { maxDepth = 2 })
         Harness.assertNotNil(searched, searchError)
         Harness.assertEqual(3, #searched,
           "the real quest needs one collection choice and one pickup/hand-in choice")
@@ -695,7 +697,7 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
       end,
     },
     {
-      name = "Quest 92066 assumes its hand-in location when the Totem of Ursoc has no coordinates",
+      name = "Quest 92066 does not assume its hand-in location for an unmapped item objective",
       callback = function()
         local questID, itemID, starterID = 92066, 249694, 249853
         local rawObjectives = questieDB.Quest.Get(questID, "objectives")
@@ -774,8 +776,10 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
 
         Harness.assertTrue(ok, stops)
         Harness.assertNil(collectionError)
-        Harness.assertEqual(0, missing)
-        Harness.assertEqual(0, #unmapped)
+        Harness.assertTrue(missing > 0,
+          "item objectives without source coordinates increment the missing count")
+        Harness.assertTrue(#unmapped > 0,
+          "item objectives without source coordinates remain unmapped")
         local objectiveStop
         for _, stop in ipairs(stops) do
           if stop.kind == "objective" and stop.questID == questID
@@ -784,37 +788,8 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
             break
           end
         end
-        Harness.assertTrue(type(objectiveStop) == "table",
-          "the totem objective remains routable")
-        local usesStarter = false
-        for _, objectivePoint in ipairs(objectiveStop.points or {}) do
-          for _, starterPoint in ipairs(starterPoints) do
-            if objectivePoint.c == starterPoint.c and objectivePoint.x == starterPoint.x
-              and objectivePoint.y == starterPoint.y then
-              usesStarter = true
-            end
-          end
-        end
-        Harness.assertFalse(usesStarter,
-          "the objective fallback must not use the quest starter")
-        local usesHandIn = false
-        for _, objectivePoint in ipairs(objectiveStop.points or {}) do
-          if objectivePoint.c == assumedHandInPoint.c
-            and objectivePoint.x == assumedHandInPoint.x
-            and objectivePoint.y == assumedHandInPoint.y then
-            usesHandIn = true
-          end
-        end
-        Harness.assertTrue(usesHandIn,
-          "the objective fallback uses the quest hand-in location")
-        local labeledFallback = false
-        for _, detail in ipairs(objectiveStop.details or {}) do
-          if detail == "Objective location unavailable; assuming the quest hand-in location." then
-            labeledFallback = true
-          end
-        end
-        Harness.assertTrue(labeledFallback,
-          "the route clearly labels the assumed hand-in location")
+        Harness.assertNil(objectiveStop,
+          "the item objective does not use a fabricated hand-in or starter location")
       end,
     },
     {
@@ -835,31 +810,32 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertNil(collectionError)
         Harness.assertEqual(0, missing)
         Harness.assertEqual(0, #unmapped)
-        local entryStop, objectiveStop, handInStop
+        local entryTaskCount, objectiveStop, handInStop = 0, nil, nil
         for _, stop in ipairs(stops) do
-          if stop.kind == "dungeonEntry" then entryStop = stop
+          if stop.kind == "dungeonEntry" then entryTaskCount = entryTaskCount + 1
           elseif stop.kind == "objective" then objectiveStop = stop
           elseif stop.kind == "turnin" then handInStop = stop end
         end
-        Harness.assertTrue(type(entryStop) == "table")
+        Harness.assertEqual(0, entryTaskCount)
         Harness.assertTrue(type(objectiveStop) == "table")
         Harness.assertTrue(type(handInStop) == "table")
-        Harness.assertEqual("dungeonEntry", entryStop.kind)
-        Harness.assertEqual("drowned", entryStop.dungeonKey)
-        Harness.assertEqual("Enter The Drowned City", entryStop.objectiveText)
-        Harness.assertEqual(1, #entryStop.routeCandidates)
-        Harness.assertEqual("1434", entryStop.routeCandidates[1].zone)
-        Harness.assertTrue(math.abs(entryStop.routeCandidates[1].mx - 0.214) < 0.000001)
-        Harness.assertTrue(math.abs(entryStop.routeCandidates[1].my - 0.279) < 0.000001)
-        Harness.assertStringContains(table.concat(entryStop.details or {}, " "),
+        Harness.assertEqual("dungeon:drowned", objectiveStop.dungeonRegion.regionKey)
+        Harness.assertEqual("drowned", objectiveStop.requiredDungeonKey)
+        Harness.assertEqual("The Drowned City", objectiveStop.requiredZoneName)
+        Harness.assertNil(objectiveStop.requiredStopKeys,
+          "dungeon region metadata is not a task dependency")
+        Harness.assertEqual(1, #objectiveStop.dungeonRegion.entrancePoints)
+        Harness.assertEqual("1434", objectiveStop.dungeonRegion.entrancePoints[1].zone)
+        Harness.assertTrue(math.abs(
+          objectiveStop.dungeonRegion.entrancePoints[1].mx - 0.214) < 0.000001)
+        Harness.assertTrue(math.abs(
+          objectiveStop.dungeonRegion.entrancePoints[1].my - 0.279) < 0.000001)
+        Harness.assertStringContains(
+          tostring(objectiveStop.dungeonRegion.detail or ""),
           "coordinates are unverified")
         Harness.assertEqual("objective", objectiveStop.kind)
         Harness.assertTrue(objectiveStop.noLocation,
           "the objective has no invented in-dungeon coordinates")
-        Harness.assertEqual("drowned", objectiveStop.requiredDungeonKey)
-        Harness.assertEqual("The Drowned City", objectiveStop.requiredZoneName)
-        Harness.assertEqual(entryStop.routeKey, objectiveStop.requiredStopKeys[1],
-          "the objective requires entering its dungeon zone")
         Harness.assertEqual(objectiveStop.routeKey, handInStop.requiredStopKeys[1],
           "the quest hand-in follows the mapped objective")
 
@@ -869,11 +845,11 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertNotNil(route, orderingError)
         Harness.assertEqual(2, #route)
         Harness.assertEqual(objectiveStop.routeKey, route[1].routeKey)
-        Harness.assertEqual(entryStop.routeKey, route[1].dungeonRegionKey)
+        Harness.assertEqual("dungeon:drowned", route[1].dungeonRegionKey)
         Harness.assertEqual(2401, route[1].estimatedTravelSeconds)
         Harness.assertEqual(handInStop.routeKey, route[2].routeKey)
 
-        local entrance = entryStop.points[1]
+        local entrance = objectiveStop.dungeonRegion.entrancePoints[1]
         local enteredRoute, _, _, enteredOrderingError = ToDo.RouteOrdering.OrderStops(
           stops, { c = entrance.c, x = entrance.x, y = entrance.y,
             dungeonKey = "drowned", dungeonName = "The Drowned City" }, mapwise.RoutePlanner,
@@ -923,18 +899,21 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         Harness.assertEqual(0, #unmapped,
           "quest 2398 should not return as an unmapped turn-in")
         Harness.assertEqual(0, missing)
-        Harness.assertEqual(2, #stops)
-        local entryStop, handIn
+        Harness.assertEqual(1, #stops)
+        local entryTaskCount, handIn = 0, nil
         for _, stop in ipairs(stops) do
-          if stop.kind == "dungeonEntry" then entryStop = stop
+          if stop.kind == "dungeonEntry" then entryTaskCount = entryTaskCount + 1
           elseif stop.kind == "turnin" then handIn = stop end
         end
-        Harness.assertNotNil(entryStop, "the in-dungeon hand-in gets an entry step")
+        Harness.assertEqual(0, entryTaskCount)
         Harness.assertNotNil(handIn)
-        Harness.assertEqual("Enter Uldaman", entryStop.objectiveText)
-        Harness.assertEqual("dungeon-entry:questie:1337", entryStop.routeKey)
-        Harness.assertEqual(entryStop.routeKey, handIn.requiredStopKeys[1],
-          "the hand-in follows entering Uldaman")
+        Harness.assertEqual("dungeon:questie:1337", handIn.dungeonRegion.regionKey)
+        Harness.assertNil(handIn.requiredStopKeys,
+          "dungeon identity does not create a quest dependency")
+        Harness.assertEqual("Uldaman", handIn.requiredZoneName,
+          "the hand-in carries Questie's dungeon grouping name")
+        Harness.assertEqual("Uldaman",
+          ToDo.RouteOrdering.DungeonNameForTask(handIn, {}))
         Harness.assertEqual(2398, handIn.questID)
         Harness.assertEqual("Baelog", handIn.targetName)
         Harness.assertEqual(#dungeonData[4], #handIn.points)
@@ -950,11 +929,13 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         for index, entrance in ipairs(dungeonData[4]) do
           Harness.assertEqual(entrance[2] / 100, handIn.points[index].mx)
           Harness.assertEqual(entrance[3] / 100, handIn.points[index].my)
-          Harness.assertEqual(entrance[2] / 100, entryStop.routeCandidates[index].mx)
+          Harness.assertEqual(entrance[2] / 100,
+            handIn.dungeonRegion.entrancePoints[index].mx)
         end
-
-        local seconds = ToDo.QuestXPProjection.EstimateStopTaskSeconds(entryStop, 40)
-        Harness.assertEqual(0, seconds, "dungeon traversal is charged when exiting")
+        local prepared, preparationError = ToDo.DungeonTravel.Prepare(stops)
+        Harness.assertNotNil(prepared, preparationError)
+        Harness.assertEqual(1, #prepared)
+        Harness.assertEqual("dungeon:questie:1337", prepared[1].dungeonRegionKey)
       end,
     },
     {
@@ -1206,8 +1187,6 @@ return function(Harness, ToDo, questieDB, mapwise, completeQuests, testStates)
         local enabled = {
           questSources = true,
           availableQuests = false,
-          bookPickups = false,
-          bookTurnIns = false,
           skills = true,
         }
         local routeTasks = initialRoute

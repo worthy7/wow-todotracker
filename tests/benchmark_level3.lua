@@ -41,7 +41,6 @@ local state = readFile("tests\\benchmark_lvl1human.txt"):match("^%s*(.-)%s*$")
 local settings = {
   planTarget = { mode = "allTasks" },
   constraints = { planningHorizonLevels = 2 },
-  taskGrouping = "off",
   includeDungeons = false,
   goalFilters = {
     quests = true, turnIns = true, availableQuests = true,
@@ -69,7 +68,7 @@ local previousSearch = addon.GoalPlanner.SearchRoute
 local metrics, searchStart, searchEnd, searchInfo, firstRoute
 addon.GoalPlanner.SearchRoute = function(route, plan, player, origin, travel, options)
   if metrics then error("The benchmark unexpectedly restarted the goal search.", 0) end
-  if not options.requireAllTasks or options.taskGrouping ~= "off"
+  if not options.requireAllTasks
     or options.maxDepth ~= nil or options.maxExpansions ~= nil then
     error("The benchmark requires an unbounded, ungrouped all-task search.", 0)
   end

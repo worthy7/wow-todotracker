@@ -51,19 +51,11 @@ local function matchingBookQuestStarter(npcIDs)
   end
   return false
 end
-Catalog.IsLibrarianStarted = matchingBookQuestStarter
-
-local function bookHandInQuest(questID, record)
-  local books = ToDo.BookSources
-  return type(books) == "table" and type(books.IsBookHandInQuest) == "function"
-    and books.IsBookHandInQuest(questID, record) == true
-end
-
 function Catalog.IsBookQuest(questID, record, database)
   local starters = type(record) == "table" and (record.startedBy or record.Starts)
   local npcIDs = type(starters) == "table" and (starters[1] or starters.NPC)
   if type(npcIDs) == "table" then
-    return matchingBookQuestStarter(npcIDs) or bookHandInQuest(questID, record)
+    return matchingBookQuestStarter(npcIDs)
   end
   if type(starters) == "table"
     and (type(starters[2] or starters.GameObject) == "table"
@@ -90,10 +82,10 @@ function Catalog.IsBookQuest(questID, record, database)
   if type(npcIDs) ~= "table" then
     return nil, "QuestieDB returned no NPC starter list."
   end
-  return matchingBookQuestStarter(npcIDs) or bookHandInQuest(questID)
+  return matchingBookQuestStarter(npcIDs)
 end
 
-local function itemStarterCategory(itemID)
+local function itemStarterCategory(itemID, questID)
   local lib = integration("questieDB")
   if type(lib) ~= "table" or type(lib.Item) ~= "table"
     or type(lib.Item.GetAll) ~= "function" then
@@ -109,39 +101,54 @@ local function itemStarterCategory(itemID)
   end
   local id = tonumber(itemID)
   if not id then return nil end
-  if cache.items[id] ~= nil then return cache.items[id] or nil end
-  local ok, fields = pcall(lib.Item.GetAll, id, { "npcDrops" })
+  local cached = cache.items[id]
+  if cached ~= nil then
+    if cached == false then return nil end
+    if cached.startQuest == nil then return nil end
+    if cached.startQuest ~= tonumber(questID) then return nil, false end
+    return cached.category, true
+  end
+  local ok, fields = pcall(lib.Item.GetAll, id, { "startQuest", "npcDrops" })
   if not ok or type(fields) ~= "table" then
     cache.items[id] = false
-    return nil
+    return nil, nil
   end
-  local category = hasValues(fields[1]) and "availableQuestMobDrops"
+  local category = hasValues(fields[2]) and "availableQuestMobDrops"
     or "availableQuestOther"
-  cache.items[id] = category
-  return category
+  cache.items[id] = { startQuest = tonumber(fields[1]), category = category }
+  if tonumber(fields[1]) == tonumber(questID) then return category, true end
+  if fields[1] == nil then return nil end
+  return nil, false
 end
 
-local function starterCategories(record)
+local function starterCategories(record, questID)
   local categories, unknown = {}, false
   local starters = type(record) == "table" and record.startedBy
   if type(starters) ~= "table" then return categories, true end
 
-  if hasValues(starters[1] or starters.NPC) then
-    categories.availableQuestNPC = true
-  end
+  local hasNonNPCStarter = false
   if hasValues(starters[2] or starters.GameObject) then
     categories.availableQuestOther = true
+    hasNonNPCStarter = true
   end
   local itemIDs = starters[3] or starters.Item
   if type(itemIDs) == "table" then
     for _, itemID in pairs(itemIDs) do
-      local category = itemStarterCategory(itemID)
-      if category then
+      local category, isStarter = itemStarterCategory(itemID, questID)
+      if isStarter then
         categories[category] = true
-      else
+        hasNonNPCStarter = true
+      elseif isStarter == nil then
         unknown = true
+        hasNonNPCStarter = true
+      else
+        -- QuestieDB lists some objective items beside NPC starters. The item
+        -- record's startQuest field distinguishes those from quest starters.
       end
     end
+  end
+  if not hasNonNPCStarter and hasValues(starters[1] or starters.NPC) then
+    categories.availableQuestNPC = true
   end
   if not next(categories) then unknown = true end
   return categories, unknown
@@ -310,7 +317,7 @@ local function goalAllowed(goal, filters, database, metadata)
   end
   if not categoriesRestricted then return true end
 
-  local categories, unknown = starterCategories(goal.record)
+  local categories, unknown = starterCategories(goal.record, questID)
   goal.sourceCategories = categories
 
   for _, id in ipairs(categoryFilters) do

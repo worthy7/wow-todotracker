@@ -11,6 +11,10 @@ local MAX_HEADER_COUNT = 100
 local INDEX_PATH = offlineDir .. "\\fakewow_web.html"
 local VISUALIZER_PATH = offlineDir .. "\\optimizer_visualizer.html"
 local WORLD_MAP_PATH = offlineDir .. "\\world_map.html"
+local QUEST_ROUTE_PATH = offlineDir .. "\\quest_route.html"
+local QUEST_ROUTE_JOB_PATH = offlineDir .. "\\quest_route_job.json"
+local ROUTE_CROSSINGS_PATH = offlineDir .. "\\route_crossings.js"
+local ROUTE_MAP_PATH = offlineDir .. "\\route_map.js"
 local ROLLING_TRACE_PATH = offlineDir .. "\\rolling_route_trace.json"
 local RUNTIME = api.NewRuntime()
 local streamingResponseStarted = false
@@ -218,6 +222,15 @@ local function readVisualizer()
   return body
 end
 
+local function readQuestRoutePage()
+  local file, openError = io.open(QUEST_ROUTE_PATH, "rb")
+  if not file then error("Could not read the quest-route page: "
+    .. tostring(openError), 0) end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
 local function handle(client, port)
   client:settimeout(20)
   local request, requestError, requestStatus = readRequest(client)
@@ -244,6 +257,31 @@ local function handle(client, port)
       local body = file:read("*a")
       file:close()
       return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/quest_route.html" then
+      local ok, body = pcall(readQuestRoutePage)
+      if not ok then return send(client, 500, { error = tostring(body) }) end
+      return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/api/quest-route" then
+      local file, err = io.open(QUEST_ROUTE_JOB_PATH, "rb")
+      if not file then return send(client, 404, { error = tostring(err) }) end
+      local body = file:read("*a")
+      file:close()
+      return send(client, 200, body, "application/json; charset=utf-8")
+    elseif path == "/route_crossings.js" then
+      local file, err = io.open(ROUTE_CROSSINGS_PATH, "rb")
+      if not file then return send(client, 500, { error = tostring(err) }) end
+      local body = file:read("*a")
+      file:close()
+      return send(client, 200, body, "application/javascript; charset=utf-8")
+    elseif path == "/route_map.js" then
+      local file, err = io.open(ROUTE_MAP_PATH, "rb")
+      if not file then return send(client, 500, { error = tostring(err) }) end
+      local body = file:read("*a")
+      file:close()
+      return send(client, 200, body, "application/javascript; charset=utf-8")
+    elseif path == "/api/world-geometry" then
+      local status, result = api.Handle(path, nil, RUNTIME)
+      return send(client, status, result)
     elseif path == "/api/rolling-route-meta" then
       local size, err = rollingTraceSize()
       if not size then return send(client, 404, { error = tostring(err) }) end

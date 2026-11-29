@@ -11,21 +11,23 @@ local questCatalogProvider
 local questCatalogQuestie, questCatalogDB
 local getQuestCatalogProvider
 
-local TAB_ORDER = { "flight", "quests", "skills", "route" }
+local TAB_ORDER = { "flight", "quests", "skills", "nav", "route", "general", "debug" }
 local TAB_LABELS = {
   flight = "Flight",
   quests = "Quests",
   skills = "Skills",
+  nav = "Nav",
   route = "Route",
+  general = "General",
+  debug = "Debug",
 }
 local TAB_EMPTY_LABELS = {
-  flight = "flight-path planner steps",
+  flight = "captured flight-path state",
   quests = "quest planner steps",
   skills = "class-skill planner steps",
 }
 local TAB_SOURCE_NOTES = {
   flight = "Captured flight-master snapshots for this character",
-  quests = "Quest source settings used when loading planner tasks",
   skills = "Location-resolved steps from the current route-planner input snapshot",
 }
 local FLIGHT_CONTINENTS = {
@@ -169,6 +171,11 @@ local function displayQuestLevel(record, logRow)
   local level = tonumber(rawLevel)
   if level == -1 then return "Dynamic" end
   return level
+end
+
+local function abandonQuestLevelText(level)
+  local displayLevel = displayQuestLevel({ questLevel = level })
+  return "Level " .. tostring(displayLevel or "?")
 end
 
 local function validMapPoint(point)
@@ -657,6 +664,7 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
 
   local goals = type(plan.goals) == "table" and plan.goals or {}
   local usedObjectives = {}
+  local objectiveRows, approximatePoint = {}, nil
   if #goals > 0 then
     for index, goal in ipairs(goals) do
       if type(goal) == "table" then
@@ -665,6 +673,7 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
         if #points == 0 and type(pointInfo) == "table" then
           points = pointInfo.points or {}
         end
+        if not approximatePoint then approximatePoint = points[1] end
         local name = questRecordLabel(goal, "Objective " .. tostring(index))
         local label = "Objective: " .. name
         if #points > 1 then
@@ -672,7 +681,7 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
         elseif #points == 0 then
           label = label .. " (no map location)"
         end
-        rows[#rows + 1] = {
+        local row = {
           section = "Objective",
           label = label,
           point = points[1],
@@ -681,6 +690,17 @@ local function buildQuestBreakdown(plan, xpInfo, objectivePointInfo)
           mapReason = #points == 0 and type(pointInfo) == "table" and pointInfo.reason or nil,
           xpText = objectiveXPText(goal, xpInfo, usedObjectives),
         }
+        rows[#rows + 1] = row
+        objectiveRows[#objectiveRows + 1] = row
+      end
+    end
+    if approximatePoint then
+      for _, row in ipairs(objectiveRows) do
+        if not row.point then
+          row.point = approximatePoint
+          row.label = row.label:gsub(" %(no map location%)$", " (approximate)")
+          row.mapReason = nil
+        end
       end
     end
   end
@@ -897,9 +917,6 @@ local function explorerFilterOptions(tabID)
   local options = {}
   for _, option in ipairs(filters.GetExplorerOptions(tabID) or {}) do
     options[option.id] = filters.IsEnabled(option.id) == true
-  end
-  if tabID == "quests" then
-    options.includeDungeons = filters.IsEnabled("includeDungeons") == true
   end
   return options
 end
@@ -1119,21 +1136,12 @@ end
 
 local function snapshot(tabID)
   if tabID == "flight" then
-    local filters = explorerFilterOptions(tabID)
-    if filters and filters.flightPathsUndiscovered ~= true then return {} end
     local state = ToDo.FlightPathKnowledge
     if type(state) ~= "table" or type(state.GetSnapshot) ~= "function" then
       return nil, "ToDo Tracker flight-path state is unavailable."
     end
     local rows, warning = state.GetSnapshot()
     if not rows then return nil, warning end
-    if filters then
-      local selected = {}
-      for _, row in ipairs(rows) do
-        if row.status == "notDiscovered" then selected[#selected + 1] = row end
-      end
-      rows = selected
-    end
     return rows, warning
   elseif tabID == "quests" then
     return questRows()
@@ -1561,6 +1569,13 @@ local TAB_COLUMNS = {
     { key = "requirements", label = "Requires", width = 140 },
     { key = "plannerDetails", label = "Notes", width = 240 },
   },
+  abandon = {
+    { key = "quest", label = "Quest to abandon", width = 220 },
+    { key = "statusText", label = "Eligibility", width = 150 },
+    { key = "location", label = "Nearby pickup/work", width = 330 },
+    { key = "taskKind", label = "Action", width = 100 },
+    { key = "plannerDetails", label = "Details", width = 270 },
+  },
   skills = {
     { key = "taskID", label = "Planner task ID", width = 180 },
     { key = "quest", label = "Task", width = 230 },
@@ -1601,15 +1616,29 @@ end
 Explorer.FilterQuestRows = filterQuestRows
 
 local activeTab = "quests"
+local zonePrepDropdownModes = {
+  { id = "all", label = "All zones" },
+}
 local rowFrames = {}
+local auxiliaryWindows = {}
+local renderAuxiliaryWindows
+local function hasVisibleAuxiliaryWindow()
+  for _, auxiliary in pairs(auxiliaryWindows) do
+    if auxiliary:IsShown() then return true end
+  end
+  return false
+end
 local blacklistWindow
 local showBlacklist
 local ROW_HEIGHT = 42
+local ZONE_PREP_CARD_HEIGHT = 82
+local ZONE_PREP_CARD_GAP = 8
 -- Only ten rows are bound to pooled frames at a time.
 local MAX_VISIBLE_ROWS = 10
 local FALLBACK_VIEW_HEIGHT = 800
 local visibleList = { rows = {} }
-local plannerRows, plannerInputSnapshot, lastWarning, lastError, lastRefreshedAt
+local plannerRows, plannerInputSnapshot, lastWarning, lastError, lastErrorLogged,
+  lastRefreshedAt
 -- Snapshot whose rows are built when the hidden explorer is next drawn.
 local pendingRowsSnapshot
 local plannerSnapshotDirty = false
@@ -1617,8 +1646,21 @@ local plannerSnapshotDirtyReason
 local plannerSnapshotLoading = false
 local plannerSnapshotLoadProgress
 local plannerSnapshotLoadGeneration = 0
+local lastFlightError, lastFlightErrorLogged
 local questSearchText = ""
-local render, loadPlannerTasks
+local render, loadPlannerTasks, createWindow
+
+local function logLoadError(source, detail)
+  if type(ToDo.LogDiagnostic) ~= "function" then return false end
+  return ToDo.LogDiagnostic(source, tostring(detail)) ~= false
+end
+
+local function loadErrorStatus(subject, logged)
+  if logged then
+    return "Could not load " .. subject .. ". See /todotracker log."
+  end
+  return "Could not load " .. subject .. "; diagnostic logging is unavailable."
+end
 
 local function colorText(fontString, color)
   fontString:SetTextColor(color[1], color[2], color[3])
@@ -1649,10 +1691,15 @@ local function columnValue(column, row)
   return STATUS_LABELS[value] or stringValue(value)
 end
 
-local function layoutColumns(columns)
+local function layoutColumns(columns, targetWindow)
   local baseWidth, gap = 0, 4
   for _, column in ipairs(columns) do baseWidth = baseWidth + column.width end
-  local available = window.content:GetWidth()
+  targetWindow = targetWindow or window
+  local available = tonumber(targetWindow.content:GetWidth()) or 0
+  if available <= 0 and targetWindow.scroll then
+    available = tonumber(targetWindow.scroll:GetWidth()) or 0
+  end
+  if available <= 0 then available = math.max(1, targetWindow:GetWidth() - 48) end
   local usable = math.max(1, available - 16 - gap * (#columns - 1))
   local scale = usable / baseWidth
   local result, offset = {}, 8
@@ -1664,13 +1711,14 @@ local function layoutColumns(columns)
   return result
 end
 
-local function updateColumnHeaders(columns, layout)
-  for index, label in ipairs(window.columnLabels) do
+local function updateColumnHeaders(columns, layout, targetWindow)
+  targetWindow = targetWindow or window
+  for index, label in ipairs(targetWindow.columnLabels) do
     local column = columns[index]
     local placement = layout[index]
     if column then
       label:ClearAllPoints()
-      label:SetPoint("TOPLEFT", window.columnHeader, "TOPLEFT", placement.offset, -2)
+      label:SetPoint("TOPLEFT", targetWindow.columnHeader, "TOPLEFT", placement.offset, -2)
       label:SetWidth(placement.width)
       label:SetText(column.label)
       label:Show()
@@ -1681,12 +1729,13 @@ local function updateColumnHeaders(columns, layout)
   for index = #window.columnLabels + 1, #columns do
     local column = columns[index]
     local placement = layout[index]
-    local label = window.columnHeader:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    label:SetPoint("TOPLEFT", window.columnHeader, "TOPLEFT", placement.offset, -2)
+    local label = targetWindow.columnHeader:CreateFontString(
+      nil, "OVERLAY", "GameFontNormalSmall")
+    label:SetPoint("TOPLEFT", targetWindow.columnHeader, "TOPLEFT", placement.offset, -2)
     label:SetWidth(placement.width)
     label:SetText(column.label)
     colorText(label, { 0.45, 0.9, 0.8 })
-    window.columnLabels[index] = label
+    targetWindow.columnLabels[index] = label
   end
 end
 
@@ -1715,19 +1764,40 @@ local function currentTargetGoalOptions()
   end
   return {
     planTarget = { mode = ToDo.PlanTarget.ALL_TASKS, level = ToDo.PlanTarget.DEFAULT_LEVEL },
-    constraints = { planningHorizonLevels = 0, minimumQuestXPPercent = 0 },
+    constraints = {
+      planningHorizonLevels = 0,
+      minimumQuestXPPercent = 0,
+      applyQuestFiltersToQuestLog = false,
+    },
   }
+end
+
+local function reloadActiveTaskList()
+  if ToDo._taskListMode ~= true or type(ToDo.LoadTaskList) ~= "function" then
+    return
+  end
+  local routeAnalysis = ToDo.RouteAnalysis
+  local buildState = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetBuildState) == "function"
+    and routeAnalysis.GetBuildState() or {}
+  if buildState.active then return end
+  local loaded, reason = ToDo.LoadTaskList()
+  if loaded == false and reason ~= "Tasks are already loading." then
+    window.status:SetText("Task settings changed; reload failed. "
+      .. tostring(reason or ""))
+  end
 end
 
 local function markTargetGoalOptionsChanged(reason)
   local changed, changeError = reason()
   if changed == nil then
-    window.status:SetText(tostring(changeError or "Could not update Target Goals."))
+    window.status:SetText(tostring(changeError or "Could not update planning options."))
     return false
   end
   if changed then
     Explorer.MarkPlannerInputsDirty(
-      "Target Goal options changed. Reload tasks before building.")
+      "Planning options changed. Reload tasks before selecting Path.")
+    reloadActiveTaskList()
   end
   render()
   return true
@@ -1735,7 +1805,9 @@ end
 
 local function updateTargetOptions()
   if not window then return false end
-  local taskPage = not isRouteTab()
+  local settingsPage = activeTab == "general" or activeTab == "nav"
+    or activeTab == "debug"
+  local taskPage = not isRouteTab() and not settingsPage
   local questPage = activeTab == "quests"
   local options = currentTargetGoalOptions()
   local target = ToDo.PlanTarget.Normalize(options.planTarget)
@@ -1771,6 +1843,8 @@ local function updateTargetOptions()
     if percent == xpPercent then xpIndex = index end
   end
   window.questXPFilterSlider:SetValue(xpIndex)
+  window.questLogFilterCheck:SetChecked(
+    constraints.applyQuestFiltersToQuestLog == true)
   local xpLabel =
     xpPercent == 0 and "Minimum quest XP rate: All"
       or "Minimum quest XP rate: " .. tostring(xpPercent) .. "%"
@@ -1781,6 +1855,7 @@ local function updateTargetOptions()
     setSliderTitle(window.questXPFilterSlider, window.questXPFilterLabel, xpLabel)
     window.questXPFilterLabel:Hide()
     window.questXPFilterSlider:Hide()
+    window.questLogFilterCheck:Hide()
     window.targetDescription:SetText(
       "All task sources are considered; eligible tasks are optional, and planning stops at the target level.")
   else
@@ -1791,6 +1866,7 @@ local function updateTargetOptions()
     window.questXPFilterLabel:Show()
     window.horizonSlider:Show()
     window.questXPFilterSlider:Show()
+    window.questLogFilterCheck:Show()
     window.targetDescription:SetText(
       "Every task from the selected sources is required. The route minimizes estimated total time.")
   end
@@ -1810,24 +1886,43 @@ local function updateTargetOptions()
   if levelMode or plannerSnapshotLoading then
     window.horizonSlider:Disable()
     window.questXPFilterSlider:Disable()
+    window.questLogFilterCheck:Disable()
   else
     window.horizonSlider:Enable()
     window.questXPFilterSlider:Enable()
+    window.questLogFilterCheck:Enable()
   end
-  local itemSources = ToDo.RouteSettings.NormalizeQuestObjectiveFallback(
-    options.questObjectiveFallback)
-  window.itemSourceDropdown:SetSelection(itemSources)
+  local itemSources = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
+    options.questObjectiveSources)
+  window.itemSourceDropdown:SetSelections(itemSources)
   window.itemSourceDropdown:SetSelectionEnabled(not plannerSnapshotLoading)
   for _, control in ipairs({
       window.allTasksRadio, window.reachLevelRadio, window.targetLevelInput,
-      window.targetDescription, window.editHint, window.routeOptionsPanel,
+      window.targetDescription, window.editHint,
     }) do
-    control:SetShown(taskPage)
+    control:SetShown(questPage)
   end
+  window.routeOptionsPanel:SetShown(
+    taskPage and activeTab ~= "zonePrep" and activeTab ~= "abandon")
+  local questSettingsVisible = activeTab == "quests"
+  window.targetDescription:ClearAllPoints()
+  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -178)
+  window.targetDescription:SetPoint("RIGHT", window, "RIGHT",
+    questSettingsVisible and -500 or -18, 0)
+  window.editHint:ClearAllPoints()
+  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -202)
+  window.editHint:SetPoint("RIGHT", window, "RIGHT",
+    questSettingsVisible and -500 or -18, 0)
+  window.routeOptionsPanel:ClearAllPoints()
+  window.routeOptionsPanel:SetPoint(
+    "TOPLEFT", window.editHint, "BOTTOMLEFT", 0, -8)
+  window.routeOptionsPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT",
+    questSettingsVisible and -500 or -16, 0)
   window.horizonLabel:SetShown(taskPage and questPage)
   window.horizonSlider:SetShown(taskPage and questPage and not levelMode)
   window.questXPFilterLabel:SetShown(taskPage and questPage and not levelMode)
   window.questXPFilterSlider:SetShown(taskPage and questPage and not levelMode)
+  window.questLogFilterCheck:SetShown(taskPage and questPage and not levelMode)
   local function positionGroup(parent, radios, modes, x, y)
     local offset = x
     for _, mode in ipairs(modes) do
@@ -1844,13 +1939,38 @@ local function updateTargetOptions()
 end
 
 local function updateGoalFilters()
-  local levelMode = updateTargetOptions()
-  local taskPage = not isRouteTab()
+  updateTargetOptions()
+  local routeAnalysis = ToDo.RouteAnalysis
+  local getTimingSettings = type(routeAnalysis) == "table"
+    and routeAnalysis.GetTaskListOrderingTimingSettings
+  if type(getTimingSettings) == "function"
+    and window.taskListOrderingWorkBudgetInput
+    and window.taskListOrderingTimerDelayInput then
+    local timing = getTimingSettings()
+    if type(timing) == "table" then
+      if not window.taskListOrderingWorkBudgetInput:HasFocus() then
+        window.taskListOrderingWorkBudgetInput:SetText(
+          tostring(timing.workBudgetMS))
+      end
+      if not window.taskListOrderingTimerDelayInput:HasFocus() then
+        window.taskListOrderingTimerDelayInput:SetText(
+          tostring(timing.timerDelayMS))
+      end
+    end
+  end
+  local settingsPage = activeTab == "general" or activeTab == "nav"
+    or activeTab == "debug"
+  local taskPage = not isRouteTab() and not settingsPage
   local flightPage = activeTab == "flight"
   local options = taskPage and ToDo.GoalFilters.GetExplorerOptions(activeTab) or {}
-  local perRow = 4
+  local perRow = activeTab == "quests" and 2 or 4
+  window.filterPanel:ClearAllPoints()
+  window.filterPanel:SetPoint(
+    "TOPLEFT", window.routeOptionsPanel, "BOTTOMLEFT", 0, -10)
+  window.filterPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT",
+    activeTab == "quests" and -500 or -28, 0)
   local cellWidth = math.max(150, (window.filterPanel:GetWidth() - 12) / perRow)
-  local rowCount = levelMode and 0 or math.max(1, math.ceil(#options / perRow))
+  local rowCount = math.max(1, math.ceil(#options / perRow))
   for index, option in ipairs(options) do
     local check = window.filterChecks[index]
     if not check then
@@ -1868,8 +1988,11 @@ local function updateGoalFilters()
           window.status:SetText(tostring(reason))
           return
         end
-        Explorer.MarkPlannerInputsDirty(
-          "Target Goals changed. Reload tasks, then build a new route.")
+        if changed then
+          Explorer.MarkPlannerInputsDirty(
+            "Task sources changed. Reload tasks to apply the selected sources.")
+          reloadActiveTaskList()
+        end
       end)
       window.filterChecks[index] = check
     end
@@ -1888,19 +2011,43 @@ local function updateGoalFilters()
     window.filterChecks[index]:Hide()
   end
 
-  local filterHeight = rowCount * 24
-  window.filterPanel:SetHeight(filterHeight)
-  window.filterPanel:SetShown(taskPage and not levelMode and not flightPage)
+  window.filterPanel:SetHeight(rowCount * 24)
+  window.filterPanel:SetShown(taskPage and not flightPage)
+  window.generalSettingsPanel:SetShown(activeTab == "general")
+  window.navSettingsPanel:SetShown(activeTab == "nav")
+  window.debugSettingsPanel:SetShown(activeTab == "debug")
+  window.questSettingsPanel:SetShown(activeTab == "quests")
+  window.routeSettingsPanel:SetShown(isRouteTab())
   window.refreshButton:ClearAllPoints()
-  window.refreshButton:SetPoint("TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -8)
+  if activeTab == "quests" then
+    window.refreshButton:SetPoint("BOTTOMLEFT", window, "BOTTOMLEFT", 16, 12)
+  else
+    window.refreshButton:SetPoint("TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -8)
+  end
   window.sourceNote:ClearAllPoints()
   window.sourceNote:SetPoint("TOPLEFT", window.refreshButton, "BOTTOMLEFT", 0, -6)
   window.sourceNote:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.sourceNote:SetWordWrap(true)
   window.sourceNote:SetHeight(16)
   window.status:ClearAllPoints()
-  window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
+  if activeTab == "quests" then
+    window.status:SetPoint("LEFT", window.refreshButton, "RIGHT", 8, 0)
+  else
+    window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
+  end
+  window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.status:SetHeight(22)
+  if activeTab == "quests" then
+    window.questSettingsPanel:ClearAllPoints()
+    window.questSettingsPanel:SetPoint(
+      "TOPLEFT", window.filterPanel, "BOTTOMLEFT", 0, -10)
+    window.questSettingsPanel:SetPoint(
+      "TOPRIGHT", window.filterPanel, "BOTTOMRIGHT", 0, -10)
+    window.questSettingsPanel:SetPoint(
+      "BOTTOMLEFT", window, "BOTTOMLEFT", 16, 44)
+    window.questSettingsPanel:SetPoint(
+      "BOTTOMRIGHT", window, "BOTTOMRIGHT", -500, 44)
+  end
   window.questSearch:ClearAllPoints()
   window.questSearch:SetPoint("TOPRIGHT", window.sourceNote, "BOTTOMRIGHT", 0, -4)
   window.questSearchLabel:ClearAllPoints()
@@ -1929,8 +2076,17 @@ local function updateGoalFilters()
   window.columnHeader:SetShown(showTaskTable)
   window.scroll:SetShown(showTaskTable)
   window.loadAllButton:SetShown(taskPage and not flightPage and status == "notStarted")
-  window.abandonButton:SetShown(showTaskTable)
-  window.buildRouteButton:SetShown(isRouteTab())
+  local routeAnalysis = ToDo.RouteAnalysis
+  local buildState = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetBuildState) == "function"
+    and routeAnalysis.GetBuildState() or {}
+  window.buildRouteButton:SetShown(isRouteTab() and buildState.active)
+  window.buildRouteButton:SetText(buildState.paused and "Resume" or "Pause")
+  window.buildRouteButton:SetEnabled(
+    not buildState.cancelRequested and not buildState.pauseRequested)
+  window.improvePathToggle:SetShown(isRouteTab())
+  window.improvePathToggle:SetChecked(
+    currentTargetGoalOptions().autoOptimize == true)
   window.routePageNote:SetShown(isRouteTab())
   window.routingOptionsPanel:SetShown(isRouteTab())
   window.flightMap:SetShown(flightPage)
@@ -1945,15 +2101,21 @@ local function updateGoalFilters()
     window.routePageNote:Hide()
   else
     window.routePageNote:SetText(
-      "Route settings control how the planner searches and evaluates the loaded tasks.")
+      "Select Path in the Task List ordering menu to start the route search. "
+        .. "Control it here while it runs.")
+    window.routePageNote:ClearAllPoints()
+    window.routePageNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -84)
+    window.routePageNote:SetPoint("RIGHT", window, "RIGHT", -500, 0)
+    window.routePageNote:SetHeight(32)
     window.routePageNote:Show()
     window.status:ClearAllPoints()
     window.status:SetPoint("TOPLEFT", window.routePageNote, "BOTTOMLEFT", 0, -4)
-    window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
+    window.status:SetPoint("RIGHT", window, "RIGHT", -500, 0)
     window.routingOptionsPanel:ClearAllPoints()
     window.routingOptionsPanel:SetPoint(
-      "TOPLEFT", window, "TOPLEFT", 16, -140)
-    window.routingOptionsPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT", -16, -140)
+      "TOPLEFT", window, "TOPLEFT", 16, -152)
+    window.routingOptionsPanel:SetPoint(
+      "TOPRIGHT", window, "TOPRIGHT", -500, -152)
     window.routingOptionsPanel:SetHeight(500)
   end
 end
@@ -1962,12 +2124,19 @@ local function currentAbandonRecommendation(questID)
   local inputs = ToDo.RoutePlannerInputSnapshot
   if not plannerRows or plannerSnapshotDirty or plannerSnapshotLoading
     or type(inputs) == "table" and inputs.staleReason then
-    return nil, "Reload Target Goals before abandoning this quest."
+    return nil, "Reload tasks before abandoning this quest."
   end
   for _, row in ipairs(plannerRows.recommendations or {}) do
     if row.abandonQuestID == questID then return row end
   end
   return nil, "This quest is no longer an abandon recommendation."
+end
+
+local function setTaskExplorerStatus(message)
+  if window and window.status then window.status:SetText(message) end
+  for _, auxiliary in pairs(auxiliaryWindows) do
+    if auxiliary.status then auxiliary.status:SetText(message) end
+  end
 end
 
 local function liveAbandonQuest(questID)
@@ -1993,7 +2162,7 @@ local function liveAbandonQuest(questID)
 end
 
 local function reportAbandonError(reason)
-  if window and window.status then window.status:SetText(tostring(reason)) end
+  setTaskExplorerStatus(tostring(reason))
   if type(ToDo.LogDiagnostic) == "function" then
     ToDo.LogDiagnostic("Abandon quest", tostring(reason))
   end
@@ -2018,9 +2187,8 @@ local function confirmAbandonQuest(frame, data)
   end
   local requested, abandonError = pcall(api.AbandonQuest)
   if not requested then return reportAbandonError("Could not abandon the quest: " .. tostring(abandonError)) end
-  if window and window.status then
-    window.status:SetText("Abandon requested for quest #" .. questID .. "; awaiting quest-log confirmation.")
-  end
+  setTaskExplorerStatus(
+    "Abandon requested for quest #" .. questID .. "; awaiting quest-log confirmation.")
 end
 
 local function requestAbandonQuest(row)
@@ -2051,20 +2219,107 @@ local function requestAbandonQuest(row)
   end
 end
 
-local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height)
+local function isUIElement(value)
+  local valueType = type(value)
+  return valueType == "table" or valueType == "userdata"
+end
+
+local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height,
+    targetWindow, isZonePrepCard)
+  targetWindow = targetWindow or window
   rowFrame.row = row
   rowFrame:ClearAllPoints()
-  rowFrame:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -(topOffset or (rowIndex - 1) * ROW_HEIGHT))
-  rowFrame:SetSize(window.content:GetWidth(), height or ROW_HEIGHT)
-  rowFrame.bg:SetColorTexture(0.1, 0.12, 0.15, rowIndex % 2 == 0 and 0.72 or 0.42)
+  rowFrame:SetPoint("TOPLEFT", targetWindow.content, "TOPLEFT",
+    isZonePrepCard and 4 or 0,
+    -(topOffset or (rowIndex - 1) * ROW_HEIGHT))
+  rowFrame:SetSize(math.max(1, targetWindow.content:GetWidth()
+    - (isZonePrepCard and 8 or 0)), height or ROW_HEIGHT)
   rowFrame:Show()
+
+  if isZonePrepCard then
+    rowFrame.bg:SetColorTexture(0.055, 0.075, 0.105, 0.96)
+    if not isUIElement(rowFrame.zonePrepAccent) then
+      rowFrame.zonePrepAccent = rowFrame:CreateTexture(nil, "ARTWORK")
+      rowFrame.zonePrepAccent:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", 0, 0)
+      rowFrame.zonePrepAccent:SetPoint("BOTTOMLEFT", rowFrame, "BOTTOMLEFT", 0, 0)
+      rowFrame.zonePrepAccent:SetWidth(3)
+    end
+    rowFrame.zonePrepAccent:Show()
+    if not rowFrame.zonePrepMeta then
+      rowFrame.zonePrepMeta = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontNormalSmall")
+      rowFrame.zonePrepMeta:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", 12, -8)
+      rowFrame.zonePrepMeta:SetJustifyH("LEFT")
+      rowFrame.zonePrepStatus = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontHighlightSmall")
+      rowFrame.zonePrepStatus:SetPoint("TOPRIGHT", rowFrame, "TOPRIGHT", -12, -8)
+      rowFrame.zonePrepStatus:SetJustifyH("RIGHT")
+      rowFrame.zonePrepTitle = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontHighlight")
+      rowFrame.zonePrepTitle:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", 12, -25)
+      rowFrame.zonePrepTitle:SetPoint("RIGHT", rowFrame, "RIGHT", -12, 0)
+      rowFrame.zonePrepTitle:SetHeight(18)
+      rowFrame.zonePrepTitle:SetJustifyH("LEFT")
+      rowFrame.zonePrepTitle:SetWordWrap(false)
+      rowFrame.zonePrepDetails = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontHighlightSmall")
+      rowFrame.zonePrepDetails:SetPoint("TOPLEFT", rowFrame.zonePrepTitle, "BOTTOMLEFT", 0, -3)
+      rowFrame.zonePrepDetails:SetPoint("RIGHT", rowFrame, "RIGHT", -12, 0)
+      rowFrame.zonePrepDetails:SetJustifyH("LEFT")
+      rowFrame.zonePrepDetails:SetJustifyV("TOP")
+      rowFrame.zonePrepDetails:SetWordWrap(true)
+    end
+    rowFrame.zonePrepMeta:Show()
+    rowFrame.zonePrepStatus:Show()
+    rowFrame.zonePrepTitle:Show()
+    rowFrame.zonePrepDetails:Show()
+    for _, cell in ipairs(rowFrame.cells) do cell:Hide() end
+    if isUIElement(rowFrame.mapButton) then rowFrame.mapButton:Hide() end
+    if isUIElement(rowFrame.abandonQuestButton) then rowFrame.abandonQuestButton:Hide() end
+    rowFrame.zonePrepAccent:SetColorTexture(0.25, 0.75, 0.68, 0.95)
+    if row.statusText == "Blocked · prerequisites" then
+      rowFrame.zonePrepAccent:SetColorTexture(0.95, 0.62, 0.2, 0.95)
+    elseif row.statusText == "In progress" then
+      rowFrame.zonePrepAccent:SetColorTexture(0.35, 0.8, 0.45, 0.95)
+    elseif row.statusText == "Future · gated" then
+      rowFrame.zonePrepAccent:SetColorTexture(0.7, 0.55, 0.9, 0.95)
+    end
+    rowFrame.zonePrepMeta:SetWidth(math.max(80, rowFrame:GetWidth() - 260))
+    rowFrame.zonePrepMeta:SetText(
+      tostring(row.zone or "Unknown zone") .. "  ·  " .. tostring(row.phase or "Task"))
+    rowFrame.zonePrepMeta:SetTextColor(0.45, 0.9, 0.8)
+    rowFrame.zonePrepStatus:SetText(tostring(row.statusText or ""))
+    rowFrame.zonePrepStatus:SetTextColor(0.78, 0.83, 0.88)
+    rowFrame.zonePrepTitle:SetText(tostring(row.quest or "Quest task"))
+    rowFrame.zonePrepTitle:SetTextColor(0.95, 0.95, 0.95)
+    local details = { tostring(row.location or "Location unavailable") }
+    if type(row.requirements) == "string" and row.requirements ~= ""
+      and row.requirements ~= "None" then
+      details[#details + 1] = "Requires " .. row.requirements
+    end
+    if type(row.plannerDetails) == "string" and row.plannerDetails ~= "" then
+      details[#details + 1] = row.plannerDetails
+    end
+    rowFrame.zonePrepDetails:SetText(table.concat(details, "  ·  "))
+    rowFrame.zonePrepDetails:SetHeight(math.max(1, rowFrame:GetHeight() - 51))
+    return
+  end
+
+  if isUIElement(rowFrame.zonePrepAccent) then rowFrame.zonePrepAccent:Hide() end
+  if isUIElement(rowFrame.zonePrepMeta) then
+    rowFrame.zonePrepMeta:Hide()
+    rowFrame.zonePrepStatus:Hide()
+    rowFrame.zonePrepTitle:Hide()
+    rowFrame.zonePrepDetails:Hide()
+  end
+  rowFrame.bg:SetColorTexture(0.1, 0.12, 0.15, rowIndex % 2 == 0 and 0.72 or 0.42)
 
   local hasMapButton = false
   for columnIndex, column in ipairs(columns) do
     local placement = layout[columnIndex]
     if column.action == "showMap" then
       hasMapButton = true
-      if not rowFrame.mapButton then
+      if not isUIElement(rowFrame.mapButton) then
         rowFrame.mapButton = CreateFrame("Button", nil, rowFrame, "UIPanelButtonTemplate")
         rowFrame.mapButton:EnableMouse(true)
         rowFrame.mapButton:RegisterForClicks("LeftButtonUp")
@@ -2087,7 +2342,7 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
       rowFrame.mapButton:Show()
     elseif column.key == "taskKind" and row.abandonQuestID then
       if rowFrame.cells[columnIndex] then rowFrame.cells[columnIndex]:Hide() end
-      if not rowFrame.abandonQuestButton then
+      if not isUIElement(rowFrame.abandonQuestButton) then
         rowFrame.abandonQuestButton = CreateFrame("Button", nil, rowFrame, "UIPanelButtonTemplate")
         rowFrame.abandonQuestButton:SetText("Abandon")
         rowFrame.abandonQuestButton:SetScript("OnClick", function()
@@ -2107,7 +2362,7 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
         cell:SetWordWrap(true)
         rowFrame.cells[columnIndex] = cell
       end
-      if not row.abandonQuestID and rowFrame.abandonQuestButton then
+      if not row.abandonQuestID and isUIElement(rowFrame.abandonQuestButton) then
         rowFrame.abandonQuestButton:Hide()
       end
       cell:ClearAllPoints()
@@ -2121,7 +2376,7 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
   for columnIndex = #columns + 1, #rowFrame.cells do
     rowFrame.cells[columnIndex]:Hide()
   end
-  if not hasMapButton and rowFrame.mapButton then rowFrame.mapButton:Hide() end
+  if not hasMapButton and isUIElement(rowFrame.mapButton) then rowFrame.mapButton:Hide() end
 end
 
 local function updatePlanStatus()
@@ -2137,6 +2392,9 @@ local function updatePlanStatus()
   local snapshotReason = type(plannerInputs) == "table" and plannerInputs.staleReason
   if type(snapshotReason) == "string" and snapshotReason ~= "" then
     reason = snapshotReason
+  end
+  if ToDo._taskListMode == true and ToDo._taskListPathActive ~= true then
+    reason = nil
   end
   local buildState = type(ToDo.RouteAnalysis) == "table"
     and type(ToDo.RouteAnalysis.GetBuildState) == "function"
@@ -2156,10 +2414,8 @@ local function updatePlanStatus()
     else window.refreshButton:Enable() end
   end
   if window.buildRouteButton then
-    if plannerSnapshotLoading then
-      window.buildRouteButton:SetText("Loading...")
-      window.buildRouteButton:Disable()
-    elseif buildState.active then
+    window.buildRouteButton:SetShown(isRouteTab() and buildState.active)
+    if buildState.active then
       window.buildRouteButton:SetText(buildState.cancelRequested
         and "Stopping..." or buildState.pauseRequested
           and "Pausing..." or buildState.paused and "Resume" or "Pause")
@@ -2169,30 +2425,25 @@ local function updatePlanStatus()
         window.buildRouteButton:Enable()
       end
     else
-      window.buildRouteButton:SetText(snapshotDirty
-        and (hasRows and "Reload + build" or "Load + build")
-        or hasRows and "Build route" or "Load + build")
-      if snapshotDirty or type(plannerInputSnapshot) == "table" or not hasRows then
-        window.buildRouteButton:Enable()
-      else
-        window.buildRouteButton:Disable()
-      end
+      window.buildRouteButton:SetText("Pause")
+      window.buildRouteButton:Disable()
     end
   end
   if window.status then
     local statusText = plannerSnapshotLoading
-      and (plannerSnapshotLoadProgress or "Loading Target Goals...")
+      and (plannerSnapshotLoadProgress or "Loading tasks...")
+      or lastError and window.entryStatusText
       or snapshotDirty
-      and "Changes saved. Reload tasks, then build a new route."
+      and "Changes saved. Reload tasks to apply the selected sources and settings."
       or reason and ("Existing route needs rebuilding: " .. reason
-        .. " Target Goals are loaded; click Build route.")
-      or window.entryStatusText or ""
+        .. " Select Path in the Task List to build a new route.")
+      or activeTab ~= "quests" and window.entryStatusText or ""
     window.status:SetText(statusText)
   end
 end
 
 local function taskTab(kind)
-  if kind == "flightPath" then return "flight" end
+  if kind == "flightPath" then return nil end
   if kind == "classSkill" then return "skills" end
   if type(kind) == "string" then return "quests" end
 end
@@ -2225,6 +2476,8 @@ local function taskLevelText(task)
   local levels = {}
   if tonumber(task.questLevel) then
     levels[#levels + 1] = "Quest " .. tostring(task.questLevel)
+  elseif task.questLevelUnknown == true then
+    levels[#levels + 1] = "Quest ?"
   end
   if tonumber(task.taskLevel) then
     levels[#levels + 1] = "Task " .. tostring(task.taskLevel)
@@ -2250,8 +2503,9 @@ function Explorer.PrebuildAbandonRecommendations(snapshot)
     return nil, "Quest starter locations are unavailable for pre-build abandon suggestions."
   end
   local settings = type(context.settings) == "table" and context.settings or {}
-  local radius = ToDo.RouteSettings.NormalizeAreaSweepYards(settings.areaSweepYards)
-    or ToDo.GoalPlanner.DEFAULT_AREA_SWEEP_YARDS
+  local radius = ToDo.RouteSettings.NormalizeNearbyTaskRadiusYards(
+    settings.nearbyTaskRadiusYards)
+    or ToDo.RouteSettings.DEFAULT_NEARBY_TASK_RADIUS_YARDS
   local grid, heldTasks = {}, {}
   local function cellKey(c, x, y)
     return tostring(c) .. ":" .. tostring(x) .. ":" .. tostring(y)
@@ -2263,12 +2517,26 @@ function Explorer.PrebuildAbandonRecommendations(snapshot)
   end
   for _, task in ipairs(snapshot.tasks) do
     if type(task) == "table" and task.goalOptional ~= true and task.noLocation ~= true then
-      local questID = tonumber(task.questID or task.bookQuestID)
-      if questID and state.activeQuests[questID] and not heldTasks[questID] then
-        heldTasks[questID] = task.questTitle or task.name or ("Quest #" .. questID)
+      local questID = tonumber(task.questID or task.plannedForAvailableQuestID)
+      local activeValue = questID
+        and (state.activeQuests[questID] or state.activeQuests[tostring(questID)])
+      local active = activeValue ~= nil and activeValue ~= false
+      local isLoggedWork = active
+        and (task.kind == "objective" or task.kind == "turnin")
+      if isLoggedWork then
+        local heldQuest = heldTasks[questID]
+        if not heldQuest then
+          heldQuest = {
+            title = task.questTitle or task.name or ("Quest #" .. questID),
+            questLevel = tonumber(task.questLevel),
+          }
+          heldTasks[questID] = heldQuest
+        elseif heldQuest.questLevel == nil then
+          heldQuest.questLevel = tonumber(task.questLevel)
+        end
       end
       local function addPoint(point)
-        if usable(point) then
+        if isLoggedWork and usable(point) then
           local key = cellKey(point.c, math.floor(point.x / radius), math.floor(point.y / radius))
           grid[key] = grid[key] or {}
           grid[key][#grid[key] + 1] = { point = point, task = task, questID = questID }
@@ -2282,7 +2550,7 @@ function Explorer.PrebuildAbandonRecommendations(snapshot)
     and type(ToDo.QuestRoute.ReadQuestTimers) == "function"
     and ToDo.QuestRoute.ReadQuestTimers(wow()) or {}
   local recommendations, missingStarters, starterError = {}, 0, nil
-  for questID, title in pairs(heldTasks) do
+  for questID, heldQuest in pairs(heldTasks) do
     local objectives = state.questObjectives[questID]
     local unprogressed = type(objectives) == "table" and next(objectives) ~= nil
       and not (state.questReadyToTurnIn and state.questReadyToTurnIn[questID])
@@ -2328,12 +2596,19 @@ function Explorer.PrebuildAbandonRecommendations(snapshot)
         end
       end
       if bestDistance then
+        local nearbyQuestID = tonumber(bestTask.questID or bestTask.plannedForAvailableQuestID)
+        local nearbyHeldQuest = nearbyQuestID and heldTasks[nearbyQuestID]
         recommendations[#recommendations + 1] = {
-          questID = questID, title = title, distance = bestDistance,
+          questID = questID, title = heldQuest.title,
+          questLevel = heldQuest.questLevel, distance = bestDistance,
           starterPoint = bestPoint,
           starter = bestPoint.targetName or bestPoint.name or "quest giver",
-          nearbyTask = bestTask.questTitle or bestTask.bookName or bestTask.name
+          nearbyTask = bestTask.questTitle or bestTask.name
             or bestTask.objectiveText or "another task",
+          nearbyQuestID = nearbyQuestID,
+          nearbyQuestLevel = tonumber(bestTask.questLevel)
+            or (nearbyHeldQuest and nearbyHeldQuest.questLevel),
+          nearbyTaskKind = bestTask.kind,
         }
       end
     end
@@ -2356,6 +2631,48 @@ function Explorer.ProjectRecommendedAbandons(snapshot)
   end
   local projected, accepted, rejected = discovery.ProjectAbandons(snapshot, recommendations)
   if not projected then return nil, nil, accepted end
+  accepted = type(accepted) == "table" and accepted or {}
+  rejected = type(rejected) == "table" and rejected or {}
+  local acceptedQuestIDs = {}
+  for _, recommendation in ipairs(accepted) do
+    local questID = tonumber(recommendation.questID)
+    if questID then acceptedQuestIDs[questID] = true end
+  end
+  local independent, withheld = {}, 0
+  for _, recommendation in ipairs(accepted) do
+    local supportingQuestID = tonumber(recommendation.nearbyQuestID)
+    if supportingQuestID and acceptedQuestIDs[supportingQuestID] then
+      withheld = withheld + 1
+    else
+      independent[#independent + 1] = recommendation
+    end
+  end
+  if withheld > 0 then
+    if #independent == 0 then
+      projected, accepted = snapshot, {}
+    else
+      local independentProjection, independentAccepted, independentRejected =
+        discovery.ProjectAbandons(snapshot, independent)
+      if not independentProjection then
+        return nil, nil, independentAccepted
+      end
+      projected = independentProjection
+      accepted = type(independentAccepted) == "table" and independentAccepted or {}
+      for _, item in ipairs(type(independentRejected) == "table"
+          and independentRejected or {}) do
+        rejected[#rejected + 1] = item
+      end
+    end
+  end
+  local warningParts = {}
+  if type(warning) == "string" and warning ~= "" then
+    warningParts[#warningParts + 1] = warning
+  end
+  if withheld > 0 then
+    warningParts[#warningParts + 1] = string.format(
+      "Withheld %d abandon suggestion(s) because the nearby supporting quest is also recommended for abandonment.",
+      withheld)
+  end
   if #rejected > 0 then
     local parts = {}
     for _, item in ipairs(rejected) do
@@ -2363,8 +2680,9 @@ function Explorer.ProjectRecommendedAbandons(snapshot)
     end
     local message = "Some nearby quests cannot safely be assumed abandoned: "
       .. table.concat(parts, " ")
-    warning = warning and (warning .. " " .. message) or message
+    warningParts[#warningParts + 1] = message
   end
+  warning = #warningParts > 0 and table.concat(warningParts, " ") or nil
   return projected, accepted, warning
 end
 
@@ -2416,11 +2734,199 @@ function Explorer.PreSearchExclusionRows(snapshot)
   return rows
 end
 
+function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  local projection = type(context) == "table" and context.availableQuestProjection
+  local availability = type(projection) == "table" and projection.availability
+  local blockedQuestIDs = {}
+  for questID, reason in pairs(
+      type(availability) == "table" and type(availability.excluded) == "table"
+        and availability.excluded or {}) do
+    if reason == "pre_quest_single" or reason == "pre_quest_group"
+      or reason == "pre_quest_chain" then
+      local numericQuestID = tonumber(questID)
+      if numericQuestID then blockedQuestIDs[numericQuestID] = true end
+    end
+  end
+
+  local quests, zones, taskIDs = {}, {}, {}
+  local function addTasks(tasks)
+    for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+      if type(task) == "table" and type(task.kind) == "string" then
+        local taskID = task.routeKey
+        if type(taskID) ~= "string" or not taskIDs[taskID] then
+          if type(taskID) == "string" then taskIDs[taskID] = true end
+          local questID = tonumber(task.questID)
+          if questID and (task.kind == "availableQuest" or task.kind == "objective") then
+            local quest = quests[questID]
+            if not quest then
+              quest = { questID = questID, tasks = {}, pickupZones = {}, objectiveZones = {} }
+              quests[questID] = quest
+            end
+            local taskZones = {}
+            local function addCandidates(candidates)
+              for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+                local point = type(candidate) == "table" and candidate.point or candidate
+                if type(point) == "table" then
+                  local rawZone = point.mapID or point.zone
+                  local numericZone = tonumber(rawZone)
+                  local zoneID, zoneName
+                  if finiteNumber(numericZone) and numericZone >= 0
+                    and numericZone == math.floor(numericZone) then
+                    zoneID = tostring(numericZone)
+                    zoneName = type(taskZoneName) == "function"
+                      and taskZoneName({ zone = numericZone }) or nil
+                    zoneName = type(zoneName) == "string" and zoneName ~= ""
+                      and zoneName or tostring(rawZone)
+                  elseif type(rawZone) == "string" and rawZone ~= "" then
+                    zoneID, zoneName = "name:" .. rawZone, rawZone
+                  end
+                  if zoneID and not taskZones[zoneID] then
+                    taskZones[zoneID] = true
+                    zones[zoneID] = zoneName
+                  end
+                end
+              end
+            end
+            addCandidates(task.routeCandidates)
+            if next(taskZones) == nil then addCandidates(task.points) end
+            if next(taskZones) == nil and task.point then
+              addCandidates({ task.point })
+            end
+            quest.tasks[#quest.tasks + 1] = { task = task, zones = taskZones }
+            if task.kind == "availableQuest" then
+              for zoneID in pairs(taskZones) do quest.pickupZones[zoneID] = true end
+            elseif task.kind == "objective" then
+              for zoneID in pairs(taskZones) do quest.objectiveZones[zoneID] = true end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  addTasks(type(snapshot) == "table" and snapshot.taskListSeedTasks)
+  addTasks(type(snapshot) == "table" and snapshot.tasks)
+  addTasks(type(snapshot) == "table" and snapshot.conditionalTasks)
+
+  local rows = {}
+  local phaseOrder = {
+    ["Pick up before arrival"] = 1,
+    ["Do here"] = 2,
+  }
+  local prepZones = {}
+  local function addRow(quest, task, zoneID, phase)
+    local routeAnalysis = ToDo.RouteAnalysis
+    local location, hasLocation
+    if type(routeAnalysis) == "table"
+      and type(routeAnalysis.DescribePlannerTaskLocations) == "function" then
+      location, hasLocation = routeAnalysis.DescribePlannerTaskLocations(task)
+    end
+    local activeQuests = type(context) == "table" and context.goalState
+      and context.goalState.activeQuests
+    local activeValue = type(activeQuests) == "table"
+      and (activeQuests[quest.questID] or activeQuests[tostring(quest.questID)])
+    local active = activeValue ~= nil and activeValue ~= false
+    local plannedQuestID = tonumber(task.plannedForAvailableQuestID)
+    local blocked = blockedQuestIDs[quest.questID] == true
+      or plannedQuestID and blockedQuestIDs[plannedQuestID] == true
+    local statusText
+    if blocked then statusText = "Blocked · prerequisites"
+    elseif active then statusText = "In progress"
+    elseif task.futureQuestStage == true or task.futureUntilAccepted == true then
+      statusText = "Future · gated"
+    elseif task.kind == "availableQuest" then statusText = "Available"
+    else statusText = "Quest task" end
+    local title = task.objectiveText or task.questTitle or task.name or "Quest task"
+    if task.kind == "availableQuest" then
+      title = "Accept: " .. tostring(task.questTitle or task.name or title)
+    elseif task.kind == "turnin" then
+      title = "Turn in: " .. tostring(task.questTitle or task.name or title)
+    elseif task.questTitle and task.objectiveText then
+      title = task.title or (task.questTitle .. ": " .. task.objectiveText)
+    end
+    local routeKey = type(task.routeKey) == "string" and task.routeKey
+      or (task.kind .. ":" .. tostring(quest.questID))
+    rows[#rows + 1] = {
+      taskID = table.concat({ zoneID, phase, routeKey }, "|"),
+      zoneID = zoneID,
+      zone = zones[zoneID],
+      phase = phase,
+      questID = quest.questID,
+      quest = title,
+      taskKind = task.kind,
+      statusText = statusText,
+      location = hasLocation and location or "NO LOCATION",
+      hasLocation = hasLocation == true,
+      progress = taskProgressText(task),
+      level = taskLevelText(task),
+      requirements = taskRequirementsText(task),
+      plannerDetails = taskDetailsText(task),
+      plannerTask = task,
+    }
+    prepZones[zoneID] = zones[zoneID]
+  end
+
+  for _, quest in pairs(quests) do
+    local incomingWorkZones = {}
+    for workZoneID in pairs(quest.objectiveZones) do
+      for pickupZoneID in pairs(quest.pickupZones) do
+        if pickupZoneID ~= workZoneID then
+          incomingWorkZones[workZoneID] = true
+          break
+        end
+      end
+    end
+    for _, entry in ipairs(quest.tasks) do
+      local task = entry.task
+      if task.kind == "availableQuest" then
+        for workZoneID in pairs(incomingWorkZones) do
+          for pickupZoneID in pairs(entry.zones) do
+            if pickupZoneID ~= workZoneID then
+              addRow(quest, task, workZoneID, "Pick up before arrival")
+              break
+            end
+          end
+        end
+      elseif task.kind == "objective" then
+        for zoneID in pairs(entry.zones) do
+          if incomingWorkZones[zoneID] then addRow(quest, task, zoneID, "Do here") end
+        end
+      end
+    end
+  end
+
+  local zoneOptions = { { id = "all", label = "All zones" } }
+  local zoneIDs = {}
+  for zoneID in pairs(prepZones) do zoneIDs[#zoneIDs + 1] = zoneID end
+  table.sort(zoneIDs, function(first, second)
+    local firstName, secondName =
+      tostring(prepZones[first]):lower(), tostring(prepZones[second]):lower()
+    if firstName == secondName then return first < second end
+    return firstName < secondName
+  end)
+  for _, zoneID in ipairs(zoneIDs) do
+    zoneOptions[#zoneOptions + 1] = { id = zoneID, label = prepZones[zoneID] }
+  end
+  table.sort(rows, function(first, second)
+    if first.zone:lower() ~= second.zone:lower() then
+      return first.zone:lower() < second.zone:lower()
+    end
+    if phaseOrder[first.phase] ~= phaseOrder[second.phase] then
+      return phaseOrder[first.phase] < phaseOrder[second.phase]
+    end
+    local firstQuest, secondQuest = first.quest:lower(), second.quest:lower()
+    if firstQuest ~= secondQuest then return firstQuest < secondQuest end
+    return first.taskID < second.taskID
+  end)
+  return rows, zoneOptions
+end
+
 local function plannerRowsByTab(snapshot)
   if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
     return nil, "The planner task snapshot is unavailable."
   end
-  local rows = { flight = {}, quests = {}, skills = {} }
+  local rows = { flight = {}, quests = {}, zonePrep = {}, abandon = {}, skills = {} }
   local seenTaskIDs, sourceOrder = {}, 0
   local function addTasks(tasks, conditional)
     for _, task in ipairs(tasks or {}) do
@@ -2441,7 +2947,7 @@ local function plannerRowsByTab(snapshot)
       if type(taskID) ~= "string" or taskID == "" then
         taskID = table.concat({
           task.kind,
-          tostring(task.questID or task.flightPathID or task.name or sourceOrder),
+          tostring(task.questID or task.name or sourceOrder),
         }, ":")
       end
       if not seenTaskIDs[taskID] then
@@ -2451,16 +2957,10 @@ local function plannerRowsByTab(snapshot)
         if (task.kind == "objective" or task.kind == "craftReagent" or task.kind == "craft")
           and task.questTitle and task.objectiveText then
           title = task.title or (task.questTitle .. ": " .. task.objectiveText)
-        elseif task.kind == "bookPickup" then
-          title = "Pick up: " .. tostring(task.bookName or task.questTitle or "Library book")
-        elseif task.kind == "bookTurnIn" then
-          title = "Turn in: " .. tostring(task.bookName or task.questTitle or "Library book")
         elseif task.kind == "turnin" then
           title = "Turn in: " .. tostring(task.questTitle or task.name or title)
         elseif task.kind == "availableQuest" then
           title = "Accept: " .. tostring(task.questTitle or task.name or title)
-        elseif task.kind == "flightPath" then
-          title = "Discover flight path: " .. tostring(task.questTitle or task.name or title)
         end
         local routeAnalysis = ToDo.RouteAnalysis
         local location, hasLocation
@@ -2477,9 +2977,8 @@ local function plannerRowsByTab(snapshot)
             or "Conditional"
         end
         rows[tabID][#rows[tabID] + 1] = {
-          id = task.flightPathID,
           taskID = taskID,
-          questID = task.questID or task.bookQuestID,
+          questID = task.questID,
           quest = title,
           taskKind = task.kind,
           statusText = statusText,
@@ -2500,7 +2999,11 @@ local function plannerRowsByTab(snapshot)
   if not added then return nil, addError end
   added, addError = addTasks(snapshot.conditionalTasks, true)
   if not added then return nil, addError end
-  for _, tabRows in pairs(rows) do
+  local routeAnalysis = ToDo.RouteAnalysis
+  rows.zonePrep, rows.zonePrepZones = Explorer.BuildZonePrepRows(snapshot,
+    type(routeAnalysis) == "table" and routeAnalysis.TaskZoneName)
+  for _, tabID in ipairs({ "flight", "quests", "skills" }) do
+    local tabRows = rows[tabID]
     table.sort(tabRows, function(first, second)
       if first.hasLocation ~= second.hasLocation then
         return not first.hasLocation
@@ -2533,7 +3036,7 @@ local function plannerRowsByTab(snapshot)
         statusText = "No objective progress",
         location = string.format("%s: %.0f yd from %s", candidate.starter,
           candidate.distance, candidate.nearbyTask),
-        plannerDetails = "The route keeps this quest. If you abandon it, Target Goals are updated and the route must be rebuilt.",
+        plannerDetails = "The route keeps this quest. If you abandon it, planning inputs are updated and the path must be rebuilt.",
       }
     end
     if not recommendations or #recommendations == 0 then
@@ -2555,13 +3058,62 @@ local function plannerRowsByTab(snapshot)
       }
     end
   end
+  if not rows.recommendationsEnabled then
+    rows.abandon[1] = {
+      taskID = "abandon-unavailable",
+      quest = "Abandon suggestions require Complete all tasks.",
+      statusText = "Unavailable",
+      plannerDetails = "Load tasks with the Complete all tasks target to identify mandatory nearby work.",
+    }
+  elseif not rows.recommendationsAvailable then
+    rows.abandon[1] = {
+      taskID = "abandon-error",
+      quest = "Could not evaluate abandon suggestions.",
+      statusText = "Unavailable",
+      plannerDetails = recommendationWarning or "Recommendation data is unavailable.",
+    }
+  elseif #recommendations == 0 then
+    rows.abandon[1] = {
+      taskID = "abandon-none",
+      quest = "No eligible nearby quests found.",
+      statusText = "No matches",
+      plannerDetails = "No accepted quest with confirmed zero progress has a pickup within the configured radius of another logged quest's objective or hand-in.",
+    }
+  else
+    for _, candidate in ipairs(recommendations) do
+      local nearbyKind = candidate.nearbyTaskKind == "turnin" and "hand-in" or "objective"
+      local nearbyQuestID = tonumber(candidate.nearbyQuestID)
+      local nearbyQuest = candidate.nearbyTask or "another logged quest"
+      local nearbyQuestLevel = abandonQuestLevelText(candidate.nearbyQuestLevel)
+      local nearbyDescription = nearbyKind .. " for " .. nearbyQuest
+        .. " (" .. nearbyQuestLevel
+        .. (nearbyQuestID and ("; #" .. tostring(nearbyQuestID)) or "") .. ")"
+      rows.abandon[#rows.abandon + 1] = {
+        taskID = "abandon:" .. tostring(candidate.questID),
+        questID = candidate.questID,
+        abandonQuestID = candidate.questID,
+        quest = tostring(candidate.title) .. " ("
+          .. abandonQuestLevelText(candidate.questLevel) .. ")",
+        taskKind = "Abandon?",
+        statusText = "No objective progress",
+        location = string.format("%s: %.0f yd from %s",
+          candidate.starter, candidate.distance, nearbyDescription),
+        plannerDetails = "Pickup is within the configured radius of logged quest work. Quest levels are not compared.",
+        abandonDetails = "No objective progress. Nearby " .. nearbyDescription
+          .. " is " .. string.format("%.0f yd", candidate.distance)
+          .. " from this pickup. Abandoning may lose quest items; confirmation is required.",
+      }
+    end
+  end
   return rows
 end
 
-local function acquireRowFrame(slot)
-  local rowFrame = rowFrames[slot]
+local function acquireRowFrame(slot, targetWindow, framePool)
+  targetWindow = targetWindow or window
+  framePool = framePool or rowFrames
+  local rowFrame = framePool[slot]
   if rowFrame then return rowFrame end
-  rowFrame = CreateFrame("Frame", nil, window.content)
+  rowFrame = CreateFrame("Frame", nil, targetWindow.content)
   rowFrame.bg = rowFrame:CreateTexture(nil, "BACKGROUND")
   rowFrame.bg:SetAllPoints()
   rowFrame.cells = {}
@@ -2579,37 +3131,44 @@ local function acquireRowFrame(slot)
     if button ~= "RightButton" then return end
     local menu = ToDo.TaskContextMenu
     if type(menu) ~= "table" or type(menu.Open) ~= "function" then
-      window.status:SetText("The task context menu is unavailable.")
+      targetWindow.status:SetText("The task context menu is unavailable.")
       return
     end
     menu.Open(self, self.plannerTask, function(message)
-      window.status:SetText(message)
+      targetWindow.status:SetText(message)
     end)
   end)
-  rowFrames[slot] = rowFrame
+  framePool[slot] = rowFrame
   return rowFrame
 end
 
-local function layoutVisibleRows()
-  if not window then return end
-  local rows = visibleList.rows
-  local offset = tonumber((window.scroll.GetVerticalScroll
-    and window.scroll:GetVerticalScroll())) or 0
-  local viewHeight = tonumber((window.scroll:GetHeight()))
+local function layoutRows(targetWindow, rows, columns, layout, framePool, isZonePrepCard)
+  if not targetWindow then return end
+  local rowHeight = isZonePrepCard and ZONE_PREP_CARD_HEIGHT or ROW_HEIGHT
+  local rowStride = isZonePrepCard
+    and ZONE_PREP_CARD_HEIGHT + ZONE_PREP_CARD_GAP or ROW_HEIGHT
+  local offset = tonumber((targetWindow.scroll.GetVerticalScroll
+    and targetWindow.scroll:GetVerticalScroll())) or 0
+  local viewHeight = tonumber((targetWindow.scroll:GetHeight()))
   if not viewHeight or viewHeight <= 0 then viewHeight = FALLBACK_VIEW_HEIGHT end
-  local first = math.max(1, math.floor(offset / ROW_HEIGHT) + 1)
+  local first = math.max(1, math.floor(offset / rowStride) + 1)
   local last = math.min(#rows, first + MAX_VISIBLE_ROWS - 1,
-    math.ceil((offset + viewHeight) / ROW_HEIGHT))
+    math.ceil((offset + viewHeight) / rowStride))
   local slot = 0
   for index = first, last do
     slot = slot + 1
-    local rowFrame = acquireRowFrame(slot)
+    local rowFrame = acquireRowFrame(slot, targetWindow, framePool)
     local row = rows[index]
-    updateRowFrame(rowFrame, index, row, visibleList.columns, visibleList.layout,
-      (index - 1) * ROW_HEIGHT)
+    updateRowFrame(rowFrame, index, row, columns, layout,
+      (index - 1) * rowStride, rowHeight, targetWindow, isZonePrepCard)
     rowFrame.plannerTask = row.plannerTask
   end
-  for index = slot + 1, #rowFrames do rowFrames[index]:Hide() end
+  for index = slot + 1, #framePool do framePool[index]:Hide() end
+end
+
+local function layoutVisibleRows()
+  layoutRows(window, visibleList.rows, visibleList.columns, visibleList.layout,
+    rowFrames, false)
 end
 
 local function setPlannerRowsError(rowsError)
@@ -2617,8 +3176,10 @@ local function setPlannerRowsError(rowsError)
   plannerInputSnapshot = nil
   pendingRowsSnapshot = nil
   lastWarning = nil
-  lastError = rowsError
+  lastError = tostring(rowsError or "The planner task snapshot is unavailable.")
+  lastErrorLogged = logLoadError("Task Explorer load error", lastError)
   lastRefreshedAt = nil
+  if renderAuxiliaryWindows then renderAuxiliaryWindows() end
 end
 
 local function profileFlightRows(profile)
@@ -3002,9 +3563,18 @@ local function renderFlightPage()
     card:Show()
   end
   if snapshotError and window.flightError then
-    window.flightError:SetText(tostring(snapshotError))
+    local detail = tostring(snapshotError)
+    if detail ~= lastFlightError then
+      lastFlightError = detail
+      lastFlightErrorLogged = logLoadError("Flight-path snapshot error", detail)
+    end
+    window.flightError:SetText(lastFlightErrorLogged
+      and "Flight-path data unavailable. See /todotracker log."
+      or "Flight-path data unavailable; diagnostic logging is unavailable.")
     window.flightError:Show()
   elseif window.flightError then
+    lastFlightError = nil
+    lastFlightErrorLogged = nil
     window.flightError:Hide()
   end
 end
@@ -3019,6 +3589,9 @@ render = function()
   end
   updateTabs()
   updateGoalFilters()
+  if type(Explorer.RefreshSettings) == "function" then
+    Explorer.RefreshSettings()
+  end
   if activeTab == "flight" then
     renderFlightPage()
     return
@@ -3027,16 +3600,25 @@ render = function()
     updatePlanStatus()
     return
   end
+  if activeTab == "general" or activeTab == "nav" or activeTab == "debug" then
+    updatePlanStatus()
+    return
+  end
   local isQuestPage = activeTab == "quests"
   window.questSearchLabel:Hide()
   window.questSearch:Hide()
   window.questSearch:ClearFocus()
   window.status:ClearAllPoints()
-  window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
+  if isQuestPage then
+    window.status:SetPoint("LEFT", window.refreshButton, "RIGHT", 8, 0)
+  else
+    window.status:SetPoint("TOPLEFT", window.sourceNote, "BOTTOMLEFT", 0, -4)
+  end
   window.status:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.columnHeader:ClearAllPoints()
   window.columnHeader:SetPoint("TOPLEFT", window.status, "BOTTOMLEFT", 0, -6)
   window.columnHeader:SetPoint("TOPRIGHT", window, "TOPRIGHT", -28, 0)
+  window.columnHeader:Show()
   window.scroll:ClearAllPoints()
   window.scroll:SetPoint("TOPLEFT", window.columnHeader, "BOTTOMLEFT", 0, -4)
   window.scroll:SetPoint(
@@ -3044,50 +3626,42 @@ render = function()
   local columns = TAB_COLUMNS[activeTab]
   local layout = layoutColumns(columns)
   updateColumnHeaders(columns, layout)
-  window.sourceNote:SetText(TAB_SOURCE_NOTES[activeTab])
-  window.sourceNote:Show()
+  local sourceNote = TAB_SOURCE_NOTES[activeTab]
+  window.sourceNote:SetText(sourceNote or "")
+  window.sourceNote:SetShown(sourceNote ~= nil)
   window.refreshButton:SetText(plannerRows and "Reload tasks" or "Load tasks")
   if not plannerRows then
-    window.abandonButton:SetText("Abandons: load tasks")
-    window.abandonButton:Disable()
     visibleList = { rows = {} }
     for _, rowFrame in ipairs(rowFrames) do rowFrame:Hide() end
-    window.entryStatusText = lastError and ("Could not load planner tasks: "
-      .. tostring(lastError)) or "Planner tasks have not been loaded."
+    window.entryStatusText = lastError and loadErrorStatus(
+      "planner tasks", lastErrorLogged) or "Planner tasks have not been loaded."
     updatePlanStatus()
     window.empty:SetText(lastError and window.entryStatusText
       or "Click Load tasks to prepare the current filtered tasks for the planner.")
     window.empty:Show()
     window.content:SetHeight(1)
+    if isQuestPage then
+      window.columnHeader:Hide()
+      window.scroll:Hide()
+    end
     return
   end
 
   local lastRows = plannerRows[activeTab] or {}
-  local displayRows = isQuestPage and filterQuestRows(lastRows, questSearchText) or lastRows
-  local displayTaskCount = #displayRows
+  local displayRows
+  if isQuestPage then
+    displayRows = filterQuestRows(lastRows, questSearchText)
+  else
+    displayRows = lastRows
+  end
   local plannerInputs = ToDo.RoutePlannerInputSnapshot
   local snapshotStale = plannerSnapshotDirty or plannerSnapshotLoading
     or type(plannerInputs) == "table" and plannerInputs.staleReason
-  if snapshotStale then
-    window.abandonButton:SetText("Abandons: reload tasks")
-    window.abandonButton:Disable()
-  elseif not plannerRows.recommendationsEnabled then
-    window.abandonButton:SetText("Abandons: all-tasks only")
-    window.abandonButton:Disable()
-  else
-    local label = not plannerRows.recommendationsAvailable and "unavailable"
-      or plannerRows.recommendationCount == 0 and "none"
-      or tostring(plannerRows.recommendationCount) .. " suggested"
-    if plannerRows.recommendationWarning then label = label .. " (warning)" end
-    window.abandonButton:SetText("Abandons: " .. label)
-    window.abandonButton:Enable()
-  end
   if isQuestPage and not snapshotStale and not questSearchText:match("%S")
-    and (#plannerRows.recommendations > 0 or #(plannerRows.excluded or {}) > 0) then
+    and #(plannerRows.excluded or {}) > 0 then
     local combined = {}
     for _, row in ipairs(displayRows) do combined[#combined + 1] = row end
     for _, row in ipairs(plannerRows.excluded or {}) do combined[#combined + 1] = row end
-    for _, row in ipairs(plannerRows.recommendations) do combined[#combined + 1] = row end
     displayRows = combined
   end
 
@@ -3113,30 +3687,52 @@ render = function()
   else
     window.empty:Hide()
   end
+  local entryLabel = "planner tasks"
   local entryCount = isQuestPage and questSearchText:match("%S")
-    and (tostring(displayTaskCount) .. " of " .. tostring(#lastRows) .. " planner tasks")
-    or (tostring(displayTaskCount) .. " planner tasks")
+    and (tostring(#displayRows) .. " of " .. tostring(#lastRows) .. " " .. entryLabel)
+    or (tostring(#displayRows) .. " " .. entryLabel)
   window.entryStatusText = entryCount
     .. (lastWarning and ("; " .. lastWarning) or "")
     .. (plannerRows.recommendationWarning
       and ("; " .. plannerRows.recommendationWarning) or "")
     .. (type(lastRefreshedAt) == "string" and lastRefreshedAt ~= ""
       and ("; refreshed " .. lastRefreshedAt) or "")
+  if isQuestPage then
+    window.columnHeader:Hide()
+    window.scroll:Hide()
+  end
   updatePlanStatus()
 end
 
--- Event reconciliation republishes the snapshot often; rows for a hidden
--- explorer are built when it is next shown.
-function Explorer.UsePlannerInputSnapshot(snapshot)
+-- Event reconciliation republishes snapshots often; defer row building until
+-- the main explorer or an auxiliary window is visible.
+function Explorer.UsePlannerInputSnapshot(snapshot, timings)
+  local timingStartedAt = type(timings) == "table"
+    and ToDo.RouteEventTraceState.NowMilliseconds()
+  local rowsStartedAt = type(timings) == "table"
+    and ToDo.RouteEventTraceState.NowMilliseconds()
   local rows, rowsError
   if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
     rowsError = "The planner task snapshot is unavailable."
-  elseif window and window:IsShown() then
+  elseif (window and window:IsShown()) or hasVisibleAuxiliaryWindow() then
     rows, rowsError = plannerRowsByTab(snapshot)
+  end
+  if type(timings) == "table" then
+    timings.explorerRowsMs =
+      ToDo.RouteEventTraceState.NowMilliseconds() - rowsStartedAt
   end
   if rowsError then
     setPlannerRowsError(rowsError)
+    local renderStartedAt = type(timings) == "table"
+      and ToDo.RouteEventTraceState.NowMilliseconds()
     if window then render() end
+    if renderAuxiliaryWindows then renderAuxiliaryWindows() end
+    if type(timings) == "table" then
+      timings.explorerRenderMs =
+        ToDo.RouteEventTraceState.NowMilliseconds() - renderStartedAt
+      timings.explorerTotalMs =
+        ToDo.RouteEventTraceState.NowMilliseconds() - timingStartedAt
+    end
     return false, rowsError
   end
   if rows then
@@ -3160,8 +3756,18 @@ function Explorer.UsePlannerInputSnapshot(snapshot)
   end
   lastWarning = #warnings > 0 and table.concat(warnings, " ") or nil
   lastError = nil
+  lastErrorLogged = nil
   lastRefreshedAt = type(date) == "function" and date("%H:%M:%S") or ""
+  local renderStartedAt = type(timings) == "table"
+    and ToDo.RouteEventTraceState.NowMilliseconds()
   if window then render() end
+  if renderAuxiliaryWindows then renderAuxiliaryWindows() end
+  if type(timings) == "table" then
+    timings.explorerRenderMs =
+      ToDo.RouteEventTraceState.NowMilliseconds() - renderStartedAt
+    timings.explorerTotalMs =
+      ToDo.RouteEventTraceState.NowMilliseconds() - timingStartedAt
+  end
   return true
 end
 
@@ -3176,7 +3782,7 @@ function Explorer.MarkPlannerInputsDirty(reason)
   if buildState.active
     and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
     routeAnalysis.CancelBuildForSettingsChange(
-      "Target Goals changed. Reload tasks, then build a new route.")
+      "Planning settings changed. Reload tasks, then select Path to rebuild the route.")
   end
   local staleness = ToDo.RouteStaleness
   if type(staleness) == "table" and type(staleness.Mark) == "function" then
@@ -3190,6 +3796,7 @@ function Explorer.MarkPlannerInputsDirty(reason)
       render()
     end
   end
+  if renderAuxiliaryWindows then renderAuxiliaryWindows() end
 end
 
 loadPlannerTasks = function(buildAfterLoad)
@@ -3206,19 +3813,19 @@ loadPlannerTasks = function(buildAfterLoad)
     and routeAnalysis.GetBuildState() or {}
   if buildState.active then
     if not buildState.paused and not buildState.cancelRequested then
-      window.status:SetText("Pause the route build before reloading Target Goals.")
+      window.status:SetText("Pause the route build before reloading tasks.")
       return
     end
     if buildState.paused and not buildState.pauseRequested
       and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
       routeAnalysis.CancelBuildForSettingsChange(
-        "Reloading Target Goals. Build a new route when tasks are loaded.")
+        "Reloading tasks. Select Path to build a route when loading is complete.")
       buildState = routeAnalysis.GetBuildState()
     end
     if buildState.active then
       -- The worker may not stop synchronously (for example, in combat).
       window.status:SetText(
-        "Stopping the paused route build before reloading Target Goals...")
+        "Stopping the paused route build before reloading tasks...")
       ToDo.Ports.After(0.25, function() loadPlannerTasks(buildAfterLoad) end)
       return
     end
@@ -3226,18 +3833,20 @@ loadPlannerTasks = function(buildAfterLoad)
   plannerSnapshotLoadGeneration = plannerSnapshotLoadGeneration + 1
   local generation = plannerSnapshotLoadGeneration
   plannerSnapshotLoading = true
-  plannerSnapshotLoadProgress = "Preparing Target Goals..."
+  plannerSnapshotLoadProgress = "Preparing planner inputs..."
   lastError = nil
+  lastErrorLogged = nil
   updatePlanStatus()
 
   local started, loadError = routeAnalysis.BeginBuildPlannerInputSnapshot(
     function(progress)
       if generation ~= plannerSnapshotLoadGeneration then return end
       plannerSnapshotLoadProgress = type(progress) == "string" and progress ~= ""
-        and ("Loading Target Goals: " .. progress) or "Loading Target Goals..."
+        and ("Loading tasks: " .. progress) or "Loading tasks..."
       if window and window.status then
         window.status:SetText(plannerSnapshotLoadProgress)
       end
+      if renderAuxiliaryWindows then renderAuxiliaryWindows() end
     end,
     function(snapshot, snapshotError)
       if generation ~= plannerSnapshotLoadGeneration then return end
@@ -3246,6 +3855,7 @@ loadPlannerTasks = function(buildAfterLoad)
       if type(snapshot) ~= "table" then
         setPlannerRowsError(snapshotError or "The planner did not return a task snapshot.")
         render()
+        if renderAuxiliaryWindows then renderAuxiliaryWindows() end
         return
       end
       plannerSnapshotDirty = false
@@ -3253,18 +3863,25 @@ loadPlannerTasks = function(buildAfterLoad)
       if buildAfterLoad and not plannerSnapshotDirty then
         local built, buildError = routeAnalysis.BuildRoute(snapshot)
         if built == false and window and window.status then
-          window.status:SetText(tostring(buildError or "Could not build from Target Goals."))
+          local detail = tostring(buildError or "Could not start the Path build.")
+          local logged = logLoadError("Task Explorer route build error", detail)
+          window.status:SetText(logged
+            and "Could not build the route. See /todotracker log."
+            or "Could not build the route; diagnostic logging is unavailable.")
         end
       elseif buildAfterLoad and window and window.status then
         window.status:SetText(
-          "Planner inputs changed while loading. Reload Target Goals before building.")
+          "Planner inputs changed while loading. Reload tasks before selecting Path.")
       end
+      if renderAuxiliaryWindows then renderAuxiliaryWindows() end
     end)
   if started == false then
     plannerSnapshotLoading = false
     plannerSnapshotLoadProgress = nil
-    lastError = tostring(loadError or "Could not start Target Goals loading.")
+    lastError = tostring(loadError or "Could not start task loading.")
+    lastErrorLogged = logLoadError("Task Explorer load error", lastError)
     render()
+    if renderAuxiliaryWindows then renderAuxiliaryWindows() end
   end
 end
 
@@ -3406,18 +4023,21 @@ local function createSelectionDropdown(parent, modes, width, onSelect)
     UIDropDownMenu_Initialize(dropdown, function()
       for _, mode in ipairs(modes) do
         local info = UIDropDownMenu_CreateInfo()
+        local value = mode.id or mode.seconds
         info.text = mode.label
-        info.value = mode.id or mode.seconds
+        info.value = value
         info.func = function()
-          onSelect(info.value)
+          dropdown:SetSelection(value)
+          onSelect(value)
         end
-        info.checked = dropdown.selectedValue == info.value
+        info.checked = dropdown.selectedValue == value
         UIDropDownMenu_AddButton(info)
       end
     end)
   end
   function dropdown:SetSelection(value)
     self.selectedValue = value
+    self.selectedLabel = nil
     for _, mode in ipairs(modes) do
       if (mode.id or mode.seconds) == value then
         self.selectedLabel = mode.label
@@ -3426,6 +4046,289 @@ local function createSelectionDropdown(parent, modes, width, onSelect)
     end
     if type(UIDropDownMenu_SetSelectedValue) == "function" then
       UIDropDownMenu_SetSelectedValue(self, value)
+    end
+    if type(UIDropDownMenu_SetText) == "function" then
+      UIDropDownMenu_SetText(self, self.selectedLabel or "")
+    end
+  end
+  function dropdown:SetModes(value)
+    if type(value) ~= "table" then return false end
+    modes = value
+    local found = false
+    for _, mode in ipairs(modes) do
+      if (mode.id or mode.seconds) == self.selectedValue then
+        found = true
+        break
+      end
+    end
+    if not found then self:SetSelection(modes[1] and (modes[1].id or modes[1].seconds)) end
+    return true
+  end
+  function dropdown:SetSelectionEnabled(enabled)
+    local setEnabled
+    if enabled then setEnabled = UIDropDownMenu_EnableDropDown
+    else setEnabled = UIDropDownMenu_DisableDropDown end
+    if type(setEnabled) == "function" then
+      setEnabled(self)
+    elseif type(self.Button) == "table" or type(self.Button) == "userdata" then
+      if enabled and type(self.Button.Enable) == "function" then
+        self.Button:Enable()
+      elseif not enabled and type(self.Button.Disable) == "function" then
+        self.Button:Disable()
+      end
+    elseif enabled and type(self.Enable) == "function" then
+      self:Enable()
+    elseif not enabled and type(self.Disable) == "function" then
+      self:Disable()
+    end
+  end
+  return dropdown
+end
+
+local function auxiliarySnapshotStale()
+  local inputs = ToDo.RoutePlannerInputSnapshot
+  return plannerSnapshotDirty or plannerSnapshotLoading
+    or type(inputs) == "table" and inputs.staleReason
+end
+
+local function renderAuxiliaryWindow(frame)
+  if not frame or not frame:IsShown() or not frame.content then return end
+  local zonePrep = frame.viewKind == "zonePrep"
+  local plannerInputs = ToDo.RoutePlannerInputSnapshot
+  local staleReason = type(plannerInputs) == "table" and plannerInputs.staleReason
+  if zonePrep then
+    local zoneOptions = plannerRows and plannerRows.zonePrepZones or zonePrepDropdownModes
+    frame.zoneDropdown:SetModes(zoneOptions)
+    frame.selectedZone = frame.zoneDropdown.selectedValue or "all"
+    frame.zoneDropdown:SetSelection(frame.selectedZone)
+    frame.zoneDropdown:SetSelectionEnabled(not plannerSnapshotLoading)
+  end
+  local allRows = plannerRows and plannerRows[frame.viewKind] or {}
+  local rows = {}
+  if not (frame.viewKind == "abandon" and auxiliarySnapshotStale()) then
+    for _, row in ipairs(allRows) do
+      if not zonePrep or frame.selectedZone == "all"
+        or row.zoneID == frame.selectedZone then
+        rows[#rows + 1] = row
+      end
+    end
+  end
+
+  frame.refreshButton:SetText(plannerSnapshotLoading and "Loading..." or "Reload tasks")
+  frame.refreshButton:SetEnabled(not plannerSnapshotLoading)
+  if plannerSnapshotLoading then
+    frame.status:SetText(plannerSnapshotLoadProgress or "Loading planner tasks...")
+  elseif not plannerRows then
+    frame.status:SetText(lastError and loadErrorStatus("planner tasks", lastErrorLogged)
+      or "Planner tasks have not been loaded.")
+  elseif auxiliarySnapshotStale() then
+    frame.status:SetText(plannerSnapshotDirtyReason or staleReason
+      or "Planner tasks are stale. Reload tasks to refresh this window.")
+  else
+    local label = zonePrep and "incoming zone-prep cards" or "abandon suggestions"
+    local detail = tostring(#rows) .. " " .. label
+    if lastWarning then detail = detail .. "; " .. lastWarning end
+    if frame.viewKind == "abandon" and plannerRows.recommendationWarning then
+      detail = detail .. "; " .. plannerRows.recommendationWarning
+    end
+    frame.status:SetText(detail)
+  end
+
+  local scrollTop
+  local columns, layout
+  if zonePrep then
+    frame.columnHeader:Hide()
+    frame.zoneLabel:Show()
+    frame.zoneDropdown:Show()
+    frame.zoneLabel:ClearAllPoints()
+    frame.zoneLabel:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -54)
+    frame.zoneDropdown:ClearAllPoints()
+    frame.zoneDropdown:SetPoint("LEFT", frame.zoneLabel, "RIGHT", 4, 0)
+    frame.status:ClearAllPoints()
+    frame.status:SetPoint("LEFT", frame.zoneDropdown, "RIGHT", 10, 0)
+    frame.status:SetPoint("RIGHT", frame, "RIGHT", -18, 0)
+    scrollTop = frame.status
+    columns, layout = {}, {}
+  else
+    frame.zoneLabel:Hide()
+    frame.zoneDropdown:Hide()
+    frame.status:ClearAllPoints()
+    frame.status:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -56)
+    frame.status:SetPoint("RIGHT", frame, "RIGHT", -18, 0)
+    frame.columnHeader:ClearAllPoints()
+    frame.columnHeader:SetPoint("TOPLEFT", frame.status, "BOTTOMLEFT", 0, -6)
+    frame.columnHeader:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -28, 0)
+    frame.columnHeader:SetHeight(22)
+    frame.columnHeader:Show()
+    columns = TAB_COLUMNS.abandon
+    layout = layoutColumns(columns, frame)
+    updateColumnHeaders(columns, layout, frame)
+    scrollTop = frame.columnHeader
+  end
+
+  frame.scroll:ClearAllPoints()
+  frame.scroll:SetPoint("TOPLEFT", scrollTop, "BOTTOMLEFT", 0, zonePrep and -8 or -4)
+  frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -28, 44)
+  local scrollWidth = tonumber(frame.scroll:GetWidth())
+  frame.content:SetWidth(scrollWidth and scrollWidth > 0
+    and scrollWidth or math.max(1, frame:GetWidth() - 48))
+  local rowStride = zonePrep and ZONE_PREP_CARD_HEIGHT + ZONE_PREP_CARD_GAP
+    or ROW_HEIGHT
+  frame.content:SetHeight(math.max(1, #rows * rowStride))
+  if frame.scroll.UpdateScrollChildRect then frame.scroll:UpdateScrollChildRect() end
+  local scrollRange = frame.scroll.GetVerticalScrollRange
+    and tonumber(frame.scroll:GetVerticalScrollRange())
+  local offset = frame.scroll.GetVerticalScroll
+    and tonumber(frame.scroll:GetVerticalScroll())
+  if scrollRange and offset and offset > scrollRange then
+    frame.scroll:SetVerticalScroll(scrollRange)
+  end
+  layoutRows(frame, rows, columns, layout, frame.rowFrames, zonePrep)
+  if #rows == 0 then
+    if frame.viewKind == "abandon" and auxiliarySnapshotStale() then
+      frame.empty:SetText("Abandon suggestions are stale. Reload tasks to refresh them.")
+    elseif not plannerRows then
+      frame.empty:SetText("Load planner tasks to view this window.")
+    else
+      frame.empty:SetText(zonePrep
+        and "No incoming quests with objectives in this zone."
+        or "No eligible nearby quests found.")
+    end
+    frame.empty:Show()
+  else
+    frame.empty:Hide()
+  end
+end
+
+renderAuxiliaryWindows = function()
+  for _, frame in pairs(auxiliaryWindows) do renderAuxiliaryWindow(frame) end
+end
+
+local function createAuxiliaryWindow(viewKind)
+  local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
+  local name = viewKind == "zonePrep"
+    and "ToDoTrackerZonePrepWindow" or "ToDoTrackerAbandonWindow"
+  local frame = CreateFrame("Frame", name, UIParent, template)
+  frame.viewKind = viewKind
+  frame.rowFrames = {}
+  frame.columnLabels = {}
+  frame.selectedZone = "all"
+  frame:SetSize(viewKind == "zonePrep" and 900 or 1060, 700)
+  frame:SetFrameStrata("DIALOG")
+  frame:SetClampedToScreen(true)
+  frame:SetMovable(true)
+  frame:EnableMouse(true)
+  createBackdrop(frame)
+  frame:SetPoint("CENTER", UIParent, "CENTER",
+    viewKind == "zonePrep" and -80 or 80, 0)
+
+  frame.header = CreateFrame("Frame", nil, frame)
+  frame.header:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -8)
+  frame.header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -8, -8)
+  frame.header:SetHeight(38)
+  frame.header:EnableMouse(true)
+  frame.header:RegisterForDrag("LeftButton")
+  frame.header:SetScript("OnDragStart", function() frame:StartMoving() end)
+  frame.header:SetScript("OnDragStop", function() frame:StopMovingOrSizing() end)
+  frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  frame.title:SetPoint("LEFT", frame.header, "LEFT", 10, 0)
+  frame.title:SetText(viewKind == "zonePrep" and "Zone Prep" or "Abandon Quests")
+  colorText(frame.title, { 0.45, 0.9, 0.8 })
+  frame.close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
+  frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -3, -3)
+
+  frame.zoneLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  frame.zoneLabel:SetText("Zone")
+  colorText(frame.zoneLabel, { 0.45, 0.9, 0.8 })
+  frame.zoneDropdown = createSelectionDropdown(
+    frame, zonePrepDropdownModes, 210, function(value)
+      frame.selectedZone = value or "all"
+      renderAuxiliaryWindow(frame)
+    end)
+  frame.zoneDropdown:SetSelection("all")
+
+  frame.status = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  frame.status:SetJustifyH("LEFT")
+  frame.status:SetWordWrap(true)
+  colorText(frame.status, { 0.7, 0.75, 0.8 })
+  frame.columnHeader = CreateFrame("Frame", nil, frame)
+  frame.columnLabels = {}
+  frame.scroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+  frame.content = CreateFrame("Frame", nil, frame.scroll)
+  frame.scroll:SetScrollChild(frame.content)
+  frame.empty = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  frame.empty:SetPoint("CENTER", frame, "CENTER", 0, -20)
+  frame.empty:SetTextColor(0.7, 0.75, 0.8)
+  frame.empty:Hide()
+  frame.refreshButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+  frame.refreshButton:SetSize(112, 24)
+  frame.refreshButton:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 16, 12)
+  frame.refreshButton:SetText("Reload tasks")
+  frame.refreshButton:SetScript("OnClick", function()
+    if not plannerSnapshotLoading then loadPlannerTasks(false) end
+  end)
+  frame.scroll:SetScript("OnVerticalScroll", function()
+    renderAuxiliaryWindow(frame)
+  end)
+  frame:SetScript("OnSizeChanged", function()
+    renderAuxiliaryWindow(frame)
+  end)
+  frame:SetScript("OnShow", function()
+    renderAuxiliaryWindow(frame)
+  end)
+  frame:Hide()
+  UISpecialFrames = UISpecialFrames or {}
+  UISpecialFrames[#UISpecialFrames + 1] = name
+  auxiliaryWindows[viewKind] = frame
+  return frame
+end
+
+local function openAuxiliaryWindow(viewKind)
+  if not window then createWindow() end
+  local frame = auxiliaryWindows[viewKind] or createAuxiliaryWindow(viewKind)
+  frame:Show()
+  frame:Raise()
+  local service = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(service) == "table" and type(service.Get) == "function"
+    and service.Get()
+  if type(snapshot) == "table" then
+    Explorer.UsePlannerInputSnapshot(snapshot)
+  elseif not plannerRows and not plannerSnapshotLoading then
+    loadPlannerTasks(false)
+  else
+    renderAuxiliaryWindow(frame)
+  end
+  return frame
+end
+
+function Explorer.OpenZonePrep()
+  return openAuxiliaryWindow("zonePrep")
+end
+
+function Explorer.OpenAbandons()
+  return openAuxiliaryWindow("abandon")
+end
+
+local function createMultiSelectionDropdown(parent, modes, width, onSelect)
+  local dropdown = CreateFrame("Frame", nil, parent, "UIDropDownMenuTemplate")
+  if type(UIDropDownMenu_SetWidth) == "function" then
+    UIDropDownMenu_SetWidth(dropdown, width)
+  end
+  function dropdown:SetSelections(value)
+    self.selectedValues = ToDo.RouteSettings.NormalizeQuestObjectiveSources(value)
+    local labels, selectedCount = {}, 0
+    for _, mode in ipairs(modes) do
+      if self.selectedValues[mode.id] then
+        selectedCount = selectedCount + 1
+        labels[#labels + 1] = mode.label
+      end
+    end
+    if selectedCount == #modes then
+      self.selectedLabel = "All sources"
+    elseif selectedCount == 0 then
+      self.selectedLabel = "No sources"
+    else
+      self.selectedLabel = table.concat(labels, ", ")
     end
     if type(UIDropDownMenu_SetText) == "function" then
       UIDropDownMenu_SetText(self, self.selectedLabel)
@@ -3449,10 +4352,36 @@ local function createSelectionDropdown(parent, modes, width, onSelect)
       self:Disable()
     end
   end
+  if type(UIDropDownMenu_Initialize) == "function" then
+    UIDropDownMenu_Initialize(dropdown, function(_, level)
+      if level and level ~= 1 then return end
+      for _, mode in ipairs(modes) do
+        local sourceID, sourceLabel = mode.id, mode.label
+        local info = UIDropDownMenu_CreateInfo()
+        info.text = sourceLabel
+        info.value = sourceID
+        info.isNotRadio = true
+        info.keepShownOnClick = true
+        info.checked = function()
+          return dropdown.selectedValues
+            and dropdown.selectedValues[sourceID] == true
+        end
+        info.func = function()
+          local selections = {}
+          for _, option in ipairs(modes) do
+            selections[option.id] = dropdown.selectedValues[option.id] == true
+          end
+          selections[sourceID] = not selections[sourceID]
+          if onSelect(selections) ~= false then dropdown:SetSelections(selections) end
+        end
+        UIDropDownMenu_AddButton(info, level or 1)
+      end
+    end)
+  end
   return dropdown
 end
 
-local function createWindow()
+createWindow = function()
   windowBuilding = true
   local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
   window = CreateFrame("Frame", "ToDoTrackerTaskExplorer", UIParent, template)
@@ -3481,21 +4410,19 @@ local function createWindow()
   window.header:SetScript("OnDragStop", function() window:StopMovingOrSizing() end)
   window.title = window:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
   window.title:SetPoint("LEFT", window.header, "LEFT", 10, 0)
-  window.title:SetText("Target Goals")
+  window.title:SetText("Settings")
   colorText(window.title, { 0.45, 0.9, 0.8 })
   window.close = CreateFrame("Button", nil, window, "UIPanelCloseButton")
   window.close:SetPoint("TOPRIGHT", window, "TOPRIGHT", -3, -3)
 
   window.tabs = {}
-  for index, tabID in ipairs(TAB_ORDER) do
+  local tabOffset = 14
+  for _, tabID in ipairs(TAB_ORDER) do
     local button = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-    local width = tabID == "skills" and 112 or 92
-    local offset = tabID == "flight" and 14
-      or tabID == "quests" and 112
-      or tabID == "skills" and 210
-      or 330
+    local width = tabID == "skills" and 112 or tabID == "general" and 100 or 92
     button:SetSize(width, 24)
-    button:SetPoint("TOPLEFT", window, "TOPLEFT", offset, -52)
+    button:SetPoint("TOPLEFT", window, "TOPLEFT", tabOffset, -52)
+    tabOffset = tabOffset + width + 4
     button:SetText(TAB_LABELS[tabID])
     button.label = button:GetFontString()
     button:SetScript("OnClick", function()
@@ -3504,6 +4431,121 @@ local function createWindow()
     end)
     window.tabs[tabID] = button
   end
+  window.generalSettingsPanel = CreateFrame("Frame", nil, window)
+  window.generalSettingsPanel:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 16, -84)
+  window.generalSettingsPanel:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 44)
+  window.generalSettingsPanel:Hide()
+  window.navSettingsPanel = CreateFrame("Frame", nil, window)
+  window.navSettingsPanel:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 16, -84)
+  window.navSettingsPanel:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 44)
+  window.navSettingsPanel:Hide()
+  window.routeSettingsPanel = CreateFrame("Frame", nil, window)
+  window.routeSettingsPanel:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 470, -84)
+  window.routeSettingsPanel:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 44)
+  window.routeSettingsPanel:Hide()
+  window.questSettingsPanel = CreateFrame("Frame", nil, window)
+  window.questSettingsPanel:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 470, -106)
+  window.questSettingsPanel:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 44)
+  window.questSettingsPanel:Hide()
+  window.debugSettingsPanel = CreateFrame("Frame", nil, window)
+  window.debugSettingsPanel:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 16, -84)
+  window.debugSettingsPanel:SetPoint(
+    "BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 44)
+  window.debugSettingsPanel:Hide()
+  window.taskListOrderingTimingHeading =
+    window.debugSettingsPanel:CreateFontString(
+      nil, "OVERLAY", "GameFontNormalSmall")
+  window.taskListOrderingTimingHeading:SetPoint(
+    "TOPLEFT", window.debugSettingsPanel, "TOPLEFT", 0, -8)
+  window.taskListOrderingTimingHeading:SetText("Task List ordering")
+  colorText(window.taskListOrderingTimingHeading, { 0.45, 0.9, 0.8 })
+  local function createTimingInput(label, x, setting, setter)
+    local text = window.debugSettingsPanel:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    text:SetPoint("TOPLEFT", window.debugSettingsPanel, "TOPLEFT", x, -34)
+    text:SetText(label)
+    local input = CreateFrame("EditBox", nil, window.debugSettingsPanel, "InputBoxTemplate")
+    input:SetAutoFocus(false)
+    input:SetNumeric(true)
+    input:SetMaxLetters(4)
+    input:SetSize(64, 22)
+    input:SetPoint("TOPLEFT", text, "BOTTOMLEFT", 0, -6)
+    local function commit(edit)
+      local routeAnalysis = ToDo.RouteAnalysis
+      local get = type(routeAnalysis) == "table"
+        and routeAnalysis.GetTaskListOrderingTimingSettings
+      if type(routeAnalysis) ~= "table" or type(setter) ~= "function"
+        or type(get) ~= "function" then
+        window.status:SetText("Task List ordering timing settings are unavailable.")
+        return false
+      end
+      local current = get()
+      if type(current) == "table" and tonumber(edit:GetText()) == current[setting] then
+        edit:SetText(tostring(current[setting]))
+        return true
+      end
+      local saved, result = setter(edit:GetText())
+      if saved ~= true then
+        window.status:SetText(tostring(result or "Could not update the timing setting."))
+        local latest = get()
+        if type(latest) == "table" then
+          edit:SetText(tostring(latest[setting]))
+        end
+        return false
+      end
+      edit:SetText(tostring(result))
+      window.status:SetText(label .. " set to " .. tostring(result) .. " ms.")
+      return true
+    end
+    input:SetScript("OnEnterPressed", function(edit)
+      commit(edit)
+      edit:ClearFocus()
+    end)
+    input:SetScript("OnEditFocusLost", commit)
+    input:SetScript("OnEscapePressed", function(edit)
+      local routeAnalysis = ToDo.RouteAnalysis
+      local get = type(routeAnalysis) == "table"
+        and routeAnalysis.GetTaskListOrderingTimingSettings
+      local current = type(get) == "function" and get()
+      if type(current) == "table" then
+        edit:SetText(tostring(current[setting]))
+      end
+      edit:ClearFocus()
+    end)
+    return input
+  end
+  window.taskListOrderingWorkBudgetInput = createTimingInput(
+    "Work budget per callback (ms)",
+    0,
+    "workBudgetMS",
+    ToDo.RouteAnalysis and ToDo.RouteAnalysis.SetTaskListOrderingWorkBudgetMS)
+  window.taskListOrderingTimerDelayInput = createTimingInput(
+    "Delay between callbacks (ms)",
+    484,
+    "timerDelayMS",
+    ToDo.RouteAnalysis and ToDo.RouteAnalysis.SetTaskListOrderingTimerDelayMS)
+  window.taskListOrderingTimingNote =
+    window.debugSettingsPanel:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+  window.taskListOrderingTimingNote:SetPoint(
+    "TOPLEFT", window.debugSettingsPanel, "TOPLEFT", 0, -88)
+  window.taskListOrderingTimingNote:SetWidth(900)
+  window.taskListOrderingTimingNote:SetHeight(32)
+  window.taskListOrderingTimingNote:SetJustifyH("LEFT")
+  window.taskListOrderingTimingNote:SetWordWrap(true)
+  window.taskListOrderingTimingNote:SetText(
+    "Ordering yields after its work budget, then waits for the configured delay. "
+      .. "Work budget: 1-100 ms (default 30). Delay: 0-1000 ms (default 0).")
+  colorText(window.taskListOrderingTimingNote, { 0.7, 0.75, 0.8 })
   window.allTasksRadio = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
   window.allTasksRadio:SetSize(22, 22)
   window.allTasksRadio:SetPoint("TOPLEFT", window, "TOPLEFT", 12, -79)
@@ -3591,9 +4633,25 @@ local function createWindow()
       return ToDo.RouteAnalysis.SetMinimumQuestXPPercent(percent)
     end)
   end)
+  window.questLogFilterCheck = CreateFrame(
+    "CheckButton", nil, window, "UICheckButtonTemplate")
+  window.questLogFilterCheck:SetSize(22, 22)
+  window.questLogFilterCheck:SetPoint("TOPLEFT", window, "TOPLEFT", 12, -150)
+  window.questLogFilterCheck.label = window.questLogFilterCheck:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.questLogFilterCheck.label:SetPoint(
+    "LEFT", window.questLogFilterCheck, "RIGHT", 1, 0)
+  window.questLogFilterCheck.label:SetJustifyH("LEFT")
+  window.questLogFilterCheck.label:SetText("Also apply to current quest log")
+  window.questLogFilterCheck:SetScript("OnClick", function(check)
+    markTargetGoalOptionsChanged(function()
+      return ToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog(
+        check:GetChecked() == true)
+    end)
+  end)
   window.targetDescription = window:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
-  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -158)
+  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -178)
   window.targetDescription:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.targetDescription:SetHeight(22)
   window.targetDescription:SetJustifyH("LEFT")
@@ -3601,13 +4659,13 @@ local function createWindow()
   colorText(window.targetDescription, { 0.7, 0.75, 0.8 })
   window.editHint = window:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
-  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -182)
+  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -202)
   window.editHint:SetPoint("RIGHT", window, "RIGHT", -18, 0)
   window.editHint:SetHeight(34)
   window.editHint:SetJustifyH("LEFT")
   window.editHint:SetWordWrap(true)
   window.editHint:SetText(
-    "You can change Target Goals during a build. Changes stop the current build; reload tasks and build again.")
+    "Planning options remain editable during a build. Changes stop the current build; reload tasks before selecting Path again.")
   colorText(window.editHint, { 0.45, 0.9, 0.8 })
   window.routeOptionsPanel = CreateFrame("Frame", nil, window)
   window.routeOptionsPanel:SetPoint(
@@ -3620,8 +4678,8 @@ local function createWindow()
     "TOPLEFT", window.routeOptionsPanel, "TOPLEFT", 16, -2)
   window.itemSourceHeading:SetText("Quest item sources")
   colorText(window.itemSourceHeading, { 0.45, 0.9, 0.8 })
-  window.itemSourceDropdown = createSelectionDropdown(
-    window.routeOptionsPanel, ToDo.RouteSettings.QuestObjectiveFallbacks, 240, function(value)
+  window.itemSourceDropdown = createMultiSelectionDropdown(
+    window.routeOptionsPanel, ToDo.RouteSettings.QuestObjectiveSourceModes, 240, function(value)
       markTargetGoalOptionsChanged(function()
         return ToDo.RouteAnalysis.SetQuestItemSources(value)
       end)
@@ -3642,7 +4700,7 @@ local function createWindow()
   window.buildRouteButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.buildRouteButton:SetSize(120, 24)
   window.buildRouteButton:SetPoint("BOTTOMRIGHT", window, "BOTTOMRIGHT", -16, 12)
-  window.buildRouteButton:SetText("Build route")
+  window.buildRouteButton:SetText("Pause")
   window.buildRouteButton:SetScript("OnClick", function()
     local routeAnalysis = ToDo.RouteAnalysis
     local buildState = type(routeAnalysis) == "table"
@@ -3659,27 +4717,22 @@ local function createWindow()
       end
       return
     end
-    if plannerSnapshotLoading then return end
-    local plannerInputs = ToDo.RoutePlannerInputSnapshot
-    if plannerSnapshotDirty or type(plannerInputs) == "table"
-      and type(plannerInputs.staleReason) == "string"
-      and plannerInputs.staleReason ~= "" then
-      loadPlannerTasks(true)
-      return
-    end
-    if type(routeAnalysis) ~= "table" or type(routeAnalysis.BuildRoute) ~= "function" then
-      window.status:SetText("Route building is unavailable.")
-      return
-    end
-    if type(plannerInputSnapshot) ~= "table" then
-      loadPlannerTasks(true)
-      return
-    end
-    local built, buildError = routeAnalysis.BuildRoute(plannerInputSnapshot)
-    if built == false then
-      window.status:SetText(tostring(buildError or "Could not build from Target Goals."))
-    end
+    window.status:SetText(
+      "Select Path in the Task List ordering menu to build the route.")
   end)
+  window.buildRouteButton:SetScript("OnEnter", function(self)
+    local routeAnalysis = ToDo.RouteAnalysis
+    local buildState = type(routeAnalysis) == "table"
+      and type(routeAnalysis.GetBuildState) == "function"
+      and routeAnalysis.GetBuildState() or {}
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine(buildState.paused and "Resume search" or "Pause search", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Pause or resume the active route search without reloading tasks.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.buildRouteButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.routingOptionsPanel = CreateFrame("Frame", nil, window)
   window.routingOptionsPanel:SetPoint(
     "TOPLEFT", window, "TOPLEFT", 16, -140)
@@ -3692,38 +4745,46 @@ local function createWindow()
     "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 16, -2)
   window.routingOptionsHeading:SetText("ROUTE OPTIONS")
   colorText(window.routingOptionsHeading, { 0.45, 0.9, 0.8 })
-  window.bestPlannerSummary = window.routingOptionsPanel:CreateFontString(
-    nil, "OVERLAY", "GameFontHighlightSmall")
-  window.bestPlannerSummary:SetPoint(
-    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 16, -30)
-  window.bestPlannerSummary:SetWidth(720)
-  window.bestPlannerSummary:SetJustifyH("LEFT")
-  window.bestPlannerSummary:SetJustifyV("TOP")
-  window.bestPlannerSummary:SetText(
-    "Using the offline-tested route search: objective-only grouping, depth-first search, "
-      .. "nearest-first candidates, no greedy seed, no hand-in delay penalty, exact "
-        .. "improvement checks. The nearest-first route is shown first; resume the "
-        .. "build to apply advanced optimization.")
-  colorText(window.bestPlannerSummary, { 0.82, 0.85, 0.88 })
-  window.abandonButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
-  window.abandonButton:SetSize(220, 24)
-  window.abandonButton:SetPoint("BOTTOMLEFT", window, "BOTTOMLEFT", 16, 12)
-  window.abandonButton:SetScript("OnClick", function()
-    local inputs = ToDo.RoutePlannerInputSnapshot
-    if not plannerRows or not plannerRows.recommendationsEnabled
-      or plannerSnapshotDirty or plannerSnapshotLoading
-      or type(inputs) == "table" and inputs.staleReason then return end
-    activeTab = "quests"
-      questSearchText = ""
-      window.questSearch:SetText("")
-      window.questSearch:ClearFocus()
+  window.improvePathToggle = CreateFrame(
+    "CheckButton", nil, window.routingOptionsPanel, "UICheckButtonTemplate")
+  window.improvePathToggle:SetSize(22, 22)
+  window.improvePathToggle:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -20)
+  window.improvePathToggle.label =
+    window.improvePathToggle:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.improvePathToggle.label:SetPoint(
+    "LEFT", window.improvePathToggle, "RIGHT", 1, 0)
+  window.improvePathToggle.label:SetJustifyH("LEFT")
+  window.improvePathToggle.label:SetWidth(160)
+  window.improvePathToggle.label:SetText("Auto-improve")
+  window.improvePathToggle:SetScript("OnClick", function(self)
+    local routeAnalysis = ToDo.RouteAnalysis
+    if type(routeAnalysis) ~= "table"
+      or type(routeAnalysis.SetAutoOptimize) ~= "function" then
+      self:SetChecked(currentTargetGoalOptions().autoOptimize == true)
+      window.status:SetText("Auto-improve controls are unavailable.")
+      return
+    end
+    local changed, changeError =
+      routeAnalysis.SetAutoOptimize(self:GetChecked() == true)
+    if changed == nil then
+      self:SetChecked(currentTargetGoalOptions().autoOptimize == true)
+      window.status:SetText(tostring(changeError or "Could not update Auto-improve."))
+      return
+    end
     render()
-      local offset = (#plannerRows.quests + #(plannerRows.excluded or {})) * ROW_HEIGHT
-      local range = window.scroll.GetVerticalScrollRange
-        and tonumber(window.scroll:GetVerticalScrollRange())
-      window.scroll:SetVerticalScroll(range and math.min(offset, range) or offset)
-      layoutVisibleRows()
   end)
+  window.improvePathToggle:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Auto-improve", 1, 1, 1)
+    GameTooltip:AddLine(
+      "On: keep searching for faster routes after the first goal-complete route. "
+        .. "Off: pause at the first solution. Use Pause/Resume in the Task Planner "
+          .. "to continue or pause the search at any time.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.improvePathToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.viewBlacklistButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.viewBlacklistButton:SetSize(108, 24)
   window.viewBlacklistButton:SetPoint("TOPRIGHT", window, "TOPRIGHT", -38, -52)
@@ -3738,14 +4799,21 @@ local function createWindow()
   window.loadAllButton:SetScript("OnClick", function()
     local catalog = ToDo.MasterDataCatalog
     if type(catalog) ~= "table" or type(catalog.Initialize) ~= "function" then
-      window.status:SetText("The master catalog loader is unavailable.")
+      local logged = logLoadError(
+        "Master catalog load error", "The master catalog loader is unavailable.")
+      window.status:SetText(logged
+        and "Master catalog loader unavailable. See /todotracker log."
+        or "Master catalog loader unavailable; diagnostic logging is unavailable.")
       return
     end
     window.loadAllButton:SetEnabled(false)
     window.loadAllButton:SetText("Loading...")
     local loaded, message = catalog.Initialize()
     if not loaded then
-      window.status:SetText("Catalog load failed: " .. tostring(message))
+      local logged = logLoadError("Master catalog load error", message)
+      window.status:SetText(logged
+        and "Catalog load failed. See /todotracker log."
+        or "Catalog load failed; diagnostic logging is unavailable.")
     else
       window.status:SetText("Catalogs loaded: " .. tostring(message))
       refresh()
@@ -3891,16 +4959,54 @@ function Explorer.Open()
   refresh()
 end
 
+function Explorer.GetSettingsContainer()
+  if not window then createWindow() end
+  if activeTab == "nav" then return window.navSettingsPanel end
+  if isRouteTab() then return window.routeSettingsPanel end
+  if activeTab == "quests" then return window.questSettingsPanel end
+  if activeTab == "debug" then return window.debugSettingsPanel end
+  if activeTab == "general" then return window.generalSettingsPanel end
+  return nil
+end
+
+function Explorer.GetActiveSettingsTab()
+  return activeTab
+end
+
+function Explorer.OpenSettings()
+  if not window then createWindow() end
+  activeTab = "general"
+  window:Show()
+  window:Raise()
+  refresh()
+end
+
+function Explorer.ToggleSettings()
+  if not window then createWindow() end
+  if window:IsShown() and activeTab == "general" then
+    window:Hide()
+    return
+  end
+  activeTab = "general"
+  window:Show()
+  window:Raise()
+  refresh()
+end
+
 function Explorer.Refresh()
   refresh()
 end
 
 function Explorer.UpdateRouteStatus()
   if window and window:IsShown() then render() else updatePlanStatus() end
+  if renderAuxiliaryWindows then renderAuxiliaryWindows() end
 end
 
 function Explorer.SelectTab(tabID)
-  if tabID ~= "route" and not TAB_COLUMNS[tabID] then
+  if tabID == "abandon" or tabID == "zonePrep" then
+    return false, "This view opens from the Task List."
+  end
+  if tabID ~= "route" and tabID ~= "general" and not TAB_COLUMNS[tabID] then
     return false, "Unknown Task Explorer tab: " .. tostring(tabID)
   end
   activeTab = tabID

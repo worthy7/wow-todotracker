@@ -7,10 +7,8 @@ ToDo.GoalSearchOrder = GoalSearchOrder
 local function goalMatchCount(stop, plan)
   local goalMatch = 0
   for _, goal in ipairs(plan.goals or {}) do
-    if (goal.type == ToDo.GoalModel.TYPE_QUEST
-        and tonumber(stop.questID) == tonumber(goal.target))
-      or (goal.type == ToDo.GoalModel.TYPE_BOOKS
-        and stop.kind == "bookTurnIn") then
+    if goal.type == ToDo.GoalModel.TYPE_QUEST
+      and tonumber(stop.questID) == tonumber(goal.target) then
       goalMatch = goalMatch + 1
     end
   end
@@ -19,6 +17,13 @@ end
 
 local function comparePriority(left, right)
   if left.seconds ~= right.seconds then return left.seconds < right.seconds end
+  if left.preferredRank or right.preferredRank then
+    local leftPreferredRank = left.preferredRank or math.huge
+    local rightPreferredRank = right.preferredRank or math.huge
+    if leftPreferredRank ~= rightPreferredRank then
+      return leftPreferredRank < rightPreferredRank
+    end
+  end
   if left.goalMatch ~= right.goalMatch then
     return left.goalMatch > right.goalMatch
   end
@@ -37,13 +42,21 @@ GoalSearchOrder.CompareGoalPriority = compareGoalPriority
 
 -- Returns the ranking entry for a usable estimate, or nil when the stop
 -- keeps route order after the ranked stops.
-function GoalSearchOrder.Priority(route, plan, index, seconds)
+function GoalSearchOrder.Priority(route, plan, index, seconds, preferredRanks)
   if type(seconds) ~= "number" or seconds < 0 or seconds >= math.huge then
     return nil
   end
   local stop = route[index]
+  local preferredRank = type(preferredRanks) == "table"
+    and preferredRanks[stop and stop.routeKey] or nil
   if not plan then
-    return { index = index, seconds = seconds, goalMatch = 0, xp = 0 }
+    return {
+      index = index,
+      seconds = seconds,
+      goalMatch = 0,
+      xp = 0,
+      preferredRank = preferredRank,
+    }
   end
   return {
     index = index,
@@ -51,6 +64,7 @@ function GoalSearchOrder.Priority(route, plan, index, seconds)
     goalMatch = goalMatchCount(stop, plan),
     xp = math.max(0, tonumber(stop.projectedXP)
       or tonumber(stop.questXPBase) or 0),
+    preferredRank = preferredRank,
   }
 end
 

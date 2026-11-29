@@ -384,18 +384,22 @@ function Projection.ProjectRoute(stops, initialState)
   end
   local state, stateError = Projection.CopyState(initialState)
   if not state then return nil, nil, nil, stateError end
-  local totalXP, byStop = 0, {}
+  local totalXP, byStop, traceByStop = 0, {}, {}
   for _, stop in ipairs(stops) do
+    local levelBefore, xpBefore = state.level, state.xp
+    local reward = 0
     if stop.kind == "objective" or stop.kind == "craftReagent" then
       local projected = projectMobObjective(stop, state)
       if projected then
-        totalXP = totalXP + projected.reward
+        reward = projected.reward
+        totalXP = totalXP + reward
         byStop[stop] = projected
       end
     elseif stop.kind == "xpGrind" then
       local projected = projectMobGrind(stop, state)
       if projected then
-        totalXP = totalXP + projected.reward
+        reward = projected.reward
+        totalXP = totalXP + reward
         byStop[stop] = projected
       end
     elseif stop.kind == "turnin" then
@@ -406,7 +410,6 @@ function Projection.ProjectRoute(stops, initialState)
           tostring(stop.questTitle or stop.questID or "unknown"))
       end
       local playerLevel = state.level
-      local reward = 0
       if stop.questXPBase > 0 then
         if not validInteger(stop.questXPLevel, 1, 100) then
           return nil, nil, nil, string.format(
@@ -427,8 +430,17 @@ function Projection.ProjectRoute(stops, initialState)
         levelAfter = state.level,
       }
     end
+    traceByStop[stop] = {
+      level = levelBefore,
+      xp = xpBefore,
+      xpToNextLevel = XP_TO_NEXT_LEVEL[levelBefore],
+      levelAfter = state.level,
+      xpAfter = state.xp,
+      xpToNextLevelAfter = XP_TO_NEXT_LEVEL[state.level],
+      reward = reward,
+    }
   end
-  return totalXP, state, byStop
+  return totalXP, state, byStop, nil, traceByStop
 end
 
 function Projection.FormatDetail(baseXP, questLevel, playerLevel, reward, levelAfter, assumed)
@@ -487,11 +499,12 @@ end
 
 function Projection.IsInstantItemSource(point)
   return type(point) == "table" and (point.itemSourceCategory == "auctionHouse"
-    or point.itemSourceCategory == "vendor")
+    or point.itemSourceCategory == "vendor"
+    or point.itemSourceCategory == "bank")
 end
 
 function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
-  local seconds, approximateCounts, dungeonKeys = 0, 0, {}
+  local seconds, approximateCounts = 0, 0
   local function addDetail(stop, detail)
     if not annotate then return end
     if type(stop.details) ~= "table" then stop.details = {} end
@@ -509,12 +522,8 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
     stop.details[#stop.details + 1] = detail
   end
   for _, stop in ipairs(stops or {}) do
-    if stop.kind == "dungeonEntry" then
-      local key = type(stop.routeKey) == "string" and stop.routeKey
-        or type(stop.dungeonName) == "string" and stop.dungeonName
-        or stop.questID
-      if key then dungeonKeys[key] = true end
-      if annotate then stop.estimatedTaskSeconds = 0 end
+    if stop.kind == "dungeonEntry" and annotate then
+      stop.estimatedTaskSeconds = 0
     end
   end
 
@@ -522,10 +531,6 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
     local activity = stop.objectiveTaskType
     if (stop.kind == "objective" or stop.kind == "craftReagent")
       and (activity == "kill" or activity == "collect") then
-      local insideDungeon = stop.dungeonRegionKey ~= nil
-      for _, key in ipairs(stop.requiredStopKeys or {}) do
-        if dungeonKeys[key] then insideDungeon = true; break end
-      end
       local duration, count, approximate, missingCount, expectedMobKills, dropRate
       local playerLevel = projectedLevelForStop(playerLevelOrByStop, stop)
       local levelMultiplier, averageMobLevel =
@@ -533,7 +538,7 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       local point = simulationPoint(stop)
       local instantPurchase = activity == "collect"
         and Projection.IsInstantItemSource(point)
-      if insideDungeon or instantPurchase then
+      if instantPurchase then
         duration = 0
       else
         local required = tonumber(stop.objectiveRequired)
@@ -581,10 +586,13 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
       if annotate then
         stop.estimatedTaskSeconds = duration
         if instantPurchase then
-          addDetail(stop, point.itemSourceCategory == "vendor"
+          local source = point.itemSourceCategory
+          addDetail(stop, source == "vendor"
             and "Estimated activity time: none (bought from a vendor)."
-            or "Estimated activity time: none (bought from the Auction House).")
-        elseif not insideDungeon then
+            or source == "bank"
+              and "Estimated activity time: none (retrieved from a bank)."
+              or "Estimated activity time: none (bought from the Auction House).")
+        else
           if missingCount then
             addDetail(stop,
               string.format(
@@ -652,11 +660,10 @@ function Projection.EstimateTaskSeconds(stops, annotate, playerLevelOrByStop)
   return seconds, approximateCounts
 end
 
-function Projection.EstimateStopTaskSeconds(stop, playerLevel, insideDungeon)
+function Projection.EstimateStopTaskSeconds(stop, playerLevel)
   if type(stop) ~= "table" then
     return nil, "A task stop is required to estimate activity time."
   end
-  if insideDungeon and stop.kind == "objective" then return 0 end
   if (stop.kind == "objective" or stop.kind == "craftReagent")
     and (stop.objectiveTaskType == "kill"
       or stop.objectiveTaskType == "collect")
@@ -671,11 +678,10 @@ function Projection.EstimateStopTaskSeconds(stop, playerLevel, insideDungeon)
   return 0
 end
 
-function Projection.EstimateTaskSecondsByPlayerLevel(stop, insideDungeon)
+function Projection.EstimateTaskSecondsByPlayerLevel(stop)
   local estimates = {}
   for playerLevel = 1, MAX_PLAYER_LEVEL do
-    local seconds, estimateError =
-      Projection.EstimateStopTaskSeconds(stop, playerLevel, insideDungeon)
+    local seconds, estimateError = Projection.EstimateStopTaskSeconds(stop, playerLevel)
     if not number(seconds) or seconds < 0 then
       return nil, estimateError or "The task duration estimate is invalid."
     end

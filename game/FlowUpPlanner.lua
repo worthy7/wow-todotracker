@@ -12,7 +12,6 @@ local GOAL_SEARCH_RESUME_DELAY = 0.01
 local DEAD_END_LOGGED_TASKS = 25
 ToDo.AvailableQuest = ToDo.AvailableQuest or {}
 local sourceDefaults = ToDo.RouteSettings.SourceDefaults
-local QUEST_OBJECTIVE_FALLBACKS = ToDo.RouteSettings.QuestObjectiveFallbacks
 local sourceTaskKinds = {
   classSkills = "classSkill",
 }
@@ -51,6 +50,7 @@ local StartSourceTaskCountRefresh
 local SetStatus
 local RenderOpenWindows
 local activePlannerInputSnapshotJob
+ToDo._taskListLoadJob = nil
 ToDo._nearestTaskListState = ToDo._nearestTaskListState or {}
 ToDo.RouteEventTraceState = ToDo.RouteEventTraceState or { pending = {} }
 local MAX_FLIGHT_PATH_LOG_ENTRIES = 120
@@ -90,6 +90,7 @@ local function PlannerSettingsSnapshot(settings)
   snapshot.goalSearchMinutes = nil
   snapshot.autoOptimize = nil
   snapshot.taskListOrdering = nil
+  snapshot.taskListResortAfterMovement = nil
   snapshot.window = nil
   snapshot.settingsWindow = nil
   snapshot.launcher = nil
@@ -105,11 +106,6 @@ end
 
 ToDo.GoalFilters.IsEnabled = function(id)
   if id == "flightPaths" then id = "flightPathsUndiscovered" end
-  local target = ToDo.PlanTarget.Normalize(db and db.planTarget)
-  if target.mode == ToDo.PlanTarget.REACH_LEVEL
-    and (id == "includeDungeons" or sourceDefaults[id] ~= nil) then
-    return true
-  end
   local selected = db and db.goalFilters
   if id == "includeDungeons" then return db and db.includeDungeons == true or false end
   return type(selected) == "table" and selected[id] == true or false
@@ -117,15 +113,7 @@ end
 ToDo.GoalFilters.GetExplorerOptions = function(tabID)
   local options = {
     quests = {
-      { id = "quests", label = "Quest objectives" },
       { id = "availableQuests", label = "Available quests" },
-      { id = "availableQuestNPC", label = "NPC starters" },
-      { id = "availableQuestMobDrops", label = "Mob drops" },
-      { id = "availableQuestOther", label = "Other starters" },
-      { id = "bookQuests", label = "Book quests" },
-      { id = "turnIns", label = "Quest turn-ins" },
-      { id = "pvpQuests", label = "PvP quests" },
-      { id = "includeDungeons", label = "Include dungeons" },
     },
     flight = {
       { id = "flightPathsUndiscovered", label = "Undiscovered flight paths" },
@@ -188,7 +176,7 @@ local function BlacklistedTask(task)
       and (list[spellID] ~= nil or list[tostring(spellID)] ~= nil)
   end
   local isBlacklisted = ToDo.AvailableQuest.IsBlacklisted
-  return isBlacklisted(task.questID) or isBlacklisted(task.bookQuestID)
+  return isBlacklisted(task.questID)
     or isBlacklisted(task.plannedForAvailableQuestID)
 end
 -- Running goal searches restart without blacklisted tasks when this changes.
@@ -198,14 +186,20 @@ local blacklistRevision = 0
 -- Un-blacklisting adds work that still needs planning.
 local function removeBlacklistedTasks(trigger, description, dirtyReason)
   if InvalidateSourceTaskCounts then InvalidateSourceTaskCounts() end
-  if activePlannerInputSnapshotJob
-    or not (type(ToDo.RouteActionIntegration) == "table"
-      and type(ToDo.RouteActionIntegration.RemoveTasks) == "function") then
+  local integration = ToDo.RouteActionIntegration
+  local canRemoveTasks = type(integration) == "table"
+    and type(integration.RemoveTasks) == "function"
+  if activePlannerInputSnapshotJob then
     MarkBlacklistInputsDirty(dirtyReason, trigger)
+  end
+  if not canRemoveTasks then
+    if not activePlannerInputSnapshotJob then
+      MarkBlacklistInputsDirty(dirtyReason, trigger)
+    end
     return
   end
   blacklistRevision = blacklistRevision + 1
-  ToDo.RouteActionIntegration.RemoveTasks(BlacklistedTask, trigger, description)
+  integration.RemoveTasks(BlacklistedTask, trigger, description)
 end
 local function questBlacklistChanged(questID, added)
   if type(ToDo.RouteSourceCache) == "table" then
@@ -271,28 +265,26 @@ local function FlightPathSourceID(stop)
 end
 ToDo.GoalFilters.HasAvailableQuestCategories = function()
   return ToDo.GoalFilters.IsEnabled("availableQuests")
-    and (ToDo.GoalFilters.IsEnabled("availableQuestNPC")
-      or ToDo.GoalFilters.IsEnabled("availableQuestMobDrops")
-      or ToDo.GoalFilters.IsEnabled("availableQuestOther")
-      or ToDo.GoalFilters.IsEnabled("bookQuests"))
 end
 ToDo.AvailableQuest.SelectedCategories = function()
   return {
-    npc = ToDo.GoalFilters.IsEnabled("availableQuestNPC"),
-    mobDrops = ToDo.GoalFilters.IsEnabled("availableQuestMobDrops"),
-    other = ToDo.GoalFilters.IsEnabled("availableQuestOther"),
-    bookQuests = ToDo.GoalFilters.IsEnabled("bookQuests"),
+    npc = true,
+    mobDrops = true,
+    other = true,
+    bookQuests = true,
   }
 end
 ToDo.GoalFilters.SetEnabled = function(id, enabled)
   if type(id) ~= "string" or type(enabled) ~= "boolean" then
     return nil, "A task filter ID and boolean state are required."
   end
+  local alwaysEnabledFilters = ToDo.RouteSettings.AlwaysEnabledGoalFilters
+  if id == "includeDungeons"
+    or type(alwaysEnabledFilters) == "table" and alwaysEnabledFilters[id] then
+    return nil, "Quest tasks and types are always loaded; use Task List filters to hide them."
+  end
   if not db or type(db.goalFilters) ~= "table" then
     return nil, "Task filters are not initialized."
-  end
-  if ToDo.PlanTarget.Normalize(db.planTarget).mode == ToDo.PlanTarget.REACH_LEVEL then
-    return nil, "Task-source filters are automatic for a reach-level target."
   end
   local changed = false
   if id == "includeDungeons" then
@@ -347,15 +339,14 @@ ToDo.GoalFilters.SetEnabled = function(id, enabled)
 end
 
 
-local function QuestObjectiveFallbackOption()
-  local selected = ToDo.RouteSettings.NormalizeQuestObjectiveFallback(db and db.questObjectiveFallback)
-  for _, option in ipairs(QUEST_OBJECTIVE_FALLBACKS) do
-    if option.id == selected then return option end
-  end
-  return QUEST_OBJECTIVE_FALLBACKS[1]
+local function QuestObjectiveSourceOption()
+  return {
+    categories = ToDo.RouteSettings.QuestObjectiveSourceCategories(
+      db and db.questObjectiveSources),
+  }
 end
 
-ToDo.QuestItemFallbackIncludes = function(option, category)
+ToDo.QuestItemSourceIncludes = function(option, category)
   for _, selected in ipairs(option and option.categories or {}) do
     if selected == category then return true end
   end
@@ -664,11 +655,22 @@ function ToDo.RouteProgress.FormatGoalSearchStatus(
     or hasIncumbent
     and "Improving the verified goal route"
     or "Searching for first goal-complete solution"
+  local depth = tonumber(metrics.currentBranchDepth) or 0
+  local maximumDepth = tonumber(metrics.maximumBranchDepth)
+  local depthSummary
+  if metrics.taskSearch == true and tonumber(metrics.requiredTaskCount) then
+    depthSummary = string.format(
+      "required tasks %d/%d; branch depth %d",
+      tonumber(metrics.completedRequiredTaskCount) or 0,
+      tonumber(metrics.requiredTaskCount), depth)
+  else
+    depthSummary = maximumDepth
+      and string.format("branch depth %d/%d actions", depth, maximumDepth)
+      or string.format("branch depth %d actions", depth)
+  end
   return string.format(
-    "%s... (%d states explored; branch %d/%d tasks; %d memoized; %s)",
-    phaseMessage, tonumber(expanded) or 0,
-    tonumber(metrics.currentBranchDepth) or 0,
-    tonumber(metrics.currentBranchTaskCount or metrics.candidateCount) or 0,
+    "%s... (%d states explored; %s; %d memoized; %s)",
+    phaseMessage, tonumber(expanded) or 0, depthSummary,
     tonumber(metrics.memoizedStates) or 0, bestSummary)
 end
 
@@ -723,16 +725,19 @@ function ToDo.RouteProgress.Render()
     end
     if goalSearchActive then
       local depth = ToDo.RouteProgress.goalSearchDepth
-      local taskCount = ToDo.RouteProgress.goalSearchTaskCount
+      local maximumDepth = ToDo.RouteProgress.goalSearchMaximumDepth
       local rootBranchesCompleted =
         ToDo.RouteProgress.goalSearchRootBranchesCompleted
       local rootBranchCount = ToDo.RouteProgress.goalSearchRootBranchCount
       set(windows.frame.refinementProgress, rootBranchesCompleted, rootBranchCount)
       if windows.frame.goalBranchLabel then
-        local label = string.format("Root branches: %d/%d | Current depth: %d/%d",
+        local depthLabel = Number(maximumDepth)
+          and string.format("%d/%d actions", Number(depth) and depth or 0, maximumDepth)
+          or string.format("%d actions", Number(depth) and depth or 0)
+        local label = string.format("Root branches: %d/%d | Current depth: %s",
           Number(rootBranchesCompleted) and rootBranchesCompleted or 0,
           Number(rootBranchCount) and rootBranchCount or 0,
-          Number(depth) and depth or 0, Number(taskCount) and taskCount or 0)
+          depthLabel)
         local goalCount = ToDo.RouteProgress.goalSearchGoalCount
         if Number(goalCount) and goalCount > 0 then
           label = label .. string.format(" | Goals: %d/%d",
@@ -792,8 +797,7 @@ function ToDo.RouteProgress.SetGoalSearch(metrics)
   metrics = type(metrics) == "table" and metrics or {}
   ToDo.RouteProgress.goalSearchActive = true
   ToDo.RouteProgress.goalSearchDepth = tonumber(metrics.currentBranchDepth) or 0
-  ToDo.RouteProgress.goalSearchTaskCount =
-    tonumber(metrics.currentBranchTaskCount or metrics.candidateCount) or 0
+  ToDo.RouteProgress.goalSearchMaximumDepth = tonumber(metrics.maximumBranchDepth)
   ToDo.RouteProgress.goalSearchCompletedGoals = tonumber(metrics.completedGoals) or 0
   ToDo.RouteProgress.goalSearchGoalCount = tonumber(metrics.goalCount) or 0
   ToDo.RouteProgress.goalSearchExpandedStates =
@@ -802,19 +806,32 @@ function ToDo.RouteProgress.SetGoalSearch(metrics)
     tonumber(metrics.rootBranchesCompleted) or 0
   ToDo.RouteProgress.goalSearchRootBranchCount =
     tonumber(metrics.rootBranchCount) or 0
-  ToDo.RouteProgress.SetStageProgress("search", nil, nil, string.format(
-    "goals %d/%d · depth %d · %d states · %d pruned",
-    ToDo.RouteProgress.goalSearchCompletedGoals, ToDo.RouteProgress.goalSearchGoalCount,
-    ToDo.RouteProgress.goalSearchDepth, ToDo.RouteProgress.goalSearchExpandedStates,
-    (tonumber(metrics.memoizedStatePrunes) or 0) + (tonumber(metrics.lowerBoundPrunes) or 0)
-      + (tonumber(metrics.incumbentBranchPrunes) or 0)))
+  local pruningCount =
+    (tonumber(metrics.memoizedStatePrunes) or 0)
+    + (tonumber(metrics.lowerBoundPrunes) or 0)
+    + (tonumber(metrics.incumbentBranchPrunes) or 0)
+  local progressText
+  if metrics.taskSearch == true and tonumber(metrics.requiredTaskCount) then
+    progressText = string.format(
+      "tasks %d/%d · depth %d · %d states · %d pruned",
+      tonumber(metrics.completedRequiredTaskCount) or 0,
+      tonumber(metrics.requiredTaskCount), ToDo.RouteProgress.goalSearchDepth,
+      ToDo.RouteProgress.goalSearchExpandedStates, pruningCount)
+  else
+    progressText = string.format(
+      "goals %d/%d · depth %d · %d states · %d pruned",
+      ToDo.RouteProgress.goalSearchCompletedGoals, ToDo.RouteProgress.goalSearchGoalCount,
+      ToDo.RouteProgress.goalSearchDepth, ToDo.RouteProgress.goalSearchExpandedStates,
+      pruningCount)
+  end
+  ToDo.RouteProgress.SetStageProgress("search", nil, nil, progressText)
   ToDo.RouteProgress.Render()
 end
 
 function ToDo.RouteProgress.ClearGoalSearch()
   ToDo.RouteProgress.goalSearchActive = false
   ToDo.RouteProgress.goalSearchDepth = nil
-  ToDo.RouteProgress.goalSearchTaskCount = nil
+  ToDo.RouteProgress.goalSearchMaximumDepth = nil
   ToDo.RouteProgress.goalSearchCompletedGoals = nil
   ToDo.RouteProgress.goalSearchGoalCount = nil
   ToDo.RouteProgress.goalSearchExpandedStates = nil
@@ -949,6 +966,10 @@ local renderBatch = { depth = 0, pending = false }
 
 local function RenderOpenWindowsNow()
   renderBatch.pending = false
+  if ToDo._taskListMode == true and ToDo._taskListPathActive == true then
+    ToDo._taskListSteps = routeSteps
+    ToDo._taskListEdges = ToDo.RouteOrdering.TaskEdges or {}
+  end
   local targeting = ToDo.Targeting
   if windows.frame and windows.frame:IsShown() and windows.frame.Render then
     windows.frame:Render()
@@ -1022,8 +1043,8 @@ local function CountUnmappedRows(groups)
   return count
 end
 
-local function YieldRouteBuild(message)
-  if ToDo._headlessRouteBuild then
+local function YieldRouteBuild(message, forceHeadless)
+  if forceHeadless or ToDo._headlessRouteBuild then
     if message then ToDo._headlessRouteBuildProgress = message end
     if coroutine.yield(ToDo._headlessRouteBuildProgress) then
       error(ToDo._routeBuildCancelledToken, 0)
@@ -1116,8 +1137,6 @@ local function TaskSourceIcon(step)
     availableQuest = "Interface\\GossipFrame\\AvailableQuestIcon",
     turnin = "Interface\\GossipFrame\\ActiveQuestIcon",
     flightPath = "Interface\\MINIMAP\\TRACKING\\FlightMaster",
-    bookPickup = "Interface\\Icons\\INV_Misc_Book_09",
-    bookTurnIn = "Interface\\Icons\\INV_Misc_Book_09",
     classSkill = "Interface\\GossipFrame\\TrainerGossipIcon",
     craftReagent = "Interface\\Icons\\INV_Misc_Bag_08",
     craft = "Interface\\Icons\\Trade_BlackSmithing",
@@ -1411,6 +1430,24 @@ end
 local function CollectQuestStops(_, objectiveIDs, turnInIDs, progress, options)
   local game = ToDo.Ports.Get("wow")
   local catalog, questie = ToDo.MasterDataCatalog, ToDo.QuestieSources or {}
+  local bagItems, bagItemsRead, bagItemsError
+  local function bagCount(itemID)
+    if not bagItemsRead then
+      bagItemsRead = true
+      local snapshot = ToDo.CharacterSnapshot
+      if type(snapshot) == "table" and type(snapshot.ReadBagItems) == "function" then
+        bagItems, bagItemsError = snapshot.ReadBagItems(game)
+      else
+        bagItemsError = "The character bag snapshot reader is unavailable."
+      end
+    end
+    if type(bagItems) ~= "table" then
+      return nil, tostring(bagItemsError or "The bag inventory is unavailable.")
+    end
+    itemID = tonumber(itemID)
+    if not itemID then return nil, "The reagent item ID is invalid." end
+    return tonumber(bagItems[itemID] or bagItems[tostring(itemID)]) or 0
+  end
   local playerLevel
   if type(game) == "table" and type(game.UnitLevel) == "function" then
     local ok, level = pcall(game.UnitLevel, "player")
@@ -1443,17 +1480,13 @@ local function CollectQuestStops(_, objectiveIDs, turnInIDs, progress, options)
     getItemField = fieldReader(type(lib) == "table" and lib.Item),
     playerLevel = playerLevel,
     itemProgress = ItemObjectiveProgress,
-    itemFallback = QuestObjectiveFallbackOption(),
+    itemSourceSelection = QuestObjectiveSourceOption(),
     clusterRadius = db and db.questObjectiveClusterRadius,
     itemCandidates = ToDo.ItemObjectiveSourceCandidates,
-    itemFallbackIncludes = ToDo.QuestItemFallbackIncludes,
+    itemSourceIncludes = ToDo.QuestItemSourceIncludes,
     pvpQuestStatus = PvPQuestStatus,
     itemSources = withClient(questie.ItemObjectiveSources),
-    bagCount = type(game) == "table" and type(game.GetItemCount) == "function"
-      and function(itemID)
-        local ok, count = pcall(game.GetItemCount, itemID)
-        return ok and Number(count) and count or 0
-      end or nil,
+    bagCount = bagCount,
     dungeonEntrancePoints = withClient(questie.QuestDungeonEntrancePoints),
     trackerPoints = withClient(questie.TrackerObjectivePoints),
     mobExperienceInfo = questie.MobExperienceInfo,
@@ -1551,6 +1584,45 @@ local function BankSnapshot()
   if type(snapshot) == "table" and type(snapshot.items) == "table" then return snapshot end
 end
 ToDo.BankSnapshot = BankSnapshot
+
+ToDo.IsBankWorldPoint = function(point)
+  return type(point) == "table" and Number(point.c)
+    and Number(point.x) and Number(point.y)
+end
+
+ToDo.BankLocationKey = function(point)
+  return tostring(point.c) .. ":" .. tostring(math.floor(point.x * 10000 + 0.5))
+    .. ":" .. tostring(math.floor(point.y * 10000 + 0.5))
+end
+
+ToDo.BankLocationSnapshot = function(previous, scannedAt)
+  local locations = {}
+  for key, point in pairs(type(previous) == "table"
+      and type(previous.locations) == "table" and previous.locations or {}) do
+    if ToDo.IsBankWorldPoint(point) then
+      locations[key] = { c = point.c, x = point.x, y = point.y,
+        scannedAt = tonumber(point.scannedAt) or 0 }
+    end
+  end
+  local playerPosition = type(ToDo.WorldContext) == "table"
+    and ToDo.WorldContext.Player
+  local positionOK, position = false, nil
+  if type(playerPosition) == "function" then
+    positionOK, position = pcall(playerPosition)
+  end
+  if positionOK and ToDo.IsBankWorldPoint(position) then
+    local key = ToDo.BankLocationKey(position)
+    local wasKnown = locations[key] ~= nil
+    locations[key] = {
+      c = position.c,
+      x = position.x,
+      y = position.y,
+      scannedAt = scannedAt,
+    }
+    return locations, not wasKnown
+  end
+  return locations, false
+end
 
 -- The client never flags repeatable (including auto-complete) quests as
 -- completed, so a hand-in seen through QUEST_TURNED_IN is saved per
@@ -1718,10 +1790,12 @@ local function RouteBuildLog(trigger, outcome)
     and not (trigger == "Route rebuild" and message:match("^Started %("))
     and not (trigger == "Route evaluation" and message:match("^Started "))
     and trigger ~= "Route build error"
+    and not tostring(trigger):lower():find("error", 1, true)
     and not message:match("^Route not rebuilt %(route data unavailable%)")
     and trigger ~= "Route incumbent"
     and trigger ~= "Hub-to-hub model"
     and trigger ~= "Route ordering timing"
+    and trigger ~= "Task list ordering"
     and trigger ~= "Route display timing"
     and trigger ~= "Goal search timing"
     and trigger ~= "Goal search dead end"
@@ -1814,6 +1888,8 @@ function ToDo.RouteEventTraceState.LogRouteEventWithoutBuild(trace, reason, comp
     action = trace.action,
     sources = trace.sources,
     route = reason,
+    taskListRefresh = trace.taskListRefresh,
+    phases = trace.phases,
     sourceTimings = {},
     timings = {
       event = eventDuration,
@@ -1885,6 +1961,13 @@ ToDo.RouteSourceCache.values = ToDo.RouteSourceCache.values or {}
 ToDo.RouteSourceCache.pending = type(ToDo.RouteSourceCache.pending) == "table"
   and ToDo.RouteSourceCache.pending or {}
 
+function ToDo.RouteSourceCache.CopyFields(value)
+  if type(value) ~= "table" then return value end
+  local copy = {}
+  for key, item in pairs(value) do copy[key] = item end
+  return copy
+end
+
 function ToDo.RouteSourceCache.Clone(value, seen)
   if type(value) ~= "table" then return value end
   if Number(value.c) and Number(value.x) and Number(value.y) then return value end
@@ -1924,20 +2007,86 @@ end
 ToDo.RoutePlannerInputSnapshot = type(ToDo.RoutePlannerInputSnapshot) == "table"
   and ToDo.RoutePlannerInputSnapshot or {}
 
-function ToDo.RoutePlannerInputSnapshot.Set(snapshot, notify)
+function ToDo.EnsureTaskListMovementEvents()
+  local state = ToDo._nearestTaskListState
+  if type(state) ~= "table" then
+    state = {}
+    ToDo._nearestTaskListState = state
+  end
+  if state.movementEventsRegistered then return true end
+  local failures = ToDo.Ports.RegisterEvents({
+    "PLAYER_STARTED_MOVING", "PLAYER_STOPPED_MOVING",
+  }, ToDo.HandleAddonEvent)
+  if #failures > 0 then
+    local reason = tostring(failures[1].error or "Movement event registration failed.")
+    if type(ToDo.LogDiagnostic) == "function" then
+      ToDo.LogDiagnostic("Event registration",
+        "Task-list movement events unavailable: " .. reason)
+    end
+    return false, reason
+  end
+  state.movementEventsRegistered = true
+  return true
+end
+
+function ToDo.RoutePlannerInputSnapshot.EnsureBagUpdateEventRegistered()
+  local service = ToDo.RoutePlannerInputSnapshot
+  if service.bagUpdateEventRegistered then return true end
+  if type(ToDo.Ports) ~= "table" or type(ToDo.Ports.RegisterEvents) ~= "function"
+    or type(ToDo.HandleAddonEvent) ~= "function" then
+    local reason = "The bag update event cannot be registered yet."
+    if type(ToDo.LogDiagnostic) == "function" then
+      ToDo.LogDiagnostic("Event registration", reason)
+    end
+    return false, reason
+  end
+  local failures = ToDo.Ports.RegisterEvents(
+    { "BAG_UPDATE_DELAYED" }, ToDo.HandleAddonEvent)
+  if #failures > 0 then
+    local failure = failures[1]
+    local reason = tostring(failure.error or "The bag update event was rejected.")
+    if type(ToDo.LogDiagnostic) == "function" then
+      ToDo.LogDiagnostic("Event registration",
+        "BAG_UPDATE_DELAYED unavailable: " .. reason)
+    end
+    return false, reason
+  end
+  service.bagUpdateEventRegistered = true
+  return true
+end
+
+function ToDo.RoutePlannerInputSnapshot.Set(snapshot, notify, timings)
   if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
     return nil, "A planner input snapshot with a task list is required."
   end
-  local current = ToDo.RouteSourceCache.CloneRoute(snapshot)
+  local publishStartedAt = type(timings) == "table"
+    and ToDo.RouteEventTraceState.NowMilliseconds()
+  -- Set takes ownership. Callers must publish a new root and never mutate it afterward.
+  local current = snapshot
   ToDo.RoutePlannerInputSnapshot.current = current
+  if type(timings) == "table" then
+    timings.publishMs = ToDo.RouteEventTraceState.NowMilliseconds() - publishStartedAt
+  end
   ToDo.RoutePlannerInputSnapshot.revision =
     (ToDo.RoutePlannerInputSnapshot.revision or 0) + 1
   ToDo.RoutePlannerInputSnapshot.staleReason = nil
+  if type(ToDo.QuestItemKeepIndex) == "function" then
+    ToDo.QuestItemKeepIndex()
+  end
+  if not activePlannerInputSnapshotJob then
+    ToDo.RoutePlannerInputSnapshot.EnsureBagUpdateEventRegistered()
+  end
   if notify == true then
     local explorer = ToDo.TaskExplorer
     if type(explorer) == "table"
       and type(explorer.UsePlannerInputSnapshot) == "function" then
-      explorer.UsePlannerInputSnapshot(current)
+      local renderStartedAt = type(timings) == "table"
+        and ToDo.RouteEventTraceState.NowMilliseconds()
+      explorer.UsePlannerInputSnapshot(current, timings)
+      if type(timings) == "table" then
+        timings.explorerMs =
+          ToDo.RouteEventTraceState.NowMilliseconds() - renderStartedAt
+      end
     end
   end
   return current
@@ -3122,7 +3271,7 @@ local function ApplyExclusiveQuestChoices(stops, getQuest, settings)
     end
   end
   local groups = ToDo.QuestAvailability.ExclusiveGroups(questIDs, getQuest)
-  if #groups == 0 then return stops end
+  if #groups == 0 then return stops, nil, {} end
   local choices = ExclusiveQuestChoices(settings) or {}
   local origin
   local world = ToDo.WorldContext
@@ -3138,9 +3287,9 @@ local function ApplyExclusiveQuestChoices(stops, getQuest, settings)
         best = math.min(best, math.sqrt((point.x - origin.x) ^ 2 + (point.y - origin.y) ^ 2))
       end
     end
-    return best
+    return best, true
   end
-  local dropped, notes = {}, {}
+  local dropped, notes, alternativeStops = {}, {}, {}
   for _, group in ipairs(groups) do
     local chosen, chosenSequence
     for _, questID in ipairs(group) do
@@ -3163,6 +3312,13 @@ local function ApplyExclusiveQuestChoices(stops, getQuest, settings)
     for _, questID in ipairs(group) do
       if questID ~= chosen then
         dropped[questID] = true
+        local alternative = byQuest[questID]
+        alternative.exclusiveAlternative = true
+        alternative.exclusiveWithQuestID = chosen
+        alternative.exclusiveAlternatives = {
+          { questID = chosen, questTitle = stop.questTitle },
+        }
+        alternativeStops[#alternativeStops + 1] = alternative
         stop.exclusiveAlternatives[#stop.exclusiveAlternatives + 1] = {
           questID = questID, questTitle = byQuest[questID].questTitle,
         }
@@ -3181,7 +3337,8 @@ local function ApplyExclusiveQuestChoices(stops, getQuest, settings)
   return kept, string.format(
     "Planning one quest from each of %d mutually exclusive group(s): %s%s."
       .. " Right-click a quest pickup to do another instead.",
-    #groups, table.concat(notes, "; "), #groups > #notes and "; ..." or "")
+    #groups, table.concat(notes, "; "), #groups > #notes and "; ..." or ""),
+    alternativeStops
 end
 ToDo.AvailableQuest.ApplyExclusiveQuestChoices = ApplyExclusiveQuestChoices
 
@@ -3238,6 +3395,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
     diagnostics = includeDiagnostics and {} or nil,
     diagnosticsOmitted = 0,
     mode = "Task candidates",
+    exclusiveAlternativeStops = {},
   }
   local function addDiagnostic(diagnostic)
     if not stats.diagnostics then return end
@@ -3276,8 +3434,6 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
   local candidateListStartedAt = profiling and profileClock() or nil
   local candidateListMs = 0
   local questIDs, seenQuestIDs = {}, {}
-  local includePvPQuests = not (type(routeSettings.goalFilters) == "table"
-    and routeSettings.goalFilters.pvpQuests == false)
   local blacklist = routeSettings.availableQuestBlacklist
   for _, questID in ipairs(projectedAvailability.questIDs) do
     questID = tonumber(questID)
@@ -3286,7 +3442,6 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
     -- allowance for required (often repeatable) child quests.
     if questID and not seenQuestIDs[questID]
       and (projection.repeatableChecked or not isRepeatableQuest(questID))
-      and (includePvPQuests or PvPQuestStatus(questID) ~= true)
       and not (type(blacklist) == "table"
         and (blacklist[questID] or blacklist[tostring(questID)])) then
       seenQuestIDs[questID] = true
@@ -3306,7 +3461,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
     playerFaction = game.UnitFactionGroup("player")
   end
   local function addWorldPoint(points, category, areaID, x, y, starterName, diagnostic,
-    sourceLabel, targetName, entityType)
+    sourceLabel, targetName, entityType, starterItemID)
     local rawAreaID, rawX, rawY = areaID, x, y
     areaID, x, y = tonumber(areaID), tonumber(x), tonumber(y)
     if not areaID or not Number(x) or not Number(y)
@@ -3351,6 +3506,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
       if type(targetName) == "string" and targetName ~= "" then
         point.targetName = targetName
       end
+      if starterItemID then point.questStarterItemID = starterItemID end
       points[#points + 1] = {
         point = point,
         starterName = starterName or "Quest giver",
@@ -3364,7 +3520,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
     end
   end
   local function addStarterSpawns(points, starter, directNPC, diagnostic, sourceLabel,
-    category, isNPC, entityType)
+    category, isNPC, entityType, starterItemID)
     if type(starter) ~= "table" then return end
     if directNPC then
       if playerFaction == "Alliance" and starter.friendlyToFaction == "H" then
@@ -3398,7 +3554,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
                   if type(location) == "table" then
                     local before = #points
                     addWorldPoint(points, category, location[1], location[2], location[3], starterName,
-                      diagnostic, sourceLabel, targetName, entityType)
+                      diagnostic, sourceLabel, targetName, entityType, starterItemID)
                     if #points > before then
                       -- The starter (or the mob dropping its item) is inside
                       -- the dungeon; this is only its entrance.
@@ -3420,7 +3576,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
           elseif type(coordinate) == "table" then
             hadCoordinates = true
             addWorldPoint(points, category, areaID, coordinate[1], coordinate[2], starterName,
-              diagnostic, sourceLabel, targetName, entityType)
+              diagnostic, sourceLabel, targetName, entityType, starterItemID)
           end
         end
       end
@@ -3481,6 +3637,7 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
       questID = questID,
       sources = {},
       reasons = {},
+      availableQuestCategories = {},
     } or nil
     local function addSource(source)
       if diagnostic and #diagnostic.sources < 12 then
@@ -3508,11 +3665,16 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
       end
       local points, hadStarter, missingRecord, hadCoordinates = {}, false, false, false
       local starts = type(quest.Starts) == "table" and quest.Starts or {}
+      local starterItemIDs, itemStarterUnknown, hasNonNPCStarter = {}, false, false
       if diagnostic then diagnostic.questTitle = quest.name end
-      local function addNPC(id, direct, sourceType, category, entityType)
+      local function addNPC(id, direct, sourceType, category, entityType, starterItemID)
         hadStarter = true
         local sourceLabel = string.format("%s NPC #%s", sourceType, tostring(id))
         addSource(sourceLabel)
+        category = questStarterCategory(category)
+        if diagnostic and type(category) == "string" then
+          diagnostic.availableQuestCategories[category] = true
+        end
         local numericID = tonumber(id)
         if not Number(numericID) or numericID <= 0 then
           addReason(diagnostic, sourceLabel .. ": invalid NPC ID")
@@ -3525,13 +3687,17 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
         end
         if npc then
           hadCoordinates = addStarterSpawns(points, npc, direct, diagnostic, sourceLabel,
-            questStarterCategory(category), true, entityType) or hadCoordinates
+            category, true, entityType, starterItemID) or hadCoordinates
         end
       end
-      local function addObject(id, sourceType, category)
+      local function addObject(id, sourceType, category, starterItemID)
         hadStarter = true
         local sourceLabel = string.format("%s object #%s", sourceType, tostring(id))
         addSource(sourceLabel)
+        category = questStarterCategory(category)
+        if diagnostic and type(category) == "string" then
+          diagnostic.availableQuestCategories[category] = true
+        end
         local numericID = tonumber(id)
         if not Number(numericID) or numericID <= 0 then
           addReason(diagnostic, sourceLabel .. ": invalid object ID")
@@ -3544,60 +3710,78 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
         end
         if object then
           hadCoordinates = addStarterSpawns(points, object, false, diagnostic, sourceLabel,
-            questStarterCategory(category), false, "object") or hadCoordinates
+            category, false, "object", starterItemID) or hadCoordinates
         end
       end
 
       for _, itemID in pairs(type(starts.Item) == "table" and starts.Item or {}) do
-        hadStarter = true
         local itemSource = "starter item #" .. tostring(itemID)
-        addSource(itemSource)
         local numericID = tonumber(itemID)
         if not Number(numericID) or numericID <= 0 then
+          hadStarter = true
+          addSource(itemSource)
           addReason(diagnostic, itemSource .. ": invalid item ID")
         else
           local item, failed = getRecord(questieDB.GetItem, numericID)
           if failed then
+            hadStarter = true
+            itemStarterUnknown = true
+            addSource(itemSource)
             missingRecord = true
             addReason(diagnostic, itemSource .. ": QuestieDB record unavailable")
           end
-          if item then
+          if item and tonumber(item.startQuest) == questID then
+            hadStarter = true
+            hasNonNPCStarter = true
+            starterItemIDs[#starterItemIDs + 1] = numericID
+            addSource(itemSource)
             local hasDropSources = false
             for _, npcID in pairs(type(item.npcDrops) == "table" and item.npcDrops or {}) do
               hasDropSources = true
-              addNPC(npcID, false, itemSource .. " drop", "mobDrops", "enemy")
+              addNPC(npcID, false, itemSource .. " drop", "mobDrops", "enemy", numericID)
             end
             for _, objectID in pairs(type(item.objectDrops) == "table" and item.objectDrops or {}) do
               hasDropSources = true
-              addObject(objectID, itemSource .. " drop", "other")
+              addObject(objectID, itemSource .. " drop", "other", numericID)
             end
             local hasVendorSources = false
             for _, itemSourceData in pairs(type(item.Sources) == "table" and item.Sources or {}) do
               if type(itemSourceData) == "table" and itemSourceData.Vendor == true then
                 hasVendorSources = true
-                addNPC(itemSourceData.Id, false, itemSource .. " vendor", "other", "npc")
+                addNPC(itemSourceData.Id, false, itemSource .. " vendor", "other", "npc",
+                  numericID)
               end
             end
             if not hasDropSources and not hasVendorSources then
               addReason(diagnostic, itemSource .. ": no NPC/object drop or faction-available vendor sources in QuestieDB")
             end
+          elseif item and item.startQuest == nil then
+            hadStarter = true
+            itemStarterUnknown = true
+            addSource(itemSource)
+            addReason(diagnostic, itemSource .. ": item quest-start metadata is unavailable")
           end
         end
       end
-      local books = ToDo.BookSources
-      local libraryQuest = type(books) == "table"
-        and type(books.IsBookHandInQuest) == "function"
-        and books.IsBookHandInQuest(questID, quest)
-      -- A located start item takes precedence over NPC/object starters, as in
-      -- Questie: it draws item sources first and they fill its per-quest icon
-      -- budget, so extra starters listed beside an item (often stale data) go unseen.
-      if #points == 0 then
-        for _, npcID in pairs(type(starts.NPC) == "table" and starts.NPC or {}) do
+      local sharedNPCGivers =
+        ToDo.QuestAvailability.SharedNPCGiverIDs(
+          starts.NPC, type(quest.Finisher) == "table" and quest.Finisher.NPC)
+      local useSharedNPCGiver = #sharedNPCGivers > 0
+        and not hasNonNPCStarter and not itemStarterUnknown
+      if useSharedNPCGiver then
+        for _, npcID in ipairs(sharedNPCGivers) do
           addNPC(npcID, true, "direct", "npc", "npc")
         end
-        if not libraryQuest then
-          for _, objectID in pairs(type(starts.GameObject) == "table" and starts.GameObject or {}) do
-            addObject(objectID, "direct", "other")
+      else
+        local objectStarters =
+          type(starts.GameObject) == "table" and starts.GameObject or {}
+        for _, objectID in pairs(objectStarters) do
+          hasNonNPCStarter = true
+          addObject(objectID, "direct", "other")
+        end
+        if not hasNonNPCStarter and not itemStarterUnknown then
+          for _, npcID in pairs(type(starts.NPC) == "table" and starts.NPC or {}) do
+            addNPC(npcID, true, "direct", "npc", "npc")
           end
         end
       end
@@ -3626,6 +3810,11 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
       for category in pairs(selectedCategoriesForQuest) do
         stats.categoryCounts[category] = stats.categoryCounts[category] + 1
       end
+      if isBookQuest == true then selectedCategoriesForQuest.bookQuests = true end
+      if PvPQuestStatus(questID) == true then selectedCategoriesForQuest.pvp = true end
+      if DungeonQuestStatus(questID) == true then
+        selectedCategoriesForQuest.dungeons = true
+      end
 
       if #selectedPoints > 0 then
         if isBookQuest == nil then
@@ -3649,28 +3838,39 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
           and quest.name or ("Quest #" .. tostring(questID))
         local questObjectiveTexts = type(quest.objectivesText) == "table"
           and quest.objectivesText or nil
+        local sameGiver = useSharedNPCGiver
+          or not hasNonNPCStarter and not itemStarterUnknown
+            and ToDo.QuestAvailability.StartsAndEndsAtSameGiver(quest)
         stops[#stops + 1] = {
           kind = "availableQuest",
           questID = questID,
           questLevel = questLevel,
+          questRequiredLevel = tonumber(quest.requiredLevel),
           questXPBase = questXPBase,
           questXPLevel = questXPLevel,
           isEliteQuest = EliteQuestStatus(questID, questieDB),
           questTitle = questTitle,
           questObjectiveTexts = questObjectiveTexts,
-          objectiveText = "Pick up this quest",
+          availableQuestCategories = selectedCategoriesForQuest,
+          objectiveText = #starterItemIDs > 0
+            and "Collect and use the quest starter item" or "Pick up this quest",
+          questStarterItemIDs = #starterItemIDs > 0 and starterItemIDs or nil,
           points = selectedPoints,
           details = { "Quest starter location" },
-          sameGiver = ToDo.QuestAvailability.StartsAndEndsAtSameGiver(quest),
-          -- Librarians offer a library-book quest only while the book is in
-          -- bags and complete it at once, so it is never accepted.
-          bookHandIn = libraryQuest == true or nil,
-          handInAtStarter = libraryQuest and true or isRepeatableQuest(questID)
-            and ToDo.QuestAvailability.StartsAndEndsAtSameGiver(quest) or nil,
+          sameGiver = sameGiver or nil,
+          handInAtStarter = not hasNonNPCStarter and not itemStarterUnknown
+            and isRepeatableQuest(questID)
+            and sameGiver or nil,
         }
       end
 
       if diagnostic then
+        if PvPQuestStatus(questID) == true then
+          diagnostic.availableQuestCategories.pvp = true
+        end
+        if DungeonQuestStatus(questID) == true then
+          diagnostic.availableQuestCategories.dungeons = true
+        end
         if not hadStarter then
           diagnostic.status = "NO_STARTER_RECORDS"
         elseif #points == 0 then
@@ -3715,7 +3915,8 @@ ToDo.AvailableQuest.CollectStops = function(api, progress, includeDiagnostics,
     exclusiveProvider = providerOK and type(provider) == "table" and provider or nil
   end
   if exclusiveProvider then
-    stops, warnings[1] = ApplyExclusiveQuestChoices(stops, function(questID)
+    stops, warnings[1], stats.exclusiveAlternativeStops =
+      ApplyExclusiveQuestChoices(stops, function(questID)
       return exclusiveProvider:GetQuest(questID)
     end, routeSettings)
   else
@@ -4027,20 +4228,25 @@ local function HasWorldPoint(point)
   return type(point) == "table" and Number(point.c) and Number(point.x) and Number(point.y)
 end
 
-local function BuildRouteTravelTimeModel(flightPathProfile)
+local function BuildRouteTravelTimeModel(flightPathProfile, forceYield)
   local inputs, captureError = ToDo.WorldContext.CaptureTravel(flightPathProfile)
   if not inputs then return nil, captureError end
+  inputs.assumeAllFlightPathsDiscovered = ToDo._headlessRouteBuild == true
+    and db and db.offlineQuestPlanProfile
+      == ToDo.RouteSettings.OFFLINE_QUEST_ROUTE_PROFILE
   inputs.networkCache = ToDo._headlessRouteBuild and ToDo.RouteAnalysis.travelNetworkCache or nil
   inputs.showProgress = not ToDo._headlessRouteBuild
   inputs.setProgress = ToDo.RouteProgress.SetTravelModel
   inputs.clearProgress = ToDo.RouteProgress.ClearTravelModel
   inputs.yield = function(message)
-    local timing = windows.frame and windows.frame.goalSearchTiming
-    if timing and not timing.finishedAt
-      and ToDo.Ports.NowMilliseconds() - timing.sliceStartedAt < GOAL_SEARCH_SLICE_MS then
-      return
+    if not forceYield then
+      local timing = windows.frame and windows.frame.goalSearchTiming
+      if timing and not timing.finishedAt
+        and ToDo.Ports.NowMilliseconds() - timing.sliceStartedAt < GOAL_SEARCH_SLICE_MS then
+        return
+      end
     end
-    YieldRouteBuild(message)
+    YieldRouteBuild(message, forceYield)
   end
   inputs.log = RouteBuildLog
   inputs.nowMilliseconds = ToDo.Ports.NowMilliseconds
@@ -4119,6 +4325,80 @@ ToDo.RouteOrdering.BuildTaskDependencyGraph = function(tasks, isSatisfied)
   return graph
 end
 
+ToDo.RouteOrdering.SortTaskListByEstimate = function(tasks, ordering)
+  local rows = type(tasks) == "table" and tasks or {}
+  local graph = ToDo.RouteOrdering.BuildTaskDependencyGraph(
+    rows, function() return false end)
+  local dependentsByRouteKey, dependencyCounts, heap = {}, {}, {}
+  local function rank(task)
+    local field = ordering == "travel"
+      and "estimatedTravelSeconds" or "estimatedTotalSeconds"
+    local seconds = tonumber(type(task) == "table" and task[field])
+    return Number(seconds) and seconds >= 0
+      and seconds < UNREACHABLE_TRAVEL_TIME and seconds or math.huge
+  end
+  local function before(first, second)
+    local firstRank, secondRank = rank(first.task), rank(second.task)
+    if firstRank ~= secondRank then return firstRank < secondRank end
+    local firstIndex = tonumber(first.task._taskListSourceIndex) or first.sourceIndex
+    local secondIndex = tonumber(second.task._taskListSourceIndex) or second.sourceIndex
+    return firstIndex < secondIndex
+  end
+  local function push(entry)
+    local index = #heap + 1
+    while index > 1 do
+      local parent = math.floor(index / 2)
+      if not before(entry, heap[parent]) then break end
+      heap[index] = heap[parent]
+      index = parent
+    end
+    heap[index] = entry
+  end
+  local function pop()
+    if #heap == 0 then return nil end
+    local first, last = heap[1], table.remove(heap)
+    if #heap > 0 then
+      local index = 1
+      while index * 2 <= #heap do
+        local child = index * 2
+        if child + 1 <= #heap and before(heap[child + 1], heap[child]) then
+          child = child + 1
+        end
+        if not before(heap[child], last) then break end
+        heap[index] = heap[child]
+        index = child
+      end
+      heap[index] = last
+    end
+    return first
+  end
+  for _, entry in ipairs(graph.entries) do
+    dependencyCounts[entry] = #entry.dependencies
+    for _, key in ipairs(entry.dependencies) do
+      dependentsByRouteKey[key] = dependentsByRouteKey[key] or {}
+      dependentsByRouteKey[key][#dependentsByRouteKey[key] + 1] = entry
+    end
+    if #entry.dependencies == 0 then push(entry) end
+  end
+  local ordered, orderedRouteKeys = {}, {}
+  while #heap > 0 do
+    local entry = pop()
+    ordered[#ordered + 1] = entry.task
+    local routeKey = entry.task.routeKey
+    if type(routeKey) == "string" and not orderedRouteKeys[routeKey] then
+      orderedRouteKeys[routeKey] = true
+      for _, dependent in ipairs(dependentsByRouteKey[routeKey] or {}) do
+        dependencyCounts[dependent] = dependencyCounts[dependent] - 1
+        if dependencyCounts[dependent] == 0 then push(dependent) end
+      end
+    end
+  end
+  if #ordered ~= #graph.entries then
+    return nil, "The task list contains tasks with unsatisfied ordering prerequisites."
+  end
+  return ordered
+end
+
 ToDo.RouteOrdering.CallTravelTime = function(travelTime, from, to)
   if coroutine.running() then
     return true, travelTime(from, to)
@@ -4126,20 +4406,52 @@ ToDo.RouteOrdering.CallTravelTime = function(travelTime, from, to)
   return pcall(travelTime, from, to)
 end
 
-ToDo.RouteOrdering.EstimateTaskPoint = function(task, from, travelTime, onWork)
+local TASK_LIST_NEAREST_POINT_CLUSTER_RADIUS = 500
+
+ToDo.RouteOrdering.EstimateTaskPoint = function(
+    task, from, travelTime, onWork, useRepresentativePoints, scorePoint,
+    diagnostics)
   if type(task) == "table" and task.noLocation == true then
-    return from, 0, true
+    local score = type(scorePoint) == "function" and scorePoint(task, from, 0) or 0
+    return from, 0, true, score
   end
   local points = {}
   if type(task) == "table" and type(task.point) == "table" then
     points[#points + 1] = task.point
   end
-  for _, point in ipairs(type(task) == "table"
+  local candidatePoints
+  if type(task) == "table" and useRepresentativePoints == true
+    and type(task.points) == "table" and #task.points > 0 then
+    candidatePoints = task.points
+  else
+    candidatePoints = type(task) == "table"
       and (type(task.routeCandidates) == "table"
-        and task.routeCandidates or task.points or {}) or {}) do
+        and task.routeCandidates or task.points or {}) or {}
+  end
+  local rawCandidatePointCount = #candidatePoints
+  local clusterStartedAt = type(diagnostics) == "table"
+    and type(ToDo.Ports) == "table"
+    and type(ToDo.Ports.NowMilliseconds) == "function"
+    and ToDo.Ports.NowMilliseconds() or nil
+  if useRepresentativePoints == true and type(candidatePoints) == "table"
+    and #candidatePoints > 1 then
+    local keepGoing
+    candidatePoints, keepGoing = ToDo.QuestObjectiveProgress.ClusterPoints(
+      candidatePoints, TASK_LIST_NEAREST_POINT_CLUSTER_RADIUS, onWork)
+    if keepGoing == false then return nil, nil, false end
+  end
+  if type(diagnostics) == "table" then
+    diagnostics.rawCandidatePointCount = rawCandidatePointCount
+    diagnostics.representativePointCount = #candidatePoints
+    if Number(clusterStartedAt) then
+      local clusterFinishedAt = ToDo.Ports.NowMilliseconds()
+      diagnostics.clusterMs = math.max(0, clusterFinishedAt - clusterStartedAt)
+    end
+  end
+  for _, point in ipairs(candidatePoints) do
     if type(point) == "table" then points[#points + 1] = point end
   end
-  local selectedPoint, seconds
+  local selectedPoint, seconds, selectedScore
   for _, point in ipairs(points) do
     local ok, candidateSeconds
     if type(travelTime) == "function" and HasWorldPoint(from)
@@ -4151,30 +4463,139 @@ ToDo.RouteOrdering.EstimateTaskPoint = function(task, from, travelTime, onWork)
     if not keepGoing then return nil, nil, false end
     local valid = ok and Number(candidateSeconds) and candidateSeconds >= 0
     candidateSeconds = valid and candidateSeconds or math.huge
-    if not selectedPoint or candidateSeconds < seconds then
-      selectedPoint, seconds = point, candidateSeconds
+    local candidateScore = candidateSeconds
+    if valid and type(scorePoint) == "function" then
+      candidateScore = scorePoint(task, point, candidateSeconds)
+      if not Number(candidateScore) or candidateScore < 0 then
+        candidateScore = math.huge
+      end
+    end
+    if not selectedPoint or candidateScore < selectedScore
+      or candidateScore == selectedScore and candidateSeconds < seconds then
+      selectedPoint, seconds, selectedScore =
+        point, candidateSeconds, candidateScore
     end
   end
-  return selectedPoint, seconds or math.huge, true
+  return selectedPoint, seconds or math.huge, true, selectedScore
+end
+
+ToDo.RouteOrdering.InsertCompletedTaskListRow = function(ordered, task, sourceIndex, rank)
+  local insertAt = #ordered + 1
+  local validRank = Number(rank) and rank >= 0 and rank < UNREACHABLE_TRAVEL_TIME
+  local questID = type(task) == "table" and tonumber(task.questID)
+  local nearestIndex, nearestDistance, nearestSourceIndex
+  if questID then
+    for index, existing in ipairs(ordered) do
+      if tonumber(existing.questID) == questID then
+        local existingSourceIndex = tonumber(existing._taskListSourceIndex)
+        local distance = existingSourceIndex and Number(sourceIndex)
+          and math.abs(existingSourceIndex - sourceIndex) or math.huge
+        if not nearestIndex or distance < nearestDistance then
+          nearestIndex, nearestDistance, nearestSourceIndex =
+            index, distance, existingSourceIndex
+        end
+      end
+    end
+  end
+  if nearestIndex then
+    insertAt = nearestIndex
+    if Number(sourceIndex) and Number(nearestSourceIndex)
+      and sourceIndex > nearestSourceIndex then
+      insertAt = nearestIndex + 1
+    end
+  elseif validRank then
+    for index, existing in ipairs(ordered) do
+      local existingRank = tonumber(existing.estimatedTotalSeconds)
+      if not Number(existingRank) or existingRank < 0
+        or existingRank >= UNREACHABLE_TRAVEL_TIME then
+        existingRank = math.huge
+      end
+      local existingSourceIndex =
+        tonumber(existing._taskListSourceIndex) or math.huge
+      if rank < existingRank
+        or rank == existingRank and sourceIndex < existingSourceIndex then
+        insertAt = index
+        break
+      end
+    end
+  end
+  table.insert(ordered, insertAt, task)
+  return insertAt
 end
 
 ToDo.RouteOrdering.BuildNearestTaskList = function(
     tasks, origin, travelTime, ordering, yieldWork, nearestOptions)
   local entries = {}
   local workCount = 0
+  local workSliceStartedAt = type(ToDo.Ports) == "table"
+      and type(ToDo.Ports.NowMilliseconds) == "function"
+      and ToDo.Ports.NowMilliseconds() or nil
+  local performanceMetrics = type(nearestOptions) == "table"
+    and nearestOptions.performanceMetrics or nil
+  local function metricNow()
+    if type(performanceMetrics) ~= "table"
+      or type(ToDo.Ports) ~= "table"
+      or type(ToDo.Ports.NowMilliseconds) ~= "function" then
+      return nil
+    end
+    local now = ToDo.Ports.NowMilliseconds()
+    return Number(now) and now or nil
+  end
+  local function addMetricElapsed(name, startedAt)
+    local finishedAt = metricNow()
+    if not Number(startedAt) or not Number(finishedAt) then return end
+    performanceMetrics[name] = (performanceMetrics[name] or 0)
+      + math.max(0, finishedAt - startedAt)
+  end
+  local function incrementMetric(name, amount)
+    if type(performanceMetrics) == "table" then
+      performanceMetrics[name] = (performanceMetrics[name] or 0)
+        + (amount or 1)
+    end
+  end
   local sourceTasks = type(tasks) == "table" and tasks or {}
   local orderingTasks = sourceTasks
-  local hideCompleted = ordering ~= "nearest"
+  local isCompletionOrdering = ordering == "time" or ordering == "chain"
+  local isTravelOrdering =
+    ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+  local isTravelOnlyOrdering = ordering == "travel"
+  local includeCompletedRows = isCompletionOrdering
+    and type(nearestOptions) == "table"
+    and nearestOptions.includeCompletedRows == true
+  local hideCompleted = not isTravelOrdering
     or type(nearestOptions) ~= "table" or nearestOptions.hideCompleted ~= false
-  local hideFuture = ordering ~= "nearest"
+  local hideFuture = not isTravelOrdering
     or type(nearestOptions) ~= "table" or nearestOptions.hideFuture ~= false
   local nearestBlockedTasks = {}
-  local completionByQuest = {}
+  local completionByQuest, completionRoutes = {}, {}
   local completionCancelled = false
-  local function continueWork()
+  local progressReporter = type(nearestOptions) == "table"
+    and type(nearestOptions.reportProgress) == "function"
+    and nearestOptions.reportProgress or nil
+  local progressPhase, progressCompleted, progressTotal, progressDetail =
+    "quest-time-estimates", 0, 0, nil
+  local function setProgress(phase, completed, total, detail)
+    progressPhase, progressCompleted, progressTotal, progressDetail =
+      phase, completed, total, detail
+    if progressReporter then
+      progressReporter(phase, completed, total, detail)
+    end
+  end
+  local function continueWork(forceCheck)
     if type(yieldWork) ~= "function" then return true end
     workCount = workCount + 1
-    if workCount % 8 ~= 0 then return true end
+    if not forceCheck and workCount % 8 ~= 0 then return true end
+    local now = type(ToDo.Ports) == "table"
+        and type(ToDo.Ports.NowMilliseconds) == "function"
+        and ToDo.Ports.NowMilliseconds() or nil
+    if Number(now) and Number(workSliceStartedAt)
+      and now - workSliceStartedAt < 5 then
+      return true
+    end
+    workSliceStartedAt = now
+    if progressReporter then
+      progressReporter(progressPhase, progressCompleted, progressTotal, progressDetail)
+    end
     return yieldWork() ~= false
   end
   local function taskIsComplete(task)
@@ -4188,7 +4609,7 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
   local function taskAlreadySatisfied(task)
     return hideCompleted and taskIsComplete(task)
   end
-  if ordering == "nearest" then
+  if isTravelOrdering then
     local unsatisfiedRouteKeys = {}
     for _, task in ipairs(sourceTasks) do
       if type(task) == "table" and not taskIsComplete(task)
@@ -4213,7 +4634,6 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
         actionable = (task.futureQuestStage ~= true
             or task.preQuestCollectible == true)
           and task.futureTurnIn ~= true
-          and task.futureBookTurnIn ~= true
           and (task.futureUntilAccepted ~= true or task.preQuestCollectible == true)
       end
       if actionable and hideFuture then
@@ -4232,7 +4652,7 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
   end
   local function taskQuestKey(task)
     if type(task) ~= "table" then return nil end
-    local questID = tonumber(task.questID or task.bookQuestID)
+    local questID = tonumber(task.questID)
     if not questID then return nil end
     return tostring(questID)
   end
@@ -4241,23 +4661,247 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
       and task.estimatedTaskSeconds or nil)
     return Number(seconds) and seconds >= 0 and seconds or 0
   end
+  local includeActivityTime = not isTravelOnlyOrdering
+    and (type(nearestOptions) ~= "table"
+    or nearestOptions.includeActivityTime ~= false
+    )
+  local activityPlayerLevel = type(nearestOptions) == "table"
+    and tonumber(nearestOptions.playerLevel) or nil
+  if includeActivityTime and not activityPlayerLevel then
+    local projection = ToDo.QuestXPProjection
+    if type(projection) == "table" and type(projection.FromClient) == "function"
+      and type(ToDo.Ports) == "table" and type(ToDo.Ports.Get) == "function" then
+      local xpState = projection.FromClient(ToDo.Ports.Get("wow"))
+      activityPlayerLevel = type(xpState) == "table" and tonumber(xpState.level)
+    end
+  end
+  local function completionTaskSeconds(task, point)
+    if not includeActivityTime then return 0 end
+    local projection = ToDo.QuestXPProjection
+    if type(projection) == "table"
+      and type(projection.EstimateStopTaskSeconds) == "function" then
+      local estimateTask = task
+      if type(point) == "table" and task.point ~= point then
+        estimateTask = {}
+        for key, value in pairs(task) do estimateTask[key] = value end
+        estimateTask.point = point
+      end
+      local seconds = projection.EstimateStopTaskSeconds(
+        estimateTask, activityPlayerLevel)
+      seconds = tonumber(seconds)
+      if Number(seconds) and seconds >= 0 then return seconds end
+    end
+    return taskSeconds(task)
+  end
+  local itemCandidatePoints = {}
+  local function cachedItemCandidatePoints(task, reportWork)
+    local points = itemCandidatePoints[task]
+    if not points then
+      local keepGoing
+      points, keepGoing = ToDo.RouteOrdering.ItemSourceCandidatePoints(
+        task, reportWork or continueWork)
+      if keepGoing == false then return nil, false end
+      itemCandidatePoints[task] = points
+    end
+    return points, true
+  end
+  local craftTasksByObjective, craftReagentsByParent = {}, {}
+  for _, sourceTask in ipairs(sourceTasks) do
+    if type(sourceTask) == "table" and sourceTask.kind == "craft"
+      and type(sourceTask.craftObjectiveKey) == "string" then
+      local crafts = craftTasksByObjective[sourceTask.craftObjectiveKey]
+      if not crafts then
+        crafts = {}
+        craftTasksByObjective[sourceTask.craftObjectiveKey] = crafts
+      end
+      crafts[#crafts + 1] = sourceTask
+    elseif type(sourceTask) == "table" and sourceTask.kind == "craftReagent"
+      and type(sourceTask.parentRouteKey) == "string" then
+      local reagents = craftReagentsByParent[sourceTask.parentRouteKey]
+      if not reagents then
+        reagents = {}
+        craftReagentsByParent[sourceTask.parentRouteKey] = reagents
+      end
+      reagents[#reagents + 1] = sourceTask
+    end
+  end
+  local function estimateCraftSourcePlans(
+      objectiveTask, from, estimateTravelTime, reportWork)
+    local function yieldWork(detail)
+      if type(reportWork) == "function" then return reportWork(detail) end
+      return continueWork()
+    end
+    local plans = {}
+    if type(objectiveTask.routeKey) ~= "string" then return plans, true end
+    local craftTasks = craftTasksByObjective[objectiveTask.routeKey] or {}
+    for craftIndex, craftTask in ipairs(craftTasks) do
+      if not yieldWork(string.format(
+          "checking craft alternative %d/%d", craftIndex, #craftTasks)) then
+        return nil, false
+      end
+      local reagents = {}
+      local sourceReagents = craftReagentsByParent[craftTask.routeKey] or {}
+      for reagentIndex, reagentTask in ipairs(sourceReagents) do
+        if not yieldWork(string.format(
+            "collecting craft reagents %d/%d", reagentIndex, #sourceReagents)) then
+          return nil, false
+        end
+        reagents[#reagents + 1] = reagentTask
+      end
+      local current, travelTotal, activityTotal = from, 0, 0
+      local firstPoint, steps
+      local reagentsReachable = true
+      steps = {}
+      while #reagents > 0 do
+        local selectedIndex, selectedPlan, selectedTask
+        for index, reagentTask in ipairs(reagents) do
+          if not yieldWork(string.format(
+              "estimating reagent %d/%d", index, #reagents)) then
+            return nil, false
+          end
+          local estimateTask = {}
+          for key, value in pairs(reagentTask) do estimateTask[key] = value end
+          estimateTask.itemSourceItemID = estimateTask.itemSourceItemID
+            or estimateTask.objectiveItemID
+          local candidatePoints, keepGoing =
+            cachedItemCandidatePoints(reagentTask, reportWork)
+          if keepGoing == false then return nil, false end
+          local plan, planKeepGoing =
+            ToDo.RouteOrdering.EstimateItemCompletionPlan(
+            estimateTask, current, estimateTravelTime, activityPlayerLevel,
+            candidatePoints, includeActivityTime, reportWork or continueWork)
+          if planKeepGoing == false then return nil, false end
+          if plan and (not selectedPlan
+            or plan.totalSeconds < selectedPlan.totalSeconds) then
+            selectedIndex, selectedPlan, selectedTask = index, plan, reagentTask
+          end
+        end
+        if not selectedPlan then
+          reagentsReachable = false
+          break
+        end
+        table.remove(reagents, selectedIndex)
+        travelTotal = travelTotal + selectedPlan.travelSeconds
+        activityTotal = activityTotal + selectedPlan.activitySeconds
+        firstPoint = firstPoint or selectedPlan.point
+        for _, sourceStep in ipairs(selectedPlan.steps or {}) do
+          if not yieldWork("assembling craft steps") then return nil, false end
+          local step = {}
+          for key, value in pairs(sourceStep) do step[key] = value end
+          step.label = selectedTask.objectiveText
+          steps[#steps + 1] = step
+        end
+        local lastStep = selectedPlan.steps
+          and selectedPlan.steps[#selectedPlan.steps]
+        current = lastStep and lastStep.point or selectedPlan.point or current
+      end
+      local stationPoint, stationTravel, keepGoing =
+        ToDo.RouteOrdering.EstimateTaskPoint(
+        craftTask, current, estimateTravelTime,
+        function()
+          return yieldWork("estimating crafting station")
+        end, true,
+          function(_, point, seconds)
+            return seconds + completionTaskSeconds(craftTask, point)
+          end)
+      if reagentsReachable and keepGoing
+        and (craftTask.noLocation == true or HasWorldPoint(stationPoint))
+        and Number(stationTravel) and stationTravel >= 0
+        and stationTravel < UNREACHABLE_TRAVEL_TIME then
+        firstPoint = firstPoint or stationPoint
+        travelTotal = travelTotal + stationTravel
+        local craftActivity = completionTaskSeconds(craftTask, stationPoint)
+        activityTotal = activityTotal + craftActivity
+        steps[#steps + 1] = {
+          category = "crafting",
+          point = stationPoint,
+          count = tonumber(craftTask.craftOutputCount),
+          label = craftTask.objectiveText,
+        }
+        plans[#plans + 1] = {
+          category = "crafting",
+          title = craftTask.objectiveText,
+          point = firstPoint,
+          travelSeconds = travelTotal,
+          activitySeconds = activityTotal,
+          totalSeconds = travelTotal + activityTotal,
+          steps = steps,
+          craftRouteKey = craftTask.routeKey,
+        }
+      end
+    end
+    return plans, true
+  end
+  local function itemCompletionPlan(
+      task, from, estimateTravelTime, reportWork, travelOnly)
+    local candidatePoints, keepGoing =
+      cachedItemCandidatePoints(task, reportWork)
+    if keepGoing == false then return nil, false end
+    local direct, directKeepGoing =
+      ToDo.RouteOrdering.EstimateItemCompletionPlan(
+      task, from, estimateTravelTime, activityPlayerLevel,
+      candidatePoints, not travelOnly and includeActivityTime,
+      reportWork or continueWork)
+    if directKeepGoing == false then return nil, false end
+    local options = direct and direct.options or {}
+    if travelOnly then
+      if #options == 0 then return nil, true end
+      table.sort(options, function(left, right)
+        if left.travelSeconds ~= right.travelSeconds then
+          return left.travelSeconds < right.travelSeconds
+        end
+        return tostring(left.category) < tostring(right.category)
+      end)
+      for index, option in ipairs(options) do
+        option.planned = index == 1
+      end
+      local best = options[1]
+      best.options = options
+      return best, true
+    end
+    local craftPlans
+    craftPlans, keepGoing = estimateCraftSourcePlans(
+      task, from, estimateTravelTime, reportWork)
+    if keepGoing == false then return nil, false end
+    for _, plan in ipairs(craftPlans) do
+      if type(reportWork) == "function" then
+        if not reportWork("comparing craft alternatives") then return nil, false end
+      elseif not continueWork() then
+        return nil, false
+      end
+      options[#options + 1] = plan
+    end
+    if #options == 0 then return nil, true end
+    table.sort(options, function(left, right)
+      if left.totalSeconds ~= right.totalSeconds then
+        return left.totalSeconds < right.totalSeconds
+      end
+      return tostring(left.category) < tostring(right.category)
+    end)
+    for index, option in ipairs(options) do
+      option.planned = index == 1
+    end
+    local best = options[1]
+    best.options = options
+    return best, true
+  end
   local function questTaskIsStarted(task)
     if type(task) ~= "table" then return false end
-    return (task.kind == "objective" or task.kind == "turnin"
-        or task.kind == "bookTurnIn")
+    return (task.kind == "objective" or task.kind == "turnin")
       and task.futureUntilAccepted ~= true
       and task.futureQuestStage ~= true
   end
-  local function calculateQuestCompletion(group)
+  local function calculateQuestCompletion(group, questKey)
     local current = origin
     local total = 0
+    local firstTask, firstPoint, firstTravelSeconds
     local pickups, objectives, turnIns = {}, {}, {}
     local started = false
     for _, task in ipairs(group) do
       if questTaskIsStarted(task) then started = true end
-      if task.kind == "availableQuest" or task.kind == "bookPickup" then
+      if task.kind == "availableQuest" then
         pickups[#pickups + 1] = task
-      elseif task.kind == "turnin" or task.kind == "bookTurnIn" then
+      elseif task.kind == "turnin" then
         turnIns[#turnIns + 1] = task
       else
         objectives[#objectives + 1] = task
@@ -4268,16 +4912,22 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
         or seconds >= UNREACHABLE_TRAVEL_TIME then
         return false
       end
-      total = total + seconds + taskSeconds(task)
+      total = total + seconds + completionTaskSeconds(task, point)
+      if not firstTask then
+        firstTask, firstPoint, firstTravelSeconds = task, point, seconds
+      end
       current = point
       return true
     end
     local function visitNearest(taskList)
       local selectedIndex, selectedPoint, selectedSeconds
       for index, task in ipairs(taskList) do
+        progressDetail = string.format(
+          "quest %s: checking candidate %d of %d",
+          tostring(questKey), index, #taskList)
         local point, seconds, keepGoing =
           ToDo.RouteOrdering.EstimateTaskPoint(
-            task, current, travelTime, continueWork)
+            task, current, travelTime, continueWork, true)
         if not keepGoing then
           completionCancelled = true
           return false
@@ -4291,57 +4941,296 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
       table.remove(taskList, selectedIndex)
       return visit(selectedTask, selectedPoint, selectedSeconds)
     end
-    if not started and #pickups > 0 and not visitNearest(pickups) then
+    local includesPickup = not started and #pickups > 0
+    if includesPickup and not visitNearest(pickups) then
       return nil
     end
     while #objectives > 0 do
       if not visitNearest(objectives) then return nil end
     end
     for _, task in ipairs(turnIns) do
+      progressDetail = "quest " .. tostring(questKey) .. ": estimating hand-in"
       local point, seconds, keepGoing =
         ToDo.RouteOrdering.EstimateTaskPoint(
-          task, current, travelTime, continueWork)
+          task, current, travelTime, continueWork, true)
       if not keepGoing then
         completionCancelled = true
         return nil
       end
       if not visit(task, point, seconds) then return nil end
     end
-    return total
+    local route
+    if firstTask and firstTask.noLocation ~= true and HasWorldPoint(firstPoint)
+      and Number(firstTravelSeconds) and firstTravelSeconds >= 0
+      and firstTravelSeconds < UNREACHABLE_TRAVEL_TIME
+      and Number(total) and total >= 0 and total < UNREACHABLE_TRAVEL_TIME then
+      route = {
+        firstPoint = firstPoint,
+        remainingSeconds = math.max(0, total - firstTravelSeconds),
+        lastPoint = current,
+      }
+    end
+    return total, route
   end
-  if ordering == "time" then
-    local groups = {}
+  local completionGroups = {}
+  local cachedCompletionCache = type(nearestOptions) == "table"
+    and nearestOptions.completionCache or nil
+  local cachedCompletionByQuest = type(cachedCompletionCache) == "table"
+    and type(cachedCompletionCache.completionByQuest) == "table"
+    and cachedCompletionCache.completionByQuest or nil
+  local cachedCompletionRoutes = type(cachedCompletionCache) == "table"
+    and type(cachedCompletionCache.completionRoutes) == "table"
+    and cachedCompletionCache.completionRoutes or nil
+  local cachedOriginMatches = type(cachedCompletionCache) == "table"
+    and type(ToDo.SameTaskListOrigin) == "function"
+    and ToDo.SameTaskListOrigin(cachedCompletionCache.origin, origin)
+  local skipQuestCompletion = isTravelOnlyOrdering
+    or isTravelOrdering and type(nearestOptions) == "table"
+      and nearestOptions.skipQuestCompletion == true
+  if skipQuestCompletion then
+    completionByQuest = cachedCompletionByQuest or completionByQuest
+    completionRoutes = cachedCompletionRoutes or completionRoutes
+  else
     for _, task in ipairs(sourceTasks) do
-      if type(task) == "table" and not taskAlreadySatisfied(task) then
+      if type(task) == "table" and not taskIsComplete(task) then
         local key = taskQuestKey(task)
         if key then
-          groups[key] = groups[key] or {}
-          groups[key][#groups[key] + 1] = task
+          completionGroups[key] = completionGroups[key] or {}
+          completionGroups[key][#completionGroups[key] + 1] = task
         end
       end
     end
-    for key, group in pairs(groups) do
-      completionByQuest[key] = calculateQuestCompletion(group) or math.huge
-      if completionCancelled then return nil, "cancelled" end
+    local completionGroupCount = 0
+    for _ in pairs(completionGroups) do
+      completionGroupCount = completionGroupCount + 1
+    end
+    local cacheProgressDetail
+    if cachedOriginMatches then
+      cacheProgressDetail = "reusing cached quest completion estimates"
+    elseif cachedCompletionRoutes and HasWorldPoint(origin) then
+      cacheProgressDetail = "reusing quest routes and refreshing their start legs"
+    end
+    setProgress("quest-time-estimates", 0, completionGroupCount, cacheProgressDetail)
+    local completedGroups = 0
+    for key, group in pairs(completionGroups) do
+      local cachedSeconds = cachedCompletionByQuest and cachedCompletionByQuest[key]
+      local cachedRoute = cachedCompletionRoutes and cachedCompletionRoutes[key]
+      if cachedOriginMatches and cachedSeconds ~= nil then
+        completionByQuest[key] = cachedSeconds
+        completionRoutes[key] = cachedRoute
+      elseif type(cachedRoute) == "table" and HasWorldPoint(origin)
+        and Number(cachedRoute.remainingSeconds)
+        and cachedRoute.remainingSeconds >= 0
+        and cachedRoute.remainingSeconds < UNREACHABLE_TRAVEL_TIME
+        and HasWorldPoint(cachedRoute.firstPoint) then
+        progressDetail = "quest " .. tostring(key) .. ": refreshing cached route start leg"
+        local _, seconds, keepGoing = ToDo.RouteOrdering.EstimateTaskPoint(
+          { point = cachedRoute.firstPoint }, origin, travelTime, continueWork)
+        if not keepGoing then return nil, "cancelled" end
+        completionByQuest[key] = Number(seconds) and seconds >= 0
+          and seconds < UNREACHABLE_TRAVEL_TIME
+          and (seconds + cachedRoute.remainingSeconds) or math.huge
+        completionRoutes[key] = cachedRoute
+      else
+        progressDetail = "quest " .. tostring(key) .. ": estimating remaining route"
+        local seconds, route = calculateQuestCompletion(group, key)
+        completionByQuest[key] = seconds or math.huge
+        completionRoutes[key] = route
+        if completionCancelled then return nil, "cancelled" end
+      end
+      completedGroups = completedGroups + 1
+      setProgress("quest-time-estimates", completedGroups, completionGroupCount,
+        (cachedOriginMatches and cachedSeconds ~= nil and "reused quest "
+          or cachedRoute and "updated cached quest "
+          or "finished quest ") .. tostring(key))
     end
   end
-  local function copyEntry(task, sourceIndex, from)
-    local selectedPoint, seconds, keepGoing =
-      ToDo.RouteOrdering.EstimateTaskPoint(
-        task, from, travelTime, continueWork)
+  local chainCompletionByQuest
+  if ordering == "chain" then
+    local chainError
+    chainCompletionByQuest, chainError =
+      ToDo.RouteOrdering.BuildQuestChainCompletionEstimates(
+        sourceTasks, travelTime, completionByQuest, completionRoutes,
+        continueWork, function(completed, total, detail)
+          setProgress("quest-chain-estimates", completed, total, detail)
+        end)
+    if not chainCompletionByQuest then return nil, chainError end
+  end
+  if type(nearestOptions) == "table"
+    and nearestOptions.completionOnly == true then
+    return {}, nil, completionByQuest, completionRoutes
+  end
+  local function copyEntry(task, sourceIndex, from, candidateWork)
+    local startedAt = metricNow()
+    local candidatePointChecks = 0
+    local entryMetrics = type(performanceMetrics) == "table" and {
+      travelCalls = 0,
+      travelTimeMs = 0,
+      maxTravelCallMs = 0,
+      itemPlanMs = 0,
+      pointDiagnostics = {},
+    } or nil
+    local estimateTravelTime = travelTime
+    if HasWorldPoint(from) and HasWorldPoint(origin)
+      and from.c == origin.c and from.x == origin.x and from.y == origin.y then
+      local playerOrigin = origin
+      local nearbyRadius = ToDo.TravelTimeModel.NEARBY_PLAYER_STRAIGHT_WALK_YARDS
+      local nearbyRadiusSquared = nearbyRadius * nearbyRadius
+      estimateTravelTime = function(fromPoint, toPoint)
+        if fromPoint == playerOrigin and HasWorldPoint(toPoint)
+          and toPoint.c == playerOrigin.c then
+          local dx, dy = toPoint.x - playerOrigin.x, toPoint.y - playerOrigin.y
+          if dx * dx + dy * dy <= nearbyRadiusSquared then
+            return travelTime(fromPoint, toPoint, playerOrigin)
+          end
+        end
+        return travelTime(fromPoint, toPoint)
+      end
+    end
+    if entryMetrics and type(travelTime) == "function" then
+      local unmeasuredEstimateTravelTime = estimateTravelTime
+      estimateTravelTime = function(fromPoint, toPoint)
+        local callStartedAt = metricNow()
+        local seconds = unmeasuredEstimateTravelTime(fromPoint, toPoint)
+        if Number(callStartedAt) then
+          local callElapsed = math.max(0, metricNow() - callStartedAt)
+          entryMetrics.travelCalls = entryMetrics.travelCalls + 1
+          entryMetrics.travelTimeMs = entryMetrics.travelTimeMs + callElapsed
+          performanceMetrics.travelCalls = (performanceMetrics.travelCalls or 0) + 1
+          performanceMetrics.travelTimeMs =
+            (performanceMetrics.travelTimeMs or 0) + callElapsed
+          if not Number(performanceMetrics.maxTravelCallMs)
+            or callElapsed > performanceMetrics.maxTravelCallMs then
+            performanceMetrics.maxTravelCallMs = callElapsed
+            performanceMetrics.maxTravelCallSourceIndex = sourceIndex
+            performanceMetrics.maxTravelCallRouteKey = task.routeKey
+            performanceMetrics.maxTravelCallQuestID = task.questID
+          end
+          if callElapsed > entryMetrics.maxTravelCallMs then
+            entryMetrics.maxTravelCallMs = callElapsed
+          end
+        end
+        return seconds
+      end
+    end
+    local questKey = taskQuestKey(task)
+    local questCompletionSeconds = completionByQuest[questKey]
+    local hasQuestCompletion = Number(questCompletionSeconds)
+      and questCompletionSeconds >= 0
+      and questCompletionSeconds < UNREACHABLE_TRAVEL_TIME
+    local precomputedLocations = type(nearestOptions) == "table"
+      and nearestOptions.precomputedTaskLocations
+    local cachedLocation = type(precomputedLocations) == "table"
+      and precomputedLocations[task]
+    local reuseCachedLocation = isCompletionOrdering and hasQuestCompletion
+      and type(cachedLocation) == "table"
+      and (task.noLocation == true or HasWorldPoint(cachedLocation.point))
+    local estimateTask = task
+    if reuseCachedLocation then
+      incrementMetric("reusedTaskLocations")
+      if task.noLocation ~= true then
+        estimateTask = { point = cachedLocation.point }
+      end
+    end
+    local function scoreCandidate(_, point, travelSeconds)
+      return travelSeconds + completionTaskSeconds(task, point)
+    end
+    local function yieldCandidateWork(detail)
+      if type(candidateWork) == "function" then
+        return candidateWork(detail)
+      end
+      return continueWork()
+    end
+    local selectedSourcePlan
+    if isTravelOrdering and Number(tonumber(task.itemSourceItemID))
+      and type(ToDo.RouteOrdering.EstimateItemCompletionPlan) == "function" then
+      local itemPlanStartedAt = entryMetrics and metricNow()
+      local keepGoing
+      selectedSourcePlan, keepGoing =
+        itemCompletionPlan(task, from, estimateTravelTime, yieldCandidateWork,
+          isTravelOnlyOrdering)
+      if not keepGoing then return nil, false end
+      if entryMetrics and Number(itemPlanStartedAt) then
+        entryMetrics.itemPlanMs = math.max(0, metricNow() - itemPlanStartedAt)
+      end
+    end
+      local selectedPoint, seconds, keepGoing, pointScore
+      if selectedSourcePlan then
+        selectedPoint = selectedSourcePlan.point
+        seconds = selectedSourcePlan.travelSeconds
+        pointScore = selectedSourcePlan.totalSeconds
+        keepGoing = true
+      else
+        selectedPoint, seconds, keepGoing, pointScore =
+          ToDo.RouteOrdering.EstimateTaskPoint(
+        estimateTask, from, estimateTravelTime, function()
+          candidatePointChecks = candidatePointChecks + 1
+          return yieldCandidateWork(string.format(
+            "checking candidate point %d", candidatePointChecks))
+        end, isTravelOrdering,
+        ordering == "nearest" and scoreCandidate or nil,
+        entryMetrics and entryMetrics.pointDiagnostics or nil)
+      end
+    local entryElapsed = entryMetrics and Number(startedAt)
+      and math.max(0, metricNow() - startedAt) or nil
+    addMetricElapsed("candidateScoringMs", startedAt)
+    incrementMetric("scoredEntries")
+    incrementMetric("candidatePointChecks", candidatePointChecks)
+    if type(performanceMetrics) == "table" and Number(entryElapsed)
+      and (not Number(performanceMetrics.slowestCandidateEstimateMs)
+        or entryElapsed > performanceMetrics.slowestCandidateEstimateMs) then
+      performanceMetrics.slowestCandidateEstimateMs = entryElapsed
+      performanceMetrics.slowestCandidateSourceIndex = sourceIndex
+      performanceMetrics.slowestCandidateRouteKey = task.routeKey
+      performanceMetrics.slowestCandidateQuestID = task.questID
+      performanceMetrics.slowestCandidatePointChecks = candidatePointChecks
+      performanceMetrics.slowestCandidateRawPoints =
+        entryMetrics.pointDiagnostics.rawCandidatePointCount or 0
+      performanceMetrics.slowestCandidateRepresentativePoints =
+        entryMetrics.pointDiagnostics.representativePointCount or 0
+      performanceMetrics.slowestCandidateClusterMs =
+        entryMetrics.pointDiagnostics.clusterMs or 0
+      performanceMetrics.slowestCandidateItemPlanMs = entryMetrics.itemPlanMs
+      performanceMetrics.slowestCandidateTravelCalls = entryMetrics.travelCalls
+      performanceMetrics.slowestCandidateTravelTimeMs = entryMetrics.travelTimeMs
+      performanceMetrics.slowestCandidateMaxTravelCallMs =
+        entryMetrics.maxTravelCallMs
+    end
     if not keepGoing then return nil, false end
     local copy = ToDo.RouteSourceCache.CloneRoute(task)
     copy.point = selectedPoint
-    if ordering == "nearest" and nearestBlockedTasks[task] then
+    copy._taskListSourceTask = task
+    copy._taskListSourceIndex = sourceIndex
+    copy._taskListTravelTime = travelTime
+    if selectedSourcePlan then
+      copy.nearestSourcePlan = selectedSourcePlan
+      copy.estimatedTaskSeconds = selectedSourcePlan.activitySeconds
+    end
+    if isTravelOrdering and nearestBlockedTasks[task] then
       copy.nearestBlocked = true
     end
-    local localTotal = Number(seconds) and seconds >= 0
-      and seconds + taskSeconds(task) or seconds
+    if Number(questCompletionSeconds) and questCompletionSeconds >= 0
+      and questCompletionSeconds < UNREACHABLE_TRAVEL_TIME then
+      copy.estimatedQuestCompletionSeconds = questCompletionSeconds
+    end
+    local questChainCompletionSeconds = chainCompletionByQuest
+      and chainCompletionByQuest[questKey]
+    if Number(questChainCompletionSeconds) and questChainCompletionSeconds >= 0
+      and questChainCompletionSeconds < UNREACHABLE_TRAVEL_TIME then
+      copy.estimatedQuestChainCompletionSeconds = questChainCompletionSeconds
+    end
+    local localTotal = isTravelOrdering and Number(pointScore)
+      and pointScore >= 0 and pointScore
+      or Number(seconds) and seconds >= 0
+        and seconds + taskSeconds(task) or seconds
     local totalSeconds = ordering == "time"
       and (completionByQuest[taskQuestKey(task)] or localTotal)
+      or ordering == "chain"
+        and (questChainCompletionSeconds or localTotal)
       or localTotal
     if ordering ~= "path" and Number(seconds) and seconds >= 0 then
-      copy.estimatedTravelSeconds = seconds
+      copy.estimatedTravelSeconds = selectedSourcePlan
+        and selectedSourcePlan.travelSeconds or seconds
       copy.estimatedTotalSeconds = totalSeconds
     end
     return {
@@ -4351,48 +5240,186 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
       sourceIndex = sourceIndex,
     }, true
   end
-  if ordering == "path" or ordering == "nearest" or ordering == "time" then
+  local estimateOnlyTask = type(nearestOptions) == "table"
+    and nearestOptions.estimateOnlyTask
+  if type(estimateOnlyTask) == "table" then
+    for sourceIndex, task in ipairs(sourceTasks) do
+      if task == estimateOnlyTask then
+        local candidate, keepGoing = copyEntry(task, sourceIndex, origin)
+        if not keepGoing then return nil, "cancelled" end
+        return { candidate.task }, nil, completionByQuest, completionRoutes
+      end
+    end
+    return nil, "The task to estimate is not in the canonical task records."
+  end
+  if ordering == "path" or isTravelOrdering or isCompletionOrdering then
+    local dependencyGraphStartedAt = metricNow()
     local dependencyGraph = ToDo.RouteOrdering.BuildTaskDependencyGraph(
       orderingTasks, taskAlreadySatisfied)
-    local remaining, current = dependencyGraph.entries, origin
-    local orderedRouteKeys = {}
-    while #remaining > 0 do
-      local selectedIndex, selectedEntry
-      for index, entry in ipairs(remaining) do
-        local ready = true
-        for _, key in ipairs(entry.dependencies) do
-          if not orderedRouteKeys[key] then
-            ready = false
-            break
+    addMetricElapsed("dependencyGraphMs", dependencyGraphStartedAt)
+    local remaining = dependencyGraph.entries
+    local totalTaskCount = #remaining
+    if type(performanceMetrics) == "table" then
+      performanceMetrics.dependencyNodes = #remaining
+    end
+    setProgress("task-ordering", 0, totalTaskCount, nil)
+    if ordering == "path" then
+      local orderedRouteKeys = {}
+      local current = origin
+      while #remaining > 0 do
+        local selectedIndex, selectedEntry
+        for index, entry in ipairs(remaining) do
+          progressDetail = string.format("scanning candidate %d of %d",
+            index, #remaining)
+          if not continueWork() then return nil, "cancelled" end
+          local ready = true
+          for _, key in ipairs(entry.dependencies) do
+            if not orderedRouteKeys[key] then
+              ready = false
+              break
+            end
+          end
+          if ready then
+            local candidate, keepGoing =
+              copyEntry(entry.task, entry.sourceIndex, current)
+            if not keepGoing then return nil, "cancelled" end
+            local candidateRank = candidate.distance
+            local selectedRank = selectedEntry and selectedEntry.distance
+            if not selectedEntry or candidateRank < selectedRank
+              or candidateRank == selectedRank
+                and candidate.sourceIndex < selectedEntry.sourceIndex then
+              selectedIndex, selectedEntry = index, candidate
+            end
           end
         end
-        if ready then
-          local from = ordering == "path" and current or origin
-          local candidate, keepGoing =
-            copyEntry(entry.task, entry.sourceIndex, from)
-          if not keepGoing then return nil, "cancelled" end
-          local candidateRank = ordering == "time"
-            and candidate.total or candidate.distance
-          local selectedRank = selectedEntry and (ordering == "time"
-            and selectedEntry.total or selectedEntry.distance)
-          if not selectedEntry
-            or candidateRank < selectedRank
-            or candidateRank == selectedRank
-              and candidate.sourceIndex < selectedEntry.sourceIndex then
-            selectedIndex, selectedEntry = index, candidate
-          end
+        if not selectedIndex then
+          return nil, "The task list contains tasks with unsatisfied ordering prerequisites."
         end
-      end
-      if not selectedIndex then
-        return nil, "The task list contains tasks with unsatisfied ordering prerequisites."
-      end
-      entries[#entries + 1] = selectedEntry
-      table.remove(remaining, selectedIndex)
-      if selectedEntry.task.routeKey then
-        orderedRouteKeys[selectedEntry.task.routeKey] = true
-      end
-      if ordering == "path" then
+        remaining[selectedIndex] = remaining[#remaining]
+        remaining[#remaining] = nil
+        entries[#entries + 1] = selectedEntry
+        if selectedEntry.task.routeKey then
+          orderedRouteKeys[selectedEntry.task.routeKey] = true
+        end
         current = selectedEntry.task.point or current
+        setProgress("task-ordering", #entries, totalTaskCount, nil)
+      end
+    else
+      local heap, dependentsByRouteKey, dependencyCounts = {}, {}, {}
+      local function candidateBefore(first, second)
+        incrementMetric("heapComparisons")
+        local useTotalRank = ordering == "nearest" or isCompletionOrdering
+        local firstRank = useTotalRank and first.total or first.distance
+        local secondRank = useTotalRank and second.total or second.distance
+        if firstRank ~= secondRank then return firstRank < secondRank end
+        return first.sourceIndex < second.sourceIndex
+      end
+      local function heapPush(candidate)
+        local index = #heap + 1
+        while index > 1 do
+          local parent = math.floor(index / 2)
+          if not candidateBefore(candidate, heap[parent]) then break end
+          heap[index] = heap[parent]
+          index = parent
+        end
+        heap[index] = candidate
+      end
+      local function heapPop()
+        if #heap == 0 then return nil end
+        local first = heap[1]
+        local last = table.remove(heap)
+        if #heap > 0 then
+          local index = 1
+          while index * 2 <= #heap do
+            local child = index * 2
+            if child + 1 <= #heap
+              and candidateBefore(heap[child + 1], heap[child]) then
+              child = child + 1
+            end
+            if not candidateBefore(heap[child], last) then break end
+            heap[index] = heap[child]
+            index = child
+          end
+          heap[index] = last
+        end
+        return first
+      end
+      local function taskProgressIdentity(task)
+        task = type(task) == "table" and task or {}
+        local points = type(task.routeCandidates) == "table"
+          and task.routeCandidates or task.points
+        return string.format(
+          "quest=%s route=%s kind=%s item=%s points=%d",
+          tostring(task.questID or "-"), tostring(task.routeKey or "-"),
+          tostring(task.kind or "-"),
+          tostring(task.itemSourceItemID or task.objectiveItemID or "-"),
+          type(points) == "table" and #points or 0)
+      end
+      local function queueReadyEntry(entry)
+        local taskIdentity = string.format(
+          "estimating task %d of %d; %s",
+          entry.sourceIndex, #sourceTasks, taskProgressIdentity(entry.task))
+        progressDetail = taskIdentity
+        local function candidateWork(detail)
+          if type(detail) == "string" and detail ~= "" then
+            progressDetail = taskIdentity .. "; " .. detail
+          end
+          return continueWork()
+        end
+        local candidate, keepGoing =
+          copyEntry(entry.task, entry.sourceIndex, origin, candidateWork)
+        if not keepGoing then return false end
+        local heapStartedAt = metricNow()
+        heapPush(candidate)
+        addMetricElapsed("heapMs", heapStartedAt)
+        incrementMetric("heapPushes")
+        return true
+      end
+      local dependencyIndexStartedAt = metricNow()
+      local dependencyIndexWork = 0
+      local function continueDependencyIndex()
+        dependencyIndexWork = dependencyIndexWork + 1
+        if dependencyIndexWork % 128 ~= 0 then return true end
+        return continueWork(true)
+      end
+      for _, entry in ipairs(remaining) do
+        if not continueDependencyIndex() then return nil, "cancelled" end
+        dependencyCounts[entry] = #entry.dependencies
+        for _, key in ipairs(entry.dependencies) do
+          incrementMetric("dependencyLinks")
+          dependentsByRouteKey[key] = dependentsByRouteKey[key] or {}
+          dependentsByRouteKey[key][#dependentsByRouteKey[key] + 1] = entry
+          if not continueDependencyIndex() then return nil, "cancelled" end
+        end
+      end
+      addMetricElapsed("dependencyIndexMs", dependencyIndexStartedAt)
+      for _, entry in ipairs(remaining) do
+        if dependencyCounts[entry] == 0 and not queueReadyEntry(entry) then
+          return nil, "cancelled"
+        end
+      end
+      local orderedRouteKeys = {}
+      while #heap > 0 do
+        local heapStartedAt = metricNow()
+        local selectedEntry = heapPop()
+        addMetricElapsed("heapMs", heapStartedAt)
+        incrementMetric("heapPops")
+        entries[#entries + 1] = selectedEntry
+        local routeKey = selectedEntry.task.routeKey
+        if type(routeKey) == "string" and not orderedRouteKeys[routeKey] then
+          orderedRouteKeys[routeKey] = true
+          for _, dependent in ipairs(dependentsByRouteKey[routeKey] or {}) do
+            dependencyCounts[dependent] = dependencyCounts[dependent] - 1
+            if dependencyCounts[dependent] == 0
+              and not queueReadyEntry(dependent) then
+              return nil, "cancelled"
+            end
+          end
+        end
+        setProgress("task-ordering", #entries, totalTaskCount, nil)
+      end
+      if #entries ~= totalTaskCount then
+        return nil, "The task list contains tasks with unsatisfied ordering prerequisites."
       end
     end
   else
@@ -4404,15 +5431,224 @@ ToDo.RouteOrdering.BuildNearestTaskList = function(
       end
     end
     table.sort(entries, function(first, second)
-      local firstRank = ordering == "time" and first.total or first.distance
-      local secondRank = ordering == "time" and second.total or second.distance
+      local firstRank = isCompletionOrdering and first.total or first.distance
+      local secondRank = isCompletionOrdering and second.total or second.distance
       if firstRank ~= secondRank then return firstRank < secondRank end
       return first.sourceIndex < second.sourceIndex
     end)
   end
   local ordered = {}
   for _, entry in ipairs(entries) do ordered[#ordered + 1] = entry.task end
-  return ordered
+  if includeCompletedRows then
+    for sourceIndex, task in ipairs(sourceTasks) do
+      if type(task) == "table" and taskIsComplete(task) then
+        local copy = ToDo.RouteSourceCache.CloneRoute(task)
+        copy._taskListSourceTask = task
+        copy._taskListSourceIndex = sourceIndex
+        local questKey = taskQuestKey(task)
+        local questCompletionSeconds = completionByQuest[questKey]
+        local chainCompletionSeconds = chainCompletionByQuest
+          and chainCompletionByQuest[questKey]
+        local rank = ordering == "time"
+          and questCompletionSeconds or chainCompletionSeconds
+        local validRank = Number(rank) and rank >= 0
+          and rank < UNREACHABLE_TRAVEL_TIME
+        if validRank then
+          copy.estimatedTotalSeconds = rank
+          if ordering == "time" then
+            copy.estimatedQuestCompletionSeconds = rank
+          else
+            copy.estimatedQuestChainCompletionSeconds = rank
+          end
+        end
+        ToDo.RouteOrdering.InsertCompletedTaskListRow(
+          ordered, copy, sourceIndex, rank)
+      end
+    end
+  end
+  return ordered, nil, completionByQuest, completionRoutes
+end
+
+ToDo.RouteOrdering.CommitTaskListOrder = function(ordered, sourceTasks)
+  if type(ordered) ~= "table" or type(sourceTasks) ~= "table" then
+    return nil, "The task order or canonical task records are unavailable."
+  end
+
+  local sourceIndexByTask, sourceByRouteKey = {}, {}
+  for index, task in ipairs(sourceTasks) do
+    if type(task) == "table" then
+      sourceIndexByTask[task] = index
+      if type(task.routeKey) == "string" then
+        sourceByRouteKey[task.routeKey] = task
+      end
+    end
+  end
+
+  local orderedTasks, projections = {}, {}
+  for _, projection in ipairs(ordered) do
+    local sourceTask = type(projection) == "table"
+      and projection._taskListSourceTask
+    if not sourceIndexByTask[sourceTask] then
+      local sourceIndex = type(projection) == "table"
+        and tonumber(projection._taskListSourceIndex)
+      sourceTask = sourceIndex and sourceTasks[sourceIndex]
+    end
+    if not sourceIndexByTask[sourceTask] and type(projection) == "table"
+      and type(projection.routeKey) == "string" then
+      sourceTask = sourceByRouteKey[projection.routeKey]
+    end
+    if not sourceIndexByTask[sourceTask] then
+      return nil, "An ordered task does not belong to the canonical task records."
+    end
+    orderedTasks[#orderedTasks + 1] = sourceTask
+    projections[#projections + 1] = projection
+  end
+
+  local derivedFields = {
+    point = true,
+    nearestSourcePlan = true,
+    nearestBlocked = true,
+    estimatedTaskSeconds = true,
+    estimatedQuestCompletionSeconds = true,
+    estimatedQuestChainCompletionSeconds = true,
+    estimatedTravelSeconds = true,
+    estimatedTotalSeconds = true,
+  }
+  for index, task in ipairs(sourceTasks) do
+    if type(task) == "table" then task._taskListSourceIndex = index end
+  end
+  for index, task in ipairs(orderedTasks) do
+    local projection = projections[index]
+    for field in pairs(derivedFields) do
+      task[field] = projection[field]
+    end
+  end
+  return orderedTasks
+end
+
+ToDo.RouteOrdering.BuildQuestChainCompletionEstimates = function(
+    tasks, travelTime, completionByQuest, completionRoutes,
+    continueWork, reportProgress)
+  if type(tasks) ~= "table" or type(travelTime) ~= "function"
+    or type(completionByQuest) ~= "table"
+    or type(completionRoutes) ~= "table" then
+    return nil, "Quest-chain completion inputs are unavailable."
+  end
+  local function validDuration(seconds)
+    return Number(seconds) and seconds >= 0
+      and seconds < UNREACHABLE_TRAVEL_TIME
+  end
+  local nextQuestByQuest = {}
+  for _, task in ipairs(tasks) do
+    if type(task) == "table" and task.kind == "availableQuest"
+      and task.futureQuestStage == true then
+      local questID = tonumber(task.questID)
+      local predecessorID = tonumber(task.questChainPredecessorID)
+      local questKey = questID and tostring(questID)
+      local predecessorKey = predecessorID and tostring(predecessorID)
+      if questKey and predecessorKey and questKey ~= predecessorKey
+        and completionByQuest[questKey] ~= nil
+        and completionByQuest[predecessorKey] ~= nil then
+        nextQuestByQuest[predecessorKey] = questKey
+      end
+    end
+  end
+
+  local linkCount = 0
+  for _ in pairs(nextQuestByQuest) do linkCount = linkCount + 1 end
+  local linkSecondsByQuest = {}
+  if linkCount > 0 and type(reportProgress) == "function" then
+    reportProgress(0, linkCount, nil)
+  end
+  local completedLinks = 0
+  for predecessorKey, questKey in pairs(nextQuestByQuest) do
+    if type(continueWork) == "function" and not continueWork() then
+      return nil, "cancelled"
+    end
+    local predecessorRoute = completionRoutes[predecessorKey]
+    local cachedLinks = type(predecessorRoute) == "table"
+      and predecessorRoute.nextQuestTravelSecondsByQuest
+    local travelSeconds
+    if type(cachedLinks) == "table" then
+      travelSeconds = cachedLinks[questKey]
+    end
+    if travelSeconds ~= false and not validDuration(travelSeconds) then
+      local questRoute = completionRoutes[questKey]
+      if type(predecessorRoute) == "table"
+        and HasWorldPoint(predecessorRoute.lastPoint)
+        and type(questRoute) == "table"
+        and HasWorldPoint(questRoute.firstPoint) then
+        local _, estimatedSeconds, keepGoing = ToDo.RouteOrdering.EstimateTaskPoint(
+          { point = questRoute.firstPoint }, predecessorRoute.lastPoint,
+          travelTime, function()
+            return type(continueWork) ~= "function" or continueWork()
+          end)
+        if not keepGoing then return nil, "cancelled" end
+        if validDuration(estimatedSeconds) then
+          travelSeconds = estimatedSeconds
+        else
+          travelSeconds = false
+        end
+        if type(predecessorRoute) == "table" then
+          predecessorRoute.nextQuestTravelSecondsByQuest =
+            predecessorRoute.nextQuestTravelSecondsByQuest or {}
+          predecessorRoute.nextQuestTravelSecondsByQuest[questKey] = travelSeconds
+        end
+      else
+        travelSeconds = false
+      end
+    end
+    if validDuration(travelSeconds) then
+      linkSecondsByQuest[predecessorKey] = travelSeconds
+    end
+    completedLinks = completedLinks + 1
+    if type(reportProgress) == "function" then
+      reportProgress(completedLinks, linkCount,
+        "estimated travel to quest " .. questKey)
+    end
+  end
+
+  local tailByQuest, visiting = {}, {}
+  local function chainTailSeconds(questKey)
+    if tailByQuest[questKey] ~= nil then return tailByQuest[questKey] end
+    if visiting[questKey] then return math.huge end
+    visiting[questKey] = true
+    local route = completionRoutes[questKey]
+    local tail = math.huge
+    if type(route) == "table" and validDuration(route.remainingSeconds) then
+      local nextQuestKey = nextQuestByQuest[questKey]
+      if not nextQuestKey then
+        tail = route.remainingSeconds
+      elseif HasWorldPoint(route.lastPoint) then
+        local childTail = chainTailSeconds(nextQuestKey)
+        local linkSeconds = linkSecondsByQuest[questKey]
+        if validDuration(linkSeconds) and validDuration(childTail) then
+          tail = route.remainingSeconds + linkSeconds + childTail
+          if not validDuration(tail) then tail = math.huge end
+        end
+      end
+    end
+    visiting[questKey] = nil
+    tailByQuest[questKey] = tail
+    return tail
+  end
+
+  local chainCompletionByQuest = {}
+  for questKey, seconds in pairs(completionByQuest) do
+    chainCompletionByQuest[questKey] = seconds
+    if nextQuestByQuest[questKey] then
+      local route = completionRoutes[questKey]
+      local tail = chainTailSeconds(questKey)
+      if type(route) == "table" and validDuration(seconds)
+        and validDuration(route.remainingSeconds) and validDuration(tail) then
+        local startLeg = math.max(0, seconds - route.remainingSeconds)
+        chainCompletionByQuest[questKey] = startLeg + tail
+      else
+        chainCompletionByQuest[questKey] = math.huge
+      end
+    end
+  end
+  return chainCompletionByQuest
 end
 ToDo.RouteOrdering.PartitionUnmappedRows = function(groups, routeStops)
   local routeKeys, afterRouteKey, visibleGroups = {}, {}, {}
@@ -4467,10 +5703,6 @@ ToDo.RouteOrdering.TaskObjectiveLabels = function(step, location)
     taskText = "Pick up quest"
   elseif step.kind == "turnin" then
     taskText = step.handInOnly and "Hand in quest (no pickup needed)" or "Hand in quest"
-  elseif step.kind == "bookPickup" then
-    taskText = "Pick up book"
-  elseif step.kind == "bookTurnIn" then
-    taskText = "Hand in book"
   elseif step.kind == "flightPath" then
     taskText = step.objectiveText or "Discover flight path"
   elseif step.kind == "objective" then
@@ -4484,19 +5716,23 @@ ToDo.RouteOrdering.TaskObjectiveLabels = function(step, location)
     and not taskText:find(step.progressText, 1, true) then
     details[#details + 1] = step.progressText
   end
-  if step.futureTurnIn or step.futureUntilAccepted or step.futureBookTurnIn
-    or (step.futureQuestStage and step.kind ~= "dungeonEntry") then
+  if step.preQuestCollectible ~= true
+    and (step.futureTurnIn or step.futureUntilAccepted
+      or (step.futureQuestStage and step.kind ~= "dungeonEntry")) then
     taskText = "Future: " .. taskText
   end
   if type(location) == "string" and location ~= "" then
     details[#details + 1] = location
+  end
+  if step.taskListUnmapped == true and type(step.unmappedReason) == "string" then
+    details[#details + 1] = "Not routeable: " .. step.unmappedReason
   end
   return taskText, table.concat(details, " · ")
 end
 
 ToDo.RouteOrdering.TaskLabels = function(step, location)
   if type(step) ~= "table" then return "Planner task", "Complete task" end
-  local questID = tonumber(step.questID or step.bookQuestID)
+  local questID = tonumber(step.questID)
   local questLevel = tonumber(step.questLevel)
   local questTitle = step.questTitle
   if type(questTitle) ~= "string" or questTitle == "" then
@@ -4504,7 +5740,9 @@ ToDo.RouteOrdering.TaskLabels = function(step, location)
       or step.title or step.name or "Planner task"
   end
   questTitle = tostring(questTitle)
-  if Number(questLevel) and questLevel > 0
+  if step.questLevelUnknown == true and not Number(questLevel) then
+    questTitle = questTitle .. " (Level ?)"
+  elseif Number(questLevel) and questLevel > 0
     and questLevel == math.floor(questLevel)
     and not questTitle:find("Level " .. tostring(questLevel), 1, true) then
     questTitle = questTitle .. " (Level " .. tostring(questLevel) .. ")"
@@ -4706,8 +5944,6 @@ ToDo.RouteOrdering.SearchOutcome = function(route, building, hasIncumbent, pause
     }
   end
   local unproven = stoppedText
-    or (Number(search.groupedCandidateSkips) and search.groupedCandidateSkips > 0
-      and "search complete, task clustering on")
     or (Number(search.unestimatedCandidateCount) and search.unestimatedCandidateCount > 0
       and "search complete, some costs unestimated")
     or "not proven optimal"
@@ -5398,13 +6634,14 @@ ToDo.RouteOrdering.PrintTravelStatus = function(questID)
   print("|cff66ccffToDoTracker|r Task list mode=" .. tostring(ToDo._taskListMode == true)
     .. " ordering=" .. tostring(ordering)
     .. " moving=" .. tostring(state.moving == true)
-    .. " refreshAfterOrdering=" .. tostring(state.refreshAfterOrdering == true))
+    .. " movementCheck=" .. tostring(state.movementResortCheckScheduled == true))
   print("|cff66ccffToDoTracker|r refreshPending="
     .. tostring(state.refreshPending == true)
     .. " refreshTimer=" .. tostring(state.refreshScheduled == true)
     .. " snapshotJob=" .. tostring(activePlannerInputSnapshotJob ~= nil)
     .. " travelModelJob=" .. tostring(ToDo._taskListTravelModelJob ~= nil)
-    .. " orderingJob=" .. tostring(ToDo._taskListOrderingJob ~= nil))
+    .. " orderingJob=" .. tostring(ToDo._taskListOrderingJob ~= nil)
+    .. " questCompletionJob=" .. tostring(ToDo._taskListQuestCompletionJob ~= nil))
 
   local playerOK, origin, originError = pcall(ToDo.WorldContext.Player)
   if not playerOK or not HasWorldPoint(origin) then
@@ -5457,8 +6694,8 @@ if type(SlashCmdList) == "table" then
   end
 end
 
--- The place to walk to right now: the boarding point of the first flight,
--- boat, zeppelin, or tram on the way to the task, else the task itself.
+-- Walk to the first boarding point, but describe a contiguous same-continent
+-- flight chain by its direct destination instead of its intermediate hubs.
 ToDo.RouteOrdering.WalkTarget = function(step)
   local travelPath = ToDo.RouteOrdering.TravelPath
   local context = ToDo.WorldContext
@@ -5469,7 +6706,25 @@ ToDo.RouteOrdering.WalkTarget = function(step)
       local legsOK, legs = pcall(travelPath, player, step.point)
       local first = legsOK and type(legs) == "table" and legs[1]
       if type(first) == "table" and HasWorldPoint(first.a) then
-        return first.a, "ToDo Tracker: " .. ToDo.RouteOrdering.TravelLegLabel(first)
+        local displayedLeg = first
+        if first.k == "flight" and HasWorldPoint(first.b)
+          and first.a.c == first.b.c then
+          local destination = first.b
+          for index = 2, #legs do
+            local leg = legs[index]
+            if type(leg) ~= "table" or leg.k ~= "flight"
+              or not SameWorldPoint(destination, leg.a)
+              or leg.a.c ~= first.a.c or leg.b.c ~= first.a.c then
+              break
+            end
+            destination = leg.b
+          end
+          if destination ~= first.b then
+            displayedLeg = { k = "flight", a = first.a, b = destination }
+          end
+        end
+        return first.a, "ToDo Tracker: "
+          .. ToDo.RouteOrdering.TravelLegLabel(displayedLeg)
       end
     end
   end
@@ -5507,28 +6762,45 @@ ToDo.RouteOrdering.GetTravelLegsForStops = function(origin, stops, firstIndex, b
   return legsByStep, legCount
 end
 
--- The zone a task is in, for list headers: dungeon tasks use the dungeon name
--- (entrance stops stay in the outdoor zone), others the UI map name.
-local function StepZoneName(step, dungeonNames)
-  if step.kind ~= "dungeonEntry" then
-    for _, key in ipairs(step.requiredStopKeys or {}) do
-      if dungeonNames[key] then return dungeonNames[key] end
-    end
-    if step.requiredZoneName then return step.requiredZoneName end
+local function StepDungeonName(step, dungeonNames)
+  if type(step) ~= "table" or step.kind == "dungeonEntry" then return nil end
+  local region = type(step.dungeonRegion) == "table" and step.dungeonRegion
+  local name = region and region.dungeonName
+  if type(name) == "string" and name ~= "" then return name end
+  dungeonNames = type(dungeonNames) == "table" and dungeonNames or {}
+  for _, key in ipairs(step.requiredStopKeys or {}) do
+    name = dungeonNames[key]
+    if type(name) == "string" and name ~= "" then return name end
   end
+  name = step.requiredZoneName or step.dungeonName
+  if type(name) == "string" and name ~= "" then return name end
+  local point = step.point
+  if type(point) == "table" then
+    name = point.dungeonName or point.questieDungeonName
+    if type(name) == "string" and name ~= "" then return name end
+  end
+  return nil
+end
+
+ToDo.RouteOrdering.DungeonNameForTask = StepDungeonName
+
+-- Dungeon tasks get an explicit label; entrance stops stay in the outdoor zone.
+local function StepZoneName(step, dungeonNames)
+  local dungeonName = StepDungeonName(step, dungeonNames)
+  if dungeonName then return "Dungeon: " .. dungeonName end
   local point = step.point
   if type(point) ~= "table" then return nil end
-  if step.kind ~= "dungeonEntry" then
-    local dungeon = point.dungeonName or point.questieDungeonName
-    if dungeon then return dungeon end
-  end
   return MapName(point.zone)
 end
 
 ToDo.RouteOrdering.BuildDisplaySteps = function(routeStops, travelLegsByStep,
-  unmappedAfterRouteKey)
+  unmappedAfterRouteKey, displayOptions)
   local displaySteps = {}
   local dungeonNames = {}
+  local visibleSteps = type(displayOptions) == "table"
+    and displayOptions.visibleSteps or nil
+  local showSatisfied = type(displayOptions) == "table"
+    and displayOptions.showSatisfied == true
   for _, step in ipairs(routeStops or {}) do
     if step.kind == "dungeonEntry" and step.routeKey and step.dungeonName then
       dungeonNames[step.routeKey] = step.dungeonName
@@ -5536,7 +6808,9 @@ ToDo.RouteOrdering.BuildDisplaySteps = function(routeStops, travelLegsByStep,
   end
   local currentZone
   for index, step in ipairs(routeStops or {}) do
-    if step.objectiveSatisfied ~= true then
+    local visible = type(visibleSteps) ~= "table"
+      or visibleSteps[index] == true
+    if visible and (showSatisfied or step.objectiveSatisfied ~= true) then
       for _, travel in ipairs(travelLegsByStep[index] or {}) do
         displaySteps[#displaySteps + 1] = {
           type = "travel",
@@ -5614,7 +6888,26 @@ ToDo.RouteOrdering.BuildTaskEdges = function(stops, travelTime, bindPoint)
       local step = type(index) == "number" and stops and stops[index]
       if not step then return nil end
       local origin = edges[index] and edges[index].from
-      local value = ToDo.QuestObjectiveRules.ItemSourceOptions(step, origin, travelTime)
+      local value = ToDo.RouteOrdering.ItemSourceOptions(step, origin, travelTime)
+      value = #value > 0 and value or false
+      rawset(options, index, value)
+      return value
+    end,
+  })
+  return edges
+end
+
+ToDo.RouteOrdering.BindTaskListEdgeSources = function(edges, stops, travelTime)
+  if type(edges) ~= "table" or type(stops) ~= "table" then
+    return nil, "Task-list edges or ordered task records are unavailable."
+  end
+  edges.sourceOptions = setmetatable({}, {
+    __index = function(options, index)
+      local step = type(index) == "number" and stops[index]
+      if not step then return nil end
+      local originPoint = edges[index] and edges[index].from
+      local value = ToDo.RouteOrdering.ItemSourceOptions(
+        step, originPoint, travelTime)
       value = #value > 0 and value or false
       rawset(options, index, value)
       return value
@@ -5636,25 +6929,22 @@ ToDo.RouteOrdering.BuildTaskListEdges = function(stops, origin, travelTime, orde
       current = step.point
     end
   end
-  edges.sourceOptions = setmetatable({}, {
-    __index = function(options, index)
-      local step = type(index) == "number" and stops and stops[index]
-      if not step then return nil end
-      local originPoint = edges[index] and edges[index].from
-      local value = ToDo.QuestObjectiveRules.ItemSourceOptions(
-        step, originPoint, travelTime)
-      value = #value > 0 and value or false
-      rawset(options, index, value)
-      return value
-    end,
-  })
-  return edges
+  return ToDo.RouteOrdering.BindTaskListEdgeSources(edges, stops, travelTime)
 end
 
 local SOURCE_OPTION_LABELS = {
   auctionHouse = "Auction House",
+  auctionHouseAndbank = "Auction House + Bank",
+  bankAndauctionHouse = "Bank + Auction House",
+  bankAndfarming = "Bank + Farm",
+  bankAndvendor = "Bank + Vendor",
+  bankAndcrafting = "Bank + Craft",
+  bank = "Bank",
+  craftingAndbank = "Craft + Bank",
   vendor = "Vendor",
+  vendorAndbank = "Vendor + Bank",
   farming = "Farm",
+  farmingAndbank = "Farm + Bank",
   crafting = "Craft",
 }
 
@@ -5679,6 +6969,430 @@ local function BankItemCount(itemID)
   return snapshot and (tonumber(snapshot.items[itemID]) or 0) or 0, snapshot
 end
 
+ToDo.RouteOrdering.BankSourceOptions = function(itemID, origin, travelTime, onWork)
+  local stored, snapshot = BankItemCount(itemID)
+  if stored <= 0 then return {} end
+  local function continueWork(detail)
+    return type(onWork) ~= "function" or onWork(detail) ~= false
+  end
+  local game = type(ToDo.Ports) == "table" and ToDo.Ports.Get("wow")
+  local playerFaction
+  if type(game) == "table" and type(game.UnitFactionGroup) == "function" then
+    local ok, faction = pcall(game.UnitFactionGroup, "player")
+    if ok and (faction == "Alliance" or faction == "Horde") then
+      playerFaction = faction
+    end
+  end
+  local function factionCompatible(point)
+    local faction = point.bankFaction
+    return not playerFaction
+      or faction ~= "Alliance" and faction ~= "Horde"
+      or faction == playerFaction
+  end
+  local function locationKey(point)
+    if not HasWorldPoint(point) then return nil end
+    return table.concat({
+      tostring(point.c), string.format("%.5f", point.x),
+      string.format("%.5f", point.y),
+    }, ":")
+  end
+  local locations, seen = {}, {}
+  local snapshotIndex = 0
+  for key, point in pairs(type(snapshot.locations) == "table"
+      and snapshot.locations or {}) do
+    snapshotIndex = snapshotIndex + 1
+    if not continueWork(string.format(
+        "reading stored bank location %d", snapshotIndex)) then
+      return nil, false
+    end
+    locations[#locations + 1] = { key = tostring(key), point = point }
+    local pointKey = locationKey(point)
+    if pointKey then seen[pointKey] = true end
+  end
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) == "table" and type(catalog.GetBankerPoints) == "function" then
+    local points, catalogError = catalog.GetBankerPoints()
+    if type(points) == "table" then
+      for index, point in ipairs(points) do
+        if not continueWork(string.format(
+            "checking catalog bank location %d/%d", index, #points)) then
+          return nil, false
+        end
+        local key = locationKey(point)
+        if key and not seen[key] then
+          seen[key] = true
+          locations[#locations + 1] = { key = "MapWise:" .. tostring(index), point = point }
+        end
+      end
+    elseif catalogError and not ToDo.RouteOrdering._reportedBankCatalogError
+      and type(ToDo.LogDiagnostic) == "function" then
+      ToDo.RouteOrdering._reportedBankCatalogError = true
+      ToDo.LogDiagnostic("Bank locations", tostring(catalogError))
+    end
+  end
+  local function travelSeconds(point)
+    if HasWorldPoint(origin) and type(travelTime) == "function" then
+      local ok, value = pcall(travelTime, origin, point)
+      if ok and Number(value) and value >= 0
+        and value < UNREACHABLE_TRAVEL_TIME then
+        return value
+      end
+    end
+  end
+  local options = {}
+  for index, location in ipairs(locations) do
+    if not continueWork(string.format(
+        "estimating bank location %d/%d", index, #locations)) then
+      return nil, false
+    end
+    local point = location.point
+    if HasWorldPoint(point) and factionCompatible(point) then
+      options[#options + 1] = {
+        category = "bank",
+        point = point,
+        seconds = travelSeconds(point),
+        stored = stored,
+        scannedAt = tonumber(snapshot.scannedAt) or 0,
+      }
+    end
+  end
+  table.sort(options, function(left, right)
+    local leftSeconds, rightSeconds = left.seconds or math.huge, right.seconds or math.huge
+    if leftSeconds ~= rightSeconds then return leftSeconds < rightSeconds end
+    local leftName, rightName = tostring(left.point.name or left.point.n or ""),
+      tostring(right.point.name or right.point.n or "")
+    if leftName ~= rightName then return leftName < rightName end
+    if left.point.c ~= right.point.c then return left.point.c < right.point.c end
+    if left.point.x ~= right.point.x then return left.point.x < right.point.x end
+    return left.point.y < right.point.y
+  end)
+  return options
+end
+
+ToDo.RouteOrdering.BankSourceOption = function(itemID, origin, travelTime)
+  local options = ToDo.RouteOrdering.BankSourceOptions(itemID, origin, travelTime)
+  if #options == 0 then return nil end
+  return options[1]
+end
+
+ToDo.RouteOrdering.ItemSourceCandidatePoints = function(task, onWork)
+  local candidates, groups, seen = {}, {}, {}
+  local function continueWork(detail)
+    return type(onWork) ~= "function" or onWork(detail) ~= false
+  end
+  local sourcePoints = type(task) == "table" and type(task.routeCandidates) == "table"
+      and task.routeCandidates or type(task) == "table" and task.points or {}
+  local function add(point)
+    local category = type(point) == "table" and point.itemSourceCategory
+    if not category or category == "bank" or not HasWorldPoint(point) then return end
+    local target = category == "farming" and point.dropNPCID
+        or point.targetID or point.targetName or ""
+    local key = table.concat({
+      category, tostring(target), tostring(point.c),
+      string.format("%.5f", point.x), string.format("%.5f", point.y),
+    }, ":")
+    if seen[key] then return end
+    seen[key] = true
+    local groupKey = category .. ":" .. tostring(target)
+    groups[groupKey] = groups[groupKey] or {}
+    groups[groupKey][#groups[groupKey] + 1] = point
+  end
+  for index, point in ipairs(sourcePoints) do
+    if not continueWork(string.format(
+        "collecting source point %d/%d", index, #sourcePoints)) then
+      return nil, false
+    end
+    add(point)
+  end
+  if not continueWork("checking task point") then return nil, false end
+  if type(task) == "table" then add(task.point) end
+  local groupIndex, groupCount = 0, 0
+  for _ in pairs(groups) do
+    if not continueWork("counting item-source groups") then return nil, false end
+    groupCount = groupCount + 1
+  end
+  for _, group in pairs(groups) do
+    groupIndex = groupIndex + 1
+    if not continueWork(string.format(
+        "grouping item-source type %d/%d", groupIndex, groupCount)) then
+      return nil, false
+    end
+    local representatives = group
+    if #group > 1 then
+      local keepGoing
+      representatives, keepGoing = ToDo.QuestObjectiveProgress.ClusterPoints(
+        group, TASK_LIST_NEAREST_POINT_CLUSTER_RADIUS, onWork)
+      if keepGoing == false then return nil, false end
+    end
+    for index, point in ipairs(representatives) do
+      if not continueWork(string.format(
+          "adding representative point %d/%d", index, #representatives)) then
+        return nil, false
+      end
+      candidates[#candidates + 1] = point
+    end
+  end
+  return candidates, true
+end
+
+ToDo.RouteOrdering.EstimateItemCompletionPlan = function(
+    task, origin, travelTime, playerLevel, candidatePoints, includeActivityTime,
+    onWork)
+  if type(task) ~= "table" or not Number(tonumber(task.itemSourceItemID))
+    or type(travelTime) ~= "function" then
+    return nil
+  end
+  local function continueWork(detail)
+    return type(onWork) ~= "function" or onWork(detail) ~= false
+  end
+  local required = tonumber(task.inventoryRequired or task.objectiveRequired)
+  local current = tonumber(task.inventoryCurrent or task.objectiveCurrent)
+  local hasCount = required and required > 0 and current and current >= 0
+  local deficit = hasCount and math.max(0, required - current) or 1
+  if deficit <= 0 then
+    return {
+      category = "complete",
+      point = task.point,
+      travelSeconds = 0,
+      activitySeconds = 0,
+      totalSeconds = 0,
+      options = {},
+    }
+  end
+
+  local projection = ToDo.QuestXPProjection
+  local function activitySeconds(point, count)
+    if includeActivityTime == false then return 0 end
+    if not projection or type(projection.EstimateStopTaskSeconds) ~= "function" then
+      return tonumber(task.estimatedTaskSeconds) or 0
+    end
+    local estimate = {}
+    for key, value in pairs(task) do estimate[key] = value end
+    estimate.point = point
+    estimate.objectiveTaskType = estimate.objectiveTaskType or "collect"
+    if hasCount then
+      local adjustedCurrent = math.max(0, required - count)
+      estimate.objectiveCurrent = adjustedCurrent
+      estimate.inventoryCurrent = adjustedCurrent
+      estimate.objectiveCurrentKnown = true
+    end
+    local seconds = projection.EstimateStopTaskSeconds(estimate, playerLevel)
+    return Number(seconds) and seconds >= 0 and seconds or nil
+  end
+  local function legSeconds(from, point)
+    if not HasWorldPoint(from) or not HasWorldPoint(point) then return nil end
+    local ok, seconds = ToDo.RouteOrdering.CallTravelTime(travelTime, from, point)
+    return ok and Number(seconds) and seconds >= 0
+      and seconds < UNREACHABLE_TRAVEL_TIME and seconds or nil
+  end
+  local candidates = type(candidatePoints) == "table" and candidatePoints
+    or ToDo.RouteOrdering.ItemSourceCandidatePoints(task)
+
+  local dropRateByNPCID
+  local function dropRateForNPCID(npcID)
+    if not dropRateByNPCID then
+      dropRateByNPCID = {}
+      local targets = type(task.mobXPTargets) == "table" and task.mobXPTargets or {}
+      for targetIndex, target in ipairs(targets) do
+        if not continueWork(string.format(
+            "indexing drop target %d/%d", targetIndex, #targets)) then
+          return nil, false
+        end
+        local targetNPCID = type(target) == "table" and tonumber(target.npcID)
+        local rate = type(target) == "table" and tonumber(target.dropRatePercent)
+        if targetNPCID and Number(rate) and rate > 0 and rate <= 100
+          and dropRateByNPCID[targetNPCID] == nil then
+          dropRateByNPCID[targetNPCID] = rate
+        end
+      end
+    end
+    return dropRateByNPCID[npcID], true
+  end
+
+  local options = {}
+  for index, point in ipairs(candidates) do
+    if not continueWork(string.format(
+        "estimating item source %d/%d travel", index, #candidates)) then
+      return nil, false
+    end
+    local travel = legSeconds(origin, point)
+    if not continueWork(string.format(
+        "estimating item source %d/%d activity", index, #candidates)) then
+      return nil, false
+    end
+    local activity = activitySeconds(point, deficit)
+    if travel and activity then
+      local option = {
+        category = point.itemSourceCategory or "farming",
+        point = point,
+        travelSeconds = travel,
+        activitySeconds = activity,
+        totalSeconds = travel + activity,
+        steps = {
+          { category = point.itemSourceCategory or "farming",
+            point = point, count = deficit },
+        },
+      }
+      local targetID = tonumber(point.dropNPCID)
+      if targetID then
+        local rate, keepGoing = dropRateForNPCID(targetID)
+        if not keepGoing then return nil, false end
+        option.dropRatePercent = rate
+      end
+      options[#options + 1] = option
+    end
+  end
+
+  local bankOptions, bankKeepGoing = ToDo.RouteOrdering.BankSourceOptions(
+    task.itemSourceItemID, origin, travelTime, onWork)
+  if bankKeepGoing == false then return nil, false end
+  local stored = bankOptions[1] and bankOptions[1].stored or 0
+  if hasCount and stored > 0 then
+    local bankCount = math.min(deficit, stored)
+    local remaining = deficit - bankCount
+    for bankIndex, bank in ipairs(bankOptions) do
+      if not continueWork(string.format(
+          "estimating bank alternative %d/%d", bankIndex, #bankOptions)) then
+        return nil, false
+      end
+      local bankLeg = legSeconds(origin, bank.point)
+      if bankLeg and remaining == 0 then
+        options[#options + 1] = {
+          category = "bank",
+          point = bank.point,
+          travelSeconds = bankLeg,
+          activitySeconds = 0,
+          totalSeconds = bankLeg,
+          stored = stored,
+          steps = { { category = "bank", point = bank.point, count = bankCount } },
+        }
+      elseif bankLeg and remaining > 0 then
+        for pointIndex, point in ipairs(candidates) do
+          if not continueWork(string.format(
+              "estimating bank/source combination %d/%d", pointIndex, #candidates)) then
+            return nil, false
+          end
+          local secondLeg = legSeconds(bank.point, point)
+          local activity = activitySeconds(point, remaining)
+          if secondLeg and activity then
+            options[#options + 1] = {
+              category = "bankAnd" .. tostring(point.itemSourceCategory or "farm"),
+              point = bank.point,
+              travelSeconds = bankLeg + secondLeg,
+              activitySeconds = activity,
+              totalSeconds = bankLeg + secondLeg + activity,
+              stored = stored,
+              steps = {
+                { category = "bank", point = bank.point, count = bankCount },
+                { category = point.itemSourceCategory or "farming",
+                  point = point, count = remaining },
+              },
+            }
+          end
+          local firstLeg = legSeconds(origin, point)
+          local lastLeg = legSeconds(point, bank.point)
+          if firstLeg and lastLeg and activity then
+            options[#options + 1] = {
+              category = tostring(point.itemSourceCategory or "farming") .. "Andbank",
+              point = point,
+              travelSeconds = firstLeg + lastLeg,
+              activitySeconds = activity,
+              totalSeconds = firstLeg + lastLeg + activity,
+              stored = stored,
+              steps = {
+                { category = point.itemSourceCategory or "farming",
+                  point = point, count = remaining },
+                { category = "bank", point = bank.point, count = bankCount },
+              },
+            }
+          end
+        end
+      end
+    end
+  end
+  local bestByCategory = {}
+  for index, option in ipairs(options) do
+    if not continueWork(string.format(
+        "selecting item-source option %d/%d", index, #options)) then
+      return nil, false
+    end
+    local currentOption = bestByCategory[option.category]
+    if not currentOption or option.totalSeconds < currentOption.totalSeconds then
+      bestByCategory[option.category] = option
+    end
+  end
+  options = {}
+  local optionIndex, optionCount = 0, 0
+  for _ in pairs(bestByCategory) do
+    if not continueWork("counting item-source alternatives") then
+      return nil, false
+    end
+    optionCount = optionCount + 1
+  end
+  for _, option in pairs(bestByCategory) do
+    optionIndex = optionIndex + 1
+    if not continueWork(string.format(
+        "keeping item-source option %d/%d", optionIndex, optionCount)) then
+      return nil, false
+    end
+    options[#options + 1] = option
+  end
+  table.sort(options, function(left, right)
+    if left.totalSeconds ~= right.totalSeconds then
+      return left.totalSeconds < right.totalSeconds
+    end
+    if tostring(left.category) ~= tostring(right.category) then
+      return tostring(left.category) < tostring(right.category)
+    end
+    if left.point.c ~= right.point.c then return left.point.c < right.point.c end
+    if left.point.x ~= right.point.x then return left.point.x < right.point.x end
+    return left.point.y < right.point.y
+  end)
+  local best = options[1]
+  if not best then return nil end
+  for index, option in ipairs(options) do
+    option.planned = index == 1
+  end
+  best.options = options
+  return best
+end
+
+ToDo.RouteOrdering.ItemSourceOptions = function(step, origin, travelTime)
+  local nearestPlan = type(step) == "table" and step.nearestSourcePlan
+  if type(nearestPlan) == "table"
+    and type(nearestPlan.options) == "table" then
+    return nearestPlan.options
+  end
+  local plan = type(step) == "table"
+    and ToDo.RouteOrdering.EstimateItemCompletionPlan(
+      step, origin, travelTime, nil, nil,
+      not (db and db.taskListEstimateActivityTime == false))
+  if plan and type(plan.options) == "table" and #plan.options > 0 then
+    local options = plan.options
+    local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+    local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+    if not (required and required > 0 and current ~= nil) then
+      local bankOption = ToDo.RouteOrdering.BankSourceOption(
+        step.itemSourceItemID, origin, travelTime)
+      if bankOption then options[#options + 1] = bankOption end
+    end
+    return options, true
+  end
+  local bankOption = type(step) == "table"
+    and ToDo.RouteOrdering.BankSourceOption(
+      step.itemSourceItemID, origin, travelTime)
+  local options = ToDo.QuestObjectiveRules.ItemSourceOptions(
+    step, origin, travelTime, bankOption ~= nil)
+  if bankOption then options[#options + 1] = bankOption end
+  table.sort(options, function(left, right)
+    if left.planned ~= right.planned then return left.planned == true end
+    local leftSeconds, rightSeconds = left.seconds or math.huge, right.seconds or math.huge
+    if leftSeconds ~= rightSeconds then return leftSeconds < rightSeconds end
+    return left.category < right.category
+  end)
+  return options
+end
+
 local SOURCE_OPTION_ICONS = {
   auctionHouse = "Interface\\Icons\\INV_Misc_Coin_01",
   vendor = "Interface\\GossipFrame\\VendorGossipIcon",
@@ -5697,16 +7411,19 @@ end
 -- to navigate to. Banked copies are listed last and have no location.
 ToDo.RouteOrdering.ItemSourceOptionCards = function(options, itemID)
   local auctionator = ToDo.Ports.Get("auctionator")
+  local now = type(time) == "function" and time() or 0
   local function price(method)
     local lookup = type(auctionator) == "table" and auctionator[method]
     if type(lookup) ~= "function" or not Number(itemID) then return nil end
     local ok, value = pcall(lookup, "ToDoTracker", itemID)
     return ok and Number(value) and value > 0 and value or nil
   end
-  local cards = {}
+  local cards, hasBankOption = {}, false
   for _, option in ipairs(options or {}) do
+    if option.category == "bank" then hasBankOption = true end
     local point = option.point
-    local title = SOURCE_OPTION_LABELS[option.category] or tostring(option.category)
+    local title = option.title
+      or SOURCE_OPTION_LABELS[option.category] or tostring(option.category)
     if option.category == "farming" and point.dropNPCID then title = "Drop" end
     local name = point.targetName
     if option.category ~= "auctionHouse" and type(name) == "string" and name ~= "" then
@@ -5716,12 +7433,33 @@ ToDo.RouteOrdering.ItemSourceOptionCards = function(options, itemID)
     local cost = option.category == "auctionHouse" and price("GetAuctionPriceByItemID")
       or option.category == "vendor" and price("GetVendorPriceByItemID")
     if cost then parts[#parts + 1] = MoneyText(cost) end
+    if option.category == "bank" then
+      local banked, snapshot = BankItemCount(itemID)
+      if banked > 0 then
+        parts[#parts + 1] = banked .. " stored · last seen "
+          .. AgeText(now - (tonumber(snapshot.scannedAt) or 0)) .. " ago"
+      end
+    end
     if option.dropRatePercent then
       parts[#parts + 1] = (string.format("%.1f", option.dropRatePercent)
         :gsub("%.0$", "")) .. "% drop"
     end
-    local duration = Number(option.seconds) and DurationText(option.seconds)
-    if duration then parts[#parts + 1] = "~" .. duration .. " away" end
+    local durationSeconds = tonumber(option.totalSeconds or option.seconds)
+    local duration = Number(durationSeconds) and DurationText(durationSeconds)
+    if duration then
+      parts[#parts + 1] = "~" .. duration
+        .. (option.totalSeconds and " to complete" or " away")
+    end
+    if type(option.steps) == "table" and #option.steps > 1 then
+      local breakdown = {}
+      for _, step in ipairs(option.steps) do
+        local label = step.label
+          or SOURCE_OPTION_LABELS[step.category] or step.category
+        breakdown[#breakdown + 1] = label .. (not step.label
+          and tonumber(step.count) and (" x" .. tostring(step.count)) or "")
+      end
+      parts[#parts + 1] = table.concat(breakdown, " + ")
+    end
     cards[#cards + 1] = {
       badge = option.planned and "Planned" or "Or",
       planned = option.planned == true,
@@ -5732,14 +7470,15 @@ ToDo.RouteOrdering.ItemSourceOptionCards = function(options, itemID)
     }
   end
   local banked, snapshot = BankItemCount(itemID)
-  if banked > 0 then
-    local now = type(time) == "function" and time() or 0
+  if banked > 0 and not hasBankOption and #(options or {}) == 0 then
+    local bankOption = ToDo.RouteOrdering.BankSourceOption(itemID)
     cards[#cards + 1] = {
       badge = "Or",
       title = "Bank",
       detail = banked .. " stored · last seen "
         .. AgeText(now - (tonumber(snapshot.scannedAt) or 0)) .. " ago",
       icon = SOURCE_OPTION_ICONS.bank,
+      point = bankOption and bankOption.point or nil,
     }
   end
   return cards
@@ -5867,9 +7606,6 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
       return false, "This hand-in is unavailable until all quest objectives are complete."
     end
   end
-  if step.futureBookTurnIn then
-    return false, "This hand-in is unavailable until you pick up the book."
-  end
   if step.kind == "dungeonExit" then
     local _, displayWarning = ClearToDoRouteDisplays()
     activeStepIndex = index
@@ -5895,7 +7631,7 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
       return true, message
     end
   end
-  if step.noLocation then
+  if step.noLocation and not navigationPoint then
     local _, displayWarning = ClearToDoRouteDisplays()
     activeStepIndex = index
     local message = "No travel is required for this task."
@@ -5918,7 +7654,11 @@ local function RouteToStep(index, navigationPoint, navigationTitle)
   end
   activeStepIndex = index
   walkNavigation = {
-    stepIndex = index, point = walkPoint, taskList = ToDo._taskListMode == true,
+    stepIndex = index,
+    point = walkPoint,
+    taskList = ToDo._taskListMode == true,
+    navigationOverride = navigationPoint ~= nil,
+    navigationTitle = navigationTitle,
   }
   -- Every display, MapWise included, targets the place to walk to now.
   local targetPoint = walkPoint
@@ -6058,10 +7798,18 @@ local function RefreshWalkNavigation(event)
   local navigationSteps = current and current.taskList and ToDo._taskListSteps or routeSteps
   local step = current and current.stepIndex == activeStepIndex
     and navigationSteps[current.stepIndex]
-  if not step or not HasWorldPoint(step.point) then return false end
-  local point, title = ToDo.RouteOrdering.WalkTarget(step)
+  if not step or not HasWorldPoint(step.point)
+    and not current.navigationOverride then return false end
+  local point, title
+  if current.navigationOverride then
+    point, title = current.point, current.navigationTitle
+  else
+    point, title = ToDo.RouteOrdering.WalkTarget(step)
+  end
   if SameWorldPoint(point, current.point) then return false end
-  local _, message = RouteToStep(current.stepIndex)
+  local _, message = RouteToStep(current.stepIndex,
+    current.navigationOverride and current.point or nil,
+    current.navigationTitle)
   ToDo.LogDiagnostic("Route navigation", string.format(
     "%s: retargeted step %d navigation to %s; route unchanged. %s",
     tostring(event), current.stepIndex, title, tostring(message or "")))
@@ -6457,6 +8205,67 @@ end
 -- travel estimates are refreshed. The remaining order is kept, so no rebuild.
 function ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, description)
   local confirmation = ToDo.RouteActionConfirmation
+  local taskListChanged = false
+  if ToDo._taskListMode then
+    local sourceTasks = ToDo._taskListSourceTasks
+    if type(sourceTasks) == "table" then
+      local updatedSource, removedSource =
+        confirmation.RemoveRouteTasks(sourceTasks, shouldRemove)
+      if #removedSource > 0 then
+        ToDo._taskListSourceTasks = updatedSource
+        taskListChanged = true
+      end
+    end
+
+    local taskListSteps = ToDo._taskListSteps
+    if type(taskListSteps) == "table" then
+      local updatedTaskListSteps, removedTaskListSteps =
+        confirmation.RemoveRouteTasks(taskListSteps, shouldRemove)
+      if #removedTaskListSteps > 0 then
+        local oldActiveIndex = activeStepIndex
+        local previousActiveStep = oldActiveIndex and taskListSteps[oldActiveIndex]
+        local removedBeforeActive = 0
+        for _, entry in ipairs(removedTaskListSteps) do
+          if oldActiveIndex and entry.index < oldActiveIndex then
+            removedBeforeActive = removedBeforeActive + 1
+          end
+        end
+        ToDo._taskListSteps = updatedTaskListSteps
+        activeStepIndex = nil
+        if oldActiveIndex then
+          for index, step in ipairs(updatedTaskListSteps) do
+            if step == previousActiveStep then activeStepIndex = index break end
+          end
+          activeStepIndex = activeStepIndex or (oldActiveIndex - removedBeforeActive)
+          if activeStepIndex < 1 or activeStepIndex > #updatedTaskListSteps then
+            activeStepIndex = nil
+          end
+        end
+        taskListChanged = true
+      end
+    end
+
+    if taskListChanged then
+      local orderingJob = ToDo._taskListOrderingJob
+      if type(orderingJob) == "table" then
+        orderingJob.cancelRequested = true
+        orderingJob.completed = true
+        ToDo._taskListOrderingJob = nil
+      end
+      ToDo._taskListQuestCompletionCache = nil
+      ToDo._taskListQuestProgressIndex = nil
+      ToDo.TaskListQuestProgressIndices({})
+      if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+        ToDo.StopNearestTaskListEstimateRefresh()
+      end
+      local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
+      local origin = playerOK and HasWorldPoint(playerPoint) and playerPoint or nil
+      ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
+        ToDo._taskListSteps, origin, ToDo._taskListTravelTime,
+        ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering))
+    end
+  end
+
   local updatedSteps, removed, gaps =
     confirmation.RemoveRouteTasks(routeSteps, shouldRemove)
 
@@ -6503,9 +8312,13 @@ function ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, descript
   end
 
   if #removed == 0 then
-    if removedUnmapped > 0 then
+    if removedUnmapped > 0 or taskListChanged then
       InvalidateSourceTaskCounts()
       RenderOpenWindows()
+      if taskListChanged
+        and type(ToDo.StartNearestTaskListEstimateRefresh) == "function" then
+        ToDo.StartNearestTaskListEstimateRefresh()
+      end
     end
     return 0, removedUnmapped
   end
@@ -6581,6 +8394,10 @@ function ToDo.RouteActionIntegration.RemoveTasks(shouldRemove, trigger, descript
   end
   RememberRouteForBuildRecovery(true)
   RenderOpenWindows()
+  if taskListChanged
+    and type(ToDo.StartNearestTaskListEstimateRefresh) == "function" then
+    ToDo.StartNearestTaskListEstimateRefresh()
+  end
   return #removed, removedUnmapped
 end
 
@@ -6589,78 +8406,8 @@ function ToDo.RouteActionIntegration.RemoveQuestTasks(questID, trigger, descript
   if not questID then return 0, 0 end
   return ToDo.RouteActionIntegration.RemoveTasks(function(task)
     return type(task) == "table" and (tonumber(task.questID) == questID
-      or tonumber(task.bookQuestID) == questID
       or tonumber(task.plannedForAvailableQuestID) == questID)
   end, trigger, description)
-end
-
-function ToDo.RouteActionIntegration.ReconcileBookPickup(itemID, trigger)
-  local confirmation = ToDo.RouteActionConfirmation
-  if type(confirmation) ~= "table"
-    or type(confirmation.ApplyBookPickup) ~= "function" then
-    return false
-  end
-  local updatedSteps, removedIndex, activatedCount, applied =
-    confirmation.ApplyBookPickup(routeSteps, itemID)
-  if not applied then return false end
-
-  local oldActiveIndex = activeStepIndex
-  local wasNavigating = oldActiveIndex ~= nil
-  local removedStep = routeSteps[removedIndex]
-  local removedTaskSeconds = removedStep and tonumber(removedStep.estimatedTaskSeconds) or 0
-  routeSteps = updatedSteps
-  routeSteps.estimatedTaskSeconds = math.max(0,
-    (tonumber(routeSteps.estimatedTaskSeconds) or 0) - removedTaskSeconds)
-  local unmappedHandInsActivated = 0
-  for _, group in ipairs(unmappedGroups or {}) do
-    for _, row in ipairs(group.items or {}) do
-      local task = row.task
-      if type(task) == "table" and task.kind == "bookTurnIn"
-        and tonumber(task.bookItemID) == tonumber(itemID)
-        and task.futureBookTurnIn == true then
-        task.futureBookTurnIn = nil
-        task.held = true
-        task.objectiveText = "Turn in this book"
-        unmappedHandInsActivated = unmappedHandInsActivated + 1
-      end
-    end
-  end
-  activeStepIndex = oldActiveIndex
-  if activeStepIndex then
-    if activeStepIndex > removedIndex then
-      activeStepIndex = activeStepIndex - 1
-    elseif activeStepIndex == removedIndex then
-      activeStepIndex = math.min(removedIndex, #routeSteps)
-    end
-    if activeStepIndex < 1 or activeStepIndex > #routeSteps then
-      activeStepIndex = nil
-    end
-  end
-
-  ToDo.RouteOrdering.TaskEdges = nil
-  ToDo.RouteActionIntegration.RefreshRouteEstimates()
-
-  local actionMessage = string.format(
-    "Book pickup recorded; removed its pickup task and activated %d hand-in task%s (%d unmapped). Route order unchanged.",
-    activatedCount, activatedCount == 1 and "" or "s", unmappedHandInsActivated)
-  RouteBuildLog(trigger or "ITEM_PUSH", actionMessage)
-  InvalidateSourceTaskCounts()
-  if #routeSteps == 0 then
-    activeStepIndex = nil
-    routeTravelTime = nil
-    local _, warning = ClearToDoRouteDisplays()
-    SetStatus(warning and warning ~= "" and warning
-      or "Book pickup recorded; no mapped route tasks remain.")
-  elseif wasNavigating and activeStepIndex
-    and oldActiveIndex >= removedIndex then
-    local routed, message = RouteToStep(activeStepIndex)
-    SetStatus(routed and actionMessage
-      or (actionMessage .. " Navigation could not be updated: " .. tostring(message)))
-  else
-    SetStatus(actionMessage)
-  end
-  RenderOpenWindows()
-  return true
 end
 
 function ToDo.RouteActionIntegration.ApplyConfirmation(index, result, trigger)
@@ -6675,6 +8422,22 @@ function ToDo.RouteActionIntegration.ApplyConfirmation(index, result, trigger)
 
   local step = routeSteps[index]
   if not step then return false end
+  local expected = type(result.expected) == "table" and result.expected
+  local actual = type(result.actual) == "table" and result.actual
+  if result.status == "confirmed" and expected
+    and expected.type == "completeQuestObjective" and actual
+    and actual.complete == true then
+    local previous = tonumber(actual.previous)
+    local current, required = tonumber(actual.current), tonumber(actual.required)
+    if previous and current and required and previous < required and current >= required then
+      local frame = windows.frame
+      if frame and frame.buildingRoute
+        and (frame.goalSearchActive or frame.goalRouteBuild) then
+        frame.goalSearchSnapshotChanged = true
+        frame.routeBuildRestartAfterReconciliation = true
+      end
+    end
+  end
   if result.status == "progress" then
     local previousActiveStep = routeSteps[activeStepIndex]
     local updatedSteps, nextIndex, applied =
@@ -6868,51 +8631,504 @@ function ToDo.RouteActionIntegration.ApplyConfirmation(index, result, trigger)
   return true, false
 end
 
+ToDo._pendingQuestProgressUpdate = nil
+ToDo._questProgressUpdateScheduled = false
+
+ToDo.MergeQuestProgressChange = function(target, key, change)
+  local existing = target[key]
+  if existing then
+    existing.current = change.current
+  else
+    target[key] = {
+      previous = change.previous,
+      current = change.current,
+      questID = change.questID,
+      objectiveID = change.objectiveID,
+    }
+  end
+end
+
+ToDo.ScheduleQuestProgressPlannerUpdate = function(event, diff, questLog, continueSearch)
+  local batch = ToDo._pendingQuestProgressUpdate
+  if not batch then
+    batch = {
+      events = {},
+      quests = {},
+      objectives = {},
+      questLog = questLog,
+      continueSearch = continueSearch == true,
+      queuedAt = ToDo.RouteEventTraceState.NowMilliseconds(),
+    }
+    ToDo._pendingQuestProgressUpdate = batch
+  end
+  batch.events[tostring(event or "unknown")] = true
+  batch.questLog = questLog
+  batch.continueSearch = batch.continueSearch and continueSearch == true
+  for questID, change in pairs(type(diff.quests) == "table" and diff.quests or {}) do
+    ToDo.MergeQuestProgressChange(batch.quests, questID, change)
+  end
+  for _, change in ipairs(type(diff.objectives) == "table" and diff.objectives or {}) do
+    local key = tostring(change.questID) .. ":" .. tostring(change.objectiveID)
+    ToDo.MergeQuestProgressChange(batch.objectives, key, change)
+  end
+  if ToDo._questProgressUpdateScheduled then return true end
+
+  ToDo._questProgressUpdateScheduled = true
+  local function reconcile()
+    ToDo._questProgressUpdateScheduled = false
+    local currentBatch = ToDo._pendingQuestProgressUpdate
+    ToDo._pendingQuestProgressUpdate = nil
+    if type(currentBatch) ~= "table" then return end
+
+    local queuedDiff = {
+      addedQuestIDs = {},
+      removedQuestIDs = {},
+      changedQuestIDs = {},
+      quests = currentBatch.quests,
+      objectives = {},
+    }
+    for questID in pairs(currentBatch.quests) do
+      queuedDiff.changedQuestIDs[tonumber(questID) or questID] = true
+    end
+    for _, change in pairs(currentBatch.objectives) do
+      queuedDiff.changedQuestIDs[tonumber(change.questID) or change.questID] = true
+      queuedDiff.objectives[#queuedDiff.objectives + 1] = change
+    end
+    table.sort(queuedDiff.objectives, function(first, second)
+      if tonumber(first.questID) ~= tonumber(second.questID) then
+        return tonumber(first.questID) < tonumber(second.questID)
+      end
+      return tonumber(first.objectiveID) < tonumber(second.objectiveID)
+    end)
+
+    local plannerInputs = ToDo.RoutePlannerInputSnapshot
+    local snapshot = type(plannerInputs) == "table"
+      and not plannerInputs.staleReason and plannerInputs.Get()
+    if type(snapshot) ~= "table" then
+      return
+    end
+    local confirmedQuestLog = currentBatch.questLog
+    if type(confirmedQuestLog) ~= "table" then
+      plannerInputs.MarkStale(
+        "Quest progress could not be reconciled: the confirmed quest snapshot is unavailable.")
+      return
+    end
+    local updated, reason = ToDo.RouteActionConfirmation.ApplyQuestProgressToPlannerInputs(
+      snapshot, queuedDiff, confirmedQuestLog, routeSteps)
+    if updated then
+      local context = updated.planningContext
+      context.goalState.questObjectives =
+        ToDo.PlayerStateProvider.NormalizeQuestObjectives(context.goalState.questObjectives)
+      updated.goalEvaluation = ToDo.GoalModel.EvaluatePlan(context.goalPlan, context.goalState)
+      if type(context.availableQuestProjection) == "table" then
+        context.availableQuestProjection =
+          ToDo.RouteSourceCache.CopyFields(context.availableQuestProjection)
+        context.availableQuestProjection.state = context.goalState
+      end
+      if type(context.discovery) == "table" then
+        context.discovery = ToDo.RouteSourceCache.CopyFields(context.discovery)
+        context.discovery.conditionalStops = context.conditionalTasks
+      end
+      local completedQuestIDs = {}
+      for rawQuestID, change in pairs(currentBatch.quests) do
+        if type(change.current) == "table" and change.current.complete == true then
+          local changedQuestID = tonumber(rawQuestID)
+          if changedQuestID then completedQuestIDs[changedQuestID] = true end
+        end
+      end
+      if next(completedQuestIDs) and type(ToDo.QuestXPProjection) == "table"
+        and type(ToDo.QuestXPProjection.EstimateTaskSeconds) == "function" then
+        for _, tasks in ipairs({ updated.tasks, updated.optionalTasks, context.conditionalTasks }) do
+          local affectedTasks = {}
+          for index, task in ipairs(tasks) do
+            local taskQuestID = type(task) == "table"
+              and tonumber(task.plannedForAvailableQuestID or task.questID)
+            if taskQuestID and completedQuestIDs[taskQuestID] then
+              local copy = ToDo.RouteSourceCache.CopyFields(task)
+              if type(task.details) == "table" then
+                copy.details = ToDo.RouteSourceCache.CopyFields(task.details)
+              end
+              tasks[index] = copy
+              affectedTasks[#affectedTasks + 1] = copy
+            end
+          end
+          if #affectedTasks > 0 then
+            ToDo.QuestXPProjection.EstimateTaskSeconds(
+              affectedTasks, true, context.goalState.level)
+          end
+        end
+      end
+      local saved, saveError = plannerInputs.Set(updated, true)
+      if not saved then reason = tostring(saveError) end
+      if saved and currentBatch.continueSearch then
+        local frame = windows.frame
+        if frame and frame.buildingRoute
+          and (frame.goalSearchActive or frame.goalRouteBuild) then
+          local completedTask = false
+          for _, change in pairs(currentBatch.objectives) do
+            local current = type(change) == "table" and change.current
+            local fulfilled = type(current) == "table" and tonumber(current.numFulfilled)
+            local required = type(current) == "table" and tonumber(current.numRequired)
+            if type(current) == "table" and (current.finished == true
+              or fulfilled and required and required > 0 and fulfilled >= required) then
+              completedTask = true
+              break
+            end
+          end
+          if not completedTask then
+            for _, change in pairs(currentBatch.quests) do
+              local current = type(change) == "table" and change.current
+              if type(current) == "table" and current.complete == true then
+                completedTask = true
+                break
+              end
+            end
+          end
+          if completedTask then
+            frame.goalSearchLiveInputs = updated
+            frame.goalSearchSnapshotChanged = true
+            frame.routeBuildRestartAfterReconciliation = true
+          elseif type(ToDo.RouteActionIntegration.MarkSearchLiveProgress) == "function" then
+            ToDo.RouteActionIntegration.MarkSearchLiveProgress(frame, updated)
+          end
+        end
+      end
+    end
+    if reason then
+      plannerInputs.MarkStale("Quest progress could not be reconciled: "
+        .. tostring(reason) .. " Reload Target Goals.")
+      RouteBuildLog("Quest progress reconciliation", tostring(reason))
+    end
+    ToDo.RouteStaleness.UpdateTaskExplorer()
+    if type(ToDo.LogDiagnostic) == "function" then
+      local eventNames = {}
+      for name in pairs(currentBatch.events) do eventNames[#eventNames + 1] = name end
+      table.sort(eventNames)
+      ToDo.LogDiagnostic("Quest progress reconciliation", string.format(
+        "Deferred planner update finished for %s in %.1f ms.",
+        table.concat(eventNames, ","),
+        math.max(0, ToDo.RouteEventTraceState.NowMilliseconds() - currentBatch.queuedAt)))
+    end
+    if ToDo._pendingQuestProgressUpdate and not ToDo._questProgressUpdateScheduled then
+      ToDo.ScheduleQuestProgressPlannerUpdate("coalesced", {
+        quests = {}, objectives = {},
+      }, currentBatch.questLog)
+    end
+  end
+
+  if continueSearch then
+    reconcile()
+  elseif not ToDo.Ports.After(0, reconcile, "quest progress planner update") then
+    ToDo._questProgressUpdateScheduled = false
+    ToDo._pendingQuestProgressUpdate = nil
+    local message = "Quest progress was shown, but deferred planner synchronization could not be scheduled."
+    ToDo.RoutePlannerInputSnapshot.MarkStale(message .. " Reload Target Goals.")
+    RouteBuildLog("Quest progress reconciliation", message)
+  end
+  return true
+end
+
+ToDo.ApplyQuestProgressToVisibleRoute = function(event, diff, objectiveTasks, unmappedTaskRows)
+  local confirmation = ToDo.RouteActionConfirmation
+  if event == "QUEST_TURNED_IN" or #objectiveTasks == 0
+    or type(confirmation) ~= "table"
+    or type(confirmation.ApplyPartialObjectiveProgress) ~= "function" then
+    return false, 0
+  end
+  local updatedSteps, updatedTaskCount, progressApplied =
+    confirmation.ApplyPartialObjectiveProgress(objectiveTasks, diff)
+  if not progressApplied then return false, 0 end
+
+  local routeStepCount = #routeSteps
+  local visibleSteps = {}
+  for key, value in pairs(routeSteps) do
+    if type(key) ~= "number" then visibleSteps[key] = value end
+  end
+  for index = 1, routeStepCount do
+    local step = updatedSteps[index]
+    if not (step.kind == "objective" and step.objectiveSatisfied == true
+      and step.inventoryTracked ~= true) then
+      visibleSteps[#visibleSteps + 1] = step
+    end
+  end
+  routeSteps = visibleSteps
+  for index = routeStepCount + 1, #updatedSteps do
+    local row = unmappedTaskRows[index]
+    if row then
+      local previousText = row.task.objectiveText
+      row.task = updatedSteps[index]
+      local updatedText = row.task.objectiveText
+      if type(row.title) == "string" and type(previousText) == "string"
+        and type(updatedText) == "string" then
+        local suffixStart = #row.title - #previousText + 1
+        if suffixStart > 0 and row.title:sub(suffixStart) == previousText then
+          row.title = row.title:sub(1, suffixStart - 1) .. updatedText
+        end
+      end
+    end
+  end
+  RouteBuildLog(event, string.format(
+    "Updated progress for %d objective task(s) in place; route order unchanged.",
+    updatedTaskCount))
+  RememberRouteForBuildRecovery(true)
+  return true, updatedTaskCount
+end
+
+ToDo.TaskListQuestProgressIndices = function(diff)
+  local sourceTasks = ToDo._taskListSourceTasks
+  local plannerInputs = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(plannerInputs) == "table" and plannerInputs.Get()
+  local snapshotTasks = type(snapshot) == "table" and snapshot.tasks
+  local index = ToDo._taskListQuestProgressIndex
+  if type(index) ~= "table" then index = {} end
+  local function buildIndexes(tasks, includeQuest, includeSpell, includeItem, includeRouteKey)
+    local indexes = {
+      byQuest = {},
+      bySpell = {},
+      byItem = {},
+      byRouteKey = {},
+    }
+    local function addTasks(items)
+      local function addItem(itemID, taskIndex)
+        itemID = tonumber(itemID)
+        if itemID and includeItem then
+          indexes.byItem[itemID] = indexes.byItem[itemID] or {}
+          indexes.byItem[itemID][#indexes.byItem[itemID] + 1] = taskIndex
+        end
+      end
+      for taskIndex, task in ipairs(type(items) == "table" and items or {}) do
+        if type(task) == "table" then
+          if items == sourceTasks then
+            task._taskListSourceIndex = taskIndex
+          end
+          if includeQuest then
+            local questIDs = {
+              tonumber(task.questID),
+              tonumber(task.plannedForAvailableQuestID),
+            }
+            local seen = {}
+            for _, id in ipairs(questIDs) do
+              if id and not seen[id] then
+                seen[id] = true
+                indexes.byQuest[id] = indexes.byQuest[id] or {}
+                indexes.byQuest[id][#indexes.byQuest[id] + 1] = taskIndex
+              end
+            end
+          end
+          local spellID = task.kind == "classSkill" and tonumber(task.spellID)
+          if spellID and includeSpell then
+            indexes.bySpell[spellID] = indexes.bySpell[spellID] or {}
+            indexes.bySpell[spellID][#indexes.bySpell[spellID] + 1] = taskIndex
+          end
+          if includeItem and (task.inventoryTracked == true or task.kind == "craft"
+            or task.kind == "craftReagent") then
+            addItem(task.objectiveItemID, taskIndex)
+          end
+          if includeItem then
+            addItem(task.craftGoalItemID, taskIndex)
+            for _, requirement in ipairs(task.precollectItemRequirements or {}) do
+              if type(requirement) == "table" then addItem(requirement.itemID, taskIndex) end
+            end
+          end
+          if includeRouteKey and type(task.routeKey) == "string" then
+            indexes.byRouteKey[task.routeKey] = task
+          end
+        end
+      end
+    end
+    addTasks(tasks)
+    return indexes
+  end
+  if index.sourceTasks ~= sourceTasks or type(index.sourceByQuest) ~= "table" then
+    local source = buildIndexes(sourceTasks, true, true, true, true)
+    index.sourceTasks = sourceTasks
+    index.sourceByQuest = source.byQuest
+    index.sourceBySpell = source.bySpell
+    index.sourceByItem = source.byItem
+    index.sourceByRouteKey = source.byRouteKey
+  end
+  if index.snapshotTasks ~= snapshotTasks or type(index.snapshotBySpell) ~= "table" then
+    local snapshotIndexes = buildIndexes(snapshotTasks, false, true, false, false)
+    index.snapshotTasks = snapshotTasks
+    index.snapshotBySpell = snapshotIndexes.bySpell
+  end
+  ToDo._taskListQuestProgressIndex = index
+
+  local changedQuests, sourceIndices = {}, {}
+  local function addQuestIDs(values)
+    for rawID, value in pairs(type(values) == "table" and values or {}) do
+      local id = value == true and tonumber(rawID) or tonumber(value)
+      if id then changedQuests[id] = true end
+    end
+  end
+  addQuestIDs(diff and diff.addedQuestIDs)
+  addQuestIDs(diff and diff.removedQuestIDs)
+  addQuestIDs(diff and diff.changedQuestIDs)
+  for rawID in pairs(type(diff) == "table" and diff.quests or {}) do
+    local id = tonumber(rawID)
+    if id then changedQuests[id] = true end
+  end
+  for _, change in ipairs(type(diff) == "table" and diff.objectives or {}) do
+    local id = type(change) == "table" and tonumber(change.questID)
+    if id then changedQuests[id] = true end
+  end
+  local function appendIndexed(indices, destination, seen)
+    for _, taskIndex in ipairs(indices or {}) do
+      if not seen[taskIndex] then
+        seen[taskIndex] = true
+        destination[#destination + 1] = taskIndex
+      end
+    end
+  end
+  local seenSource = {}
+  for id in pairs(changedQuests) do
+    appendIndexed(index.sourceByQuest[id], sourceIndices, seenSource)
+  end
+  return sourceIndices
+end
+
+ToDo.TaskListSkillProgressIndices = function(spellIDs)
+  ToDo.TaskListQuestProgressIndices({})
+  local index = ToDo._taskListQuestProgressIndex
+  local sourceIndices, snapshotIndices = {}, {}
+  local seenSource, seenSnapshot = {}, {}
+  for rawID, value in pairs(type(spellIDs) == "table" and spellIDs or {}) do
+    local id = value == true and tonumber(rawID) or tonumber(value)
+    for _, taskIndex in ipairs(id and index.sourceBySpell[id] or {}) do
+      if not seenSource[taskIndex] then
+        seenSource[taskIndex] = true
+        sourceIndices[#sourceIndices + 1] = taskIndex
+      end
+    end
+    for _, taskIndex in ipairs(id and index.snapshotBySpell[id] or {}) do
+      if not seenSnapshot[taskIndex] then
+        seenSnapshot[taskIndex] = true
+        snapshotIndices[#snapshotIndices + 1] = taskIndex
+      end
+    end
+  end
+  return sourceIndices, snapshotIndices
+end
+
+ToDo.TaskListBagProgressIndices = function(itemIDs)
+  ToDo.TaskListQuestProgressIndices({})
+  local index = ToDo._taskListQuestProgressIndex
+  local sourceIndices, completedObjectiveKeys = {}, {}
+  local seenSource, seenItems = {}, {}
+  local function addItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or seenItems[itemID] then return end
+    seenItems[itemID] = true
+    for _, taskIndex in ipairs(index.sourceByItem[itemID] or {}) do
+      if not seenSource[taskIndex] then
+        seenSource[taskIndex] = true
+        sourceIndices[#sourceIndices + 1] = taskIndex
+      end
+    end
+  end
+  if type(itemIDs) == "table" then
+    for _, itemID in ipairs(itemIDs) do addItem(itemID) end
+  else
+    for itemID in pairs(index.sourceByItem) do addItem(itemID) end
+  end
+  for _, taskIndex in ipairs(sourceIndices) do
+    local task = index.sourceTasks[taskIndex]
+    local key = type(task) == "table" and task.routeKey
+    if type(key) == "string" and task.kind == "objective"
+      and task.objectiveSatisfied == true and task.inventoryTracked ~= true then
+      completedObjectiveKeys[key] = true
+    end
+    local objectiveKey = type(task) == "table" and task.craftObjectiveKey
+    local objective = type(objectiveKey) == "string"
+      and index.sourceByRouteKey[objectiveKey]
+    if type(objective) == "table" and objective.objectiveSatisfied == true then
+      completedObjectiveKeys[objectiveKey] = true
+    end
+  end
+  return sourceIndices, completedObjectiveKeys
+end
+
 function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
   local confirmation = ToDo.RouteActionConfirmation
   local objectiveTasks, unmappedTaskRows = {}, {}
   local plannerInputs = ToDo.RoutePlannerInputSnapshot
   local plannerInputSnapshot = type(plannerInputs) == "table"
     and not plannerInputs.staleReason and plannerInputs.Get()
-  if type(plannerInputSnapshot) == "table" and type(diff) == "table"
-    and not next(diff.addedQuestIDs or {}) and not next(diff.removedQuestIDs or {})
-    and type(diff.quests) == "table"
-    and (next(diff.quests) or #(diff.objectives or {}) > 0) then
-    local updated, reason = confirmation.ApplyQuestProgressToPlannerInputs(
-      plannerInputSnapshot, diff, questLogStateTracker.snapshot, routeSteps)
-    if updated then
-      updated = ToDo.RouteSourceCache.CloneRoute(updated)
-      local context = updated.planningContext
-      context.goalState.questObjectives =
-        ToDo.PlayerStateProvider.NormalizeQuestObjectives(context.goalState.questObjectives)
-      updated.goalEvaluation = ToDo.GoalModel.EvaluatePlan(context.goalPlan, context.goalState)
-      if type(context.availableQuestProjection) == "table" then
-        context.availableQuestProjection.state = context.goalState
+  local taskListSourceTasks = ToDo._taskListMode == true
+    and ToDo._taskListSourceTasks or nil
+  local taskListProgressApplied = false
+  if ToDo._taskListMode == true
+    and type(confirmation) == "table"
+    and type(confirmation.ApplyQuestProgressToTaskList) == "function" then
+    local sourceIndices = ToDo.TaskListQuestProgressIndices(diff)
+    local sourceTasks = ToDo._taskListSourceTasks
+    if type(sourceTasks) == "table" then
+      local updatedTasks, changedCount =
+        confirmation.ApplyQuestProgressToTaskList(sourceTasks, diff, sourceIndices)
+      if changedCount > 0 then
+        ToDo._taskListSourceTasks = updatedTasks
+        ToDo._taskListQuestCompletionCache = nil
+        taskListProgressApplied = true
       end
-      if type(context.discovery) == "table" then
-        context.discovery.conditionalStops = context.conditionalTasks
+    end
+  end
+  local turnedInQuestID = tonumber(questID)
+  local removedQuestIDs = type(diff) == "table" and diff.removedQuestIDs
+  local confirmedTurnInIDs = type(diff) == "table"
+    and diff.confirmedTurnInQuestIDs
+  local confirmedTurnIn = event == "QUEST_TURNED_IN"
+    and turnedInQuestID
+    and ((type(removedQuestIDs) == "table"
+        and (removedQuestIDs[turnedInQuestID] == true
+          or removedQuestIDs[tostring(turnedInQuestID)] == true))
+      or (type(confirmedTurnInIDs) == "table"
+        and (confirmedTurnInIDs[turnedInQuestID] == true
+          or confirmedTurnInIDs[tostring(turnedInQuestID)] == true)))
+  if confirmedTurnIn and ToDo._taskListMode == true
+    and ToDo._taskListPathActive ~= true
+    and type(confirmation.ApplyTurnedInQuestToTaskList) == "function" then
+    local sourceTasks = ToDo._taskListSourceTasks
+    local taskListSteps = ToDo._taskListSteps
+    local _, changedCount = confirmation.ApplyTurnedInQuestToTaskList(
+      sourceTasks, taskListSteps, turnedInQuestID)
+    if changedCount > 0 then
+      local orderingJob = ToDo._taskListOrderingJob
+      if type(orderingJob) == "table" then
+        orderingJob.cancelRequested = true
+        orderingJob.completed = true
+        ToDo._taskListOrderingJob = nil
       end
-      if type(ToDo.QuestXPProjection) == "table"
-        and type(ToDo.QuestXPProjection.EstimateTaskSeconds) == "function" then
-        for _, tasks in ipairs({ updated.tasks, updated.optionalTasks, context.conditionalTasks }) do
-          ToDo.QuestXPProjection.EstimateTaskSeconds(tasks, true, context.goalState.level)
+      if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
+        ToDo.StopTaskListQuestCompletionEstimate()
+      end
+      ToDo._taskListQuestCompletionCache = nil
+      ToDo._taskListQuestProgressIndex = nil
+      ToDo.TaskListQuestProgressIndices({})
+      local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
+      local origin = playerOK and HasWorldPoint(playerPoint) and playerPoint or nil
+      local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+        db and db.taskListOrdering)
+      ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
+        ToDo._taskListSteps or {}, origin, ToDo._taskListTravelTime, ordering)
+      activeStepIndex = nil
+      for index, step in ipairs(ToDo._taskListSteps or {}) do
+        local complete = type(step) == "table"
+          and (step.objectiveSatisfied == true or step.heldItemsCovered == true)
+        if not complete and type(step) == "table"
+          and step.objectiveCurrentKnown ~= false then
+          local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+          local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+          complete = required and required > 0 and current and current >= required
+        end
+        if not complete then
+          activeStepIndex = index
+          break
         end
       end
-      local saved, saveError = plannerInputs.Set(updated, true)
-      if not saved then reason = tostring(saveError) end
+      taskListProgressApplied = true
+      RenderOpenWindows()
     end
-    if reason then
-      plannerInputs.MarkStale("Quest progress could not be reconciled: "
-        .. tostring(reason) .. " Reload Target Goals.")
-      RouteBuildLog(event, tostring(reason))
-    end
-    ToDo.RouteStaleness.UpdateTaskExplorer()
   end
-  local plannedTasks = confirmation.BuildPlannedQuestTaskIndex(
-    routeSteps, unmappedGroups, plannerInputSnapshot)
-  local plannedObjectives = plannedTasks.objectives
-  local plannedAccepts = plannedTasks.accepts
-  local plannedTurnIns = plannedTasks.turnIns
   for _, step in ipairs(routeSteps or {}) do
     objectiveTasks[#objectiveTasks + 1] = step
     unmappedTaskRows[#objectiveTasks] = false
@@ -6925,6 +9141,83 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
       end
     end
   end
+  local pureQuestProgress = type(diff) == "table"
+    and not next(diff.addedQuestIDs or {})
+    and not next(diff.removedQuestIDs or {})
+    and type(diff.quests) == "table"
+    and (next(diff.quests) or #(diff.objectives or {}) > 0)
+    and event ~= "QUEST_TURNED_IN"
+  local taskProgressCompleted = false
+  for _, change in ipairs(type(diff) == "table" and diff.objectives or {}) do
+    local current = type(change) == "table" and change.current
+    local fulfilled = type(current) == "table" and tonumber(current.numFulfilled)
+    local required = type(current) == "table" and tonumber(current.numRequired)
+    if type(current) == "table" and (current.finished == true
+      or fulfilled and required and required > 0 and fulfilled >= required) then
+      taskProgressCompleted = true
+      break
+    end
+  end
+  if not taskProgressCompleted then
+    for _, change in pairs(type(diff) == "table" and diff.quests or {}) do
+      local previous = type(change) == "table" and change.previous
+      local current = type(change) == "table" and change.current
+      if type(current) == "table" and current.complete == true
+        and (type(previous) ~= "table" or previous.complete ~= true) then
+        taskProgressCompleted = true
+        break
+      end
+    end
+  end
+  local routeProgressApplied = false
+  local updatedObjectiveCount
+  if type(diff) == "table" then
+    routeProgressApplied, updatedObjectiveCount =
+      ToDo.ApplyQuestProgressToVisibleRoute(event, diff, objectiveTasks, unmappedTaskRows)
+  end
+  if routeProgressApplied then
+    RenderOpenWindows()
+    FlushBatchedRender()
+  end
+  if pureQuestProgress and type(plannerInputSnapshot) == "table" then
+    local frame = windows.frame
+    local expectedChange = type(confirmation.IsExpectedPlannerQuestChange) == "function"
+      and confirmation.IsExpectedPlannerQuestChange(
+        plannerInputSnapshot, event, questID, diff, taskListSourceTasks)
+    local pendingTurnIn = type(confirmation.IsPendingPlannerTurnInProgress) == "function"
+      and confirmation.IsPendingPlannerTurnInProgress(
+        plannerInputSnapshot, diff, questLogStateTracker.pendingTurnIns,
+        taskListSourceTasks)
+    local canContinueSearch = frame and frame.buildingRoute
+      and (frame.goalSearchActive or frame.goalRouteBuild)
+      and frame.goalSearchRevalidationReady == true
+      and (expectedChange or pendingTurnIn)
+    if routeProgressApplied or taskListProgressApplied then
+      if not routeProgressApplied then
+        RouteBuildLog(event, string.format(
+          "Updated progress for %d task-list objective row(s) in place; ordering unchanged.",
+          updatedObjectiveCount or 0))
+      end
+      if not routeProgressApplied then
+        RenderOpenWindows()
+        FlushBatchedRender()
+      end
+      ToDo.ScheduleQuestProgressPlannerUpdate(
+        event, diff, questLogStateTracker.snapshot, canContinueSearch)
+      if not taskProgressCompleted then
+        return true, false, { tasks = {}, unmappedTaskCount = 0, questIDs = {} },
+          taskListProgressApplied
+      end
+    else
+      ToDo.ScheduleQuestProgressPlannerUpdate(
+        event, diff, questLogStateTracker.snapshot, canContinueSearch)
+    end
+  end
+  local plannedTasks = confirmation.BuildPlannedQuestTaskIndex(
+    routeSteps, unmappedGroups, plannerInputSnapshot, taskListSourceTasks)
+  local plannedObjectives = plannedTasks.objectives
+  local plannedAccepts = plannedTasks.accepts
+  local plannedTurnIns = plannedTasks.turnIns
   local handled = false
   local reconciliationSummary = {
     tasks = {},
@@ -6932,61 +9225,6 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
     questIDs = {},
   }
   local reportedUnexpectedQuestIDs = {}
-  if event == "QUEST_TURNED_IN" then
-    local updatedSteps, removedIndex, bookTurnInApplied =
-      confirmation.ApplyBookTurnIn(routeSteps, questID)
-    if bookTurnInApplied then
-      local previousActiveStep = routeSteps[activeStepIndex]
-      routeSteps = updatedSteps
-      activeStepIndex = nil
-      if previousActiveStep then
-        for index, step in ipairs(routeSteps) do
-          if step == previousActiveStep
-            or (type(previousActiveStep.routeKey) == "string"
-              and step.routeKey == previousActiveStep.routeKey) then
-            activeStepIndex = index
-            break
-          end
-        end
-        if not activeStepIndex and #routeSteps > 0 then
-          activeStepIndex = math.min(removedIndex or 1, #routeSteps)
-        end
-      end
-      ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
-        routeSteps, routeTravelTime, db and db.hearthstoneDestination)
-      RouteBuildLog(event,
-        "Updated the planned book hand-in in place; route order unchanged.")
-      handled = true
-    end
-    local turnedInQuestID = tonumber(questID)
-    if turnedInQuestID then
-      for groupIndex = #(unmappedGroups or {}), 1, -1 do
-        local group = unmappedGroups[groupIndex]
-        for rowIndex = #(group.items or {}), 1, -1 do
-          local task = group.items[rowIndex].task
-          if type(task) == "table" and task.kind == "bookTurnIn"
-            and tonumber(task.bookQuestID or task.questID) == turnedInQuestID then
-            table.remove(group.items, rowIndex)
-            handled = true
-          end
-        end
-        if #group.items == 0 then table.remove(unmappedGroups, groupIndex) end
-      end
-    end
-    if handled then
-      if activeStepIndex then
-        local routed, message = RouteToStep(activeStepIndex)
-        if not routed then
-          RouteBuildLog(event, "Could not update navigation after book hand-in: "
-            .. tostring(message))
-        end
-      elseif #routeSteps == 0 then
-        ClearToDoRouteDisplays()
-      end
-      InvalidateSourceTaskCounts()
-      RenderOpenWindows()
-    end
-  end
   if event == "QUEST_TURNED_IN" then
     local turnedInQuestID = tonumber(questID)
     if turnedInQuestID then
@@ -7035,37 +9273,6 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
       if removedUnmappedTask then
         handled = true
         RenderOpenWindows()
-      end
-    end
-  end
-  if event ~= "QUEST_TURNED_IN" and #objectiveTasks > 0 and type(confirmation) == "table"
-    and type(confirmation.ApplyPartialObjectiveProgress) == "function" then
-    local updatedSteps, updatedTaskCount, progressApplied =
-      confirmation.ApplyPartialObjectiveProgress(objectiveTasks, diff)
-    if progressApplied then
-      for index = 1, #routeSteps do routeSteps[index] = updatedSteps[index] end
-      for index = #routeSteps + 1, #updatedSteps do
-        local row = unmappedTaskRows[index]
-        if row then
-          local previousText = row.task.objectiveText
-          row.task = updatedSteps[index]
-          local updatedText = row.task.objectiveText
-          if type(row.title) == "string" and type(previousText) == "string"
-            and type(updatedText) == "string" then
-            local suffixStart = #row.title - #previousText + 1
-            if suffixStart > 0 and row.title:sub(suffixStart) == previousText then
-              row.title = row.title:sub(1, suffixStart - 1) .. updatedText
-            end
-          end
-        end
-      end
-      RouteBuildLog(event, string.format(
-        "Updated progress for %d objective task(s) in place; route order unchanged.",
-        updatedTaskCount))
-      RememberRouteForBuildRecovery(true)
-      RenderOpenWindows()
-      if not next(diff.addedQuestIDs or {}) and not next(diff.removedQuestIDs or {}) then
-        return true
       end
     end
   end
@@ -7150,7 +9357,7 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
           .. " was accepted while planner inputs were still being prepared; planned coverage is not yet known."
         RouteBuildLog(event, message)
         SetStatus(message)
-      else
+      elseif not plannedTasks.quests[addedQuestID] then
         ToDo.RouteActionIntegration.ReportUnplannedEventTask(event, event,
           "quest #" .. tostring(addedQuestID),
           surfacedCount > 0
@@ -7179,6 +9386,7 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
     for rawQuestID in pairs(diff.addedQuestIDs or {}) do
       local addedQuestID = tonumber(rawQuestID)
       if addedQuestID and not plannedAccepts[addedQuestID]
+        and not plannedTasks.quests[addedQuestID]
         and not ToDo.AvailableQuest.IsBlacklisted(addedQuestID)
         and not reportedUnexpectedQuestIDs[addedQuestID] then
         ToDo.RouteActionIntegration.ReportUnplannedEventTask(event, event,
@@ -7191,7 +9399,8 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
       local current = type(change) == "table" and change.current
       if changedQuestID and not ToDo.AvailableQuest.IsBlacklisted(changedQuestID)
         and type(current) == "table" and current.complete == true
-        and not plannedTurnIns[changedQuestID] then
+        and not plannedTurnIns[changedQuestID]
+        and not plannedTasks.quests[changedQuestID] then
         ToDo.RouteActionIntegration.ReportUnplannedEventTask(event, event,
           "quest #" .. tostring(changedQuestID) .. " hand-in",
           "The quest became complete without a planned hand-in task.")
@@ -7200,7 +9409,8 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
     if event == "QUEST_TURNED_IN" then
       local turnedInQuestID = tonumber(questID)
       if turnedInQuestID and not ToDo.AvailableQuest.IsBlacklisted(turnedInQuestID)
-        and not plannedTurnIns[turnedInQuestID] then
+        and not plannedTurnIns[turnedInQuestID]
+        and not plannedTasks.quests[turnedInQuestID] then
         ToDo.RouteActionIntegration.ReportUnplannedEventTask(event, event,
           "quest #" .. tostring(turnedInQuestID) .. " hand-in",
           "The quest had no planned hand-in task.")
@@ -7346,10 +9556,10 @@ function ToDo.RouteActionIntegration.ReconcileQuest(event, questID, diff)
       handled = true
     end
   end
-  return handled, false, reconciliationSummary
+  return handled, false, reconciliationSummary, taskListProgressApplied
 end
 
-function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event)
+function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event, changedItemIDs)
   local itemIDs, seenItemIDs = {}, {}
   local function trackItem(itemID)
     itemID = tonumber(itemID)
@@ -7359,22 +9569,59 @@ function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event)
       seenItemIDs[itemID] = true
     end
   end
-  for _, step in ipairs(routeSteps or {}) do
+  local hasChangedItemDelta = type(changedItemIDs) == "table"
+  local changedItems = {}
+  for _, itemID in ipairs(hasChangedItemDelta and changedItemIDs or {}) do
+    itemID = tonumber(type(itemID) == "table" and itemID.itemID or itemID)
+    if Number(itemID) and itemID > 0 and itemID == math.floor(itemID) then
+      changedItems[itemID] = true
+    end
+  end
+  local routeStepIndices, routeStepSet = {}, {}
+  local function trackRouteItem(itemID, stepIndex)
+    itemID = tonumber(itemID)
+    if Number(itemID) and itemID > 0 and itemID == math.floor(itemID)
+      and (not hasChangedItemDelta or changedItems[itemID]) then
+      trackItem(itemID)
+      if not routeStepSet[stepIndex] then
+        routeStepSet[stepIndex] = true
+        routeStepIndices[#routeStepIndices + 1] = stepIndex
+      end
+    end
+  end
+  for stepIndex, step in ipairs(routeSteps or {}) do
     if type(step) == "table" then
       if step.inventoryTracked == true then
-        trackItem(step.objectiveItemID)
+        trackRouteItem(step.objectiveItemID, stepIndex)
       end
       for _, requirement in ipairs(
         type(step.precollectItemRequirements) == "table"
           and step.precollectItemRequirements or {}) do
         if type(requirement) == "table" then
-          trackItem(requirement.itemID)
+          trackRouteItem(requirement.itemID, stepIndex)
         end
       end
     end
   end
+  local taskListActive = ToDo._taskListMode == true
+    and ToDo._taskListPathActive ~= true
+    and type(ToDo._taskListSourceTasks) == "table"
+  if taskListActive then
+    ToDo.TaskListQuestProgressIndices({})
+    local index = ToDo._taskListQuestProgressIndex
+    if hasChangedItemDelta then
+      for itemID in pairs(changedItems) do
+        if #(index.sourceByItem[itemID] or {}) > 0 then
+          trackItem(itemID)
+        end
+      end
+    else
+      for itemID in pairs(index.sourceByItem or {}) do trackItem(itemID) end
+    end
+  end
   if #itemIDs == 0 then return false end
 
+  table.sort(routeStepIndices)
   local bagItems, inventoryError =
     ToDo.RouteEventTraceState.CaptureBagInventory(itemIDs)
   if type(bagItems) ~= "table" then
@@ -7393,16 +9640,83 @@ function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event)
     return false
   end
   local updatedSteps, updatedCount, thresholdChanged =
-    confirmation.ApplyBagItemProgress(routeSteps, bagItems)
-  if updatedCount == 0 then return false, false end
-  routeSteps = updatedSteps
+    confirmation.ApplyBagItemProgress(routeSteps, bagItems,
+      hasChangedItemDelta and routeStepIndices or nil)
+  if updatedCount > 0 then routeSteps = updatedSteps end
+  local taskListUpdatedCount, taskListThresholdChanged = 0, false
+  local taskListSourceIndices, completedObjectiveKeys
+  if taskListActive then
+    taskListSourceIndices, completedObjectiveKeys =
+      ToDo.TaskListBagProgressIndices(itemIDs)
+    local sourceTasks = ToDo._taskListSourceTasks
+    local updatedSource, sourceCount, sourceThreshold = confirmation.ApplyBagItemProgress(
+      sourceTasks, bagItems, taskListSourceIndices,
+      completedObjectiveKeys)
+    if sourceCount > 0 then
+      ToDo._taskListSourceTasks = updatedSource
+    end
+    taskListUpdatedCount = sourceCount
+    taskListThresholdChanged = sourceThreshold
+  end
+  if updatedCount == 0 and taskListUpdatedCount == 0 then return false, false end
+  thresholdChanged = thresholdChanged or taskListThresholdChanged
   if thresholdChanged then
     RouteBuildLog(event, string.format(
-      "Updated bag-backed progress for %d item objective or quest requirement(s).",
-      updatedCount))
+      "Updated bag-backed progress for %d route and %d task-list row(s).",
+      updatedCount, taskListUpdatedCount))
   end
 
-  if thresholdChanged and activeStepIndex then
+  if taskListThresholdChanged then
+    local orderingJob = ToDo._taskListOrderingJob
+    if type(orderingJob) == "table" then
+      orderingJob.cancelRequested = true
+      orderingJob.completed = true
+      ToDo._taskListOrderingJob = nil
+    end
+    local changedQuestIDs = {}
+    for _, taskIndex in ipairs(taskListSourceIndices or {}) do
+      local task = ToDo._taskListSourceTasks[taskIndex]
+      local questID = type(task) == "table"
+        and tonumber(task.plannedForAvailableQuestID or task.questID)
+      if questID then changedQuestIDs[questID] = true end
+    end
+    local actionableSteps = {}
+    for _, step in ipairs(ToDo._taskListSteps or {}) do
+      if step.objectiveSatisfied ~= true and step.craftChainObsolete ~= true then
+        actionableSteps[#actionableSteps + 1] = step
+      end
+    end
+    ToDo._taskListSteps = actionableSteps
+    ToDo.TaskListQuestProgressIndices({})
+    local playerOK, taskListOrigin = pcall(ToDo.WorldContext.Player)
+    ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
+      actionableSteps, playerOK and taskListOrigin or nil,
+      ToDo._taskListTravelTime, "nearest")
+    activeStepIndex = nil
+    for stepIndex, step in ipairs(actionableSteps) do
+      if step.objectiveSatisfied ~= true and step.craftChainObsolete ~= true then
+        activeStepIndex = stepIndex
+        break
+      end
+    end
+    if next(changedQuestIDs) then
+      local repositioned, repositionError =
+        ToDo.RepositionTaskListQuests(changedQuestIDs)
+      if not repositioned then
+        RouteBuildLog(event, "Could not reposition item-progress tasks: "
+          .. tostring(repositionError))
+        SetStatus("Item progress updated, but its Task List position was not refreshed: "
+          .. tostring(repositionError))
+        RenderOpenWindows()
+      end
+    else
+      RenderOpenWindows()
+    end
+  elseif taskListUpdatedCount > 0 then
+    RenderOpenWindows()
+  end
+
+  if updatedCount > 0 and thresholdChanged and activeStepIndex then
     local activeStep = routeSteps[activeStepIndex]
     if activeStep and activeStep.objectiveSatisfied then
       local desiredIndex
@@ -7426,7 +9740,7 @@ function ToDo.RouteActionIntegration.ReconcileBagItemObjectives(event)
     end
   end
 
-  RememberRouteForBuildRecovery(true)
+  if updatedCount > 0 then RememberRouteForBuildRecovery(true) end
   if thresholdChanged then
     SetStatus("Item objective state updated from your bags.")
     RenderOpenWindows()
@@ -7440,11 +9754,39 @@ end
 local BAG_ITEM_PROGRESS_DEBOUNCE_SECONDS = 0.15
 local bagItemProgressUpdatePending = false
 
-local function ScheduleBagItemProgressReconciliation(receivedAt)
+local function ScheduleBagItemProgressReconciliation(receivedAt, itemChanges)
+  local pendingItemIDs = ToDo._pendingBagItemProgressIDs
+  if type(pendingItemIDs) ~= "table" then
+    pendingItemIDs = {}
+    ToDo._pendingBagItemProgressIDs = pendingItemIDs
+  end
+  if type(itemChanges) == "table" then
+    for _, change in ipairs(itemChanges) do
+      local itemID = tonumber(type(change) == "table" and change.itemID or change)
+      if Number(itemID) and itemID > 0 and itemID == math.floor(itemID) then
+        pendingItemIDs[itemID] = true
+      end
+    end
+  else
+    ToDo._pendingBagItemProgressDeltaUnknown = true
+  end
   if bagItemProgressUpdatePending then return end
+  if not ToDo._pendingBagItemProgressDeltaUnknown and not next(pendingItemIDs) then
+    return
+  end
   bagItemProgressUpdatePending = true
   local function reconcile()
     bagItemProgressUpdatePending = false
+    local changedIDs
+    if not ToDo._pendingBagItemProgressDeltaUnknown then
+      changedIDs = {}
+      for itemID in pairs(pendingItemIDs) do
+        changedIDs[#changedIDs + 1] = itemID
+      end
+      table.sort(changedIDs)
+    end
+    for itemID in pairs(pendingItemIDs) do pendingItemIDs[itemID] = nil end
+    ToDo._pendingBagItemProgressDeltaUnknown = nil
     local integration = ToDo.RouteActionIntegration
     if type(integration) ~= "table"
       or type(integration.ReconcileBagItemObjectives) ~= "function" then
@@ -7452,7 +9794,7 @@ local function ScheduleBagItemProgressReconciliation(receivedAt)
     end
     local startedAt = ToDo.RouteEventTraceState.NowMilliseconds()
     local handled, thresholdChanged =
-      integration.ReconcileBagItemObjectives("BAG_UPDATE_DELAYED")
+      integration.ReconcileBagItemObjectives("BAG_UPDATE_DELAYED", changedIDs)
     if thresholdChanged and windows.frame then windows.UpdateHeader() end
     local completedAt = ToDo.RouteEventTraceState.NowMilliseconds()
     if handled and thresholdChanged then
@@ -7494,13 +9836,8 @@ function ToDo.RouteActionIntegration.ChangedItemCounts(previous, current)
   return changed
 end
 
-function ToDo.RouteActionIntegration.ReferencesChangedItems(changedItems, snapshot, booksOnly)
+function ToDo.RouteActionIntegration.ReferencesChangedItems(changedItems, snapshot)
   local function matches(step)
-    if changedItems[tonumber(step.bookItemID)] then return true end
-    for _, book in ipairs(type(step.bookTasks) == "table" and step.bookTasks or {}) do
-      if type(book) == "table" and changedItems[tonumber(book.itemID)] then return true end
-    end
-    if booksOnly then return false end
     if changedItems[tonumber(step.itemSourceItemID)]
       or changedItems[tonumber(step.objectiveItemID)] then return true end
     for _, item in ipairs(type(step.precollectItemRequirements) == "table"
@@ -7549,48 +9886,49 @@ local function SaveBankSnapshot(trigger)
   local changedItems = ToDo.RouteActionIntegration.ChangedItemCounts(previousItems, items)
   local changedCount = 0
   for _ in pairs(changedItems) do changedCount = changedCount + 1 end
+  local scannedAt = type(time) == "function" and time() or 0
+  local locations, newLocation = ToDo.BankLocationSnapshot(previous, scannedAt)
   db.bankSnapshots = type(db.bankSnapshots) == "table" and db.bankSnapshots or {}
   db.bankSnapshots[CharacterKey()] = {
     items = items,
-    scannedAt = type(time) == "function" and time() or 0,
+    scannedAt = scannedAt,
+    locations = locations,
   }
-  if previous and changedCount == 0 then return false end
+  if previous and changedCount == 0 then
+    if newLocation then RenderOpenWindows(); return true end
+    return false
+  end
 
   local inputs = ToDo.RoutePlannerInputSnapshot
   local snapshot = inputs.Get()
   local routeChanged = ToDo.RouteActionIntegration.ReferencesChangedItems(changedItems, snapshot)
-  local bookChanged = ToDo.RouteActionIntegration.ReferencesChangedItems(changedItems, snapshot, true)
   ToDo.LogDiagnostic("Bank snapshot", tostring(changedCount)
     .. " item type(s) changed after " .. tostring(trigger)
-    .. (bookChanged and "; book task inputs changed"
-      or routeChanged and "; no simulated bank dependency" or "; route unchanged"))
+    .. (routeChanged and "; no simulated bank dependency" or "; route unchanged"))
   local frame = windows.frame
-  if bookChanged and frame and frame.buildingRoute
-    and (frame.goalSearchActive or frame.goalRouteBuild) then
-    ToDo.RouteActionIntegration.InvalidateActiveSearch(
-      "Bank items used by loaded tasks changed; reload tasks to update the plan.", trigger)
-  elseif bookChanged then
-    ScheduleRouteRefresh(false, "Bank contents changed")
-  else
-    local context = type(snapshot) == "table" and snapshot.planningContext
-    if type(context) == "table" and type(context.goalState) == "table"
-      and not inputs.staleReason then
-      local updated = ToDo.RouteSourceCache.CloneRoute(snapshot)
-      updated.planningContext.goalState.bankItems = ToDo.RouteSourceCache.Clone(items)
-      if type(updated.planningContext.goalState.captureAvailability) == "table" then
-        updated.planningContext.goalState.captureAvailability.bankItems = true
-      end
-      local saved, saveError = inputs.Set(updated, true)
-      if not saved then
-        ToDo.RouteActionIntegration.InvalidateActiveSearch(
-          "Could not update bank state: " .. tostring(saveError), trigger)
-      elseif frame then
-        if frame.routeBuildPlannerInputs == snapshot then frame.routeBuildPlannerInputs = saved end
-        if frame.goalSearchLiveInputs == snapshot then frame.goalSearchLiveInputs = saved end
-      end
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  if type(context) == "table" and type(context.goalState) == "table"
+    and not inputs.staleReason then
+    local updated = ToDo.RouteSourceCache.CopyFields(snapshot)
+    updated.planningContext = ToDo.RouteSourceCache.CopyFields(context)
+    updated.planningContext.goalState =
+      ToDo.RouteSourceCache.CopyFields(context.goalState)
+    updated.planningContext.goalState.bankItems = items
+    if type(context.goalState.captureAvailability) == "table" then
+      updated.planningContext.goalState.captureAvailability =
+        ToDo.RouteSourceCache.CopyFields(context.goalState.captureAvailability)
+      updated.planningContext.goalState.captureAvailability.bankItems = true
     end
-    RenderOpenWindows()
+    local saved, saveError = inputs.Set(updated, true)
+    if not saved then
+      ToDo.RouteActionIntegration.InvalidateActiveSearch(
+        "Could not update bank state: " .. tostring(saveError), trigger)
+    elseif frame then
+      if frame.routeBuildPlannerInputs == snapshot then frame.routeBuildPlannerInputs = saved end
+      if frame.goalSearchLiveInputs == snapshot then frame.goalSearchLiveInputs = saved end
+    end
   end
+  RenderOpenWindows()
   return true
 end
 ToDo.SaveBankSnapshot = SaveBankSnapshot
@@ -7611,21 +9949,175 @@ local function HandleBankEvent(event)
       "bank scan") then scan() end
 end
 
--- Items needed by the loaded Target Goals, rebuilt when a new snapshot loads.
-local questItemKeepIndex, questItemKeepSnapshot
-local function QuestItemKeepIndex()
-  local snapshot = ToDo.RoutePlannerInputSnapshot.Get()
-  if snapshot ~= questItemKeepSnapshot then
-    questItemKeepSnapshot = snapshot
-    local catalog = ToDo.MasterDataCatalog
-    questItemKeepIndex = snapshot and ToDo.QuestItemKeep.BuildIndex(snapshot,
-      type(catalog) == "table" and catalog.GetQuestTaskData or nil)
-  end
-  return questItemKeepIndex
-end
-ToDo.QuestItemKeepIndex = QuestItemKeepIndex
+-- The item index follows quest task inputs, not inventory-only snapshot copies.
+ToDo._questItemKeepIndexState = type(ToDo._questItemKeepIndexState) == "table"
+  and ToDo._questItemKeepIndexState or {}
 
-local questItemKeep = ToDo.QuestItemKeep.New(QuestItemKeepIndex, {
+local function StartQuestItemKeepIndexBuild(tasks, getQuestTaskData)
+  local state = ToDo._questItemKeepIndexState
+  local job = { completed = false, cancelRequested = false }
+  state.job = job
+  local snapshot = {
+    taskListSeedTasks = tasks.taskList,
+    tasks = tasks.planner,
+    optionalTasks = tasks.optional,
+    conditionalTasks = tasks.conditional,
+    planningContext = { conditionalTasks = tasks.contextConditional },
+  }
+  local worker = coroutine.create(function()
+    local workCount = 0
+    local sliceStartedAt = ToDo.Ports.NowMilliseconds()
+    return ToDo.QuestItemKeep.BuildIndex(snapshot, getQuestTaskData, function()
+      if job.cancelRequested then return false end
+      workCount = workCount + 1
+      local now = ToDo.Ports.NowMilliseconds()
+      if workCount < 24 and now - sliceStartedAt < 5 then return true end
+      workCount = 0
+      sliceStartedAt = now
+      return coroutine.yield() ~= true
+    end)
+  end)
+
+  local function finish(index, buildError)
+    if job.completed or state.job ~= job then return end
+    job.completed = true
+    state.job = nil
+    if job.cancelRequested then return end
+    if type(index) ~= "table" then
+      state.error = tostring(buildError or "The item index could not be built.")
+      if type(ToDo.LogDiagnostic) == "function" then
+        ToDo.LogDiagnostic("Quest item index", state.error)
+      end
+      return
+    end
+    state.index = index
+    state.error = nil
+    local tooltipGuard = ToDo.QuestItemKeepGuard
+    if type(tooltipGuard) == "table"
+      and type(tooltipGuard.RefreshTooltip) == "function" then
+      tooltipGuard.RefreshTooltip()
+    end
+  end
+
+  local resume
+  local function schedule()
+    if ToDo.Ports.After(0, resume, "quest item index") == false then
+      finish(nil, "The client timer API is unavailable.")
+    end
+  end
+  resume = function()
+    if job.completed or state.job ~= job then return end
+    local success, index, buildError = coroutine.resume(worker, job.cancelRequested)
+    if not success then
+      finish(nil, index)
+    elseif coroutine.status(worker) == "dead" then
+      finish(index, buildError)
+    else
+      schedule()
+    end
+  end
+  schedule()
+end
+
+local function sameQuestItemTaskList(first, second)
+  if first == second then return true end
+  if type(first) ~= "table" or type(second) ~= "table"
+    or #first ~= #second then
+    return false
+  end
+  local function sameNumber(left, right)
+    return tonumber(left) == tonumber(right)
+  end
+  for index, task in ipairs(first) do
+    local other = second[index]
+    if type(task) ~= type(other) then return false end
+    if type(task) == "table" then
+      if not sameNumber(task.plannedForAvailableQuestID or task.questID,
+          other.plannedForAvailableQuestID or other.questID)
+        or task.questTitle ~= other.questTitle
+        or task.kind ~= other.kind
+        or task.futureQuestStage ~= other.futureQuestStage
+        or not sameNumber(task.objectiveItemID, other.objectiveItemID)
+        or not sameNumber(task.objectiveRequired, other.objectiveRequired) then
+        return false
+      end
+      local requirements = type(task.precollectItemRequirements) == "table"
+        and task.precollectItemRequirements or {}
+      local otherRequirements = type(other.precollectItemRequirements) == "table"
+        and other.precollectItemRequirements or {}
+      if #requirements ~= #otherRequirements then return false end
+      for requirementIndex, requirement in ipairs(requirements) do
+        local otherRequirement = otherRequirements[requirementIndex]
+        if type(requirement) ~= "table" or type(otherRequirement) ~= "table"
+          or not sameNumber(requirement.itemID, otherRequirement.itemID)
+          or not sameNumber(requirement.required, otherRequirement.required) then
+          return false
+        end
+      end
+    end
+  end
+  return true
+end
+
+function ToDo.QuestItemKeepIndex()
+  local snapshot = ToDo.RoutePlannerInputSnapshot.Get()
+  local hasSnapshot = type(snapshot) == "table"
+  local taskSource = hasSnapshot
+    and (type(snapshot.taskListSeedTasks) == "table"
+      and snapshot.taskListSeedTasks or snapshot.tasks)
+  local plannerTaskSource = hasSnapshot and snapshot.tasks
+  local optionalTaskSource = hasSnapshot and snapshot.optionalTasks
+  local conditionalTaskSource = hasSnapshot and snapshot.conditionalTasks
+  local context = hasSnapshot and type(snapshot.planningContext) == "table"
+    and snapshot.planningContext
+  local contextConditionalTaskSource = context and context.conditionalTasks
+  local state = ToDo._questItemKeepIndexState
+  local optionalTasksChanged = not sameQuestItemTaskList(
+    state and state.optionalTaskSource, optionalTaskSource)
+  local conditionalTasksChanged = not sameQuestItemTaskList(
+    state and state.conditionalTaskSource, conditionalTaskSource)
+    or not sameQuestItemTaskList(
+      state and state.contextConditionalTaskSource, contextConditionalTaskSource)
+  local catalog = ToDo.MasterDataCatalog
+  local getQuestTaskData = type(catalog) == "table"
+    and catalog.GetQuestTaskData or nil
+  if not state.initialized or state.hasSnapshot ~= hasSnapshot
+    or not sameQuestItemTaskList(state.taskSource, taskSource)
+    or not sameQuestItemTaskList(state.plannerTaskSource, plannerTaskSource)
+    or optionalTasksChanged
+    or conditionalTasksChanged
+    or state.catalog ~= catalog
+    or state.getQuestTaskData ~= getQuestTaskData then
+    if state.job then
+      state.job.cancelRequested = true
+      state.job.completed = true
+    end
+    state.job = nil
+    state.initialized = true
+    state.hasSnapshot = hasSnapshot
+    state.taskSource = taskSource
+    state.plannerTaskSource = plannerTaskSource
+    state.optionalTaskSource = optionalTaskSource
+    state.conditionalTaskSource = conditionalTaskSource
+    state.contextConditionalTaskSource = contextConditionalTaskSource
+    state.catalog = catalog
+    state.getQuestTaskData = getQuestTaskData
+    state.index = nil
+    state.error = nil
+    if hasSnapshot then
+      StartQuestItemKeepIndexBuild({
+        taskList = taskSource,
+        planner = plannerTaskSource,
+        optional = optionalTaskSource,
+        conditional = conditionalTaskSource,
+        contextConditional = contextConditionalTaskSource,
+      }, getQuestTaskData)
+    end
+  end
+  return state.index, state.job ~= nil, state.error
+end
+
+local questItemKeep = ToDo.QuestItemKeep.New(ToDo.QuestItemKeepIndex, {
   game = function() return ToDo.Ports.Get("wow") end,
   after = function(delay, callback, label)
     return ToDo.Ports.After(delay, callback, label or "quest-item check")
@@ -7763,71 +10255,167 @@ function ToDo.RouteActionIntegration.ReconcileClassSkillObjectives(event)
     return false
   end
 
-  local knownSpells = {}
-  local game = ToDo.Ports.Get("wow")
-  for _, step in ipairs(routeSteps or {}) do
-    local spellID = step.kind == "classSkill" and tonumber(step.spellID)
-    if spellID then
-      local known
-      if type(game) == "table" then
-        for _, query in ipairs({ game.IsPlayerSpell, game.IsSpellKnown }) do
-          if type(query) == "function" then
-            local ok, value = pcall(query, spellID)
-            if ok and value == true then known = true; break end
-            if ok and value == false then known = false end
-          end
-        end
-      end
-      if known ~= nil then knownSpells[spellID] = known end
+  local taskListMode = ToDo._taskListMode == true
+  local trackedSpells, sourceIndices, snapshotIndices = {}, {}, {}
+  if taskListMode then
+    ToDo.TaskListQuestProgressIndices({})
+    local progressIndex = ToDo._taskListQuestProgressIndex
+    for spellID in pairs(progressIndex.sourceBySpell or {}) do
+      trackedSpells[spellID] = true
     end
   end
 
-  local oldActiveStep = routeSteps[activeStepIndex]
-  local updatedSteps, updatedCount, newlySatisfied =
-    confirmation.ApplyClassSkillProgress(routeSteps, knownSpells)
-  if updatedCount > 0 then routeSteps = updatedSteps end
-  if updatedCount == 0 then
-    return false
+  for _, task in ipairs(type(routeSteps) == "table" and routeSteps or {}) do
+    local spellID = type(task) == "table" and task.kind == "classSkill"
+      and tonumber(task.spellID)
+    if spellID then trackedSpells[spellID] = true end
   end
-  if oldActiveStep then
-    activeStepIndex = nil
-    for index, step in ipairs(routeSteps) do
-      if step == oldActiveStep
-        or (type(oldActiveStep.routeKey) == "string"
-          and step.routeKey == oldActiveStep.routeKey) then
-        activeStepIndex = index
-        break
+  local knownSpells = {}
+  local game = ToDo.Ports.Get("wow")
+  for spellID in pairs(trackedSpells) do
+    local known
+    if type(game) == "table" then
+      for _, query in ipairs({ game.IsPlayerSpell, game.IsSpellKnown }) do
+        if type(query) == "function" then
+          local ok, value = pcall(query, spellID)
+          if ok and value == true then known = true; break end
+          if ok and value == false then known = false end
+        end
       end
     end
-    if activeStepIndex and routeSteps[activeStepIndex].objectiveSatisfied then
-      for index = activeStepIndex + 1, #routeSteps do
-        if routeSteps[index].objectiveSatisfied ~= true then
+    if known ~= nil then knownSpells[spellID] = known end
+  end
+
+  local updatedSteps, routeUpdatedCount, newlySatisfied =
+    confirmation.ApplyClassSkillProgress(routeSteps, knownSpells)
+  if routeUpdatedCount > 0 then routeSteps = updatedSteps end
+
+  local taskListUpdatedCount = 0
+  if taskListMode and ToDo._taskListPathActive ~= true then
+    local inputs = ToDo.RoutePlannerInputSnapshot
+    local snapshot = type(inputs) == "table" and inputs.Get()
+    sourceIndices, snapshotIndices =
+      ToDo.TaskListSkillProgressIndices(knownSpells)
+    local updatedSnapshotTasks, snapshotChangedCount
+    if type(snapshot) == "table" and not inputs.staleReason then
+      updatedSnapshotTasks, snapshotChangedCount =
+        confirmation.ApplyClassSkillProgress(snapshot.tasks, knownSpells, snapshotIndices)
+    end
+    local sourceTasks = ToDo._taskListSourceTasks
+    local updatedSource, sourceChangedCount
+    if type(sourceTasks) == "table" then
+      updatedSource, sourceChangedCount =
+        confirmation.ApplyClassSkillProgress(
+          sourceTasks, knownSpells, sourceIndices, true)
+    end
+    if (sourceChangedCount or 0) > 0 then
+      ToDo._taskListSourceTasks = updatedSource
+      taskListUpdatedCount = sourceChangedCount
+    end
+    if type(snapshot) == "table" and not inputs.staleReason
+      and (snapshotChangedCount or 0) > 0 then
+      local updatedSnapshot = ToDo.RouteSourceCache.CopyFields(snapshot)
+      updatedSnapshot.tasks = updatedSnapshotTasks
+      local saved, saveError = inputs.Set(updatedSnapshot, true)
+      if saved then
+        taskListUpdatedCount = taskListUpdatedCount + snapshotChangedCount
+      else
+        RouteBuildLog(event, "Could not update learned skills in the planner snapshot: "
+          .. tostring(saveError))
+      end
+    end
+    if next(knownSpells) and type(ToDo._taskListSteps) == "table" then
+      local retained = {}
+      local removed = false
+      for _, step in ipairs(ToDo._taskListSteps) do
+        local spellID = type(step) == "table" and step.kind == "classSkill"
+          and tonumber(step.spellID)
+        if spellID and knownSpells[spellID] == true then
+          removed = true
+        else
+          retained[#retained + 1] = step
+        end
+      end
+      if removed then
+        local orderingJob = ToDo._taskListOrderingJob
+        if type(orderingJob) == "table" then
+          orderingJob.cancelRequested = true
+          orderingJob.completed = true
+          ToDo._taskListOrderingJob = nil
+        end
+        if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+          ToDo.StopNearestTaskListEstimateRefresh()
+        end
+        ToDo._taskListSteps = retained
+        local playerOK, origin = pcall(ToDo.WorldContext.Player)
+        ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
+          retained, playerOK and origin or nil, ToDo._taskListTravelTime,
+          ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering))
+        activeStepIndex = nil
+        for stepIndex, step in ipairs(retained) do
+          if step.objectiveSatisfied ~= true then
+            activeStepIndex = stepIndex
+            break
+          end
+        end
+        ToDo.TaskListQuestProgressIndices({})
+      end
+    end
+  end
+  if routeUpdatedCount == 0 and taskListUpdatedCount == 0 then
+    return false
+  end
+
+  if routeUpdatedCount > 0 then
+    local oldActiveStep = routeSteps[activeStepIndex]
+    if oldActiveStep then
+      activeStepIndex = nil
+      for index, step in ipairs(routeSteps) do
+        if step == oldActiveStep
+          or (type(oldActiveStep.routeKey) == "string"
+            and step.routeKey == oldActiveStep.routeKey) then
           activeStepIndex = index
           break
         end
       end
-      if routeSteps[activeStepIndex]
-        and routeSteps[activeStepIndex].objectiveSatisfied == true then
-        activeStepIndex = nil
+      if activeStepIndex and routeSteps[activeStepIndex].objectiveSatisfied then
+        for index = activeStepIndex + 1, #routeSteps do
+          if routeSteps[index].objectiveSatisfied ~= true then
+            activeStepIndex = index
+            break
+          end
+        end
+        if routeSteps[activeStepIndex]
+          and routeSteps[activeStepIndex].objectiveSatisfied == true then
+          activeStepIndex = nil
+        end
       end
     end
+    ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
+      routeSteps, routeTravelTime, db and db.hearthstoneDestination)
   end
 
-  RouteBuildLog(event, string.format(
-    "Updated %d planned class-skill task(s) in place; %d completed. Route order unchanged.",
-    updatedCount, newlySatisfied))
-  ToDo.RouteOrdering.TaskEdges = ToDo.RouteOrdering.BuildTaskEdges(
-    routeSteps, routeTravelTime, db and db.hearthstoneDestination)
-  if activeStepIndex then
-    local routed, message = RouteToStep(activeStepIndex)
-    if not routed then
-      RouteBuildLog(event, "Could not update navigation after class-skill progress: "
-        .. tostring(message))
-    end
-  elseif newlySatisfied > 0 then
-    ClearToDoRouteDisplays()
+  if routeUpdatedCount > 0 then
+    RouteBuildLog(event, string.format(
+      "Updated %d planned class-skill task(s) in place; %d completed. Route order unchanged.",
+      routeUpdatedCount, newlySatisfied))
+  elseif taskListUpdatedCount > 0 then
+    RouteBuildLog(event, "Updated learned class-skill progress in the current task list.")
   end
-  SetStatus("Class-skill objectives updated from player state.")
+  if routeUpdatedCount > 0 then
+    if activeStepIndex then
+      local routed, message = RouteToStep(activeStepIndex)
+      if not routed then
+        RouteBuildLog(event, "Could not update navigation after class-skill progress: "
+          .. tostring(message))
+      end
+    elseif newlySatisfied > 0 then
+      ClearToDoRouteDisplays()
+    end
+  end
+  SetStatus(taskListMode and routeUpdatedCount == 0
+    and "Task-list skill progress updated from player state."
+    or "Class-skill objectives updated from player state.")
   RenderOpenWindows()
   return true
 end
@@ -7908,12 +10496,8 @@ local function RouteItemKey(stop, includeCandidatePoints)
     tostring(stop.dungeonName or ""),
     tostring(stop.routeKey or ""),
     table.concat(stop.requiredStopKeys or {}, ","),
-    tostring(stop.bookItemID or ""),
-    tostring(stop.bookQuestID or ""),
-    tostring(stop.bookName or ""),
-    tostring(stop.librarianName or ""),
   }
-  local pointKeys, bookKeys = {}, {}
+  local pointKeys = {}
   local candidatePoints = includeCandidatePoints and stop.points or {}
   local routeCandidates = includeCandidatePoints and stop.routeCandidates or {}
   for _, point in ipairs(candidatePoints) do
@@ -7945,18 +10529,6 @@ local function RouteItemKey(stop, includeCandidatePoints)
   end
   table.sort(pointKeys)
   fields[#fields + 1] = table.concat(pointKeys, ",")
-  for _, book in ipairs(stop.bookTasks or {}) do
-    if type(book) == "table" then
-      bookKeys[#bookKeys + 1] = table.concat({
-        tostring(book.itemID or ""), tostring(book.questID or ""),
-        tostring(book.name or ""), tostring(book.held == true),
-      }, ":")
-    else
-      bookKeys[#bookKeys + 1] = tostring(book)
-    end
-  end
-  table.sort(bookKeys)
-  fields[#fields + 1] = table.concat(bookKeys, ",")
   return table.concat(fields, "\31")
 end
 
@@ -8048,17 +10620,56 @@ ToDo.RouteAnalysis.GetTargetGoalOptions = function()
   return {
     planTarget = ToDo.PlanTarget.Normalize(db.planTarget),
     constraints = ToDo.RouteConstraints.Normalize(db.constraints),
-    taskGrouping = best.taskGrouping,
     searchAlgorithm = best.searchAlgorithm,
     searchOrder = best.searchOrder,
     seedWithGreedy = best.seedWithGreedy,
     readyQuestDelayPenaltyWeight = best.readyQuestDelayPenaltyWeight,
     minimumImprovementSeconds = best.minimumImprovementSeconds,
     mobDifficulty = best.mobDifficulty,
-    autoOptimize = best.autoOptimize,
-    questObjectiveFallback = ToDo.RouteSettings.NormalizeQuestObjectiveFallback(
-      db.questObjectiveFallback),
+    autoOptimize = db.autoOptimize == true,
+    questObjectiveSources = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
+      db.questObjectiveSources),
   }
+end
+ToDo.RouteAnalysis.GetTaskListOrderingTimingSettings = function()
+  if type(db) ~= "table" then
+    return nil, "Planner settings are not initialized."
+  end
+  return {
+    workBudgetMS = ToDo.RouteSettings.NormalizeTaskListOrderingWorkBudgetMS(
+      db.taskListOrderingWorkBudgetMS),
+    timerDelayMS = ToDo.RouteSettings.NormalizeTaskListOrderingTimerDelayMS(
+      db.taskListOrderingTimerDelayMS),
+  }
+end
+local function setTaskListOrderingTimingSetting(field, value, minimum, maximum, label)
+  if type(db) ~= "table" then
+    return nil, "Planner settings are not initialized."
+  end
+  value = tonumber(value)
+  if not value or value ~= value or value == math.huge or value == -math.huge
+    or value ~= math.floor(value) or value < minimum or value > maximum then
+    return nil, label .. " must be a whole number from "
+      .. tostring(minimum) .. " to " .. tostring(maximum) .. " ms."
+  end
+  db[field] = value
+  return true, value
+end
+ToDo.RouteAnalysis.SetTaskListOrderingWorkBudgetMS = function(value)
+  return setTaskListOrderingTimingSetting(
+    "taskListOrderingWorkBudgetMS",
+    value,
+    ToDo.RouteSettings.MIN_TASK_LIST_ORDERING_WORK_BUDGET_MS,
+    ToDo.RouteSettings.MAX_TASK_LIST_ORDERING_WORK_BUDGET_MS,
+    "The Task List ordering work budget")
+end
+ToDo.RouteAnalysis.SetTaskListOrderingTimerDelayMS = function(value)
+  return setTaskListOrderingTimingSetting(
+    "taskListOrderingTimerDelayMS",
+    value,
+    ToDo.RouteSettings.MIN_TASK_LIST_ORDERING_TIMER_DELAY_MS,
+    ToDo.RouteSettings.MAX_TASK_LIST_ORDERING_TIMER_DELAY_MS,
+    "The Task List ordering timer delay")
 end
 ToDo.RouteAnalysis.SetPlannerOption = function(field, value, normalize)
   if type(db) ~= "table" then
@@ -8067,13 +10678,9 @@ ToDo.RouteAnalysis.SetPlannerOption = function(field, value, normalize)
   db[field] = normalize(value)
   return true
 end
-ToDo.RouteAnalysis.SetTaskGrouping = function(value)
-  return ToDo.RouteAnalysis.SetPlannerOption("taskGrouping", value,
-    ToDo.RouteSettings.NormalizeTaskGrouping)
-end
 ToDo.RouteAnalysis.SetQuestItemSources = function(value)
-  return ToDo.RouteAnalysis.SetPlannerOption("questObjectiveFallback", value,
-    ToDo.RouteSettings.NormalizeQuestObjectiveFallback)
+  return ToDo.RouteAnalysis.SetPlannerOption("questObjectiveSources", value,
+    ToDo.RouteSettings.NormalizeQuestObjectiveSources)
 end
 ToDo.RouteAnalysis.SetSearchAlgorithm = function(value)
   return ToDo.RouteAnalysis.SetPlannerOption("searchAlgorithm", value,
@@ -8102,7 +10709,6 @@ ToDo.RouteAnalysis.SetPlannerDefaults = function()
   if type(db) ~= "table" then
     return nil, "Planner settings are not initialized."
   end
-  db.taskGrouping = ToDo.RouteSettings.NormalizeTaskGrouping(nil)
   db.searchAlgorithm = ToDo.RouteSettings.NormalizeSearchAlgorithm(nil)
   db.searchOrder = ToDo.RouteSettings.NormalizeSearchOrder(nil)
   db.seedWithGreedy = false
@@ -8183,21 +10789,6 @@ ToDo.RouteAnalysis.CycleMinimumImprovement = function()
   db.minimumImprovementSeconds = modes[1].seconds
   return true
 end
-ToDo.RouteAnalysis.CycleQuestItemSources = function()
-  if type(db) ~= "table" then
-    return nil, "Planner settings are not initialized."
-  end
-  local options = ToDo.RouteSettings.QuestObjectiveFallbacks
-  local current = ToDo.RouteSettings.NormalizeQuestObjectiveFallback(db.questObjectiveFallback)
-  for index, option in ipairs(options) do
-    if option.id == current then
-      db.questObjectiveFallback = options[index % #options + 1].id
-      InvalidateSourceTaskCounts()
-      return true
-    end
-  end
-  return false
-end
 ToDo.RouteAnalysis.SetAutoOptimize = function(enabled)
   if type(db) ~= "table" then
     return nil, "Planner settings are not initialized."
@@ -8221,20 +10812,6 @@ ToDo.RouteAnalysis.SetAutoOptimize = function(enabled)
     end
   end
   return true
-end
-ToDo.RouteAnalysis.CycleTaskGrouping = function()
-  if type(db) ~= "table" then
-    return nil, "Planner settings are not initialized."
-  end
-  local modes = ToDo.RouteSettings.TaskGroupingModes
-  local current = ToDo.RouteSettings.NormalizeTaskGrouping(db.taskGrouping)
-  for index, option in ipairs(modes) do
-    if option.id == current then
-      db.taskGrouping = modes[index % #modes + 1].id
-      return true
-    end
-  end
-  return false
 end
 ToDo.RouteAnalysis.SetPlanTarget = function(mode, level)
   if type(db) ~= "table" then
@@ -8281,6 +10858,20 @@ ToDo.RouteAnalysis.SetMinimumQuestXPPercent = function(value)
   db.constraints = updated
   return true
 end
+ToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog = function(value)
+  if type(db) ~= "table" then
+    return nil, "Planner settings are not initialized."
+  end
+  local current = ToDo.RouteConstraints.Normalize(db.constraints)
+  local updated, reason =
+    ToDo.RouteConstraints.SetApplyQuestFiltersToQuestLog(current, value)
+  if not updated then return nil, reason end
+  if current.applyQuestFiltersToQuestLog == updated.applyQuestFiltersToQuestLog then
+    return false
+  end
+  db.constraints = updated
+  return true
+end
 ToDo.RouteAnalysis.SetSearchEventCallback = function(callback)
   if callback ~= nil and type(callback) ~= "function" then
     return false, "Search event callback must be a function or nil."
@@ -8321,6 +10912,12 @@ ToDo.RouteAnalysis.DescribeTaskLocation = function(task, point)
   local source = type(point.locationSource) == "string"
     and point.locationSource ~= "" and point.locationSource
   return source and (location .. " [" .. source .. "]") or location
+end
+ToDo.RouteAnalysis.TaskZoneName = function(point)
+  if type(point) ~= "table" then return nil end
+  local zoneID = tonumber(point.zone)
+  if not Number(zoneID) or zoneID < 0 then return nil end
+  return MapName(zoneID)
 end
 ToDo.RouteAnalysis.DescribePlannerTaskLocations = function(task)
   if type(task) ~= "table" then return nil, false end
@@ -8526,26 +11123,15 @@ function ToDo.RouteActionIntegration.ReconcilePlannerQuestState(snapshot, event,
   if type(context.initialXPState) == "table" and type(character.xpState) ~= "table" then
     return nil, "current XP is unavailable."
   end
-  local changedBags =
-    ToDo.RouteActionIntegration.ChangedItemCounts(previous.bagItems, character.bags)
-  if ToDo.RouteActionIntegration.ReferencesChangedItems(changedBags, snapshot, true) then
-    return nil, "bag contents changed for a loaded book task."
-  end
-  for _, goal in ipairs(type(context.goalPlan) == "table"
-      and context.goalPlan.goals or {}) do
-    if event == "QUEST_TURNED_IN" and goal.type == ToDo.GoalModel.TYPE_BOOKS then
-      return nil, "book-goal progress must be refreshed after the hand-in."
-    end
-  end
-
-  local state = ToDo.RouteSourceCache.Clone(previous)
-  state.activeQuests = ToDo.RouteSourceCache.Clone(character.quests)
-  state.completedQuests = ToDo.RouteSourceCache.Clone(character.completedQuests)
+  local state = ToDo.RouteSourceCache.CopyFields(previous)
+  state.activeQuests = ToDo.RouteSourceCache.CopyFields(character.quests)
+  state.completedQuests = ToDo.RouteSourceCache.CopyFields(character.completedQuests)
   state.questObjectives =
     ToDo.PlayerStateProvider.NormalizeQuestObjectives(character.questObjectives)
-  state.questReadyToTurnIn = ToDo.RouteSourceCache.Clone(character.questReadyToTurnIn)
-  state.bagItems = ToDo.RouteSourceCache.Clone(character.bags)
-  state.xpState = ToDo.RouteSourceCache.Clone(character.xpState)
+  state.questReadyToTurnIn =
+    ToDo.RouteSourceCache.CopyFields(character.questReadyToTurnIn)
+  state.bagItems = ToDo.RouteSourceCache.CopyFields(character.bags)
+  state.xpState = ToDo.RouteSourceCache.CopyFields(character.xpState)
   local projection = context.availableQuestProjection
   local availability
   local provider
@@ -8603,7 +11189,13 @@ function ToDo.RouteActionIntegration.ReconcilePlannerQuestState(snapshot, event,
     if not ok or type(result) ~= "table" or type(result.available) ~= "table" then
       return nil, "quest availability could not be updated: " .. tostring(result)
     end
-    availability = ToDo.RouteSourceCache.Clone(oldAvailability)
+    availability = ToDo.RouteSourceCache.CopyFields(oldAvailability)
+    availability.available =
+      ToDo.RouteSourceCache.CopyFields(oldAvailability.available)
+    if type(oldAvailability.excluded) == "table" then
+      availability.excluded =
+        ToDo.RouteSourceCache.CopyFields(oldAvailability.excluded)
+    end
     for _, id in ipairs(affected) do
       if result.available[id] == nil then
         return nil, "quest availability is missing for quest #" .. tostring(id) .. "."
@@ -8653,7 +11245,7 @@ function ToDo.RouteActionIntegration.ReconcilePlannerQuestState(snapshot, event,
   local nextContext = {}
   for key, value in pairs(context) do nextContext[key] = value end
   nextContext.goalState = state
-  nextContext.initialXPState = ToDo.RouteSourceCache.Clone(character.xpState)
+  nextContext.initialXPState = ToDo.RouteSourceCache.CopyFields(character.xpState)
   nextContext.conditionalTasks = ToDo.RouteActionConfirmation.ApplyBagItemProgress(
     context.conditionalTasks, state.bagItems)
   if type(projection) == "table" then
@@ -8759,30 +11351,19 @@ function ToDo.RouteActionIntegration.RefreshPlannerCharacterInput(kind, notify)
   if type(oldState) ~= "table" or service.staleReason then
     return nil, service.staleReason or "The prepared character state is unavailable."
   end
-  local updated = ToDo.RouteSourceCache.CloneRoute(current)
-  local state = updated.planningContext.goalState
   local reason, relevant = nil, true
-  local itemChanges
-  if kind == "xp" and type(context.initialXPState) == "table" then
-    local xp, xpError = ToDo.QuestXPProjection.FromClient(ToDo.Ports.Get("wow"))
-    if type(xp) ~= "table" then
-      reason = "Could not update XP: " .. tostring(xpError)
-    elseif tonumber(xp.level) ~= tonumber(oldState.level) then
-      reason = "The player level changed; the planning window must be refreshed."
-    else
-      local oldXP = context.initialXPState
-      if xp.level == oldXP.level       and xp.xp == oldXP.xp
-      and xp.maxLevel == oldXP.maxLevel then return false end
-      state.xpState = xp
-      updated.planningContext.initialXPState = xp
-      updated.goalEvaluation = ToDo.GoalModel.EvaluatePlan(context.goalPlan, state)
-    end
-  elseif kind == "bags" then
-    local bags, bagError = ToDo.CharacterSnapshot.ReadBagItems(ToDo.Ports.Get("wow"))
+  local itemChanges, bags, changedItems
+  local timings = kind == "bags" and {}
+  local timingStartedAt = timings and ToDo.RouteEventTraceState.NowMilliseconds()
+  if kind == "bags" then
+    local stageStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+    bags, reason = ToDo.CharacterSnapshot.ReadBagItems(ToDo.Ports.Get("wow"))
+    timings.captureMs = ToDo.RouteEventTraceState.NowMilliseconds() - stageStartedAt
     if type(bags) ~= "table" then
-      reason = "Could not update bag inventory: " .. tostring(bagError)
+      reason = "Could not update bag inventory: " .. tostring(reason)
     else
-      local changedItems = ToDo.RouteActionIntegration.ChangedItemCounts(oldState.bagItems, bags)
+      stageStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+      changedItems = ToDo.RouteActionIntegration.ChangedItemCounts(oldState.bagItems, bags)
       itemChanges = {}
       for itemID in pairs(changedItems) do
         local oldCount = tonumber(oldState.bagItems[itemID]
@@ -8797,54 +11378,103 @@ function ToDo.RouteActionIntegration.RefreshPlannerCharacterInput(kind, notify)
       table.sort(itemChanges, function(first, second)
         return tostring(first.itemID) < tostring(second.itemID)
       end)
-      if not next(changedItems) then return false, nil, relevant, itemChanges end
+      timings.deltaMs = ToDo.RouteEventTraceState.NowMilliseconds() - stageStartedAt
+      if not next(changedItems) then
+        timings.totalMs = ToDo.RouteEventTraceState.NowMilliseconds() - timingStartedAt
+        return false, nil, relevant, itemChanges, timings
+      end
+      stageStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
       relevant = ToDo.RouteActionIntegration.ReferencesChangedItems(changedItems, current)
-      if ToDo.RouteActionIntegration.ReferencesChangedItems(changedItems, current, true) then
-        reason = "Bag contents changed for a loaded book task."
-      else
-        state.bagItems = bags
-        if relevant then
-          local confirmation = ToDo.RouteActionConfirmation
-          updated.tasks = confirmation.ApplyBagItemProgress(updated.tasks, bags)
-          updated.optionalTasks = confirmation.ApplyBagItemProgress(updated.optionalTasks, bags)
-          updated.planningContext.conditionalTasks = confirmation.ApplyBagItemProgress(
-            updated.planningContext.conditionalTasks, bags)
-          local discovery = updated.planningContext.discovery
-          if type(discovery) == "table" and type(discovery.createDiscoverStops) == "function" then
-            discovery.conditionalStops = updated.planningContext.conditionalTasks
-            discovery.recoveryStops = confirmation.ApplyBagItemProgress(
-              discovery.recoveryStops, bags)
-            local factory = discovery.createDiscoverStops
-            discovery.createDiscoverStops = function(...)
-              local discover = factory(...)
-              return function(...)
-                local stops, availability, warning = discover(...)
-                if type(stops) == "table" then
-                  stops = confirmation.ApplyBagItemProgress(stops, bags)
-                end
-                return stops, availability, warning
-              end
+      timings.referenceMs = ToDo.RouteEventTraceState.NowMilliseconds() - stageStartedAt
+    end
+    if reason then
+      service.MarkStale(reason .. " Reload Target Goals.")
+      RouteBuildLog("Character state", reason)
+      ToDo.RouteStaleness.UpdateTaskExplorer()
+      timings.totalMs = ToDo.RouteEventTraceState.NowMilliseconds() - timingStartedAt
+      return nil, reason, relevant, itemChanges, timings
+    end
+  elseif kind ~= "xp" then
+    return false, nil, relevant, nil
+  end
+
+  local updated, state
+  if kind == "bags" then
+    updated = ToDo.RouteSourceCache.CopyFields(current)
+    updated.planningContext = ToDo.RouteSourceCache.CopyFields(context)
+    updated.planningContext.goalState = ToDo.RouteSourceCache.CopyFields(oldState)
+    state = updated.planningContext.goalState
+    state.bagItems = bags
+  else
+    updated = ToDo.RouteSourceCache.CopyFields(current)
+    updated.planningContext = ToDo.RouteSourceCache.CopyFields(context)
+    updated.planningContext.goalState = ToDo.RouteSourceCache.CopyFields(oldState)
+    state = updated.planningContext.goalState
+  end
+  if kind == "xp" and type(context.initialXPState) == "table" then
+    local xp, xpError = ToDo.QuestXPProjection.FromClient(ToDo.Ports.Get("wow"))
+    if type(xp) ~= "table" then
+      reason = "Could not update XP: " .. tostring(xpError)
+    elseif not Number(xp.level) or not Number(xp.xp) or not Number(xp.maxLevel)
+      or xp.level < (tonumber(oldState.level) or xp.level)
+      or xp.maxLevel ~= tonumber(context.initialXPState.maxLevel) then
+      reason = "The XP state moved backwards or its level cap changed."
+    else
+      local oldXP = context.initialXPState
+      if xp.level == oldXP.level       and xp.xp == oldXP.xp
+      and xp.maxLevel == oldXP.maxLevel then return false end
+      state.level = xp.level
+      state.xpState = xp
+      updated.planningContext.initialXPState = xp
+      updated.goalEvaluation = ToDo.GoalModel.EvaluatePlan(context.goalPlan, state)
+    end
+  elseif kind == "bags" then
+    if relevant then
+      local stageStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+      local confirmation = ToDo.RouteActionConfirmation
+      updated.tasks = confirmation.ApplyBagItemProgress(updated.tasks, bags)
+      updated.optionalTasks = confirmation.ApplyBagItemProgress(updated.optionalTasks, bags)
+      updated.planningContext.conditionalTasks = confirmation.ApplyBagItemProgress(
+        updated.planningContext.conditionalTasks, bags)
+      local oldDiscovery = updated.planningContext.discovery
+      if type(oldDiscovery) == "table" and type(oldDiscovery.createDiscoverStops) == "function" then
+        local discovery = {}
+        for key, value in pairs(oldDiscovery) do discovery[key] = value end
+        updated.planningContext.discovery = discovery
+        discovery.conditionalStops = updated.planningContext.conditionalTasks
+        discovery.recoveryStops = confirmation.ApplyBagItemProgress(
+          discovery.recoveryStops, bags)
+        local factory = discovery.createDiscoverStops
+        discovery.createDiscoverStops = function(...)
+          local discover = factory(...)
+          return function(...)
+            local stops, availability, warning = discover(...)
+            if type(stops) == "table" then
+              stops = confirmation.ApplyBagItemProgress(stops, bags)
             end
+            return stops, availability, warning
           end
         end
       end
+      timings.applyMs = ToDo.RouteEventTraceState.NowMilliseconds() - stageStartedAt
     end
-  else
-    return false, nil, relevant, itemChanges
   end
   if reason then
     service.MarkStale(reason .. " Reload Target Goals.")
     RouteBuildLog("Character state", reason)
     ToDo.RouteStaleness.UpdateTaskExplorer()
-    return nil, reason
+    return nil, reason, relevant, itemChanges, timings
   end
-  local saved, saveError = service.Set(updated, notify ~= false)
+  local saved, saveError = service.Set(updated, notify ~= false, timings)
   if not saved then
     service.MarkStale("Could not update character state: " .. tostring(saveError))
     ToDo.RouteStaleness.UpdateTaskExplorer()
-    return nil, tostring(saveError)
+    return nil, tostring(saveError), relevant, itemChanges, timings
   end
-  return true, nil, relevant, itemChanges
+  if timings then
+    timings.totalMs = ToDo.RouteEventTraceState.NowMilliseconds() - timingStartedAt
+  end
+  return true, nil, relevant, itemChanges, timings
 end
 
 function ToDo.RouteActionIntegration.UpdateQuestCapacityAdvice(steps)
@@ -8964,7 +11594,8 @@ function ToDo.AvailableQuest.CollectQuestTasks(questIDs, maximumQuestLevel)
           repeatableChecked = true },
         maximumQuestLevel)
       return pickups, 0, warning, ToDo.RouteInputs.UnmappedQuestStarters(
-        type(stats) == "table" and stats.diagnostics or nil)
+        type(stats) == "table" and stats.diagnostics or nil),
+        type(stats) == "table" and stats.exclusiveAlternativeStops or nil
     end,
   } }, function(_, _, collect) return collect() end, function() return true end,
   function(pickups, stops)
@@ -8975,6 +11606,7 @@ function ToDo.AvailableQuest.CollectQuestTasks(questIDs, maximumQuestLevel)
   ApplyDangerLevels(inputs.stops, projectedState)
   return {
     stops = inputs.stops,
+    alternativeStops = inputs.alternativeStops,
     missing = inputs.missing,
     unmapped = inputs.unmapped,
     unavailableQuestIDs = unavailable,
@@ -8982,9 +11614,103 @@ function ToDo.AvailableQuest.CollectQuestTasks(questIDs, maximumQuestLevel)
   }
 end
 
+function ToDo.AvailableQuest.CollectPrerequisiteBlockedTasks(
+    questIDs, maximumQuestLevel, projection, selectedCategories, progressCallback)
+  if questIDs ~= nil and type(questIDs) ~= "table" then
+    return nil, "Prerequisite-blocked quest IDs must be a list."
+  end
+  local provider = type(projection) == "table" and projection.provider
+  local projectedState = type(projection) == "table" and projection.state
+  local availability = type(projection) == "table" and projection.availability
+  if type(provider) ~= "table" or type(projectedState) ~= "table"
+    or type(availability) ~= "table" then
+    local projectionError
+    provider, projectedState, availability, projectionError =
+      ToDo.AvailableQuest.CaptureProjection()
+    if not provider then return nil, projectionError end
+  end
+
+  local blockedIDs = provider:PrerequisiteBlockedQuestIDs(projectedState, availability)
+  local requested = {}
+  if questIDs then
+    for _, questID in ipairs(questIDs) do
+      questID = tonumber(questID)
+      if not Number(questID) or questID <= 0 or questID ~= math.floor(questID) then
+        return nil, "Prerequisite-blocked quest IDs must be positive integers."
+      end
+      requested[questID] = true
+    end
+  end
+  local scopedIDs = {}
+  for _, questID in ipairs(blockedIDs) do
+    if not questIDs or requested[questID] then scopedIDs[#scopedIDs + 1] = questID end
+  end
+  if #scopedIDs == 0 then
+    return { stops = {}, unmapped = {}, missing = 0, warnings = {} }
+  end
+
+  local api = ToDo.Ports.Get("mapwise")
+  local progress = type(progressCallback) == "function"
+    and progressCallback or function() end
+  local candidateProjection = {
+    provider = provider,
+    state = projectedState,
+    availability = { questIDs = scopedIDs },
+    repeatableChecked = true,
+  }
+  local categories = selectedCategories
+  if categories == nil then categories = ToDo.AvailableQuest.SelectedCategories() end
+  local inputs, inputError = ToDo.RouteInputs.Collect({ {
+    id = "availableQuests", title = "Prerequisite-blocked future quests",
+    enabled = true, filterUnmapped = true,
+    collect = function()
+      local pickups, stats, warning = ToDo.AvailableQuest.CollectStops(
+        api, progress, true, categories, nil, db, candidateProjection, maximumQuestLevel)
+      if type(stats) == "table" and (stats.diagnosticsOmitted or 0) > 0 then
+        warning = warning and (warning .. " ") or ""
+        warning = warning .. string.format(
+          "Starter diagnostics were capped; %d additional results were not recorded.",
+          stats.diagnosticsOmitted)
+      end
+      return pickups, 0, warning, ToDo.RouteInputs.UnmappedQuestStarters(
+        type(stats) == "table" and stats.diagnostics or nil),
+        type(stats) == "table" and stats.exclusiveAlternativeStops or nil
+    end,
+    filter = function(stop)
+      if type(stop) == "table" and ToDo.AvailableQuest.IsBlacklisted(stop.questID) then
+        return nil
+      end
+      return "availableQuests"
+    end,
+  } }, function(_, _, collect) return collect() end, function() return true end,
+  function(pickups, stops)
+    return ToDo.AvailableQuest.AttachFutureStages(
+      api, pickups, progress, candidateProjection, stops, maximumQuestLevel)
+  end)
+  if not inputs then return nil, inputError end
+  ApplyDangerLevels(inputs.stops, projectedState)
+
+  local function markFuture(task)
+    if type(task) ~= "table" then return end
+    local questID = tonumber(task.plannedForAvailableQuestID or task.questID)
+    if not questID then return end
+    task.plannedForAvailableQuestID = questID
+    task.futureQuestStage = true
+    if task.kind == "availableQuest" then task.futureUntilAccepted = true end
+  end
+  for _, stop in ipairs(inputs.stops) do markFuture(stop) end
+  for _, row in ipairs(inputs.unmapped) do markFuture(row.task) end
+  return {
+    stops = inputs.stops,
+    unmapped = inputs.unmapped,
+    missing = inputs.missing,
+    warnings = inputs.warnings,
+  }
+end
+
 function ToDo.GoalQuestDiscovery.Configure(api, routeStops, goalState, goalPlan,
     questAvailabilityProjection, planningMaxQuestLevel,
-    includeAllNewQuestsForAllTasks)
+    includeAllNewQuestsForAllTasks, ignoreQuestRequiredMaxLevel)
   if not ToDo.GoalFilters.IsEnabled("availableQuests")
     or not ToDo.GoalFilters.HasAvailableQuestCategories() then
     return nil
@@ -9000,7 +11726,9 @@ function ToDo.GoalQuestDiscovery.Configure(api, routeStops, goalState, goalPlan,
     ToDo.GoalQuestDiscovery.IdentityMasks(goalState, game, libQuestieDB)
   if not identityOK then return nil, identityError end
   local provider, initialAvailability
-  if type(questAvailabilityProjection) == "table"
+  local enforceQuestChainOrder = includeAllNewQuestsForAllTasks == true
+  if not enforceQuestChainOrder and ignoreQuestRequiredMaxLevel ~= true
+    and type(questAvailabilityProjection) == "table"
     and questAvailabilityProjection.state == goalState
     and type(questAvailabilityProjection.provider) == "table"
     and type(questAvailabilityProjection.availability) == "table" then
@@ -9008,7 +11736,14 @@ function ToDo.GoalQuestDiscovery.Configure(api, routeStops, goalState, goalPlan,
     initialAvailability = questAvailabilityProjection.availability
   else
     local providerOK
-    providerOK, provider = pcall(availabilityModule.FromPorts)
+    local providerOptions
+    if enforceQuestChainOrder or ignoreQuestRequiredMaxLevel == true then
+      providerOptions = {
+        enforceQuestChainOrder = enforceQuestChainOrder,
+        ignoreRequiredMaxLevel = ignoreQuestRequiredMaxLevel == true,
+      }
+    end
+    providerOK, provider = pcall(availabilityModule.FromPorts, providerOptions)
     if not providerOK or type(provider) ~= "table" then
       return nil, "Could not initialize Questie quest availability: "
         .. tostring(provider)
@@ -9018,6 +11753,15 @@ function ToDo.GoalQuestDiscovery.Configure(api, routeStops, goalState, goalPlan,
     if not evaluateOK or type(initialAvailability) ~= "table" then
       return nil, "Could not capture initial Questie quest availability: "
         .. tostring(initialAvailability)
+    end
+  end
+
+  if enforceQuestChainOrder then
+    for _, stop in ipairs(routeStops or {}) do
+      local questID = stop.kind == "availableQuest" and tonumber(stop.questID)
+      if questID and initialAvailability.excluded[questID] == "pre_quest_chain" then
+        stop.goalAvailabilityQuestID = questID
+      end
     end
   end
 
@@ -9048,7 +11792,202 @@ local function RouteProgressKey(step)
   return ToDo.RouteEventTraceState.RouteItemKey(step)
 end
 
-local CopyRouteProgress = ToDo.RouteBuildLifecycle.CopyRouteProgress
+ToDo.AvailableQuest.AvailableQuestIDs = function(stops)
+  local questIDs = {}
+  for _, stop in ipairs(stops or {}) do
+    local questID = type(stop) == "table" and stop.kind == "availableQuest"
+      and tonumber(stop.questID)
+    if questID then questIDs[questID] = true end
+  end
+  return questIDs
+end
+
+ToDo.AvailableQuest.FilterPrerequisiteFutureTasks =
+  function(collected, goalPlan, goalState)
+  local candidates = {}
+  local questLevelByID = {}
+  for _, stop in ipairs(collected.stops or {}) do
+    candidates[#candidates + 1] = stop
+    local questID = tonumber(stop.questID)
+    if stop.kind == "availableQuest" and questID then
+      questLevelByID[questID] = {
+        questLevel = stop.questLevel,
+        questXPLevel = stop.questXPLevel,
+        questXPBase = stop.questXPBase,
+      }
+    end
+  end
+  for _, row in ipairs(collected.unmapped or {}) do
+    local task = type(row) == "table" and row.task
+    if type(task) == "table" then
+      candidates[#candidates + 1] = task
+      local questID = tonumber(task.plannedForAvailableQuestID or task.questID)
+      if task.kind == "availableQuest" and questID then
+        questLevelByID[questID] = {
+          questLevel = task.questLevel,
+          questXPLevel = task.questXPLevel,
+          questXPBase = task.questXPBase,
+        }
+      end
+    end
+  end
+  for _, task in ipairs(candidates) do
+    local questID = tonumber(task.plannedForAvailableQuestID or task.questID)
+    local root = questID and questLevelByID[questID]
+    if root then
+      for _, field in ipairs({ "questLevel", "questXPLevel", "questXPBase" }) do
+        if task[field] == nil then task[field] = root[field] end
+      end
+    end
+  end
+
+  local inWindow, unusedExclusions, windowError =
+    ToDo.GoalPlanner.FilterStopsByPlanningHorizon(
+    candidates, goalPlan, goalState)
+  if type(inWindow) ~= "table" then
+    return nil, tostring(windowError or "The planning window is unavailable.")
+  end
+  local filtered = ToDo.GoalPlanner.FilterStops(inWindow, goalPlan, goalState)
+  local allowedQuestIDs = ToDo.AvailableQuest.AvailableQuestIDs(filtered)
+  local included = {}
+  for _, task in ipairs(filtered) do
+    local questID = tonumber(task.plannedForAvailableQuestID or task.questID)
+    if task.kind == "availableQuest" and questID
+      or questID and allowedQuestIDs[questID] then
+      included[task] = true
+    end
+  end
+
+  local stops, unmapped = {}, {}
+  for _, stop in ipairs(collected.stops or {}) do
+    if included[stop] then stops[#stops + 1] = stop end
+  end
+  for _, row in ipairs(collected.unmapped or {}) do
+    if type(row) == "table" and included[row.task] then
+      unmapped[#unmapped + 1] = row
+    end
+  end
+  return { stops = stops, unmapped = unmapped, questIDs = allowedQuestIDs }
+end
+
+ToDo.AvailableQuest.AppendFutureUnmappedTaskListRows =
+  function(tasks, rows, allowedQuestIDs)
+  local seen = {}
+  allowedQuestIDs = type(allowedQuestIDs) == "table" and allowedQuestIDs or {}
+  for _, task in ipairs(tasks) do
+    if type(task.routeKey) == "string" then seen[task.routeKey] = true end
+  end
+  local added = 0
+  for index, row in ipairs(rows or {}) do
+    local task = type(row) == "table" and row.task
+    local questID = type(task) == "table"
+      and tonumber(task.plannedForAvailableQuestID or task.questID)
+    local future = type(task) == "table" and (task.futureQuestStage == true
+      or task.futureTurnIn == true or task.futureUntilAccepted == true)
+    local plannedQuestID = type(task) == "table"
+      and tonumber(task.plannedForAvailableQuestID)
+    if future and questID and (not plannedQuestID or allowedQuestIDs[plannedQuestID]) then
+      local copy = ToDo.RouteSourceCache.CloneRoute(task)
+      copy.plannedForAvailableQuestID = plannedQuestID or questID
+      copy.futureQuestStage = true
+      copy.taskListUnmapped = true
+      copy.unmappedReason = row.reason
+      copy.unmappedSource = row.source
+      copy.unmappedTitle = row.title
+      if type(copy.routeKey) ~= "string" then
+        if copy.kind == "turnin" then
+          copy.routeKey = "quest-turnin:" .. tostring(questID)
+        elseif copy.kind == "availableQuest" then
+          copy.routeKey = "quest-accept:" .. tostring(questID)
+        elseif copy.kind == "objective" then
+          copy.routeKey = "quest-objective:" .. tostring(questID) .. ":"
+            .. tostring(copy.objectiveRouteIdentity
+              or (copy.questObjectiveIndex and ("objective:" .. copy.questObjectiveIndex))
+              or ("unmapped:" .. index))
+        end
+      end
+      if type(copy.routeKey) ~= "string" or not seen[copy.routeKey] then
+        tasks[#tasks + 1] = copy
+        if type(copy.routeKey) == "string" then seen[copy.routeKey] = true end
+        added = added + 1
+      end
+    end
+  end
+  return added
+end
+ToDo.RouteAnalysis.ResolveMissingQuestLevel = function(stop, nearestHostileLevel, lookupError)
+  if type(stop) ~= "table" or stop.kind ~= "availableQuest" then return false end
+  local currentLevel = tonumber(stop.questLevel)
+  if Number(currentLevel) and currentLevel == math.floor(currentLevel)
+    and currentLevel >= 0 and currentLevel <= 60 then
+    return false
+  end
+  local level = tonumber(nearestHostileLevel)
+  local source, detail
+  if Number(level) and level == math.floor(level) and level > 0 and level <= 60 then
+    source = "nearestHostileNPC"
+    detail = string.format(
+      "QuestieDB has no quest level; using the nearest hostile NPC level (%d) near the starter.",
+      level)
+  else
+    level = tonumber(stop.questRequiredLevel)
+    if Number(level) and level == math.floor(level) and level >= 0 and level <= 60 then
+      source = "requiredPlayerLevel"
+      detail = string.format(
+        "QuestieDB has no quest level or nearby hostile estimate; using the required player level (%d).",
+        level)
+    else
+      level = nil
+      stop.questLevelUnknown = true
+      stop.questLevelSource = "unknown"
+      detail = "Quest level, nearby hostile level, and required player level are unavailable; "
+        .. "the task remains visible with an unknown level but is excluded from route planning."
+    end
+  end
+  stop.questLevel = level
+  stop.questLevelSource = source or stop.questLevelSource
+  stop.details = type(stop.details) == "table" and stop.details or {}
+  stop.details[#stop.details + 1] = detail
+  if type(lookupError) == "string" and lookupError ~= "" then
+    stop.details[#stop.details + 1] = "Nearby hostile-NPC lookup: " .. lookupError
+  end
+  return true
+end
+
+ToDo.RouteAnalysis.AppendUnknownQuestLevelTaskListStops = function(taskListStops, stops)
+  if type(taskListStops) ~= "table" or type(stops) ~= "table" then return 0 end
+  local added = 0
+  for _, stop in ipairs(stops) do
+    if type(stop) == "table" and stop.kind == "availableQuest"
+      and stop.questLevelUnknown == true then
+      for _, candidate in ipairs(stops) do
+        local candidateQuestID = type(candidate) == "table"
+          and tonumber(candidate.plannedForAvailableQuestID or candidate.questID)
+        if candidate == stop or type(candidate) == "table"
+          and candidate.futureQuestStage == true
+          and candidateQuestID == tonumber(stop.questID) then
+          candidate.questLevel = nil
+          candidate.questLevelUnknown = true
+          candidate.taskListOnlyUnknownLevel = true
+          local alreadyIncluded = false
+          for _, existing in ipairs(taskListStops) do
+            if existing == candidate
+              or type(candidate.routeKey) == "string"
+                and existing.routeKey == candidate.routeKey then
+              alreadyIncluded = true
+              break
+            end
+          end
+          if not alreadyIncluded then
+            taskListStops[#taskListStops + 1] = candidate
+            added = added + 1
+          end
+        end
+      end
+    end
+  end
+  return added
+end
 
 local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, headless, trigger,
     capturePlannerInputs, preparedPlannerInputs)
@@ -9062,12 +12001,15 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   local planTarget = ToDo.PlanTarget.Normalize(db and db.planTarget)
   local allTasksTarget = preparedContext and preparedContext.allTasksTarget == true
     or planTarget.mode == ToDo.PlanTarget.ALL_TASKS
+  local offlineQuestRoute = headless and db
+    and db.offlineQuestPlanProfile
+      == ToDo.RouteSettings.OFFLINE_QUEST_ROUTE_PROFILE
   local goalPlan = preparedContext and preparedContext.goalPlan
     or ToDo.PlanTarget.BuildRuntimeGoalPlan(db and db.planTarget, db and db.constraints)
   local provideXPGrind = allTasksTarget
     or headless and ToDo.GoalPlanner.HasLevelGoal(goalPlan)
   local goalState = preparedContext and preparedContext.goalState
-    and ToDo.RouteSourceCache.Clone(preparedContext.goalState)
+    and ToDo.RouteSourceCache.CopyFields(preparedContext.goalState)
     or ToDo.PlayerStateProvider.CaptureForPlan(goalPlan,
       #goalPlan.goals > 0 or allTasksTarget, allTasksTarget, CaptureCharacterSnapshot)
   local captureAvailability = goalState.captureAvailability
@@ -9116,7 +12058,8 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   local function plannerSettingsSnapshot()
     return PlannerSettingsSnapshot(db)
   end
-  local function buildPlannerInputSnapshot(tasks, optionalTasks, warnings, context)
+  local function buildPlannerInputSnapshot(tasks, optionalTasks, warnings, context,
+      taskListSeedTasks)
     local sourceFilters = {}
     for _, tabID in ipairs({ "quests", "flight", "skills" }) do
       for _, option in ipairs(ToDo.GoalFilters.GetExplorerOptions(tabID) or {}) do
@@ -9125,6 +12068,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     end
     return {
       tasks = tasks,
+      taskListSeedTasks = taskListSeedTasks or tasks,
       optionalTasks = optionalTasks,
       goals = goalPlan.goals,
       goalEvaluation = goalEvaluation,
@@ -9194,6 +12138,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   end
 
   local api, stops, unmappedRows, missing
+  local taskListAlternativeStops = {}
   local flightWarning, skillWarning, availableQuestWarning
   local planningMaxQuestLevel, outsideWindowCount, missingQuestLevelCount
   local optionalStops, goalQuestDiscovery
@@ -9278,13 +12223,18 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       return "failed"
     end
     if questObjectiveCount == 0 and questTurnInCount == 0
-      and (excluded > 0 or excludedDungeons > 0) and not ClassSkillsEnabled()
+      and not ClassSkillsEnabled()
       and not FlightPathsEnabled()
       and not (ToDo.GoalFilters.IsEnabled("availableQuests")
         and ToDo.GoalFilters.HasAvailableQuestCategories()) then
-      local message = "No eligible quests. "
-        .. QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown,
-          pvpUnclassified, bookQuestUnclassified)
+      local message
+      if excluded > 0 or excludedDungeons > 0 then
+        message = "No eligible quests. "
+          .. QuestFilterSummary(excluded, excludedDungeons, dungeonUnknown,
+            pvpUnclassified, bookQuestUnclassified)
+      else
+        message = "No active quest tasks or other enabled task sources."
+      end
       if not publishEmptyPlannerInputs(message) then return "failed" end
       SetNoRouteStatus(message)
       return "cleared"
@@ -9353,7 +12303,8 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
             stats.diagnosticsOmitted)
           warning = warning and (warning .. " " .. note) or note
         end
-        return stops, 0, warning, ToDo.RouteInputs.UnmappedQuestStarters(stats.diagnostics)
+        return stops, 0, warning, ToDo.RouteInputs.UnmappedQuestStarters(stats.diagnostics),
+          stats.exclusiveAlternativeStops
       end,
       filter = function(stop)
         if type(stop) == "table" and ToDo.AvailableQuest.IsBlacklisted(stop.questID) then
@@ -9374,16 +12325,35 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     return "failed"
   end
   stops, unmappedRows, missing = inputs.stops, inputs.unmapped, inputs.missing
+  taskListAlternativeStops = inputs.alternativeStops or {}
   flightWarning, skillWarning, availableQuestWarning =
     inputs.warnings.flightPaths, inputs.warnings.classSkills, inputs.warnings.availableQuests
   questCapacityWarning = nil
   do
+    if offlineQuestRoute then
+      local database = QuestieDatabase()
+      for _, stop in ipairs(stops) do
+        local questID = tonumber(stop.plannedForAvailableQuestID or stop.questID)
+        local quest = questID and database.GetQuest(questID)
+        if type(quest) == "table"
+          and tonumber(quest.questLevel or quest.level) == -1 then
+          local effectiveLevel =
+            database.GetEffectiveQuestLevel(questID, goalState.level)
+          if Number(effectiveLevel) and effectiveLevel == math.floor(effectiveLevel)
+            and effectiveLevel >= 0 and effectiveLevel <= 60 then
+            stop.questLevel = effectiveLevel
+            stop.questLevelDynamic = true
+            stop.questLevelSource = "questieScaling"
+          end
+        end
+      end
+    end
     local locations, locationStops = {}, {}
     for _, stop in ipairs(stops) do
       local questLevel = tonumber(stop.questLevel)
       local validLevel = Number(questLevel) and questLevel == math.floor(questLevel)
         and questLevel >= 0 and questLevel <= 60
-      if stop.kind == "availableQuest" and not validLevel then
+      if stop.kind == "availableQuest" and not validLevel and not offlineQuestRoute then
         local point = type(stop.points) == "table" and stop.points[1]
         local mapID = type(point) == "table" and tonumber(point.zone)
         local x = type(point) == "table" and tonumber(point.mx)
@@ -9421,22 +12391,12 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       end
       for index, stop in ipairs(locationStops) do
         local questLevel = type(levels) == "table" and tonumber(levels[index])
-        if Number(questLevel) and questLevel == math.floor(questLevel)
-          and questLevel >= 0 and questLevel <= 60 then
-          stop.questLevel = questLevel
-          stop.questLevelSource = "nearestHostileNPC"
-          stop.details = stop.details or {}
-          stop.details[#stop.details + 1] = questLevel > 0
-            and string.format(
-              "QuestieDB has no quest level; using the nearest hostile NPC level (%d) near the starter.",
-              questLevel)
-            or "QuestieDB has no quest level and no hostile NPC was found nearby; using level 0."
-        else
-          stop.details = stop.details or {}
-          stop.details[#stop.details + 1] =
-            "QuestieDB has no quest level and a nearby hostile-NPC level could not be resolved."
-            .. (levelError and (" " .. tostring(levelError)) or "")
-        end
+        ToDo.RouteAnalysis.ResolveMissingQuestLevel(stop, questLevel, levelError)
+      end
+    end
+    for _, stop in ipairs(stops) do
+      if stop.kind == "availableQuest" and stop.questLevelUnknown ~= true then
+        ToDo.RouteAnalysis.ResolveMissingQuestLevel(stop)
       end
     end
     local availableQuestLevels = {}
@@ -9458,6 +12418,8 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         end
       end
     end
+    ToDo.RouteAnalysis.AppendUnknownQuestLevelTaskListStops(
+      taskListAlternativeStops, stops)
   end
   ApplyDangerLevels(stops, goalState)
   local planningStops
@@ -9491,7 +12453,10 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
   if goalSearchEnabled then
     local discovery, discoveryError =
       ToDo.GoalQuestDiscovery.Configure(api, stops, goalState, goalPlan,
-        ToDo.AvailableQuest.projection, planningMaxQuestLevel, allTasksTarget)
+        ToDo.AvailableQuest.projection, planningMaxQuestLevel, allTasksTarget,
+        headless and db
+          and db.offlineQuestPlanProfile
+            == ToDo.RouteSettings.OFFLINE_QUEST_ROUTE_PROFILE)
     if discoveryError then
       SetNoRouteStatus("Goal-directed quest discovery could not initialize: "
         .. tostring(discoveryError))
@@ -9608,6 +12573,71 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       .. " entrance. The entrance coordinates are "
       .. (playerPoint.entranceCoordinatesUnverified == true and "unverified." or "approximate.")
   end
+  local taskListTasks = {}
+  for _, stop in ipairs(stops) do taskListTasks[#taskListTasks + 1] = stop end
+  for _, stop in ipairs(taskListAlternativeStops) do
+    taskListTasks[#taskListTasks + 1] = stop
+  end
+  local taskListFutureTasksIncluded = false
+  if capturePlannerInputs == true then
+    local allowedQuestIDs = ToDo.AvailableQuest.AvailableQuestIDs(stops)
+    for questID in pairs(
+        ToDo.AvailableQuest.AvailableQuestIDs(taskListAlternativeStops)) do
+      allowedQuestIDs[questID] = true
+    end
+    local prerequisiteUnmappedRows = {}
+    if not preparedContext and not ToDo.GoalFilters.IsEnabled("availableQuests")
+      or not preparedContext
+        and not ToDo.GoalFilters.HasAvailableQuestCategories() then
+      taskListFutureTasksIncluded = true
+    elseif not preparedContext then
+      local prerequisiteTasks, collectionError =
+        ToDo.AvailableQuest.CollectPrerequisiteBlockedTasks(nil,
+          planningMaxQuestLevel, ToDo.AvailableQuest.projection,
+          ToDo.AvailableQuest.SelectedCategories())
+      if prerequisiteTasks then
+        local filteredTasks, filterError =
+          ToDo.AvailableQuest.FilterPrerequisiteFutureTasks(
+            prerequisiteTasks, goalPlan, goalState)
+        if filteredTasks then
+          ToDo.RouteInputs.AppendUniqueTasksByRouteKey(
+            taskListTasks, filteredTasks.stops)
+          prerequisiteUnmappedRows = filteredTasks.unmapped
+          for questID in pairs(filteredTasks.questIDs) do
+            allowedQuestIDs[questID] = true
+          end
+          taskListFutureTasksIncluded = true
+          local sourceWarning = prerequisiteTasks.warnings
+            and prerequisiteTasks.warnings.availableQuests
+          if type(sourceWarning) == "string" and sourceWarning ~= "" then
+            plannerInputWarnings[#plannerInputWarnings + 1] = sourceWarning
+          end
+        else
+          local warning = "Future prerequisite quest tasks were filtered out: "
+            .. tostring(filterError)
+          plannerInputWarnings[#plannerInputWarnings + 1] = warning
+          RouteBuildLog("Task List future quests", warning)
+        end
+      else
+        local warning = "Future prerequisite quest tasks could not be collected: "
+          .. tostring(collectionError)
+        plannerInputWarnings[#plannerInputWarnings + 1] = warning
+        RouteBuildLog("Task List future quests", warning)
+      end
+    end
+    ToDo.AvailableQuest.AppendFutureUnmappedTaskListRows(
+      taskListTasks, unmappedRows, allowedQuestIDs)
+    ToDo.AvailableQuest.AppendFutureUnmappedTaskListRows(
+      taskListTasks, prerequisiteUnmappedRows, allowedQuestIDs)
+  end
+  taskListTasks, dungeonPreparationError =
+    ToDo.DungeonTravel.Prepare(taskListTasks, dungeonRegions)
+  if not taskListTasks then
+    SetNoRouteStatus("Could not prepare Task List dungeon travel: "
+      .. tostring(dungeonPreparationError))
+    return "failed"
+  end
+  playerPoint = ToDo.DungeonTravel.Origin(playerPoint, dungeonRegions, taskListTasks)
   local plannerInputSnapshot = preparedContext
     and ToDo.RouteSourceCache.Clone(preparedPlannerInputs)
     or buildPlannerInputSnapshot(stops, optionalStops, plannerInputWarnings, {
@@ -9618,6 +12648,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       initialXPState = initialXPState,
       origin = playerPoint,
       planningMaxQuestLevel = planningMaxQuestLevel,
+      taskListFutureTasksIncluded = taskListFutureTasksIncluded,
       outsideWindowCount = outsideWindowCount,
       missingQuestLevelCount = missingQuestLevelCount,
       partial = partial,
@@ -9636,7 +12667,10 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       skillWarning = skillWarning,
       availableQuestWarning = availableQuestWarning,
       settings = plannerSettingsSnapshot(),
-    })
+    }, taskListTasks)
+  if type(plannerInputSnapshot.taskListSeedTasks) ~= "table" then
+    plannerInputSnapshot.taskListSeedTasks = plannerInputSnapshot.tasks
+  end
   if preparedContext and type(playerPoint) == "table"
     and playerPoint.approximate == true then
     plannerInputSnapshot.warnings = plannerInputWarnings
@@ -9884,7 +12918,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     local nextActiveIndex
     for index, step in ipairs(candidate) do
       local key = routeProgressKey(step)
-      CopyRouteProgress(step, key and currentByKey[key])
+      ToDo.RouteBuildLifecycle.CopyRouteProgress(step, key and currentByKey[key])
       if previousActiveKey and key == previousActiveKey then
         nextActiveIndex = index
       end
@@ -9978,6 +13012,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     local completedSearchRouteKeys = {}
     local goalRoutePublished = false
     local goalSearchBestEstimatedSeconds
+    local goalPublishedBestSeconds
     local function markSearchSnapshotChanged(searchInfo)
       local staleInfo = {}
       for key, value in pairs(searchInfo or {}) do staleInfo[key] = value end
@@ -10122,6 +13157,43 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         updatedInfo.estimatedSeconds = validated.estimatedTotalSeconds
         searchInfo = updatedInfo
       end
+      local candidateSeconds = tonumber(searchInfo
+        and searchInfo.bestEstimatedSeconds)
+      if goalPublishedBestSeconds and not keepPending
+        and (searchInfo and searchInfo.partial == true
+          or not candidateSeconds or candidateSeconds >= goalPublishedBestSeconds) then
+        if final then
+          local retainedInfo = {}
+          for key, value in pairs(routeSteps.goalSearch or {}) do
+            retainedInfo[key] = value
+          end
+          retainedInfo.publishedBestRoutePreserved = true
+          retainedInfo.searchFinished = true
+          retainedInfo.searchStatus = searchInfo and searchInfo.status
+          retainedInfo.searchExact = searchInfo and searchInfo.exact == true
+          retainedInfo.searchBestEstimatedSeconds = candidateSeconds
+          retainedInfo.status = "bestFound"
+          retainedInfo.exact = false
+          retainedInfo.partial = nil
+          retainedInfo.bestEstimatedSeconds = goalPublishedBestSeconds
+          retainedInfo.estimatedSeconds = goalPublishedBestSeconds
+          routeSteps.goalSearch = retainedInfo
+          routeSteps.goalReached = true
+          routeSteps.routeBuildPhase = nil
+          routeSteps.routeBuildProvisional = nil
+          routeSteps.routeBuildGoalUnverified = nil
+          goalSearchInfo = retainedInfo
+          searchInfo = retainedInfo
+          RouteBuildLog("Route incumbent", string.format(
+            "Kept the validated best route (%.1f estimated minutes); search found no improvement.",
+            goalPublishedBestSeconds / 60))
+          SetStatus(string.format(
+            "Kept the validated best route (%.1f estimated minutes); search found no improvement.",
+            goalPublishedBestSeconds / 60))
+          RenderOpenWindows()
+        end
+        return true
+      end
       local publishStartedAt = ToDo.Ports.NowMilliseconds()
       ToDo.RouteProgress.FinishStages()
       goalPublishedAt = ToDo.Ports.NowMilliseconds()
@@ -10158,7 +13230,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           completedSearchRouteKeys[key] = true
         end
         if not (key and completedSearchRouteKeys[key]) then
-          CopyRouteProgress(step, liveStep)
+          ToDo.RouteBuildLifecycle.CopyRouteProgress(step, liveStep)
           refreshed[#refreshed + 1] = step
         end
       end
@@ -10166,6 +13238,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       routeSteps.goalSearch = searchInfo
       goalSearchBestEstimatedSeconds = estimatedSeconds
         or goalSearchBestEstimatedSeconds
+      if goalPublishedBestSeconds and estimatedSeconds then
+        goalPublishedBestSeconds = estimatedSeconds
+      end
       routeSteps.goalEvaluation = liveEvaluation or goalEvaluation
       routeSteps.goalReached = not isPartial
       routeSteps.goalCaptureWarning = goalState.captureWarning
@@ -10210,10 +13285,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           or ToDo.RouteSourceCache.CloneRoute(unmappedGroups)
         windows.frame.goalSearchLastVerifiedActiveStepIndex = activeStepIndex
         windows.frame.goalSearchLastVerifiedTravelTime = routeTravelTime
-        if windows.settingsFrame and windows.settingsFrame.routeButton then
-          windows.settingsFrame.routeButton:Enable()
-          windows.settingsFrame.routeButton:SetText("Pause")
-        end
       end
       RenderOpenWindows()
       if final and liveContext then
@@ -10223,9 +13294,12 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       end
       if not final then
         RouteBuildLog("Route incumbent", string.format(
-          "BEST SO FAR: %s route for %d tasks (estimated %.1f minutes); search continues.",
+          "BEST SO FAR: %s route for %s (estimated %.1f minutes); search continues.",
           isPartial and "simulated partial" or "verified goal",
-          #routeSteps,
+          not isPartial and searchInfo.taskSearch == true
+              and tonumber(searchInfo.requiredTaskCount)
+            and (tostring(searchInfo.requiredTaskCount) .. " required tasks")
+            or (tostring(#routeSteps) .. " tasks"),
           (tonumber(searchInfo.bestEstimatedSeconds) or 0) / 60))
       end
       local status
@@ -10267,9 +13341,18 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       return true
     end
     if not headless then
+      local maximumBranchDepth = ToDo.GoalPlanner.MaximumBranchDepth(
+        searchRoute,
+        goalQuestDiscovery and goalQuestDiscovery.conditionalStops,
+        initialXPState,
+        provideXPGrind and ToDo.GoalXPGrind
+          and ToDo.QuestRoute.XPGrindAction,
+        goalQuestDiscovery
+          and type(goalQuestDiscovery.createDiscoverStops) == "function",
+        nil)
       ToDo.RouteProgress.SetGoalSearch({
         currentBranchDepth = 0,
-        currentBranchTaskCount = #searchRoute,
+        maximumBranchDepth = maximumBranchDepth,
         completedGoals = 0,
         goalCount = #(goalPlan.goals or {}),
         expandedStates = 0,
@@ -10305,6 +13388,38 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       local pending = pendingGoalCandidate
       if pending then publishGoalCandidate(pending[1], pending[2], false) end
     end
+    local preferredRouteKeys
+    if not headless and allTasksTarget
+      and type(ToDo.BestRouteTemplate) == "table" then
+      local templateCandidate, templateStats, templateError =
+        ToDo.BestRouteTemplate.Reconcile(ToDo.BestRouteData, searchRoute)
+      if templateError then
+        RouteBuildLog("Best-route template", templateError)
+      elseif templateCandidate then
+        preferredRouteKeys = {}
+        for _, task in ipairs(templateCandidate) do
+          if type(task.routeKey) == "string" then
+            preferredRouteKeys[#preferredRouteKeys + 1] = task.routeKey
+          end
+        end
+        local savedBest = ToDo.BestRouteData.best
+        local published, publishError = publishGoalCandidate(templateCandidate, {
+          status = "bestFound",
+          exact = false,
+          bestEstimatedSeconds = savedBest.costSeconds,
+        }, false)
+        if published then
+          goalPublishedBestSeconds = goalSearchBestEstimatedSeconds
+          RouteBuildLog("Best-route template", string.format(
+            "Validated %d of %d saved steps against current tasks; appended %d current-only steps.",
+            templateStats.matchedSteps, templateStats.savedSteps,
+            templateStats.currentOnlySteps))
+        elseif publishError then
+          RouteBuildLog("Best-route template",
+            "Candidate was not published: " .. tostring(publishError))
+        end
+      end
+    end
     if not headless then windows.frame.goalSearchRevalidationReady = true end
     local searched, searchInfo, searchError = ToDo.GoalPlanner.SearchRouteWithExclusions(
       searchRoute, goalPlan, goalState, playerPoint, searchTravelTime,
@@ -10318,6 +13433,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           and ToDo.RouteSettings.NormalizeSearchAlgorithm(db.searchAlgorithm)
           or "depthFirst",
         searchOrder = ToDo.RouteSettings.NormalizeSearchOrder(db.searchOrder),
+        preferredRouteKeys = preferredRouteKeys,
         seedWithGreedy = allTasksTarget and db.seedWithGreedy == true,
         minimumImprovementSeconds = allTasksTarget
           and ToDo.RouteSettings.NormalizeMinimumImprovementSeconds(
@@ -10326,9 +13442,20 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           ToDo.RouteSettings.NormalizeReadyQuestDelayPenaltyWeight(
             db.readyQuestDelayPenaltyWeight),
         requireAllTasks = allTasksTarget,
-        taskGrouping = ToDo.RouteSettings.NormalizeTaskGrouping(db.taskGrouping),
-        areaSweepYards = ToDo.RouteSettings.NormalizeAreaSweepYards(db.areaSweepYards),
-        getXPGrindAction = provideXPGrind
+        taskTimeWeight = offlineQuestRoute and 0 or nil,
+        strictQuestLevelTiers = offlineQuestRoute,
+        initialIncumbent = offlineQuestRoute
+          and db.offlineQuestPlanIncumbent or nil,
+        questLevelForStop = offlineQuestRoute and function(stop, node)
+          local questID = tonumber(stop.questID
+            or stop.plannedForAvailableQuestID)
+          if not questID then return nil end
+          local playerLevel = type(node) == "table"
+            and type(node.state) == "table" and node.state.level
+            or goalState.level
+          return QuestieDatabase().GetEffectiveQuestLevel(questID, playerLevel)
+        end or nil,
+        getXPGrindAction = not offlineQuestRoute and provideXPGrind
           and ToDo.GoalXPGrind and ToDo.QuestRoute.XPGrindAction or nil,
         initialDiscoveryWarning = goalQuestDiscovery
           and goalQuestDiscovery.initialWarning,
@@ -10354,6 +13481,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         onExclusionRestart = function()
           goalSearchStartedAt = not headless and ToDo.Ports.NowMilliseconds() or 0
           goalSearchBestEstimatedSeconds = nil
+          goalPublishedBestSeconds = nil
           goalPublishedAt, pendingGoalCandidate = nil, nil
           goalSearchProgressMessage =
             "Blacklist changed; searching again without the blacklisted tasks..."
@@ -10391,7 +13519,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
             headlessSearchWork = headlessSearchWork + 1
             if headlessSearchWork >= 50 then
               headlessSearchWork = 0
-              YieldRouteBuild(goalSearchProgressMessage)
+              return false, true
             end
             return false
           end
@@ -10415,19 +13543,21 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
               >= budgetMinutes * 60000 then
             goalSearchTimeBudgetReached = true
             goalSearchBudgetMinutes = budgetMinutes
-            if now - windows.frame.goalSearchTiming.sliceStartedAt >= GOAL_SEARCH_SLICE_MS then
-              YieldRouteBuild(goalSearchProgressMessage)
-            end
-            return true
+              return true,
+                now - windows.frame.goalSearchTiming.sliceStartedAt
+                  >= GOAL_SEARCH_SLICE_MS
           end
           if pendingGoalCandidate
             and now - goalPublishedAt >= GOAL_PUBLISH_INTERVAL_MS then
             flushGoalCandidate()
           end
           if now - windows.frame.goalSearchTiming.sliceStartedAt >= GOAL_SEARCH_SLICE_MS then
-            YieldRouteBuild(goalSearchProgressMessage)
+            return false, true
           end
           return false
+        end,
+        onSearchYield = function()
+          YieldRouteBuild(goalSearchProgressMessage)
         end,
         onSolution = offerGoalCandidate,
         onPartialSolution = offerGoalCandidate,
@@ -10522,6 +13652,11 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           routeSteps.routeBuildPhase = nil
         end
       end
+      if not headless and windows.frame.routeBuildStateUpdatedDuringBuild
+        and type(searchInfo) == "table" then
+        searchInfo.exact = false
+        searchInfo.approximate = true
+      end
       goalSearchInfo = searchInfo
     elseif searchInfo and searchInfo.status == "travelPreflightFailed" then
       local missing = searchInfo.unverifiedTravelTasks or {}
@@ -10540,7 +13675,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       end
       return goalSearchFailed(tostring(searchError))
     elseif searchInfo and searchInfo.status == "deadEnd" then
-      return goalSearchFailed(tostring(searchError))
+      local failed = goalSearchFailed(tostring(searchError))
+      if headless then routeSteps.goalSearch = searchInfo end
+      return failed
     elseif not headless and windows.frame.goalSearchLiveProgress
       and not windows.frame.goalSearchSnapshotChanged
       and not windows.frame.goalSearchCancelRequested
@@ -10685,11 +13822,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         message = message .. string.format(
           " Planner search found a verified sequence among %d candidate tasks after exploring %d states; optimality was not proven.",
           goalSearchInfo.candidateCount or 0, goalSearchInfo.expandedStates or 0)
-      end
-      if (goalSearchInfo.groupedCandidateSkips or 0) > 0 then
-        message = message .. string.format(
-          " Task clustering replaced %d individual hub/area choice(s); turn grouping off for a proof.",
-          goalSearchInfo.groupedCandidateSkips)
       end
       if not goalSearchInfo.exact and (goalSearchInfo.discoveredQuestCount or 0) > 0 then
         message = message .. string.format(" It discovered %d newly eligible Questie quests.",
@@ -10959,9 +14091,9 @@ function ToDo.RouteAnalysis.BuildSnapshot(settings, candidatePreview, capturePla
 end
 
 function ToDo.RouteAnalysis.BuildPlannerInputSnapshot(settings, onProgress,
-    yieldBetweenProgress)
+    yieldBetweenProgress, sourceRefreshes)
   local built, buildError =
-    ToDo.RouteAnalysis.BuildSnapshot(settings, nil, true, onProgress,
+    ToDo.RouteAnalysis.BuildSnapshot(settings, sourceRefreshes, true, onProgress,
       yieldBetweenProgress)
   if type(built) ~= "table" then
     ToDo.RoutePlannerInputSnapshot.Invalidate(buildError)
@@ -10992,7 +14124,8 @@ function ToDo.RouteAnalysis.BuildPlannerInputSnapshot(settings, onProgress,
   return snapshot
 end
 
-function ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(onProgress, onComplete, settings)
+function ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(
+    onProgress, onComplete, settings, sourceRefreshes)
   if type(onComplete) ~= "function" then
     return false, "A planner input completion callback is required."
   end
@@ -11021,7 +14154,8 @@ function ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(onProgress, onComplet
       function(progress)
         if type(onProgress) == "function" then return onProgress(progress) end
       end,
-      true)
+      true,
+      sourceRefreshes)
   end)
 
   local function finish(snapshot, buildError)
@@ -11038,6 +14172,21 @@ function ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(onProgress, onComplet
         local changed = ToDo.RouteActionIntegration.RefreshPlannerCharacterInput("xp", false)
         if changed ~= nil then snapshot = service.Get() end
       end
+    end
+    if type(snapshot) == "table" then
+      service.EnsureBagUpdateEventRegistered()
+      if not service.staleReason then
+        local changed, reason =
+          ToDo.RouteActionIntegration.RefreshPlannerCharacterInput("bags", false)
+        if changed == nil and reason and not service.staleReason then
+          local message = "Could not reconcile bag inventory after Target Goals loading: "
+            .. tostring(reason)
+          service.MarkStale(message .. " Reload Target Goals.")
+          RouteBuildLog("Character state", message)
+        end
+      end
+      local current = service.Get()
+      if type(current) == "table" then snapshot = current end
     end
     if type(snapshot) ~= "table" and previousStaleReason
       and not service.staleReason then
@@ -11079,18 +14228,42 @@ function ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(onProgress, onComplet
   return true, job
 end
 
-BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
+BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
+    taskListPath)
+  if ToDo._taskListLoadJob then
+    ToDo._taskListLoadJob.superseded = true
+    if ToDo._taskListLoadJob.snapshotJob then
+      ToDo._taskListLoadJob.snapshotJob.cancelRequested = true
+    end
+    if ToDo._taskListTravelModelJob
+      and ToDo._taskListTravelModelJob == ToDo._taskListLoadJob.travelJob then
+      ToDo._taskListLoadJob.travelJob.cancelled = true
+    end
+    ToDo._taskListLoadJob = nil
+  end
   if ToDo._taskListTravelModelJob then
     ToDo._taskListTravelModelJob.cancelRequested = true
+    ToDo._taskListTravelModelJob.cancelled = true
   end
   if ToDo._taskListOrderingJob then
     ToDo._taskListOrderingJob.cancelRequested = true
     ToDo._taskListOrderingJob.completed = true
     ToDo._taskListOrderingJob = nil
   end
-  ToDo._taskListMode = false
-  ToDo._taskListSteps = {}
-  ToDo._taskListEdges = nil
+  if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
+    ToDo.StopTaskListQuestCompletionEstimate()
+  end
+  if taskListPath == true then
+    ToDo._taskListMode = true
+    ToDo._taskListPathActive = true
+    ToDo._taskListSteps = routeSteps
+    ToDo._taskListEdges = ToDo.RouteOrdering.TaskEdges or {}
+  else
+    ToDo._taskListMode = false
+    ToDo._taskListPathActive = false
+    ToDo._taskListSteps = {}
+    ToDo._taskListEdges = nil
+  end
   if forceRebuild == nil then forceRebuild = fromRefresh ~= true end
   trigger = type(trigger) == "string" and trigger ~= "" and trigger
     or fromRefresh == true and "Automatic refresh" or "Manual build"
@@ -11124,6 +14297,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
     if fromRefresh ~= true then
       windows.frame.routeBuildPendingManual = true
       windows.frame.routeBuildPendingPlannerInputs = preparedPlannerInputs
+      windows.frame.routeBuildPendingTaskListPath = taskListPath == true
     elseif forceRebuild then
       windows.frame.routeBuildPendingForce = true
     end
@@ -11216,10 +14390,6 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
   windows.frame.goalSearchRestartTrigger = nil
   windows.frame.routeBuildInvalidatedBySettings = false
   windows.frame.routeBuildInvalidationStatus = nil
-  if windows.settingsFrame and windows.settingsFrame.routeButton then
-    windows.settingsFrame.routeButton:Enable()
-    windows.settingsFrame.routeButton:SetText("Pause")
-  end
   RenderOpenWindows()
   SetStatus("Refreshing task sources and comparing route state...")
 
@@ -11384,12 +14554,6 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
     windows.frame.routeBuildLastVisibleRouteState = nil
     windows.frame.routeBuildDraftKeys = nil
     windows.frame.routeBuildStateUpdatedDuringBuild = false
-    if windows.settingsFrame and windows.settingsFrame.routeButton then
-      windows.settingsFrame.routeButton:Enable()
-      windows.settingsFrame.routeButton:SetText(
-        type(routeSteps) == "table" and routeSteps.goalSearch
-          and "Rebuild route" or "Build route")
-    end
     if success and (result == "rebuilt" or result == "unchanged"
       or result == "cleared" or result == "cleared-goals"
       or result == "cleared-no-sources") then
@@ -11766,6 +14930,7 @@ ToDo.RouteAnalysis.ResumeBuild = function()
   frame.routeBuildPausedAt = nil
   frame.routeBuildPaused = false
   SetStatus("Resuming route build...")
+  RenderOpenWindows()
   if type(frame.routeBuildResume) == "function" then
     frame.routeBuildResume()
   end
@@ -11812,7 +14977,21 @@ routeRefreshCoordinator = ToDo.RouteRefreshCoordinator.New({
   build = function(forceRebuild, trigger)
     if ToDo.RouteAutoRebuild.CanRun() then
       if ToDo._taskListMode then
-        ToDo.LoadTaskList()
+        local fullRefreshRequested = ToDo.RouteSourceCache.pending == nil
+        local refreshSources = ToDo.RouteSourceCache.Take()
+        if not fullRefreshRequested
+          and (type(refreshSources) ~= "table" or next(refreshSources) == nil) then
+          local selectedSources = ToDo.RouteEventPolicy.SourcesToRefresh(
+            trigger, routeRefreshCoordinator.enabled())
+          if type(selectedSources) == "table" then
+            refreshSources = selectedSources
+          end
+        end
+        if type(refreshSources) == "table" and next(refreshSources) ~= nil then
+          ToDo.LoadTaskList(refreshSources)
+        else
+          ToDo.LoadTaskList()
+        end
       else
         BuildRoute(true, forceRebuild, trigger)
       end
@@ -11841,10 +15020,20 @@ local function plannerValuesEqual(first, second, seen)
   return true
 end
 
+ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot = function(settings)
+  local snapshot = PlannerSettingsSnapshot(settings)
+  snapshot.nearestHideCompleted = nil
+  snapshot.nearestHideFuture = nil
+  snapshot.nearestHideOtherOptions = nil
+  snapshot.taskListAvailableFilters = nil
+  return snapshot
+end
+
 ToDo.RoutePlannerInputSnapshot.MatchesSettings = function(context, settings)
   return type(context) == "table" and type(context.settings) == "table"
-    and plannerValuesEqual(PlannerSettingsSnapshot(context.settings),
-      PlannerSettingsSnapshot(settings))
+    and plannerValuesEqual(
+      ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot(context.settings),
+      ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot(settings))
 end
 
 local function currentPlannerFilters()
@@ -11857,7 +15046,7 @@ local function currentPlannerFilters()
   return filters
 end
 
-ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs)
+ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs, taskListPath)
   if type(BuildRoute) ~= "function" then
     return false, "Route building is unavailable."
   end
@@ -11892,8 +15081,9 @@ ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs)
         end
       end
     end
-    collectDifferences("settings", PlannerSettingsSnapshot(context.settings),
-      PlannerSettingsSnapshot(db))
+    collectDifferences("settings",
+      ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot(context.settings),
+      ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot(db))
     collectDifferences("filters", preparedPlannerInputs.filters, currentFilters)
     table.sort(differences)
     local detail = #differences > 0 and table.concat(differences, ", ")
@@ -11901,9 +15091,16 @@ ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs)
     RouteBuildLog("Planner input mismatch", "Changed fields: " .. detail .. ".")
     return false, "Planner settings changed after Target Goals was loaded. Reload Target Goals."
   end
-  ToDo._taskListMode = false
-  ToDo._taskListSteps = {}
-  BuildRoute(false, nil, "Task Explorer", preparedPlannerInputs)
+  taskListPath = taskListPath == true
+  if taskListPath then
+    local buildState = ToDo.RouteAnalysis.GetBuildState()
+    if buildState.active then
+      return false, "A route build is already active."
+    end
+    db.taskListOrdering = "path"
+  end
+  BuildRoute(false, nil, taskListPath and "Task List Path" or "Task Explorer",
+    preparedPlannerInputs, taskListPath)
   return true
 end
 
@@ -11967,7 +15164,6 @@ local function StepTargetNames(step)
   end
   add(step.mobTargetName)
   add(step.targetName)
-  add(step.librarianName)
   return names
 end
 
@@ -11980,6 +15176,7 @@ local function RouteTargetNames(steps, stepIndex, buildingRoute, playerPoint,
   stepIndex = tonumber(stepIndex) or 1
   local step = steps[stepIndex] or steps[1]
   if not step then return {} end
+  local focusQuestID = tonumber(step.questID)
   local names = not step.futureUntilAccepted and not step.futureTurnIn
     and StepTargetNames(step) or {}
   local seen = {}
@@ -11991,12 +15188,28 @@ local function RouteTargetNames(steps, stepIndex, buildingRoute, playerPoint,
       pending[candidate.routeKey] = true
     end
   end
+  local candidates = {}
+  if focusQuestID then
+    for index, candidate in ipairs(steps) do
+      local questID = type(candidate) == "table"
+        and tonumber(candidate.questID)
+      if index ~= stepIndex and questID == focusQuestID then
+        candidates[#candidates + 1] = { index = index, step = candidate }
+        if #candidates >= TARGET_LOOKAHEAD then break end
+      end
+    end
+  else
+    for index = stepIndex + 1, math.min(#steps, stepIndex + TARGET_LOOKAHEAD) do
+      candidates[#candidates + 1] = { index = index, step = steps[index] }
+    end
+  end
   local nearby = {}
   local snapshots = {}
-  for index = stepIndex + 1, math.min(#steps, stepIndex + TARGET_LOOKAHEAD) do
-    local candidate = steps[index]
+  for _, candidateEntry in ipairs(candidates) do
+    local index, candidate = candidateEntry.index, candidateEntry.step
     local kind = type(candidate) == "table" and candidate.kind
-    local questID = type(candidate) == "table" and tonumber(candidate.questID)
+    local questID = type(candidate) == "table"
+      and tonumber(candidate.questID)
     local eligible = questID and candidate.objectiveSatisfied ~= true
       and not candidate.futureUntilAccepted and not candidate.futureTurnIn
       and (kind == "objective" or kind == "availableQuest" or kind == "turnin")
@@ -12109,6 +15322,12 @@ local function TargetMacroText(names)
 end
 
 ToDo.Targeting = ToDo.Targeting or {}
+ToDo.Targeting.CurrentSteps = function()
+  if ToDo._taskListMode == true then
+    return type(ToDo._taskListSteps) == "table" and ToDo._taskListSteps or {}
+  end
+  return routeSteps
+end
 ToDo.Targeting.NamesForStep = StepTargetNames
 ToDo.Targeting.NamesForRoute = RouteTargetNames
 ToDo.Targeting.MacroText = TargetMacroText
@@ -12116,7 +15335,7 @@ ToDo.Targeting.OnUpdate = function(self, elapsed)
   self.targetElapsed = (self.targetElapsed or 0) + elapsed
   if self.targetElapsed < 1 then return end
   self.targetElapsed = 0
-  if ToDo.Ports.InCombat() or #routeSteps == 0 then return end
+  if ToDo.Ports.InCombat() or #ToDo.Targeting.CurrentSteps() == 0 then return end
   local point, reason = ToDo.WorldContext.Player()
   local previous = self.targetPosition
   if not HasWorldPoint(point) then
@@ -12147,9 +15366,12 @@ ToDo.Targeting.UpdateSavedMacro = function(playerPoint)
     return
   end
   ToDo.Targeting.reportedMissingButtonModule = nil
+  local taskListMode = ToDo._taskListMode == true
+  local targetSteps = ToDo.Targeting.CurrentSteps()
+  local routeHasSteps = #targetSteps > 0
   if not ToDo.Targeting.button then
     local initialized, reason = ToDo.Targeting.InitializeButton(
-      ToDo.Ports.Get("wow"), ToDo.Targeting.OnUpdate, false)
+      ToDo.Ports.Get("wow"), ToDo.Targeting.OnUpdate, false, routeHasSteps)
     if not initialized then
       if ToDo.Targeting.lastButtonError ~= reason then
         ToDo.LogDiagnostic("Target button", tostring(reason))
@@ -12158,6 +15380,19 @@ ToDo.Targeting.UpdateSavedMacro = function(playerPoint)
       return
     end
     ToDo.Targeting.lastButtonError = nil
+  end
+  if type(ToDo.Targeting.SetWatcherActive) == "function" then
+    local watcherUpdated, watcherReason =
+      ToDo.Targeting.SetWatcherActive(routeHasSteps)
+    if not watcherUpdated then
+      local reason = tostring(watcherReason or "Target watcher could not be updated.")
+      if ToDo.Targeting.lastWatcherError ~= reason then
+        ToDo.LogDiagnostic("Target button", reason)
+      end
+      ToDo.Targeting.lastWatcherError = reason
+    else
+      ToDo.Targeting.lastWatcherError = nil
+    end
   end
   if not HasWorldPoint(playerPoint) then
     local reason
@@ -12178,8 +15413,8 @@ ToDo.Targeting.UpdateSavedMacro = function(playerPoint)
     or type(state.activeQuests) ~= "table"
   if missingProjection and not ToDo.Targeting.reportedMissingProjection then
     local start = tonumber(activeStepIndex) or 1
-    for index = start + 1, math.min(#routeSteps, start + TARGET_LOOKAHEAD) do
-      if routeSteps[index].kind == "availableQuest" then
+    for index = start + 1, math.min(#targetSteps, start + TARGET_LOOKAHEAD) do
+      if targetSteps[index].kind == "availableQuest" then
         ToDo.LogDiagnostic("Target button",
           "Nearby quest pickups are unavailable: quest availability state is missing.")
         ToDo.Targeting.reportedMissingProjection = true
@@ -12201,8 +15436,9 @@ ToDo.Targeting.UpdateSavedMacro = function(playerPoint)
     end
     return snapshot
   end
-  local targetNames = RouteTargetNames(routeSteps, activeStepIndex,
-    windows.frame and windows.frame.buildingRoute == true, playerPoint,
+  local targetNames = RouteTargetNames(targetSteps, activeStepIndex,
+    not taskListMode and windows.frame and windows.frame.buildingRoute == true,
+    playerPoint,
     projection, targetQuestSnapshot)
   local targetMacro, selectedTargetNames = TargetMacroText(targetNames)
   local macroBody = targetMacro or "/stopmacro"
@@ -12240,15 +15476,9 @@ end
 ToDo.QuestOpening = ToDo.QuestOpening or {}
 ToDo.QuestOpening.QuestIDForStep = function(step)
   if type(step) ~= "table" then return nil end
-  local questID = tonumber(step.questID or step.bookQuestID)
+  local questID = tonumber(step.questID)
   if Number(questID) and questID > 0 and questID == math.floor(questID) then
     return questID
-  end
-  for _, book in ipairs(type(step.bookTasks) == "table" and step.bookTasks or {}) do
-    questID = type(book) == "table" and tonumber(book.questID)
-    if Number(questID) and questID > 0 and questID == math.floor(questID) then
-      return questID
-    end
   end
 end
 ToDo.QuestOpening.IsCurrentQuest = function(questID)
@@ -12275,7 +15505,7 @@ ToDo.QuestOpening.IsCurrentQuest = function(questID)
   return Number(index) and index > 0 or false
 end
 
-ToDo.QuestOpening.ShowStepTooltip = function(owner, step)
+ToDo.QuestOpening.ShowStepTooltip = function(owner, step, questEstimate)
   if type(step) ~= "table" then return false end
   local questID = ToDo.QuestOpening.QuestIDForStep(step)
   GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
@@ -12323,6 +15553,22 @@ ToDo.QuestOpening.ShowStepTooltip = function(owner, step)
     if index > 5 then break end
     if type(detail) == "string" and detail ~= "" then
       GameTooltip:AddLine(detail, 0.75, 0.8, 0.82, true)
+    end
+  end
+  if type(questEstimate) == "table" then
+    if type(questEstimate.completionTime) == "string" then
+      GameTooltip:AddLine("Estimated remaining time: "
+        .. questEstimate.completionTime, 0.75, 0.8, 0.82, true)
+    end
+    if Number(questEstimate.reward) and questEstimate.reward >= 0 then
+      GameTooltip:AddLine("Quest XP: "
+        .. tostring(math.floor(questEstimate.reward + 0.5)) .. " XP",
+        0.75, 0.8, 0.82, true)
+      if Number(questEstimate.rewardPerHour) and questEstimate.rewardPerHour >= 0 then
+        GameTooltip:AddLine("XP/time: ~"
+          .. tostring(math.floor(questEstimate.rewardPerHour + 0.5)) .. " XP/hour",
+          0.65, 0.7, 0.72, true)
+      end
     end
   end
   GameTooltip:Show()
@@ -12523,16 +15769,6 @@ local function OpenRouteLogChat(selectFrame, createIfMissing)
   return true
 end
 
-local function OpenEventLogChat()
-  local opened, reason = ToDo.AddonEventLog.Open()
-  if not opened then
-    ToDo.LogDiagnostic("Event logger", tostring(reason))
-  else
-    ToDo.LogDiagnostic("Event logger", "Opened the separate ToDoTracker Events tab.")
-  end
-  return opened
-end
-
 ToDo.HandlePlannerCommand = function(message)
   local command = type(message) == "string" and message:lower():match("^%s*(.-)%s*$") or ""
   if command == "log clear" then
@@ -12554,7 +15790,12 @@ ToDo.HandlePlannerCommand = function(message)
     return
   end
   if command == "events" or command == "events open" then
-    OpenEventLogChat()
+    local opened, reason = ToDo.AddonEventLog.Open()
+    if not opened then
+      ToDo.LogDiagnostic("Event logger", tostring(reason))
+    else
+      ToDo.LogDiagnostic("Event logger", "Opened the separate ToDoTracker Events tab.")
+    end
     return
   end
   if command == "events clear" then
@@ -12735,15 +15976,110 @@ ToDo.AutoBuildReadiness = function()
   return true, true
 end
 
-ToDo.LoadTaskList = function()
+ToDo.SameTaskListOrigin = function(cachedOrigin, origin)
+  if type(cachedOrigin) ~= "table" or type(origin) ~= "table" then return false end
+  for key, value in pairs(cachedOrigin) do
+    if origin[key] ~= value then return false end
+  end
+  for key, value in pairs(origin) do
+    if cachedOrigin[key] ~= value then return false end
+  end
+  return true
+end
+
+ToDo.SaveTaskListQuestCompletionCache = function(
+    sourceTasks, origin, travelTime, completionByQuest, completionRoutes)
+  if type(sourceTasks) ~= "table" or not HasWorldPoint(origin)
+    or type(travelTime) ~= "function" or type(completionByQuest) ~= "table" then
+    ToDo._taskListQuestCompletionCache = nil
+    return
+  end
+  local originSnapshot = {}
+  for key, value in pairs(origin) do originSnapshot[key] = value end
+  ToDo._taskListQuestCompletionCache = {
+    sourceTasks = sourceTasks,
+    origin = originSnapshot,
+    travelTime = travelTime,
+    includeActivityTime = not (db and db.taskListEstimateActivityTime == false),
+    completionByQuest = completionByQuest,
+    completionRoutes = type(completionRoutes) == "table" and completionRoutes or {},
+  }
+end
+
+ToDo.GetTaskListQuestCompletionCache = function(sourceTasks, travelTime)
+  local cache = ToDo._taskListQuestCompletionCache
+  local includeActivityTime = not (db and db.taskListEstimateActivityTime == false)
+  if type(cache) ~= "table" or cache.sourceTasks ~= sourceTasks
+    or cache.travelTime ~= travelTime
+    or cache.includeActivityTime ~= includeActivityTime then
+    return nil
+  end
+  return cache
+end
+
+ToDo.StopTaskListQuestCompletionEstimate = function()
+  local job = ToDo._taskListQuestCompletionJob
+  if type(job) ~= "table" then return end
+  job.cancelRequested = true
+  job.completed = true
+  ToDo._taskListQuestCompletionJob = nil
+end
+
+function ToDo.QueueTaskListReload(loadRequest, refreshSources)
+  loadRequest.reloadRequested = true
+  if type(refreshSources) ~= "table" then
+    loadRequest.reloadAllSources = true
+    loadRequest.reloadSourceRefreshes = nil
+  elseif not loadRequest.reloadAllSources then
+    local queued = loadRequest.reloadSourceRefreshes or {}
+    for key, refresh in pairs(refreshSources) do
+      if refresh == true then queued[key] = true end
+    end
+    loadRequest.reloadSourceRefreshes = queued
+  end
+end
+
+function ToDo.RestartTaskListLoad(loadRequest)
+  ToDo._taskListLoadJob = nil
+  local refreshSources
+  if not loadRequest.reloadAllSources then
+    refreshSources = loadRequest.reloadSourceRefreshes
+  end
+  return ToDo.LoadTaskList(refreshSources)
+end
+
+ToDo.LoadTaskList = function(refreshSources)
+  if ToDo._taskListLoadJob then
+    ToDo.QueueTaskListReload(ToDo._taskListLoadJob, refreshSources)
+    if ToDo._taskListLoadJob.stage == "snapshot"
+      and ToDo._taskListLoadJob.snapshotJob then
+      ToDo._taskListLoadJob.snapshotJob.cancelRequested = true
+      SetStatus("Refreshing task settings...")
+      return true
+    end
+    if ToDo._taskListTravelModelJob
+      and ToDo._taskListTravelModelJob == ToDo._taskListLoadJob.travelJob then
+      local job = ToDo._taskListLoadJob.travelJob
+      job.cancelled = true
+      job.cancelRequested = true
+      SetStatus("Refreshing task settings...")
+      return true
+    end
+    return true
+  end
   if activePlannerInputSnapshotJob then
+    ToDo.RouteSourceCache.Queue(refreshSources)
     SetStatus("Tasks are already loading.")
     return false, "Tasks are already loading."
   end
   if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
     ToDo.StopNearestTaskListEstimateRefresh()
   end
+  if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
+    ToDo.StopTaskListQuestCompletionEstimate()
+  end
   if ToDo._taskListTravelModelJob then
+    ToDo.RouteSourceCache.Queue(refreshSources)
     SetStatus("Travel estimates are already loading.")
     return false, "Travel estimates are already loading."
   end
@@ -12753,74 +16089,121 @@ ToDo.LoadTaskList = function()
     ToDo._taskListOrderingJob = nil
   end
   if windows.frame and windows.frame.buildingRoute then
+    ToDo.RouteSourceCache.Queue(refreshSources)
     SetStatus("Wait for the route build to finish before loading tasks.")
     return false, "A route build is active."
   end
+  local futureTasksJob = ToDo._taskListFutureTasksJob
+  if type(futureTasksJob) == "table" then
+    futureTasksJob.completed = true
+    futureTasksJob.cancelRequested = true
+  end
+  ToDo._taskListFutureTasksJob = nil
+  ToDo._taskListFutureTasksCache = nil
+  local loadRequest = { stage = "snapshot" }
+  ToDo._taskListLoadJob = loadRequest
   ToDo._taskListMode = true
+  ToDo._taskListPathActive = false
   ToDo._taskListSteps = {}
+  ToDo._taskListOrderTravelTime = nil
   ToDo._taskListEdges = nil
   ToDo._taskListSourceTasks = nil
   ToDo._taskListTravelTime = nil
   ToDo._taskListWalkingTime = nil
+  ToDo._taskListQuestCompletionCache = nil
   SetStatus("Loading nearby tasks...")
-  local function publish(snapshot, origin, travelTime, modelError,
-      walkingTime, travelPath)
-    if not ToDo._taskListMode then return end
-    ToDo._taskListSourceTasks = snapshot.tasks
-    ToDo._taskListTravelTime = travelTime
-    ToDo._taskListWalkingTime = walkingTime
-    local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
-      db and db.taskListOrdering)
-    local ordered, orderingError = ToDo.RouteOrdering.BuildNearestTaskList(
-      snapshot.tasks, origin, travelTime, ordering, nil, {
-        hideCompleted = db and db.nearestHideCompleted,
-        hideFuture = db and db.nearestHideFuture,
-      })
-    ToDo._taskListSteps = ordered or {}
-    ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
-      ToDo._taskListSteps, origin, travelTime, ordering)
-    local explorerError
+  if windows.frame and windows.frame:IsShown() then
+    RenderOpenWindows()
+  end
+  local function publishPath(snapshot)
+    local pathTasks = {}
+    for index, task in ipairs(snapshot.tasks or {}) do
+      pathTasks[index] = type(task) == "table"
+        and ToDo.RouteSourceCache.CopyFields(task) or task
+    end
+    ToDo._taskListSourceTasks = pathTasks
     local explorer = ToDo.TaskExplorer
     if type(explorer) == "table"
       and type(explorer.UsePlannerInputSnapshot) == "function" then
       local updated, updateError = explorer.UsePlannerInputSnapshot(snapshot)
       if updated ~= true then
-        explorerError = "Target Goals could not be updated: "
-          .. tostring(updateError or "unknown error") .. "."
+        ToDo._taskListLoadJob = nil
+        SetStatus("Could not update Settings from the loaded task snapshot.")
+        if type(ToDo.LogDiagnostic) == "function" then
+          ToDo.LogDiagnostic("Task list path error",
+            tostring(updateError or "The settings snapshot could not be updated."))
+        end
+        return
       end
     end
-    activeStepIndex = #ToDo._taskListSteps > 0 and 1 or nil
-    routeTravelTime = nil
+    ToDo._taskListLoadJob = nil
+    local built, buildError = ToDo.RouteAnalysis.BuildRoute(snapshot, true)
+    if built ~= true then
+      local detail = tostring(buildError or "The path planner did not start.")
+      local logged = type(ToDo.LogDiagnostic) == "function"
+        and ToDo.LogDiagnostic("Task list path error", detail) ~= false
+      SetStatus(logged and "Could not build the path. See /todotracker log."
+        or "Could not build the path; diagnostic logging is unavailable.")
+    end
+  end
+  local function publish(snapshot, origin, travelTime, modelError,
+      walkingTime, travelPath)
+    if ToDo._taskListLoadJob ~= loadRequest then return end
+    if loadRequest.reloadRequested then
+      ToDo.RestartTaskListLoad(loadRequest)
+      return
+    end
+    local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+      db and db.taskListOrdering)
+    if ordering == "path" then
+      loadRequest.stage = "path"
+      publishPath(snapshot)
+      return
+    end
+    ToDo._taskListLoadJob = nil
+    if not ToDo._taskListMode then return end
+    local taskListSeed = type(snapshot.taskListSeedTasks) == "table"
+      and snapshot.taskListSeedTasks or snapshot.tasks
+    local taskListTasks = {}
+    for index, task in ipairs(type(taskListSeed) == "table" and taskListSeed or {}) do
+      taskListTasks[index] = type(task) == "table"
+        and ToDo.RouteSourceCache.CopyFields(task) or task
+    end
+    ToDo._taskListSourceTasks = taskListTasks
+    ToDo._taskListTravelTime = travelTime
+    ToDo._taskListWalkingTime = walkingTime
+    ToDo._taskListPathActive = false
     ToDo.RouteOrdering.TravelPath =
       type(travelPath) == "function" and travelPath or nil
     ToDo.RouteOrdering.TravelLegCache = nil
     ToDo.RouteOrdering.TaskEdges = nil
     unmappedGroups = {}
     autoRouteEnabled = false
-    local orderText = ordering == "path" and "path"
-      or ordering == "time" and "time-to-complete" or "nearest-first"
-    local status
-    if orderingError then
-      status = "Could not order tasks: " .. tostring(orderingError)
-    elseif #ToDo._taskListSteps == 0 then
-      status = "No tasks match the enabled task sources."
-    elseif type(travelTime) == "function" then
-      status = "Tasks loaded in " .. orderText
-        .. " order. Build a route from Target Goals when ready."
-    else
-      status = "Travel estimates unavailable; tasks loaded in source order. "
-        .. tostring(modelError or "The travel network could not be calculated.")
+    routeTravelTime = nil
+    local initialLoad = { modelError = modelError }
+    local explorer = ToDo.TaskExplorer
+    if type(explorer) == "table"
+      and type(explorer.UsePlannerInputSnapshot) == "function" then
+      local updated, updateError = explorer.UsePlannerInputSnapshot(snapshot)
+      if updated ~= true then
+        initialLoad.explorerError = "Target Goals could not be updated: "
+          .. tostring(updateError or "unknown error") .. "."
+      end
     end
-    if explorerError then status = status .. " " .. explorerError end
-    SetStatus(status)
-    if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
-    if type(ToDo.StartNearestTaskListEstimateRefresh) == "function"
-      and ToDo._nearestTaskListState.moving then
-      ToDo.StartNearestTaskListEstimateRefresh()
+    local started, orderingError =
+      ToDo.SetTaskListOrdering(ordering, false, initialLoad)
+    if started ~= true then
+      local detail = tostring(orderingError or "The task list could not be ordered.")
+      local logged = type(ToDo.LogDiagnostic) == "function"
+        and ToDo.LogDiagnostic("Task list ordering error", detail) ~= false
+      SetStatus(logged and "Could not order tasks. See /todotracker log."
+        or "Could not order tasks; diagnostic logging is unavailable.")
     end
   end
 
   local function startTravelModel(snapshot, origin)
+    loadRequest.stage = "travel"
+    loadRequest.snapshot = snapshot
     local context = snapshot.planningContext
     local goalState = type(context) == "table" and context.goalState
     local flightProfile = type(goalState) == "table" and {
@@ -12833,23 +16216,42 @@ ToDo.LoadTaskList = function()
     local previousProgress = ToDo._headlessRouteBuildProgress
     ToDo._headlessRouteBuild = true
     local worker = coroutine.create(function()
-      return BuildRouteTravelTimeModel(flightProfile)
+      return BuildRouteTravelTimeModel(flightProfile, true)
     end)
     local scheduled, resume
     local function finish(travelTime, modelError, walkingTime, travelPath)
       if job.completed then return end
       job.completed = true
       if ToDo._taskListTravelModelJob == job then ToDo._taskListTravelModelJob = nil end
+      if loadRequest.travelJob == job then loadRequest.travelJob = nil end
       ToDo._headlessRouteBuild = previousHeadless
       ToDo._headlessRouteBuildProgress = previousProgress
-      if not job.cancelRequested and ToDo._taskListMode then
-        if type(travelTime) == "function"
-          and type(ToDo.DungeonTravel) == "table"
-          and type(ToDo.DungeonTravel.Wrap) == "function" then
-          travelTime = ToDo.DungeonTravel.Wrap(travelTime)
-        end
-        publish(snapshot, origin, travelTime, modelError, walkingTime, travelPath)
+      if ToDo._taskListLoadJob ~= loadRequest then return end
+      if loadRequest.reloadRequested then
+        ToDo.RestartTaskListLoad(loadRequest)
+        return
       end
+      if job.cancelled then
+        if loadRequest.superseded then
+          ToDo._taskListLoadJob = nil
+        elseif loadRequest.pathRequested then
+          loadRequest.pathRequested = false
+          publish(snapshot, origin)
+        else
+          startTravelModel(snapshot, origin)
+        end
+        return
+      end
+      if not ToDo._taskListMode then
+        ToDo._taskListLoadJob = nil
+        return
+      end
+      if type(travelTime) == "function"
+        and type(ToDo.DungeonTravel) == "table"
+        and type(ToDo.DungeonTravel.Wrap) == "function" then
+        travelTime = ToDo.DungeonTravel.Wrap(travelTime)
+      end
+      publish(snapshot, origin, travelTime, modelError, walkingTime, travelPath)
     end
     local function schedule(delay)
       if scheduled or job.completed then return end
@@ -12865,8 +16267,10 @@ ToDo.LoadTaskList = function()
     end
     resume = function()
       if job.completed then return end
+      local cancelRequested = job.cancelRequested
       local success, travelTime, modelError, walkingTime, travelPath = coroutine.resume(
-        worker, job.cancelRequested)
+        worker, cancelRequested)
+      if cancelRequested then job.cancelled = true end
       job.cancelRequested = false
       if not success then
         finish(nil, tostring(travelTime), nil, nil)
@@ -12877,14 +16281,32 @@ ToDo.LoadTaskList = function()
       end
     end
     ToDo._taskListTravelModelJob = job
+    loadRequest.travelJob = job
     schedule(0)
   end
 
   local started, reason = ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(
     nil, function(snapshot, loadError)
+      if ToDo._taskListLoadJob ~= loadRequest then return end
+      loadRequest.snapshotJob = nil
+      if loadRequest.reloadRequested then
+        ToDo.RestartTaskListLoad(loadRequest)
+        return
+      end
       if type(snapshot) ~= "table" then
-        SetStatus("Could not load the task list: " .. tostring(loadError
-          or "planner inputs are unavailable."))
+        ToDo._taskListLoadJob = nil
+        ToDo.RouteSourceCache.Queue(refreshSources)
+        local detail = tostring(loadError or "Planner inputs are unavailable.")
+        local logged = type(ToDo.LogDiagnostic) == "function"
+          and ToDo.LogDiagnostic("Task list load error", detail) ~= false
+        SetStatus(logged and "Could not load the task list. See /todotracker log."
+          or "Could not load the task list; diagnostic logging is unavailable.")
+        return
+      end
+      loadRequest.snapshot = snapshot
+      if ToDo.RouteSettings.NormalizeTaskListOrdering(
+          db and db.taskListOrdering) == "path" then
+        publishPath(snapshot)
         return
       end
       local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
@@ -12895,67 +16317,740 @@ ToDo.LoadTaskList = function()
         SetStatus("Calculating travel-network task order...")
         startTravelModel(snapshot, origin)
       end
-    end)
+    end, nil, refreshSources)
+  if started and ToDo._taskListLoadJob == loadRequest and loadRequest.stage == "snapshot" then
+    loadRequest.snapshotJob = reason
+  end
   if not started then
-    SetStatus("Could not load the task list: " .. tostring(reason))
+    if ToDo._taskListLoadJob == loadRequest then ToDo._taskListLoadJob = nil end
+    ToDo.RouteSourceCache.Queue(refreshSources)
+    local detail = tostring(reason or "The planner input loader did not start.")
+    local logged = type(ToDo.LogDiagnostic) == "function"
+      and ToDo.LogDiagnostic("Task list load error", detail) ~= false
+    SetStatus(logged and "Could not load the task list. See /todotracker log."
+      or "Could not load the task list; diagnostic logging is unavailable.")
   end
   return started, reason
 end
 
-ToDo.SetTaskListOrdering = function(value, quiet)
+ToDo.ApplyCachedTaskListFutureTasks = function(cache)
+  local service = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(service) == "table" and service.Get()
+  local sourceTasks = ToDo._taskListSourceTasks
+  if type(cache) ~= "table" or cache.applied == true then return true end
+  if type(sourceTasks) ~= "table" or cache.sourceTasks ~= sourceTasks
+    or cache.snapshot ~= snapshot then
+    ToDo._taskListFutureTasksCache = nil
+    return false, "The task list changed while future tasks were loading."
+  end
+  if #cache.tasks == 0 then
+    cache.applied = true
+    return true
+  end
+
+  local mergedTasks = ToDo.RouteSourceCache.CopyFields(sourceTasks)
+  local seenRouteKeys = {}
+  for _, task in ipairs(mergedTasks) do
+    if type(task.routeKey) == "string" then seenRouteKeys[task.routeKey] = true end
+  end
+  for _, task in ipairs(cache.tasks) do
+    local routeKey = type(task) == "table" and task.routeKey
+    if type(routeKey) ~= "string" or not seenRouteKeys[routeKey] then
+      mergedTasks[#mergedTasks + 1] = ToDo.RouteSourceCache.CopyFields(task)
+      if type(routeKey) == "string" then seenRouteKeys[routeKey] = true end
+    end
+  end
+
+  ToDo._taskListSourceTasks = mergedTasks
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db and db.taskListOrdering)
+  local started, orderingError = ToDo.SetTaskListOrdering(ordering, true)
+  if started ~= true then
+    ToDo._taskListSourceTasks = sourceTasks
+    return false, orderingError
+  end
+  cache.sourceTasks = mergedTasks
+  cache.snapshot = snapshot
+  cache.applied = true
+  return true
+end
+
+ToDo.EnsureTaskListFutureTasks = function()
+  if not ToDo._taskListMode then
+    return false, "The Task List is not active."
+  end
+  if ToDo._taskListLoadJob then
+    SetStatus("Future tasks will load when the task list is ready.")
+    return true
+  end
+
+  local sourceTasks = ToDo._taskListSourceTasks
+  if type(sourceTasks) ~= "table" then
+    return false, "Task list sources are not ready."
+  end
+  local service = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(service) == "table" and service.Get()
+  if type(snapshot) ~= "table" or type(snapshot.planningContext) ~= "table" then
+    return false, "The current planner snapshot is unavailable."
+  end
+  if service.staleReason then
+    return false, "The current planner snapshot is stale: "
+      .. tostring(service.staleReason)
+  end
+
+  local cache = ToDo._taskListFutureTasksCache
+  if type(cache) == "table"
+    and (cache.snapshot ~= snapshot or cache.sourceTasks ~= sourceTasks) then
+    ToDo._taskListFutureTasksCache = nil
+    cache = nil
+  end
+  if type(cache) == "table" then
+    if cache.applied then return true end
+    local applied, applyError = ToDo.ApplyCachedTaskListFutureTasks(cache)
+    if applied ~= true then
+      return false, applyError or "Future tasks could not be added to the task list."
+    end
+    return true
+  end
+
+  local context = snapshot.planningContext
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db.taskListOrdering)
+  if context.taskListFutureTasksIncluded == true then
+    ToDo._taskListFutureTasksCache = {
+      snapshot = snapshot,
+      sourceTasks = sourceTasks,
+      tasks = {},
+      applied = true,
+    }
+    return true
+  end
+  if type(context.goalPlan) ~= "table" or type(context.goalState) ~= "table" then
+    return false, "The current planner goals are unavailable."
+  end
+  if type(service.MatchesSettings) ~= "function"
+    or not service.MatchesSettings(context, db)
+    or not plannerValuesEqual(snapshot.filters, currentPlannerFilters()) then
+    return false, "Task List settings changed; reload the task list before showing Future."
+  end
+
+  local job = { snapshot = snapshot, sourceTasks = sourceTasks }
+  ToDo._taskListFutureTasksJob = job
+  SetStatus("Loading future tasks...")
+  local worker = coroutine.create(function()
+    if not ToDo.GoalFilters.IsEnabled("availableQuests")
+      or not ToDo.GoalFilters.HasAvailableQuestCategories() then
+      return {}
+    end
+    local futureState = ToDo.RouteSourceCache.CloneRoute(context.goalState)
+    local provider, projectedState, availability, projectionError =
+      ToDo.AvailableQuest.CaptureProjection(futureState)
+    if not provider then return nil, projectionError end
+    local projection = {
+      provider = provider,
+      state = projectedState,
+      availability = availability,
+    }
+    local function yieldProgress(message)
+      coroutine.yield(message)
+    end
+    local collected, collectError =
+      ToDo.AvailableQuest.CollectPrerequisiteBlockedTasks(nil,
+        context.planningMaxQuestLevel, projection,
+        ToDo.AvailableQuest.SelectedCategories(), yieldProgress)
+    if type(collected) ~= "table" then return nil, collectError end
+    local filtered, filterError =
+      ToDo.AvailableQuest.FilterPrerequisiteFutureTasks(
+        collected, context.goalPlan, projectedState)
+    if type(filtered) ~= "table" then return nil, filterError end
+    local sourceWarning = collected.warnings
+      and collected.warnings.availableQuests
+    if type(sourceWarning) == "string" and sourceWarning ~= "" then
+      RouteBuildLog("Task List future quests", sourceWarning)
+    end
+
+    local futureTasks = {}
+    for _, task in ipairs(filtered.stops or {}) do
+      futureTasks[#futureTasks + 1] = task
+    end
+    local allowedQuestIDs =
+      ToDo.AvailableQuest.AvailableQuestIDs(sourceTasks)
+    for questID in pairs(filtered.questIDs or {}) do
+      allowedQuestIDs[questID] = true
+    end
+    ToDo.AvailableQuest.AppendFutureUnmappedTaskListRows(
+      futureTasks, context.unmappedRows, allowedQuestIDs)
+    ToDo.AvailableQuest.AppendFutureUnmappedTaskListRows(
+      futureTasks, filtered.unmapped, allowedQuestIDs)
+    return futureTasks
+  end)
+
+  local function finish(futureTasks, loadError)
+    if job.completed or ToDo._taskListFutureTasksJob ~= job then return end
+    job.completed = true
+    ToDo._taskListFutureTasksJob = nil
+    if job.cancelRequested then return end
+    if ToDo._taskListSourceTasks ~= sourceTasks
+      or service.Get() ~= snapshot or service.staleReason
+      or not service.MatchesSettings(snapshot.planningContext, db)
+      or not plannerValuesEqual(snapshot.filters, currentPlannerFilters()) then
+      if ToDo._taskListMode then
+        ToDo.EnsureTaskListFutureTasks()
+      end
+      return
+    end
+    if type(futureTasks) ~= "table" then
+      local detail = tostring(loadError or "The future-task collector returned no tasks.")
+      local logged = type(ToDo.LogDiagnostic) == "function"
+        and ToDo.LogDiagnostic("Task List future tasks", detail) ~= false
+      SetStatus(logged and "Could not load Future tasks. See /todotracker log."
+        or "Could not load Future tasks; diagnostic logging is unavailable.")
+      return
+    end
+
+    cache = {
+      snapshot = snapshot,
+      sourceTasks = sourceTasks,
+      tasks = futureTasks,
+      applied = false,
+    }
+    ToDo._taskListFutureTasksCache = cache
+    local applied, applyError = ToDo.ApplyCachedTaskListFutureTasks(cache)
+    if applied ~= true then
+      local detail = tostring(applyError
+        or "Future tasks could not be added to the task list.")
+      local logged = type(ToDo.LogDiagnostic) == "function"
+        and ToDo.LogDiagnostic("Task List future tasks", detail) ~= false
+      SetStatus(logged and "Could not prepare Future tasks. See /todotracker log."
+        or "Could not prepare Future tasks; diagnostic logging is unavailable.")
+    end
+  end
+
+  local function resume()
+    if job.completed or ToDo._taskListFutureTasksJob ~= job then return end
+    local success, futureTasks, loadError = coroutine.resume(worker)
+    if not success then
+      finish(nil, futureTasks)
+    elseif coroutine.status(worker) == "dead" then
+      finish(futureTasks, loadError)
+    elseif not ToDo.Ports.After(0, resume, "task-list future tasks") then
+      finish(nil, "The client timer API is unavailable.")
+    end
+  end
+  if not ToDo.Ports.After(0, resume, "task-list future tasks") then
+    finish(nil, "The client timer API is unavailable.")
+  end
+  return true
+end
+
+ToDo.RouteOrdering.TaskListOrderingMaxResumesPerCallback = 64
+
+ToDo.SetTaskListOrdering = function(value, quiet, initialLoad, refreshTrace)
+  local requestedOrdering = ToDo.RouteSettings.NormalizeTaskListOrdering(value)
+  initialLoad = type(initialLoad) == "table" and initialLoad or nil
+  if ToDo._taskListMode and ToDo._taskListLoadJob then
+    local routeAnalysis = ToDo.RouteAnalysis
+    local buildState = type(routeAnalysis) == "table"
+      and type(routeAnalysis.GetBuildState) == "function"
+      and routeAnalysis.GetBuildState() or {}
+    if requestedOrdering == "path" and buildState.active then
+      return false, "Wait for the current route build to finish before changing ordering."
+    end
+    db.taskListOrdering = requestedOrdering
+    ToDo._taskListLoadJob.pathRequested = requestedOrdering == "path"
+    local travelJob = ToDo._taskListLoadJob.travelJob
+    if requestedOrdering == "path" and travelJob
+      and ToDo._taskListTravelModelJob == travelJob then
+      travelJob.cancelled = true
+      travelJob.cancelRequested = true
+    end
+    return true
+  end
   if not ToDo._taskListMode or type(ToDo._taskListSourceTasks) ~= "table" then
     return false, "The task list is not ready."
   end
-  local requestedOrdering = ToDo.RouteSettings.NormalizeTaskListOrdering(value)
+  local routeAnalysis = ToDo.RouteAnalysis
+  local buildState = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetBuildState) == "function"
+    and routeAnalysis.GetBuildState() or {}
+  if requestedOrdering == "path" then
+    if buildState.active then
+      return false, "Wait for the current route build to finish before changing ordering."
+    end
+    if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+      ToDo.StopNearestTaskListEstimateRefresh()
+    end
+    local service = ToDo.RoutePlannerInputSnapshot
+    local snapshot = type(service) == "table" and service.Get()
+    local needsReload = type(service) ~= "table"
+      or type(snapshot) ~= "table"
+      or service.staleReason
+      or type(service.MatchesSettings) ~= "function"
+      or not service.MatchesSettings(snapshot.planningContext, db)
+      or not plannerValuesEqual(snapshot.filters, currentPlannerFilters())
+    if needsReload then
+      local previousOrdering = db.taskListOrdering
+      db.taskListOrdering = "path"
+      local loaded, loadError = ToDo.LoadTaskList()
+      if loaded == false then
+        db.taskListOrdering = previousOrdering
+        return false, tostring(loadError or "Reload tasks before building the path.")
+      end
+      return true
+    end
+    if ToDo._taskListOrderingJob then
+      ToDo._taskListOrderingJob.cancelRequested = true
+      ToDo._taskListOrderingJob.completed = true
+      ToDo._taskListOrderingJob = nil
+    end
+    if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
+      ToDo.StopTaskListQuestCompletionEstimate()
+    end
+    local previousOrdering = db.taskListOrdering
+    db.taskListOrdering = "path"
+    local started, reason = routeAnalysis.BuildRoute(snapshot, true)
+    if started ~= true then
+      db.taskListOrdering = previousOrdering
+      return false, reason
+    end
+    return true
+  end
+  local service = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(service) == "table" and service.Get()
+  if not initialLoad and type(snapshot) == "table"
+    and (service.staleReason
+      or type(service.MatchesSettings) ~= "function"
+      or not service.MatchesSettings(snapshot.planningContext, db)
+      or not plannerValuesEqual(snapshot.filters, currentPlannerFilters())) then
+    local previousOrdering = db.taskListOrdering
+    db.taskListOrdering = requestedOrdering
+    local loaded, loadError = ToDo.LoadTaskList()
+    if loaded == false then
+      db.taskListOrdering = previousOrdering
+      return false, tostring(loadError or "Reload tasks before changing ordering.")
+    end
+    return true
+  end
+  if ToDo._taskListPathActive == true then
+    if buildState.active then
+      return false, "Wait for the current route build to finish before changing ordering."
+    end
+  end
+  local isCompletionOrdering = requestedOrdering == "time"
+    or requestedOrdering == "chain"
   local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
   local origin = playerOK and HasWorldPoint(playerPoint) and playerPoint or nil
   local travelTime = ToDo._taskListTravelTime
-  if requestedOrdering == "nearest" then
-    if not origin then
+  if ToDo.RouteSettings.IsTravelTaskListOrdering(requestedOrdering)
+    or isCompletionOrdering then
+    if not initialLoad and not origin then
       return false, "The current player position is unavailable."
     end
-    if type(travelTime) ~= "function" then
+    if not initialLoad and type(travelTime) ~= "function" then
       return false, "The task-list travel model is unavailable."
     end
+  end
+  if not initialLoad and #ToDo._taskListSourceTasks > 0 then
+    ToDo.EnsureTaskListMovementEvents()
+  end
+  local sourceTasks = ToDo._taskListSourceTasks
+  local includeActivityTime = not (db and db.taskListEstimateActivityTime == false)
+  local activeQuestCompletionJob = ToDo._taskListQuestCompletionJob
+  if type(activeQuestCompletionJob) == "table"
+    and (requestedOrdering ~= "nearest"
+      or activeQuestCompletionJob.sourceTasks ~= sourceTasks
+      or activeQuestCompletionJob.travelTime ~= travelTime
+      or activeQuestCompletionJob.includeActivityTime ~= includeActivityTime) then
+    ToDo.StopTaskListQuestCompletionEstimate()
   end
   if ToDo._taskListOrderingJob then
     ToDo._taskListOrderingJob.cancelRequested = true
     ToDo._taskListOrderingJob.completed = true
     ToDo._taskListOrderingJob = nil
   end
+  if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+    ToDo.StopNearestTaskListEstimateRefresh()
+  end
+  ToDo._taskListPathActive = false
   db.taskListOrdering = requestedOrdering
   local ordering = db.taskListOrdering
-  local sourceTasks = ToDo._taskListSourceTasks
   local previousSteps = ToDo._taskListSteps
-  local job = { cancelRequested = false, completed = false }
+  local cachedCompletionCache = ToDo.GetTaskListQuestCompletionCache(
+    sourceTasks, travelTime)
+  local reuseQuestCompletionCache = ordering == "nearest"
+    and type(cachedCompletionCache) == "table"
+  local precomputedTaskLocations
+  if isCompletionOrdering and type(previousSteps) == "table" then
+    local locations = {}
+    for _, step in ipairs(previousSteps) do
+      if type(step) == "table"
+        and ToDo._taskListOrderTravelTime == travelTime
+        and (step.noLocation == true or HasWorldPoint(step.point)) then
+        locations[step] = step
+      end
+    end
+    if next(locations) then precomputedTaskLocations = locations end
+  end
+  local startedAt = ToDo.Ports.NowMilliseconds()
+  if type(refreshTrace) == "table" then
+    refreshTrace.orderingStartedAt = startedAt
+  end
+  local firstWorkAt
+  local currentPhase, phaseStartedAt, lastProgressAt
+  local phaseTimes = {}
+  local orderingMetrics = {
+    candidateScoringMs = 0,
+    scoredEntries = 0,
+    candidatePointChecks = 0,
+    reusedTaskLocations = 0,
+    dependencyGraphMs = 0,
+    dependencyNodes = 0,
+    dependencyIndexMs = 0,
+    dependencyLinks = 0,
+    heapMs = 0,
+    heapPushes = 0,
+    heapPops = 0,
+    heapComparisons = 0,
+  }
+  local function logOrdering(message)
+    if type(ToDo.LogDiagnostic) ~= "function" then return false end
+    return ToDo.LogDiagnostic("Task list ordering", message) ~= false
+  end
+  local function phaseLabel(phase)
+    if phase == "quest-time-estimates" then return "estimating quest completion times" end
+    if phase == "quest-chain-estimates" then
+      return "estimating quest-chain completion times"
+    end
+    if phase == "task-ordering" then return "ordering eligible tasks" end
+    if phase == "task-list-edges" then return "building task-list edges" end
+    return tostring(phase)
+  end
+  local function progressText(phase, completed, total, detail)
+    local text = phaseLabel(phase)
+    if Number(completed) and Number(total) and total > 0 then
+      text = text .. string.format(" (%d/%d)", completed, total)
+    end
+    if type(detail) == "string" and detail ~= "" then
+      text = text .. "; " .. detail
+    end
+    return text
+  end
+  local function reportProgress(phase, completed, total, detail)
+    local now = ToDo.Ports.NowMilliseconds()
+    if not firstWorkAt then firstWorkAt = now end
+    local summary = progressText(phase, completed, total, detail)
+    if phase ~= currentPhase then
+      if currentPhase then
+        local elapsed = math.max(0, now - phaseStartedAt)
+        phaseTimes[currentPhase] = (phaseTimes[currentPhase] or 0) + elapsed
+        logOrdering(string.format("Finished %s in %.0f ms.",
+          phaseLabel(currentPhase), elapsed))
+      end
+      currentPhase, phaseStartedAt, lastProgressAt = phase, now, now
+      logOrdering("Started " .. summary .. ".")
+      if not quiet then SetStatus("Reordering tasks: " .. progressText(phase, completed, total) .. "...") end
+    elseif now - lastProgressAt >= 10000 then
+      local totalElapsed = math.max(0, now - startedAt)
+      local phaseElapsed = math.max(0, now - phaseStartedAt)
+      logOrdering(string.format("Still %s; phase elapsed=%.0f ms, total elapsed=%.0f ms.",
+        summary, phaseElapsed, totalElapsed))
+      if not quiet then SetStatus("Reordering tasks: " .. progressText(phase, completed, total) .. "...") end
+      lastProgressAt = now
+    end
+  end
+  local refreshTriggerText
+  if type(refreshTrace) == "table" then
+    refreshTriggerText = type(refreshTrace.triggers) == "table"
+      and table.concat(refreshTrace.triggers, ",") or tostring(refreshTrace.trigger or "unknown")
+  end
+  logOrdering(string.format("Started mode=%s with %d source tasks%s.",
+    ordering, #sourceTasks,
+    refreshTriggerText and ("; refresh trigger=" .. refreshTriggerText) or ""))
+  local job = {
+    cancelRequested = false,
+    completed = false,
+    refreshTrace = refreshTrace,
+    origin = HasWorldPoint(origin) and {
+      c = origin.c, x = origin.x, y = origin.y,
+    } or nil,
+  }
+  if job.origin and type(ToDo._nearestTaskListState) == "table" then
+    ToDo._nearestTaskListState.movementResortOrigin = {
+      c = job.origin.c, x = job.origin.x, y = job.origin.y,
+    }
+  end
   local worker = coroutine.create(function()
-    local ordered, orderError = ToDo.RouteOrdering.BuildNearestTaskList(
+    local ordered, orderError, completionByQuest, completionRoutes =
+      ToDo.RouteOrdering.BuildNearestTaskList(
       sourceTasks, origin, travelTime, ordering, function()
         return coroutine.yield() ~= true
       end, {
-        hideCompleted = db and db.nearestHideCompleted,
-        hideFuture = db and db.nearestHideFuture,
+        hideCompleted = true,
+        hideFuture = false,
+        includeCompletedRows = true,
+        includeActivityTime = includeActivityTime,
+        completionCache = ordering == "nearest" and cachedCompletionCache or nil,
+        skipQuestCompletion =
+          ToDo.RouteSettings.IsTravelTaskListOrdering(ordering),
+        precomputedTaskLocations = precomputedTaskLocations,
+        performanceMetrics = orderingMetrics,
+        reportProgress = reportProgress,
       })
-    if not ordered then return nil, orderError end
-    return ordered, ToDo.RouteOrdering.BuildTaskListEdges(
+    if not ordered then return nil, nil, nil, orderError end
+    reportProgress("task-list-edges", 0, 1, nil)
+    local edges = ToDo.RouteOrdering.BuildTaskListEdges(
       ordered, origin, travelTime, ordering)
+    reportProgress("task-list-edges", 1, 1, nil)
+    return ordered, edges, completionByQuest, completionRoutes
   end)
   ToDo._taskListOrderingJob = job
   if not quiet then
     SetStatus("Reordering tasks by " .. (ordering == "path" and "path"
-      or ordering == "time" and "time to complete" or "travel-network distance") .. "...")
+      or ordering == "chain" and "time to complete quest chain"
+      or ordering == "time" and "time to complete"
+      or ToDo.RouteSettings.GetTaskListOrderingLabel(ordering):lower()) .. "...")
   end
-  local function finish(ordered, edges, errorMessage)
+  local function startQuestCompletionEstimateJob()
+    if ordering ~= "nearest" or type(cachedCompletionCache) == "table"
+      or not HasWorldPoint(origin) or type(travelTime) ~= "function" then
+      return
+    end
+    local hasQuestTasks = false
+    for _, task in ipairs(sourceTasks) do
+      if type(task) == "table" and tonumber(task.questID) then
+        hasQuestTasks = true
+        break
+      end
+    end
+    if not hasQuestTasks then return end
+    local activeJob = ToDo._taskListQuestCompletionJob
+    if type(activeJob) == "table" and activeJob.sourceTasks == sourceTasks
+      and activeJob.travelTime == travelTime
+      and activeJob.includeActivityTime == includeActivityTime then
+      return
+    end
+    if type(activeJob) == "table" then
+      ToDo.StopTaskListQuestCompletionEstimate()
+    end
+
+    local estimateOrigin = {}
+    for key, value in pairs(origin) do estimateOrigin[key] = value end
+    local estimateStartedAt = ToDo.Ports.NowMilliseconds()
+    local lastEstimateProgressAt = estimateStartedAt
+    local estimateJob = {
+      cancelRequested = false,
+      completed = false,
+      sourceTasks = sourceTasks,
+      travelTime = travelTime,
+      includeActivityTime = includeActivityTime,
+      origin = estimateOrigin,
+    }
+    ToDo._taskListQuestCompletionJob = estimateJob
+    logOrdering(string.format(
+      "Started background quest completion estimates for %d source tasks.",
+      #sourceTasks))
+    local function reportEstimateProgress(phase, completed, total, detail)
+      local now = ToDo.Ports.NowMilliseconds()
+      if now - lastEstimateProgressAt < 10000 then return end
+      logOrdering(string.format(
+        "Background %s; elapsed=%.0f ms.",
+        progressText(phase, completed, total, detail),
+        math.max(0, now - estimateStartedAt)))
+      lastEstimateProgressAt = now
+    end
+    local estimateWorker = coroutine.create(function()
+      return ToDo.RouteOrdering.BuildNearestTaskList(
+        sourceTasks, estimateOrigin, travelTime, "nearest", function()
+          return coroutine.yield() ~= true
+        end, {
+          hideCompleted = true,
+          hideFuture = false,
+          includeCompletedRows = true,
+          includeActivityTime = includeActivityTime,
+          completionOnly = true,
+          reportProgress = reportEstimateProgress,
+        })
+    end)
+    local function finishEstimate(
+        orderedEstimates, estimateError, completionByQuest, completionRoutes,
+        workerError)
+      if estimateJob.completed
+        or ToDo._taskListQuestCompletionJob ~= estimateJob then
+        return
+      end
+      estimateJob.completed = true
+      ToDo._taskListQuestCompletionJob = nil
+      if estimateJob.cancelRequested then return end
+      local finishedAt = ToDo.Ports.NowMilliseconds()
+      if type(orderedEstimates) ~= "table"
+        or type(completionByQuest) ~= "table" then
+        logOrdering(string.format(
+          "Background quest completion estimates failed after %.0f ms: %s",
+          math.max(0, finishedAt - estimateStartedAt),
+          tostring(workerError or estimateError
+            or "the estimate worker returned invalid results.")))
+        return
+      end
+      if not ToDo._taskListMode or ToDo._taskListSourceTasks ~= sourceTasks
+        or ToDo._taskListTravelTime ~= travelTime
+        or ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
+          ~= "nearest"
+        or (not (db and db.taskListEstimateActivityTime == false))
+          ~= includeActivityTime then
+        return
+      end
+      ToDo.SaveTaskListQuestCompletionCache(
+        sourceTasks, estimateOrigin, travelTime, completionByQuest, completionRoutes)
+      local estimatesChanged = false
+      for _, step in ipairs(ToDo._taskListSteps or {}) do
+        local questID = type(step) == "table" and tonumber(step.questID)
+        if questID then
+          local estimate = tonumber(completionByQuest[tostring(questID)])
+          if not Number(estimate) or estimate < 0
+            or estimate >= UNREACHABLE_TRAVEL_TIME then
+            estimate = nil
+          end
+          if step.estimatedQuestCompletionSeconds ~= estimate then
+            step.estimatedQuestCompletionSeconds = estimate
+            estimatesChanged = true
+          end
+        end
+      end
+      if estimatesChanged and type(RenderOpenWindows) == "function" then
+        RenderOpenWindows()
+      end
+      logOrdering(string.format(
+        "Completed background quest completion estimates in %.0f ms (%d quests).",
+        math.max(0, finishedAt - estimateStartedAt),
+        (function()
+          local count = 0
+          for _ in pairs(completionByQuest) do count = count + 1 end
+          return count
+        end)()))
+    end
+    local function resumeEstimate()
+      if estimateJob.completed
+        or ToDo._taskListQuestCompletionJob ~= estimateJob then
+        return
+      end
+      local success, orderedEstimates, estimateError, completionByQuest,
+        completionRoutes = coroutine.resume(
+          estimateWorker, estimateJob.cancelRequested)
+      if not success then
+        finishEstimate(nil, nil, nil, nil, orderedEstimates)
+      elseif coroutine.status(estimateWorker) == "dead" then
+        finishEstimate(
+          orderedEstimates, estimateError, completionByQuest, completionRoutes)
+      elseif not ToDo.Ports.After(
+          0, resumeEstimate, "task-list quest completion estimates") then
+        finishEstimate(nil, nil, nil, nil,
+          "The client timer API is unavailable.")
+      end
+    end
+    if not ToDo.Ports.After(
+        0, resumeEstimate, "task-list quest completion estimates") then
+      finishEstimate(nil, nil, nil, nil,
+        "The client timer API is unavailable.")
+    end
+  end
+  local function finish(
+      ordered, edges, completionByQuest, completionRoutes, errorMessage)
     if job.completed or ToDo._taskListOrderingJob ~= job then return end
     job.completed = true
     ToDo._taskListOrderingJob = nil
     if job.cancelRequested then return end
+    local finishedAt = ToDo.Ports.NowMilliseconds()
+    local function logRefreshTiming(outcome)
+      local trace = job.refreshTrace
+      if type(trace) ~= "table" then return end
+      local requestedAt = tonumber(trace.requestedAt) or startedAt
+      local callbackStartedAt = tonumber(trace.callbackStartedAt) or startedAt
+      local workStartedAt = tonumber(trace.orderingStartedAt) or startedAt
+      local triggers = type(trace.triggers) == "table"
+        and table.concat(trace.triggers, ",") or tostring(trace.trigger or "unknown")
+      logOrdering(string.format(
+        "Event-driven task-list refresh %s: trigger=%s queue=%.0f ms prepare=%.0f ms startupWait=%.0f ms ordering=%.0f ms endToEnd=%.0f ms.",
+        outcome, triggers,
+        math.max(0, callbackStartedAt - requestedAt),
+        math.max(0, workStartedAt - callbackStartedAt),
+        math.max(0, (firstWorkAt or workStartedAt) - workStartedAt),
+        math.max(0, finishedAt - workStartedAt),
+        math.max(0, finishedAt - requestedAt)))
+    end
+    if currentPhase then
+      local elapsed = math.max(0, finishedAt - phaseStartedAt)
+      phaseTimes[currentPhase] = (phaseTimes[currentPhase] or 0) + elapsed
+      logOrdering(string.format("Finished %s in %.0f ms.",
+        phaseLabel(currentPhase), elapsed))
+      currentPhase = nil
+    end
     if type(ordered) ~= "table" then
-      SetStatus("Could not reorder tasks: " .. tostring(errorMessage
-        or "the task ordering calculation was cancelled."))
+      logRefreshTiming("failed")
+      local logged = logOrdering(string.format(
+        "Failed mode=%s after %.0f ms: %s", ordering,
+        math.max(0, finishedAt - startedAt),
+        tostring(errorMessage or "the task ordering calculation was cancelled.")))
+      SetStatus(logged and "Could not reorder tasks. See /todotracker log."
+        or "Could not reorder tasks; diagnostic logging is unavailable.")
       return
     end
-    if quiet and ordering == "nearest" and type(previousSteps) == "table" then
+    local hasQuestCompletionEstimates =
+      not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+      or type(completionByQuest) == "table" and next(completionByQuest) ~= nil
+      or type(completionRoutes) == "table" and next(completionRoutes) ~= nil
+    if not reuseQuestCompletionCache and hasQuestCompletionEstimates then
+      ToDo.SaveTaskListQuestCompletionCache(
+        sourceTasks, origin, travelTime, completionByQuest, completionRoutes)
+    end
+    logOrdering(string.format(
+      "Completed mode=%s in %.0f ms (source tasks=%d, ordered tasks=%d; quest estimates=%.0f ms, chain estimates=%.0f ms, ordering=%.0f ms, edges=%.0f ms).",
+      ordering, math.max(0, finishedAt - startedAt), #sourceTasks, #ordered,
+      phaseTimes["quest-time-estimates"] or 0,
+      phaseTimes["quest-chain-estimates"] or 0,
+      phaseTimes["task-ordering"] or 0,
+      phaseTimes["task-list-edges"] or 0))
+    logRefreshTiming("completed")
+    local orderingMs = phaseTimes["task-ordering"] or 0
+    local accountedOrderingMs = orderingMetrics.candidateScoringMs
+      + orderingMetrics.dependencyIndexMs + orderingMetrics.heapMs
+    logOrdering(string.format(
+      "Breakdown mode=%s: candidate scoring=%.0f ms wall (%d entries, %d point checks, %d reused locations); dependency graph=%.0f ms (%d nodes, %d links; index=%.0f ms); heap=%.1f ms (%d pushes, %d pops, %d comparisons); other ordering=%.0f ms.",
+      ordering, orderingMetrics.candidateScoringMs,
+      orderingMetrics.scoredEntries, orderingMetrics.candidatePointChecks,
+      orderingMetrics.reusedTaskLocations,
+      orderingMetrics.dependencyGraphMs, orderingMetrics.dependencyNodes,
+      orderingMetrics.dependencyLinks, orderingMetrics.dependencyIndexMs,
+      orderingMetrics.heapMs, orderingMetrics.heapPushes,
+      orderingMetrics.heapPops, orderingMetrics.heapComparisons,
+      math.max(0, orderingMs - accountedOrderingMs)))
+    if Number(orderingMetrics.slowestCandidateEstimateMs) then
+      logOrdering(string.format(
+        "Slowest candidate estimate: source=%s route=%s quest=%s wall=%.1f ms; points=%d->%d cluster=%.1f ms; item plan=%.1f ms; travel calls=%d total=%.1f ms max=%.1f ms.",
+        tostring(orderingMetrics.slowestCandidateSourceIndex or "?"),
+        tostring(orderingMetrics.slowestCandidateRouteKey or "?"),
+        tostring(orderingMetrics.slowestCandidateQuestID or "?"),
+        orderingMetrics.slowestCandidateEstimateMs,
+        orderingMetrics.slowestCandidateRawPoints or 0,
+        orderingMetrics.slowestCandidateRepresentativePoints or 0,
+        orderingMetrics.slowestCandidateClusterMs or 0,
+        orderingMetrics.slowestCandidateItemPlanMs or 0,
+        orderingMetrics.slowestCandidateTravelCalls or 0,
+        orderingMetrics.slowestCandidateTravelTimeMs or 0,
+        orderingMetrics.slowestCandidateMaxTravelCallMs or 0))
+    end
+    if Number(orderingMetrics.maxTravelCallMs) then
+      logOrdering(string.format(
+        "Slowest travel-time call: source=%s route=%s quest=%s elapsed=%.1f ms (calls=%d total=%.1f ms).",
+        tostring(orderingMetrics.maxTravelCallSourceIndex or "?"),
+        tostring(orderingMetrics.maxTravelCallRouteKey or "?"),
+        tostring(orderingMetrics.maxTravelCallQuestID or "?"),
+        orderingMetrics.maxTravelCallMs,
+        orderingMetrics.travelCalls or 0,
+        orderingMetrics.travelTimeMs or 0))
+    end
+    if quiet and (ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+      or isCompletionOrdering)
+      and type(previousSteps) == "table" then
       local previousEstimated, refreshedEstimated = 0, 0
       for _, step in ipairs(previousSteps) do
         local seconds = tonumber(step.estimatedTotalSeconds
@@ -12973,51 +17068,632 @@ ToDo.SetTaskListOrdering = function(value, quiet)
       end
       if previousEstimated > 0 and refreshedEstimated == 0 then return end
     end
-    ToDo._taskListSteps = ordered
-    ToDo._taskListEdges = edges
-    activeStepIndex = #ordered > 0 and 1 or nil
-    if not quiet then
-      SetStatus("Tasks reordered by " .. (ordering == "path" and "path."
-        or ordering == "time" and "time to complete."
-        or "travel-network distance."))
+    local orderedTasks, orderError =
+      ToDo.RouteOrdering.CommitTaskListOrder(ordered, sourceTasks)
+    if type(orderedTasks) ~= "table" then
+      local logged = logOrdering(
+        "Could not publish task order: " .. tostring(orderError))
+      SetStatus(logged and "Could not publish the task order. See /todotracker log."
+        or "Could not publish the task order; diagnostic logging is unavailable.")
+      return
     end
-    if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
-    local nearestState = ToDo._nearestTaskListState
-    if nearestState and nearestState.refreshAfterOrdering then
-      nearestState.refreshAfterOrdering = false
-      if not nearestState.moving
-        and ToDo._taskListMode
-        and ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
-            == "nearest"
-        and not activePlannerInputSnapshotJob
-        and not ToDo._taskListTravelModelJob then
-        ToDo.SetTaskListOrdering("nearest", true)
+    local boundEdges, bindError = ToDo.RouteOrdering.BindTaskListEdgeSources(
+      edges, orderedTasks, travelTime)
+    if type(boundEdges) ~= "table" then
+      local logged = logOrdering(
+        "Could not bind task-list edge lookups: " .. tostring(bindError))
+      SetStatus(logged and "Could not publish task details. See /todotracker log."
+        or "Could not publish task details; diagnostic logging is unavailable.")
+      return
+    end
+    ToDo._taskListSteps = orderedTasks
+    ToDo._taskListOrderTravelTime = travelTime
+    ToDo._taskListEdges = boundEdges
+    if job.origin then
+      local orderedOrigin = {
+        c = job.origin.c, x = job.origin.x, y = job.origin.y,
+      }
+      ToDo._nearestTaskListState.lastOrderedOrigin = orderedOrigin
+      ToDo._nearestTaskListState.movementResortOrigin =
+        { c = orderedOrigin.c, x = orderedOrigin.x, y = orderedOrigin.y }
+    end
+    ToDo.TaskListQuestProgressIndices({})
+    activeStepIndex = nil
+    local function stepIsComplete(step)
+      if type(step) ~= "table" then return true end
+      if step.objectiveSatisfied == true or step.heldItemsCovered == true then return true end
+      if step.objectiveCurrentKnown == false then return false end
+      local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+      local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+      return required and required > 0 and current and current >= required
+    end
+    for index, step in ipairs(orderedTasks) do
+      if not stepIsComplete(step) then
+        activeStepIndex = index
+        break
       end
     end
-  end
-  local function resume()
-    if job.completed or ToDo._taskListOrderingJob ~= job then return end
-    local success, ordered, edges = coroutine.resume(worker, job.cancelRequested)
-    if not success then
-      finish(nil, nil, ordered)
-    elseif coroutine.status(worker) == "dead" then
-      finish(ordered, edges)
-    elseif not ToDo.Ports.After(0, resume, "task-list ordering") then
-      finish(nil, nil, "The client timer API is unavailable.")
+    if not quiet then
+      if initialLoad then
+        if initialLoad.explorerError then
+          SetStatus("Could not update Target Goals. See /todotracker log.")
+        elseif #ordered == 0 then
+          SetStatus("No tasks match the enabled task sources.")
+        elseif type(travelTime) == "function" then
+          local orderText =
+            ToDo.RouteSettings.GetTaskListOrderingLabel(ordering):lower()
+          SetStatus("Tasks loaded in " .. orderText
+            .. " order. Build a route from Target Goals when ready.")
+        else
+          local detail = tostring(initialLoad.modelError
+            or "The travel network could not be calculated.")
+          local logged = type(ToDo.LogDiagnostic) == "function"
+            and ToDo.LogDiagnostic("Task list travel estimate error", detail) ~= false
+          SetStatus(logged
+            and "Tasks loaded in source order; travel estimates unavailable. See /todotracker log."
+            or "Tasks loaded in source order; travel estimates unavailable and diagnostic logging is unavailable.")
+        end
+      else
+        SetStatus("Tasks reordered by " .. (ordering == "path" and "path."
+          or ordering == "chain" and "time to complete quest chain."
+          or ordering == "time" and "time to complete."
+          or ToDo.RouteSettings.GetTaskListOrderingLabel(ordering):lower() .. "."))
+      end
+    end
+    if initialLoad and #ToDo._taskListSteps > 0 then
+      ToDo.EnsureTaskListMovementEvents()
+    end
+    if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
+    if initialLoad
+      and not (type(snapshot) == "table"
+        and type(snapshot.planningContext) == "table"
+        and snapshot.planningContext.taskListFutureTasksIncluded == true) then
+      local loaded, loadError = ToDo.EnsureTaskListFutureTasks()
+      if loaded == false then
+        SetStatus(loadError or "Future tasks could not be prepared.")
+      end
+    end
+    if ordering == "nearest" and not reuseQuestCompletionCache then
+      startQuestCompletionEstimateJob()
+    end
+    if type(ToDo.CheckTaskListMovementResort) == "function" then
+      ToDo.CheckTaskListMovementResort()
     end
   end
-  if not ToDo.Ports.After(0, resume, "task-list ordering") then
-    finish(nil, nil, "The client timer API is unavailable.")
+  local resume
+  local function scheduleResume(delayMS)
+    if not ToDo.Ports.After(delayMS / 1000, resume, "task-list ordering") then
+      finish(nil, nil, nil, nil, "The client timer API is unavailable.")
+    end
   end
+  resume = function()
+    if job.completed or ToDo._taskListOrderingJob ~= job then return end
+    local sliceStartedAt = ToDo.Ports.NowMilliseconds()
+    local resumes = 0
+    while true do
+      local success, ordered, edges, completionByQuest, completionRoutes, errorMessage =
+        coroutine.resume(worker, job.cancelRequested)
+      resumes = resumes + 1
+      if not success then
+        finish(nil, nil, nil, nil, ordered)
+        return
+      end
+      if coroutine.status(worker) == "dead" then
+        finish(ordered, edges, completionByQuest, completionRoutes, errorMessage)
+        return
+      end
+      local now = ToDo.Ports.NowMilliseconds()
+      local workBudgetMS =
+        ToDo.RouteSettings.NormalizeTaskListOrderingWorkBudgetMS(
+          db and db.taskListOrderingWorkBudgetMS)
+      if resumes >= ToDo.RouteOrdering.TaskListOrderingMaxResumesPerCallback
+        or not Number(sliceStartedAt) or not Number(now)
+        or now < sliceStartedAt
+        or now - sliceStartedAt >= workBudgetMS then
+        break
+      end
+    end
+    scheduleResume(ToDo.RouteSettings.NormalizeTaskListOrderingTimerDelayMS(
+      db and db.taskListOrderingTimerDelayMS))
+  end
+  scheduleResume(0)
   return true
 end
 
 ToDo.RouteOrdering.TaskListEstimateRefreshSeconds = 0.75
+ToDo.RouteOrdering.TaskListMovementResortDistanceYards = 20
+ToDo.RouteOrdering.TaskListMovementCheckSeconds = 0.5
+
+ToDo.RouteOrdering.CopyTaskListMovementPoint = function(point)
+  return { c = point.c, x = point.x, y = point.y }
+end
+
+ToDo.RouteOrdering.IsTaskListMovementOrdering = function(ordering)
+  return ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+    or ordering == "time" or ordering == "chain"
+end
+
+ToDo.RouteOrdering.ScheduleTaskListMovementCheck = function(state)
+  if state.movementResortCheckScheduled or not state.moving then return true end
+  state.movementResortCheckToken = (state.movementResortCheckToken or 0) + 1
+  local token = state.movementResortCheckToken
+  state.movementResortCheckScheduled = true
+  if ToDo.Ports.After(ToDo.RouteOrdering.TaskListMovementCheckSeconds,
+      function()
+        if token ~= state.movementResortCheckToken then return end
+        state.movementResortCheckScheduled = false
+        ToDo.CheckTaskListMovementResort()
+      end, "task-list movement resort check") == false then
+    state.movementResortCheckScheduled = false
+    local message = "Could not schedule automatic Task List movement checks."
+    if type(ToDo.LogDiagnostic) == "function" then
+      ToDo.LogDiagnostic("Task-list movement resort", message)
+    end
+    SetStatus(message)
+    return false
+  end
+  return true
+end
+
+ToDo.StopTaskListMovementResortCheck = function()
+  local state = ToDo._nearestTaskListState
+  if type(state) ~= "table" then return end
+  state.movementResortCheckToken = (state.movementResortCheckToken or 0) + 1
+  state.movementResortCheckScheduled = false
+end
+
+ToDo.CheckTaskListMovementResort = function(resetOrigin)
+  local state = ToDo._nearestTaskListState
+  if type(state) ~= "table" then return false end
+  if not (db and db.taskListResortAfterMovement == true)
+    or not ToDo._taskListMode
+    or type(ToDo._taskListSteps) ~= "table"
+    or type(ToDo._taskListSourceTasks) ~= "table" then
+    ToDo.StopTaskListMovementResortCheck()
+    return false
+  end
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db and db.taskListOrdering)
+  if not ToDo.RouteOrdering.IsTaskListMovementOrdering(ordering) then
+    ToDo.StopTaskListMovementResortCheck()
+    return false
+  end
+  local playerOK, origin = pcall(ToDo.WorldContext.Player)
+  if not playerOK or not HasWorldPoint(origin) then
+    if state.moving then
+      ToDo.RouteOrdering.ScheduleTaskListMovementCheck(state)
+    end
+    return false
+  end
+  local anchor = state.movementResortOrigin or state.lastOrderedOrigin
+  if resetOrigin or not HasWorldPoint(anchor) then
+    state.movementResortOrigin =
+      ToDo.RouteOrdering.CopyTaskListMovementPoint(origin)
+  else
+    local distance
+    if origin.c ~= anchor.c then
+      distance = math.huge
+    elseif type(WorldGeometry) == "table"
+      and type(WorldGeometry.Distance) == "function" then
+      local distanceOK, measured = pcall(WorldGeometry.Distance, origin, anchor)
+      if distanceOK and Number(measured) and measured >= 0 then
+        distance = measured
+      end
+    end
+    if distance and distance >= ToDo.RouteOrdering.TaskListMovementResortDistanceYards then
+      local started, reason = ToDo.SetTaskListOrdering(ordering, true)
+      if started == true then
+        state.movementResortOrigin =
+          ToDo.RouteOrdering.CopyTaskListMovementPoint(origin)
+        state.movementResortError = nil
+      else
+        local message = "Automatic Task List re-sort could not start: "
+          .. tostring(reason or "the ordering could not be started.")
+        if state.movementResortError ~= message then
+          state.movementResortError = message
+          if type(ToDo.LogDiagnostic) == "function" then
+            ToDo.LogDiagnostic("Task-list movement resort", message)
+          end
+          SetStatus(message)
+        end
+      end
+    end
+  end
+  if state.moving then ToDo.RouteOrdering.ScheduleTaskListMovementCheck(state) end
+  return true
+end
 
 ToDo.RouteOrdering.TaskActivitySeconds = function(task)
   local seconds = tonumber(type(task) == "table"
     and task.estimatedTaskSeconds or nil)
   return Number(seconds) and seconds >= 0 and seconds or 0
+end
+
+ToDo.StartProgressiveTaskListEstimateRefresh = function(origin)
+  local PROGRESSIVE_ESTIMATE_RENDER_INTERVAL_MS = 1000
+  local state = ToDo._nearestTaskListState
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db and db.taskListOrdering)
+  local sourceTasks = ToDo._taskListSourceTasks
+  local steps = ToDo._taskListSteps
+  local travelTime = ToDo._taskListTravelTime
+  if type(state) ~= "table" or not HasWorldPoint(origin)
+    or not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+    or not ToDo._taskListMode or type(sourceTasks) ~= "table"
+    or type(steps) ~= "table" or type(travelTime) ~= "function" then
+    return false, "The progressive Task List estimate inputs are unavailable."
+  end
+  local function sameOrigin(first, second)
+    return HasWorldPoint(first) and HasWorldPoint(second)
+      and first.c == second.c and first.x == second.x and first.y == second.y
+  end
+  local function copyOrigin(point)
+    return { c = point.c, x = point.x, y = point.y }
+  end
+  local function logRefresh(message)
+    if type(ToDo.LogDiagnostic) ~= "function" then return false end
+    return ToDo.LogDiagnostic("Task-list estimate refresh", message) ~= false
+  end
+  local function nowMilliseconds()
+    local now = ToDo.Ports.NowMilliseconds()
+    return Number(now) and now or nil
+  end
+  local function elapsedMilliseconds(startedAt)
+    local finishedAt = nowMilliseconds()
+    return Number(startedAt) and Number(finishedAt)
+      and math.max(0, finishedAt - startedAt) or 0
+  end
+  local function addTiming(summary, key, value)
+    summary[key] = (summary[key] or 0) + (value or 0)
+    local maxKey = "max" .. key:sub(1, 1):upper() .. key:sub(2)
+    summary[maxKey] = math.max(summary[maxKey] or 0, value or 0)
+  end
+  local function recordTiming(job, finishedAt, windowShown)
+    local summary = state.progressiveEstimateTimingSummary
+    if type(summary) ~= "table" or summary.mode ~= ordering then
+      summary = {
+        startedAt = job.startedAt,
+        mode = ordering,
+        count = 0,
+      }
+      state.progressiveEstimateTimingSummary = summary
+    end
+    summary.count = summary.count + 1
+    summary.lastRouteKey = job.step and job.step.routeKey
+    addTiming(summary, "estimateWorkMs", job.estimateWorkMs)
+    addTiming(summary, "estimateElapsedMs", job.estimateElapsedMs)
+    addTiming(summary, "commitMs", job.commitMs)
+    addTiming(summary, "sortMs", job.sortMs)
+    addTiming(summary, "edgeMs", job.edgeMs)
+    addTiming(summary, "indexMs", job.indexMs)
+    addTiming(summary, "renderMs", job.renderMs)
+    if job.renderDeferred then
+      summary.coalescedRenderCount = (summary.coalescedRenderCount or 0) + 1
+    end
+    summary.maxEstimateSliceMs = math.max(
+      summary.maxEstimateSliceMs or 0, job.maxEstimateSliceMs or 0)
+    summary.maxPublishMs = math.max(
+      summary.maxPublishMs or 0, job.publishMs or 0)
+    summary.lastSortRows = job.sortRows or 0
+    local span = Number(finishedAt) and Number(summary.startedAt)
+      and math.max(0, finishedAt - summary.startedAt) or 0
+    local slow = (job.maxEstimateSliceMs or 0) >= 16
+      or (job.sortMs or 0) >= 16 or (job.edgeMs or 0) >= 16
+      or (job.indexMs or 0) >= 16 or (job.renderMs or 0) >= 16
+      or (job.publishMs or 0) >= 16
+    if span >= 10000 or slow then
+      logRefresh(string.format(
+        "Progressive timing mode=%s rows=%d over %.0fms (last route=%s): estimate work=%.1fms max-task=%.1fms elapsed=%.1fms max-slice=%.1fms; commit=%.1f/%.1fms sort=%.1f/%.1fms (full rows %d) edges=%.1f/%.1fms indices=%.1f/%.1fms render=%.1f/%.1fms (total/max, window %s; %d estimates coalesced); publish max=%.1fms.",
+        ordering, summary.count, span, tostring(summary.lastRouteKey or "?"),
+        summary.estimateWorkMs, summary.maxEstimateWorkMs,
+        summary.estimateElapsedMs, summary.maxEstimateSliceMs,
+        summary.commitMs, summary.maxCommitMs,
+        summary.sortMs, summary.maxSortMs,
+        summary.lastSortRows,
+        summary.edgeMs, summary.maxEdgeMs,
+        summary.indexMs, summary.maxIndexMs,
+        summary.renderMs, summary.maxRenderMs,
+        windowShown and "open" or "closed",
+        summary.coalescedRenderCount or 0, summary.maxPublishMs))
+      state.progressiveEstimateTimingSummary = nil
+    end
+  end
+  local function renderProgressiveEstimate()
+    local frame = windows.frame
+    local windowShown = frame and frame.IsShown
+      and frame:IsShown() or false
+    local explorer = ToDo.TaskExplorer
+    local canUpdateExplorer = type(explorer) == "table"
+      and type(explorer.UpdateRouteStatus) == "function"
+    if not windowShown and not canUpdateExplorer then
+      return 0, false, false
+    end
+
+    state.progressiveEstimateRenderUpdateCount =
+      (state.progressiveEstimateRenderUpdateCount or 0) + 1
+    local function draw(deferred)
+      local coalescedUpdates =
+        state.progressiveEstimateRenderUpdateCount or 1
+      state.progressiveEstimateRenderScheduled = false
+      state.progressiveEstimateRenderUpdateCount = 0
+      local startedAt = nowMilliseconds()
+      local currentFrame = windows.frame
+      local currentWindowShown = currentFrame and currentFrame.IsShown
+        and currentFrame:IsShown() or false
+      local windowRenderStartedAt = nowMilliseconds()
+      if currentWindowShown and type(currentFrame.Render) == "function" then
+        currentFrame:Render()
+      end
+      local windowRenderMs = elapsedMilliseconds(windowRenderStartedAt)
+      local currentExplorer = ToDo.TaskExplorer
+      local explorerRenderStartedAt = nowMilliseconds()
+      if type(currentExplorer) == "table"
+        and type(currentExplorer.UpdateRouteStatus) == "function" then
+        currentExplorer.UpdateRouteStatus()
+      end
+      local explorerRenderMs = elapsedMilliseconds(explorerRenderStartedAt)
+      local renderMs = elapsedMilliseconds(startedAt)
+      state.progressiveEstimateLastRenderAt = nowMilliseconds()
+      if deferred then
+        local metrics = currentWindowShown and currentFrame.routeRenderMetrics
+        if type(metrics) == "table" then
+          logRefresh(string.format(
+            "Coalesced Task List render completed in %.1fms after %d estimate update(s): window/explorer=%.1f/%.1fms; filled %.0f viewport rows (task %.0f, objective %.0f, zone %.0f, other %.0f) from %.0f layout items across %.0f route tasks; prepare/fill/map=%.1f/%.1f/%.1fms.",
+            renderMs, coalescedUpdates, windowRenderMs, explorerRenderMs,
+            tonumber(metrics.visibleRowWidgets) or 0,
+            tonumber(metrics.visibleTaskRows) or 0,
+            tonumber(metrics.visibleObjectiveRows) or 0,
+            tonumber(metrics.visibleZoneRows) or 0,
+            tonumber(metrics.visibleOtherRows) or 0,
+            tonumber(metrics.layoutItemCount) or 0,
+            tonumber(metrics.routeTaskCount) or 0,
+            tonumber(metrics.layoutPreparationMs) or 0,
+            tonumber(metrics.widgetFillMs) or 0,
+            tonumber(metrics.routeMapMs) or 0))
+        else
+          logRefresh(string.format(
+            "Coalesced Task List render completed in %.1fms after %d estimate update(s).",
+            renderMs, coalescedUpdates))
+        end
+      end
+      return renderMs, currentWindowShown, deferred == true
+    end
+
+    local now = nowMilliseconds()
+    local lastRender = tonumber(state.progressiveEstimateLastRenderAt)
+    local remainingMs = Number(now) and Number(lastRender)
+      and PROGRESSIVE_ESTIMATE_RENDER_INTERVAL_MS - (now - lastRender) or 0
+    if remainingMs <= 0 then return draw(false) end
+    if state.progressiveEstimateRenderScheduled then
+      return 0, windowShown, true
+    end
+
+    state.progressiveEstimateRenderScheduled = true
+    if ToDo.Ports.After(remainingMs / 1000, function()
+        draw(true)
+      end, "coalesced Task List estimate render") == false then
+      state.progressiveEstimateRenderScheduled = false
+      logRefresh("Could not schedule a coalesced Task List render; rendering the latest order immediately.")
+      return draw(false)
+    end
+    return 0, windowShown, true
+  end
+  local function scheduleNext(delay)
+    if state.estimateRefreshScheduled then return true end
+    state.estimateRefreshToken = (state.estimateRefreshToken or 0) + 1
+    local token = state.estimateRefreshToken
+    state.estimateRefreshScheduled = true
+    if ToDo.Ports.After(delay, function()
+        if token ~= state.estimateRefreshToken then return end
+        state.estimateRefreshScheduled = false
+        if state.progressiveEstimateActive then
+          ToDo.StartNearestTaskListEstimateRefresh(false)
+        end
+      end, "nearest task-list estimate refresh") == false then
+      state.estimateRefreshScheduled = false
+      state.progressiveEstimateActive = false
+      logRefresh("Could not schedule the next progressive estimate; the client timer API is unavailable.")
+      return false
+    end
+    return true
+  end
+
+  local activeJob = state.estimateRefreshJob
+  if type(activeJob) == "table" then
+    if activeJob.manualRun == true then return true end
+    if activeJob.progressive == true
+      and activeJob.sourceTasks == sourceTasks
+      and activeJob.steps == steps
+      and activeJob.ordering == ordering
+      and sameOrigin(activeJob.origin, origin) then
+      return true
+    end
+    activeJob.cancelRequested = true
+    activeJob.completed = true
+    state.estimateRefreshJob = nil
+  end
+  state.estimateRefreshToken = (state.estimateRefreshToken or 0) + 1
+  state.estimateRefreshScheduled = false
+  if state.progressiveEstimateSourceTasks ~= sourceTasks
+    or state.progressiveEstimateOrdering ~= ordering then
+    state.progressiveEstimateSourceTasks = sourceTasks
+    state.progressiveEstimateOrdering = ordering
+    state.progressiveEstimateOrigins = setmetatable({}, { __mode = "k" })
+  end
+  local estimatedOrigins = state.progressiveEstimateOrigins
+  if type(estimatedOrigins) ~= "table" then
+    estimatedOrigins = setmetatable({}, { __mode = "k" })
+    state.progressiveEstimateOrigins = estimatedOrigins
+  end
+  state.progressiveEstimateActive = true
+  local nextStep
+  for _, step in ipairs(steps) do
+    if not sameOrigin(estimatedOrigins[step], origin) then
+      nextStep = step
+      break
+    end
+  end
+  if not nextStep then
+    state.progressiveEstimateActive = false
+    return true
+  end
+
+  local job = {
+    cancelRequested = false,
+    completed = false,
+    progressive = true,
+    manualRun = false,
+    origin = copyOrigin(origin),
+    startedAt = nowMilliseconds(),
+    estimateWorkMs = 0,
+    maxEstimateSliceMs = 0,
+    resumeCount = 0,
+    lastProgressAt = nowMilliseconds(),
+    ordering = ordering,
+    sourceTasks = sourceTasks,
+    steps = steps,
+    step = nextStep,
+  }
+  local worker = coroutine.create(function()
+    return ToDo.RouteOrdering.BuildNearestTaskList(
+      sourceTasks, job.origin, travelTime, ordering,
+      function()
+        if job.cancelRequested then return false end
+        return coroutine.yield() ~= true
+      end, {
+        estimateOnlyTask = nextStep,
+        hideCompleted = true,
+        hideFuture = false,
+        includeCompletedRows = false,
+        includeActivityTime = ordering ~= "travel"
+          and not (db and db.taskListEstimateActivityTime == false),
+        skipQuestCompletion = true,
+        reportProgress = function(phase, completed, total, detail)
+          job.progressPhase = phase
+          job.progressCompleted = completed
+          job.progressTotal = total
+          job.progressDetail = detail
+        end,
+      })
+  end)
+  state.estimateRefreshJob = job
+
+  local function finish(ordered, errorMessage)
+    if job.completed or state.estimateRefreshJob ~= job then return end
+    job.completed = true
+    state.estimateRefreshJob = nil
+    if job.cancelRequested or not state.progressiveEstimateActive
+      or not ToDo._taskListMode
+      or ToDo._taskListSteps ~= steps
+      or ToDo._taskListSourceTasks ~= sourceTasks
+      or ToDo._taskListTravelTime ~= travelTime
+      or ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
+        ~= ordering then
+      return
+    end
+    job.estimateElapsedMs = elapsedMilliseconds(job.startedAt)
+    if type(ordered) ~= "table" or #ordered ~= 1 then
+      logRefresh("Progressive estimate failed for route "
+        .. tostring(nextStep.routeKey or "?") .. ": "
+        .. tostring(errorMessage or "the task estimate returned no result."))
+      state.progressiveEstimateActive = false
+      return
+    end
+    local publishStartedAt = nowMilliseconds()
+    local commitStartedAt = nowMilliseconds()
+    local committed, commitError =
+      ToDo.RouteOrdering.CommitTaskListOrder(ordered, sourceTasks)
+    job.commitMs = elapsedMilliseconds(commitStartedAt)
+    if type(committed) ~= "table" then
+      logRefresh("Could not publish progressive estimate: "
+        .. tostring(commitError or "the task estimate is invalid."))
+      state.progressiveEstimateActive = false
+      return
+    end
+    estimatedOrigins[nextStep] = copyOrigin(job.origin)
+    local sortStartedAt = nowMilliseconds()
+    local sorted, sortError =
+      ToDo.RouteOrdering.SortTaskListByEstimate(steps, ordering)
+    job.sortMs = elapsedMilliseconds(sortStartedAt)
+    if type(sorted) ~= "table" then
+      logRefresh("Could not sort progressive estimates: "
+        .. tostring(sortError or "the updated task order is invalid."))
+      state.progressiveEstimateActive = false
+      return
+    end
+    job.sortRows = #steps
+    for index, step in ipairs(sorted) do steps[index] = step end
+    for index = #sorted + 1, #steps do steps[index] = nil end
+    local edgeStartedAt = nowMilliseconds()
+    local edges, edgeError = ToDo.RouteOrdering.BuildTaskListEdges(
+      steps, job.origin, travelTime, ordering)
+    job.edgeMs = elapsedMilliseconds(edgeStartedAt)
+    if type(edges) ~= "table" then
+      logRefresh("Could not refresh Task List edge data: "
+        .. tostring(edgeError or "the edge data is invalid."))
+      state.progressiveEstimateActive = false
+      return
+    end
+    ToDo._taskListEdges = edges
+    ToDo._taskListOrderTravelTime = travelTime
+    ToDo._nearestTaskListState.lastOrderedOrigin = copyOrigin(job.origin)
+    ToDo._nearestTaskListState.movementResortOrigin = copyOrigin(job.origin)
+    local indexStartedAt = nowMilliseconds()
+    ToDo.TaskListQuestProgressIndices({})
+    activeStepIndex = nil
+    for index, step in ipairs(steps) do
+      local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+      local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+      local complete = step.objectiveSatisfied == true
+        or step.heldItemsCovered == true
+        or step.objectiveCurrentKnown ~= false and required and required > 0
+          and current and current >= required
+      if not complete then activeStepIndex = index; break end
+    end
+    job.indexMs = elapsedMilliseconds(indexStartedAt)
+    local windowShown
+    job.renderMs, windowShown, job.renderDeferred =
+      renderProgressiveEstimate()
+    job.publishMs = elapsedMilliseconds(publishStartedAt)
+    local now = ToDo.Ports.NowMilliseconds()
+    recordTiming(job, now, windowShown)
+    scheduleNext(ToDo.RouteOrdering.TaskListEstimateRefreshSeconds)
+  end
+  local function resume()
+    if job.completed or state.estimateRefreshJob ~= job then return end
+    local callbackStartedAt = nowMilliseconds()
+    local success, ordered, errorMessage = coroutine.resume(
+      worker, job.cancelRequested)
+    local callbackMs = elapsedMilliseconds(callbackStartedAt)
+    job.resumeCount = job.resumeCount + 1
+    job.estimateWorkMs = job.estimateWorkMs + callbackMs
+    job.maxEstimateSliceMs = math.max(job.maxEstimateSliceMs, callbackMs)
+    if not success then
+      finish(nil, ordered)
+    elseif coroutine.status(worker) == "dead" then
+      finish(ordered, errorMessage)
+    else
+      local now = nowMilliseconds()
+      if Number(now) and Number(job.startedAt) and Number(job.lastProgressAt)
+        and now - job.lastProgressAt >= 10000 then
+        logRefresh(string.format(
+          "Progressive estimate still running mode=%s route=%s elapsed=%.0fms work=%.1fms callbacks=%d max-slice=%.1fms; phase=%s detail=%s.",
+          ordering, tostring(nextStep.routeKey or "?"),
+          now - job.startedAt, job.estimateWorkMs, job.resumeCount,
+          job.maxEstimateSliceMs, tostring(job.progressPhase or "?"),
+          tostring(job.progressDetail or "not reported")))
+        job.lastProgressAt = now
+      end
+      if not ToDo.Ports.After(0, resume, "nearest task-list estimate refresh") then
+        finish(nil, "The client timer API is unavailable.")
+      end
+    end
+  end
+  if not ToDo.Ports.After(0, resume, "nearest task-list estimate refresh") then
+    finish(nil, "The client timer API is unavailable.")
+    return false, "The client timer API is unavailable."
+  end
+  return true
 end
 
 ToDo.StopNearestTaskListEstimateRefresh = function()
@@ -13030,134 +17706,1187 @@ ToDo.StopNearestTaskListEstimateRefresh = function()
     state.estimateRefreshJob = nil
   end
   state.estimateRefreshScheduled = false
+  state.estimateRefreshToken = (state.estimateRefreshToken or 0) + 1
+  state.progressiveEstimateActive = false
+  state.progressiveEstimateOrigins = nil
+  state.progressiveEstimateSourceTasks = nil
+  state.progressiveEstimateOrdering = nil
 end
 
-ToDo.StartNearestTaskListEstimateRefresh = function()
+ToDo.StartNearestTaskListEstimateRefresh = function(manualRun)
+  manualRun = manualRun == true
   local state = ToDo._nearestTaskListState
-  if type(state) ~= "table" or not state.moving
-    or not ToDo._taskListMode
-    or ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
-        ~= "nearest"
-    or type(ToDo._taskListSteps) ~= "table"
-    or type(ToDo._taskListTravelTime) ~= "function" then
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db and db.taskListOrdering)
+  local isCompletionOrdering = ordering == "time" or ordering == "chain"
+  if type(state) ~= "table" then
+    return false, manualRun and "Task List estimate state is unavailable." or nil
+  end
+  local progressive = not manualRun
+    and ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+  if not manualRun and not state.moving
+    and not state.progressiveEstimateActive and not progressive then
     return false
   end
-  if state.estimateRefreshJob or state.estimateRefreshScheduled then return true end
+  if not ToDo._taskListMode
+    or not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+      and not isCompletionOrdering
+    or type(ToDo._taskListSteps) ~= "table"
+    or type(ToDo._taskListSourceTasks) ~= "table"
+    or type(ToDo._taskListTravelTime) ~= "function" then
+    return false, manualRun
+      and "Load the Task List with Nearest, Fastest objective completion, Time, or Chain ordering before re-estimating."
+      or nil
+  end
+  if not progressive and (state.estimateRefreshJob
+    or state.estimateRefreshScheduled) then
+    if manualRun then
+      return false, "A Task List estimate refresh is already running or scheduled."
+    end
+    return true
+  end
 
   local playerOK, origin = pcall(ToDo.WorldContext.Player)
-  if not playerOK or not HasWorldPoint(origin) then return false end
+  if not playerOK or not HasWorldPoint(origin) then
+    return false, manualRun and "The current player position is unavailable." or nil
+  end
+  if progressive then
+    return ToDo.StartProgressiveTaskListEstimateRefresh(origin)
+  end
   local steps = ToDo._taskListSteps
+  local sourceTasks = ToDo._taskListSourceTasks
   local travelTime = ToDo._taskListTravelTime
-  local job = { cancelRequested = false, completed = false }
+  local cachedCompletionCache = ToDo.GetTaskListQuestCompletionCache(
+    sourceTasks, travelTime)
+  local startedAt = ToDo.Ports.NowMilliseconds()
+  local function logRefresh(message)
+    if type(ToDo.LogDiagnostic) ~= "function" then return false end
+    return ToDo.LogDiagnostic("Task-list estimate refresh", message) ~= false
+  end
+  if manualRun then
+    logRefresh(string.format(
+      "Manual one-shot re-estimate started for %d displayed tasks in %s mode; row order will be preserved.",
+      #steps, ordering))
+  end
+  local job = {
+    cancelRequested = false,
+    completed = false,
+    manualRun = manualRun,
+  }
   local worker = coroutine.create(function()
-    local updates, workCount = {}, 0
+    local workCount, taskPointChecks, routeStartChecks = 0, 0, 0
+    local lastProgressAt = startedAt
     local function checkpoint()
       workCount = workCount + 1
       if job.cancelRequested then return false end
       if workCount % 8 == 0 then
+        local now = ToDo.Ports.NowMilliseconds()
+        if Number(now) and Number(lastProgressAt) and now - lastProgressAt >= 10000 then
+          logRefresh(string.format(
+            "Still mode=%s after %.0f ms (visible tasks=%d, candidate points=%d, cached route starts=%d).",
+            ordering, now - startedAt, #steps, taskPointChecks, routeStartChecks))
+          lastProgressAt = now
+        end
         return coroutine.yield() ~= true
       end
       return true
     end
+    local function estimatePoint(task, isRouteStart)
+      return ToDo.RouteOrdering.EstimateTaskPoint(
+        task, origin, travelTime, function()
+          if isRouteStart then
+            routeStartChecks = routeStartChecks + 1
+          else
+            taskPointChecks = taskPointChecks + 1
+          end
+          return checkpoint()
+        end, ToDo.RouteSettings.IsTravelTaskListOrdering(ordering))
+    end
+    local completionByQuest, completionRoutes
+    if isCompletionOrdering then
+      local canReuseCompletionCache = type(cachedCompletionCache) == "table"
+        and type(cachedCompletionCache.completionByQuest) == "table"
+        and type(cachedCompletionCache.completionRoutes) == "table"
+      if canReuseCompletionCache then
+        completionByQuest, completionRoutes = {}, {}
+        for key, seconds in pairs(cachedCompletionCache.completionByQuest) do
+          completionByQuest[key] = seconds
+        end
+        for key, route in pairs(cachedCompletionCache.completionRoutes) do
+          completionRoutes[key] = route
+        end
+        for key, route in pairs(completionRoutes) do
+          if type(route) == "table" and HasWorldPoint(route.firstPoint)
+            and Number(route.remainingSeconds) and route.remainingSeconds >= 0
+            and route.remainingSeconds < UNREACHABLE_TRAVEL_TIME then
+            local _, seconds, keepGoing = estimatePoint(
+              { point = route.firstPoint }, true)
+            if not keepGoing then
+              return nil, nil, nil, nil, nil, "cancelled"
+            end
+            completionByQuest[key] = Number(seconds) and seconds >= 0
+              and seconds < UNREACHABLE_TRAVEL_TIME
+              and (seconds + route.remainingSeconds) or math.huge
+          end
+          if not checkpoint() then
+            return nil, nil, nil, nil, nil, "cancelled"
+          end
+        end
+      else
+        local refreshed, errorMessage, estimates, routes =
+          ToDo.RouteOrdering.BuildNearestTaskList(
+          sourceTasks, origin, travelTime, ordering, checkpoint, {
+            hideCompleted = true,
+            hideFuture = false,
+            includeCompletedRows = true,
+            includeActivityTime = not (db and db.taskListEstimateActivityTime == false),
+          })
+        if type(refreshed) ~= "table" then
+          return nil, nil, nil, nil, nil, errorMessage
+        end
+        completionByQuest, completionRoutes = estimates or {}, routes or {}
+      end
+    end
+    local chainCompletionByQuest
+    if ordering == "chain" then
+      local chainError
+      chainCompletionByQuest, chainError =
+        ToDo.RouteOrdering.BuildQuestChainCompletionEstimates(
+          sourceTasks, travelTime, completionByQuest, completionRoutes,
+          checkpoint)
+      if not chainCompletionByQuest then
+        return nil, nil, nil, nil, nil, chainError
+      end
+    end
+
+    local updates = {}
     for _, step in ipairs(steps) do
-      if job.cancelRequested then return nil, "cancelled" end
-      local point, seconds, keepGoing =
-        ToDo.RouteOrdering.EstimateTaskPoint(step, origin, travelTime, checkpoint)
-      if not keepGoing then return nil, "cancelled" end
+      local point, travelSeconds, keepGoing = estimatePoint(step, false)
+      if not keepGoing then
+        return nil, nil, nil, nil, nil, "cancelled"
+      end
+      local validTravel = Number(travelSeconds) and travelSeconds >= 0
+        and travelSeconds < UNREACHABLE_TRAVEL_TIME
+      local localTotal = validTravel and (travelSeconds
+        + (ordering == "travel" and 0
+          or ToDo.RouteOrdering.TaskActivitySeconds(step))) or travelSeconds
+      local completionSeconds = step.estimatedQuestCompletionSeconds
+      if ordering == "time" then
+        local questID = tonumber(step.questID)
+        completionSeconds = questID and completionByQuest[tostring(questID)]
+          or nil
+      elseif ordering == "chain" then
+        local questID = tonumber(step.questID)
+        completionSeconds = questID and completionByQuest[tostring(questID)]
+          or nil
+      end
+      local chainCompletionSeconds
+      if ordering == "chain" then
+        local questID = tonumber(step.questID)
+        chainCompletionSeconds = questID
+          and chainCompletionByQuest[tostring(questID)] or nil
+      end
+      local totalSeconds = ordering == "time" and (completionSeconds or localTotal)
+        or ordering == "chain" and (chainCompletionSeconds or localTotal)
+        or localTotal
       updates[#updates + 1] = {
         step = step,
         point = point,
-        seconds = seconds,
+        travelSeconds = validTravel and travelSeconds or nil,
+        totalSeconds = totalSeconds,
+        completionSeconds = completionSeconds,
+        chainCompletionSeconds = chainCompletionSeconds,
       }
+      if not checkpoint() then
+        return nil, nil, nil, nil, nil, "cancelled"
+      end
     end
-    return updates
+    return updates, completionByQuest, completionRoutes,
+      taskPointChecks, routeStartChecks
   end)
   state.estimateRefreshJob = job
 
-  local function finish(updates, errorMessage)
+  local function finish(updates, completionByQuest, completionRoutes,
+      taskPointChecks, routeStartChecks, errorMessage)
     if job.completed or state.estimateRefreshJob ~= job then return end
     job.completed = true
     state.estimateRefreshJob = nil
-    if job.cancelRequested or not state.moving
-      or not ToDo._taskListMode or ToDo._taskListSteps ~= steps then
+    if job.cancelRequested or not manualRun and not state.moving
+      or not ToDo._taskListMode or ToDo._taskListSteps ~= steps
+      or ToDo._taskListSourceTasks ~= sourceTasks
+      or ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
+          ~= ordering then
       return
     end
     if type(updates) ~= "table" then
-      ToDo.LogDiagnostic("Nearest estimate refresh",
-        tostring(errorMessage or "travel estimates could not be refreshed."))
+      logRefresh("Failed: "
+        .. tostring(errorMessage or "travel estimates could not be refreshed."))
       return
     end
+    if isCompletionOrdering then
+      ToDo.SaveTaskListQuestCompletionCache(
+        sourceTasks, origin, travelTime, completionByQuest, completionRoutes)
+    end
+    local finishedAt = ToDo.Ports.NowMilliseconds()
+    local elapsed = math.max(0, finishedAt - startedAt)
+    local lastLogAt = state.lastEstimateRefreshLogAt
+    if manualRun or not Number(lastLogAt) or elapsed >= 10000
+      or finishedAt - lastLogAt >= 10000 then
+      logRefresh(string.format(
+        "%s mode=%s in %.1f ms (visible tasks=%d, candidate points=%d, cached route starts=%d; row order unchanged).",
+        manualRun and "Manual one-shot re-estimate completed" or "Completed",
+        ordering, elapsed, #steps, taskPointChecks or 0, routeStartChecks or 0))
+      state.lastEstimateRefreshLogAt = finishedAt
+    end
     for _, update in ipairs(updates) do
-      local step, seconds = update.step, update.seconds
-      if Number(seconds) and seconds >= 0 and seconds < UNREACHABLE_TRAVEL_TIME then
-        if update.point then step.point = update.point end
-        step.estimatedTravelSeconds = seconds
-        step.estimatedTotalSeconds =
-          seconds + ToDo.RouteOrdering.TaskActivitySeconds(step)
+      local step = update.step
+      if update.point then step.point = update.point end
+      local travelSeconds = tonumber(update.travelSeconds)
+      if Number(travelSeconds) and travelSeconds >= 0
+        and travelSeconds < UNREACHABLE_TRAVEL_TIME then
+        step.estimatedTravelSeconds = travelSeconds
       else
         step.estimatedTravelSeconds = nil
-        step.estimatedTotalSeconds = nil
       end
-    end
+      local totalSeconds = tonumber(update.totalSeconds)
+      step.estimatedTotalSeconds = Number(totalSeconds) and totalSeconds >= 0
+        and totalSeconds < UNREACHABLE_TRAVEL_TIME and totalSeconds or nil
+      local completionSeconds = tonumber(update.completionSeconds)
+      step.estimatedQuestCompletionSeconds =
+        Number(completionSeconds) and completionSeconds >= 0
+          and completionSeconds < UNREACHABLE_TRAVEL_TIME
+          and completionSeconds or nil
+      local chainCompletionSeconds = tonumber(update.chainCompletionSeconds)
+      step.estimatedQuestChainCompletionSeconds =
+        Number(chainCompletionSeconds) and chainCompletionSeconds >= 0
+          and chainCompletionSeconds < UNREACHABLE_TRAVEL_TIME
+          and chainCompletionSeconds or nil
+      end
     RenderOpenWindows()
-    if state.moving then
-      state.estimateRefreshScheduled = true
-      if ToDo.Ports.After(ToDo.RouteOrdering.TaskListEstimateRefreshSeconds, function()
-          state.estimateRefreshScheduled = false
-          if state.moving then ToDo.StartNearestTaskListEstimateRefresh() end
-        end, "nearest task-list estimate refresh") == false then
-        state.estimateRefreshScheduled = false
-      end
-    end
   end
 
   local function resume()
     if job.completed or state.estimateRefreshJob ~= job then return end
-    local success, updates, errorMessage =
-      coroutine.resume(worker, job.cancelRequested)
+    local success, updates, completionByQuest, completionRoutes,
+      taskPointChecks, routeStartChecks, errorMessage =
+        coroutine.resume(worker, job.cancelRequested)
     if not success then
-      finish(nil, updates)
+      finish(nil, nil, nil, nil, nil, updates)
     elseif coroutine.status(worker) == "dead" then
-      finish(updates, errorMessage)
+      finish(updates, completionByQuest, completionRoutes,
+        taskPointChecks, routeStartChecks, errorMessage)
     elseif not ToDo.Ports.After(0, resume, "nearest task-list estimate refresh") then
-      finish(nil, "The client timer API is unavailable.")
+      finish(nil, nil, nil, nil, nil, "The client timer API is unavailable.")
     end
   end
 
   if not ToDo.Ports.After(0, resume, "nearest task-list estimate refresh") then
-    finish(nil, "The client timer API is unavailable.")
+    finish(nil, nil, nil, nil, nil, "The client timer API is unavailable.")
+    return false, "The client timer API is unavailable."
   end
   return true
 end
 
-ToDo.RequestNearestTaskListRefresh = function(trigger)
+ToDo.RepositionTaskListQuests = function(questIDs)
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
+  if not ToDo._taskListMode or ToDo._taskListPathActive == true
+    or not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering) then
+    return false, "Localized quest ordering requires nearest Task List mode."
+  end
+  local sourceTasks, oldSteps = ToDo._taskListSourceTasks, ToDo._taskListSteps
+  local travelTime = ToDo._taskListTravelTime
+  if type(sourceTasks) ~= "table" or type(oldSteps) ~= "table"
+    or type(travelTime) ~= "function" then
+    return false, "The loaded task list or travel model is unavailable."
+  end
+  local orderingJob = ToDo._taskListOrderingJob
+  if type(orderingJob) == "table" then
+    orderingJob.cancelRequested = true
+    orderingJob.completed = true
+    ToDo._taskListOrderingJob = nil
+  end
+
+  ToDo.TaskListQuestProgressIndices({})
+  local index = ToDo._taskListQuestProgressIndex
+  local affected = {}
+  for rawID, value in pairs(type(questIDs) == "table" and questIDs or {}) do
+    local id = value == true and tonumber(rawID) or tonumber(value)
+    if id then affected[id] = true end
+  end
+  if not next(affected) then return true end
+
+  local tasks, sourceIndices, localKeys = {}, {}, {}
+  for questID in pairs(affected) do
+    for _, taskIndex in ipairs(index.sourceByQuest[questID] or {}) do
+      if not sourceIndices[taskIndex] then
+        sourceIndices[taskIndex] = true
+        local task = sourceTasks[taskIndex]
+        tasks[#tasks + 1] = task
+        if type(task) == "table" and type(task.routeKey) == "string" then
+          localKeys[task.routeKey] = true
+        end
+      end
+    end
+  end
+  local playerOK, origin = pcall(ToDo.WorldContext.Player)
+  if not playerOK or not HasWorldPoint(origin) then
+    return false, "The current player position is unavailable."
+  end
+
+  local currentKeys = {}
+  for _, step in ipairs(oldSteps) do
+    if type(step) == "table" and type(step.routeKey) == "string" then
+      currentKeys[step.routeKey] = true
+    end
+  end
+  local eligible = {}
+  for _, task in ipairs(tasks) do
+    local externallyBlocked = false
+    for _, dependencyKey in ipairs(type(task) == "table"
+        and task.requiredStopKeys or {}) do
+      if not localKeys[dependencyKey] and not currentKeys[dependencyKey] then
+        local dependency = index.sourceByRouteKey[dependencyKey]
+        if type(dependency) == "table" and dependency.objectiveSatisfied ~= true
+          and dependency.heldItemsCovered ~= true then
+          local current = tonumber(dependency.inventoryCurrent
+            or dependency.objectiveCurrent)
+          local required = tonumber(dependency.inventoryRequired
+            or dependency.objectiveRequired)
+          if dependency.objectiveCurrentKnown == false
+            or not (required and required > 0 and current and current >= required) then
+            externallyBlocked = true
+            break
+          end
+        end
+      end
+    end
+    if not externallyBlocked then eligible[#eligible + 1] = task end
+  end
+
+  local questSteps, orderError = ToDo.RouteOrdering.BuildNearestTaskList(
+    eligible, origin, travelTime, ordering, nil, {
+      hideCompleted = true,
+      hideFuture = false,
+      includeCompletedRows = false,
+      includeActivityTime = ordering ~= "travel"
+        and not (db and db.taskListEstimateActivityTime == false),
+      skipQuestCompletion = true,
+    })
+  if type(questSteps) ~= "table" then
+    return false, tostring(orderError or "The affected quest could not be ordered.")
+  end
+  local orderedQuestTasks, commitError =
+    ToDo.RouteOrdering.CommitTaskListOrder(questSteps, sourceTasks)
+  if type(orderedQuestTasks) ~= "table" then
+    return false, tostring(commitError or "The affected task order is invalid.")
+  end
+
+  local updated = {}
+  for _, step in ipairs(oldSteps) do
+    local questID = type(step) == "table"
+      and tonumber(step.plannedForAvailableQuestID or step.questID)
+    if not questID or not affected[questID] then updated[#updated + 1] = step end
+  end
+  local function rank(step)
+    local seconds = type(step) == "table"
+      and tonumber(step.estimatedTravelSeconds or step.estimatedTotalSeconds)
+    return Number(seconds) and seconds >= 0
+      and seconds < UNREACHABLE_TRAVEL_TIME and seconds or math.huge
+  end
+  local function positionOf(routeKey)
+    if type(routeKey) ~= "string" then return nil end
+    for position, step in ipairs(updated) do
+      if step.routeKey == routeKey then return position end
+    end
+  end
+  for _, step in ipairs(orderedQuestTasks) do
+    local insertAt = #updated + 1
+    for position, existing in ipairs(updated) do
+      if rank(existing) > rank(step) then insertAt = position; break end
+    end
+    for _, dependencyKey in ipairs(step.requiredStopKeys or {}) do
+      local dependencyPosition = positionOf(dependencyKey)
+      if dependencyPosition then
+        insertAt = math.max(insertAt, dependencyPosition + 1)
+      end
+    end
+    if type(step.routeKey) == "string" then
+      for position, existing in ipairs(updated) do
+        for _, dependencyKey in ipairs(existing.requiredStopKeys or {}) do
+          if dependencyKey == step.routeKey then
+            insertAt = math.min(insertAt, position)
+            break
+          end
+        end
+      end
+    end
+    table.insert(updated, insertAt, step)
+  end
+
+  ToDo._taskListSteps = updated
+  ToDo._taskListOrderTravelTime = travelTime
+  ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
+    updated, origin, travelTime, ordering)
+  activeStepIndex = nil
+  for stepIndex, step in ipairs(updated) do
+    local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+    local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+    local complete = step.objectiveSatisfied == true or step.heldItemsCovered == true
+      or step.objectiveCurrentKnown ~= false and required and required > 0
+        and current and current >= required
+    if not complete then activeStepIndex = stepIndex; break end
+  end
+  ToDo.TaskListQuestProgressIndices({})
+  RenderOpenWindows()
+  return true
+end
+
+ToDo.RefreshNearestTaskListQuestSources = function(questIDs, acceptedQuestIDs)
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering)
+  if not ToDo._taskListMode or ToDo._taskListPathActive == true
+    or not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering) then
+    return false, "Localized quest-source refresh requires nearest Task List mode."
+  end
+  if type(ToDo._taskListSourceTasks) ~= "table" then
+    return false, "The loaded task-list source is unavailable."
+  end
+
+  local affected = {}
+  for rawID, value in pairs(type(questIDs) == "table" and questIDs or {}) do
+    local id = value == true and tonumber(rawID) or tonumber(value)
+    if id then affected[id] = true end
+  end
+  if not next(affected) then return true end
+  local accepted = {}
+  for rawID, value in pairs(type(acceptedQuestIDs) == "table"
+      and acceptedQuestIDs or {}) do
+    local id = value == true and tonumber(rawID) or tonumber(value)
+    if id and id > 0 and id == math.floor(id) then accepted[id] = true end
+  end
+
+  local objectiveIDs, turnInIDs, questError = SelectedQuestIDs(false, false)
+  if not objectiveIDs then
+    return false, tostring(questError or "The current quest list is unavailable.")
+  end
+  local pvpObjectiveIDs, pvpTurnInIDs, pvpQuestError = SelectedQuestIDs(false, true)
+  if not pvpObjectiveIDs then
+    return false, tostring(pvpQuestError or "The current PvP quest list is unavailable.")
+  end
+
+  local function changedIDs(ids)
+    local selected = {}
+    for _, id in ipairs(ids or {}) do
+      id = tonumber(id)
+      if id and affected[id] then selected[#selected + 1] = id end
+    end
+    return selected
+  end
+  local regularObjectives, regularTurnIns =
+    changedIDs(objectiveIDs), changedIDs(turnInIDs)
+  local pvpObjectives, pvpTurnIns =
+    changedIDs(pvpObjectiveIDs), changedIDs(pvpTurnInIDs)
+  local collector = ToDo.QuestObjectiveProgress
+  if type(collector) ~= "table" or type(collector.CollectStops) ~= "function" then
+    return false, "The quest objective task collector is unavailable."
+  end
+
+  local replacements, unmappedRows = {}, {}
+  local function collect(objectives, turnIns)
+    if #objectives == 0 and #turnIns == 0 then return true end
+    local stops, _, collectError, unmapped = collector.CollectStops(
+      ToDo.Ports.Get("mapwise"), objectives, turnIns, function() end)
+    if type(stops) ~= "table" then
+      return false, tostring(collectError or "Quest task collection failed.")
+    end
+    for _, stop in ipairs(stops) do
+      if type(stop) == "table" then replacements[#replacements + 1] = stop end
+    end
+    for _, row in ipairs(type(unmapped) == "table" and unmapped or {}) do
+      if type(row) == "table" then unmappedRows[#unmappedRows + 1] = row end
+    end
+    return true
+  end
+  local collected, collectError = collect(regularObjectives, regularTurnIns)
+  if not collected then return false, collectError end
+  collected, collectError = collect(pvpObjectives, pvpTurnIns)
+  if not collected then return false, collectError end
+
+  local previousSourceTasks = ToDo._taskListSourceTasks
+  local inputs = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(inputs) == "table" and inputs.Get()
+  local dungeonRegions = {}
+  local function rememberDungeonRegions(tasks)
+    for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+      if type(task) == "table" then
+        if task.kind == "dungeonEntry" and type(task.routeKey) == "string" then
+          dungeonRegions[task.routeKey] = task
+        end
+        local region = type(task.dungeonRegion) == "table" and task.dungeonRegion
+        local key = region and (region.regionKey or region.routeKey)
+        if type(key) == "string" then dungeonRegions[key] = region end
+      end
+    end
+  end
+  rememberDungeonRegions(previousSourceTasks)
+  if type(snapshot) == "table" then
+    rememberDungeonRegions(snapshot.tasks)
+    rememberDungeonRegions(snapshot.taskListSeedTasks)
+  end
+  local preparedReplacements, prepareError =
+    ToDo.DungeonTravel.Prepare(replacements, dungeonRegions)
+  if type(preparedReplacements) ~= "table" then
+    return false, tostring(prepareError or "The changed quest tasks could not be prepared.")
+  end
+  replacements = preparedReplacements
+
+  local function isAffectedSourceTask(task)
+    if type(task) ~= "table" then return false end
+    local plannedForQuestID = tonumber(task.plannedForAvailableQuestID)
+    if plannedForQuestID and accepted[plannedForQuestID] then
+      return task.kind ~= "availableQuest"
+    end
+    if task.plannedForAvailableQuestID ~= nil then return false end
+    local kind = task.kind
+    return (kind == "objective" or kind == "turnin" or kind == "dungeonEntry"
+      or kind == "craft" or kind == "craftReagent")
+      and affected[tonumber(task.questID)] == true
+  end
+  local function copyReplacement(task)
+    local replacement = ToDo.RouteSourceCache.CopyFields(task)
+    if type(replacement) == "table" and replacement.kind == "availableQuest"
+      and accepted[tonumber(replacement.questID)] then
+      replacement.objectiveSatisfied = true
+    end
+    return replacement
+  end
+  local function retainTask(task)
+    if type(task) == "table" and task.kind == "availableQuest"
+      and accepted[tonumber(task.questID)] then
+      return copyReplacement(task)
+    end
+    return task
+  end
+  local function replaceTasks(tasks)
+    local nextTasks, replacementByRouteKey, inserted, insertedKeys = {}, {}, {}, {}
+    for _, task in ipairs(replacements) do
+      if type(task.routeKey) == "string" then
+        replacementByRouteKey[task.routeKey] = task
+      end
+    end
+    for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+      local replacement = type(task) == "table"
+        and type(task.routeKey) == "string"
+        and replacementByRouteKey[task.routeKey]
+      if isAffectedSourceTask(task) then
+        -- The current quest's objective or turn-in is replaced below.
+      elseif replacement then
+        nextTasks[#nextTasks + 1] = copyReplacement(replacement)
+        inserted[replacement] = true
+        if type(replacement.routeKey) == "string" then
+          insertedKeys[replacement.routeKey] = true
+        end
+      else
+        nextTasks[#nextTasks + 1] = retainTask(task)
+      end
+    end
+    for _, task in ipairs(replacements) do
+      if not inserted[task] and not (task.routeKey and insertedKeys[task.routeKey]) then
+        nextTasks[#nextTasks + 1] = copyReplacement(task)
+        if type(task.routeKey) == "string" then insertedKeys[task.routeKey] = true end
+      end
+    end
+    return nextTasks
+  end
+
+  local function removeAffectedTasks(tasks)
+    local retained = {}
+    for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+      if not isAffectedSourceTask(task) then retained[#retained + 1] = task end
+    end
+    return retained
+  end
+
+  if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+    ToDo.StopNearestTaskListEstimateRefresh()
+  end
+  if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
+    ToDo.StopTaskListQuestCompletionEstimate()
+  end
+  ToDo._taskListSourceTasks = replaceTasks(previousSourceTasks)
+  ToDo._taskListQuestProgressIndex = nil
+  ToDo._taskListQuestCompletionCache = nil
+  local repositioned, repositionError = ToDo.RepositionTaskListQuests(affected)
+  if not repositioned then
+    ToDo._taskListSourceTasks = previousSourceTasks
+    ToDo._taskListQuestProgressIndex = nil
+    return false, tostring(repositionError
+      or "The refreshed quest tasks could not be repositioned.")
+  end
+
+  if type(snapshot) == "table" and type(snapshot.tasks) == "table"
+    and type(inputs) == "table" and type(inputs.Set) == "function" then
+    local updated = ToDo.RouteSourceCache.CopyFields(snapshot)
+    updated.tasks = replaceTasks(snapshot.tasks)
+    updated.taskListSeedTasks = replaceTasks(
+      snapshot.taskListSeedTasks or snapshot.tasks)
+    updated.optionalTasks = removeAffectedTasks(snapshot.optionalTasks)
+    local context = type(snapshot.planningContext) == "table"
+      and ToDo.RouteSourceCache.CopyFields(snapshot.planningContext)
+    if context then
+      context.conditionalTasks = removeAffectedTasks(context.conditionalTasks)
+      local retainedRows = {}
+      for _, row in ipairs(context.unmappedRows or {}) do
+        if not isAffectedSourceTask(type(row) == "table" and row.task) then
+          retainedRows[#retainedRows + 1] = row
+        end
+      end
+      for _, row in ipairs(unmappedRows) do retainedRows[#retainedRows + 1] = row end
+      context.unmappedRows = retainedRows
+      if type(context.discovery) == "table" then
+        context.discovery = ToDo.RouteSourceCache.CopyFields(context.discovery)
+        context.discovery.conditionalStops = context.conditionalTasks
+      end
+      updated.planningContext = context
+      if type(context.goalPlan) == "table" and type(context.goalState) == "table"
+        and type(ToDo.GoalPlanner.FilterStops) == "function" then
+        local discovery = context.discovery
+        local filtered, evaluation = ToDo.GoalPlanner.FilterStops(
+          updated.tasks, context.goalPlan, context.goalState,
+          type(discovery) == "table" and discovery.relevantQuestIDs or nil)
+        updated.tasks = filtered
+        updated.goalEvaluation = evaluation
+      end
+    end
+    local previousReason = inputs.staleReason
+    local stored, storeError = inputs.Set(updated, true)
+    if not stored then
+      local detail = "Quest tasks were updated, but planner inputs could not be synchronized: "
+        .. tostring(storeError)
+      RouteBuildLog("Task List quest source", detail)
+      SetStatus(detail)
+    elseif previousReason then
+      inputs.MarkStale(previousReason)
+      if type(ToDo.RouteStaleness) == "table"
+        and type(ToDo.RouteStaleness.UpdateTaskExplorer) == "function" then
+        ToDo.RouteStaleness.UpdateTaskExplorer()
+      end
+    end
+  end
+
+  local refreshedCount = 0
+  for _ in pairs(affected) do refreshedCount = refreshedCount + 1 end
+  RouteBuildLog("Task List quest source", string.format(
+    "Refreshed %d changed quest(s) without recollecting other task sources.",
+    refreshedCount))
+  return true
+end
+
+ToDo.ActivateTaskListQuests = function(acceptedQuestIDs)
+  local accepted = {}
+  for rawID, value in pairs(type(acceptedQuestIDs) == "table"
+      and acceptedQuestIDs or {}) do
+    local id = value == true and tonumber(rawID) or tonumber(value)
+    if id then accepted[id] = true end
+  end
+  if not next(accepted) then return false, "No accepted quest IDs were provided." end
+  local sourceTasks = ToDo._taskListSourceTasks
+  if type(sourceTasks) ~= "table" then
+    return false, "The loaded task list is unavailable."
+  end
+  ToDo.TaskListQuestProgressIndices({})
+  local index = ToDo._taskListQuestProgressIndex
+  local affected = {}
+  for questID in pairs(accepted) do
+    affected[questID] = true
+    for _, taskIndex in ipairs(index.sourceByQuest[questID] or {}) do
+      local task = sourceTasks[taskIndex]
+      if type(task) == "table" then
+        for _, alternative in ipairs(task.exclusiveAlternatives or {}) do
+          local alternativeID = type(alternative) == "table"
+            and tonumber(alternative.questID)
+          if alternativeID then affected[alternativeID] = true end
+        end
+        local chosenQuestID = task.exclusiveAlternative
+          and tonumber(task.exclusiveWithQuestID)
+        if chosenQuestID then affected[chosenQuestID] = true end
+      end
+    end
+  end
+
+  local foundAcceptedTask, foundAcceptedStage = false, false
+  for questID in pairs(accepted) do
+    for _, taskIndex in ipairs(index.sourceByQuest[questID] or {}) do
+      local task = sourceTasks[taskIndex]
+      if type(task) == "table" then
+        local plannedQuestID = tonumber(task.plannedForAvailableQuestID or task.questID)
+        if plannedQuestID and accepted[plannedQuestID] then
+          foundAcceptedTask = true
+          if task.kind == "objective" or task.kind == "turnin" then
+            foundAcceptedStage = true
+          end
+        end
+      end
+    end
+  end
+  if not foundAcceptedTask then
+    return false, "The accepted quest is not represented in the loaded task list."
+  end
+  if not foundAcceptedStage then
+    return false, "The accepted quest stages are not in the loaded task list."
+  end
+
+  local orderingJob = ToDo._taskListOrderingJob
+  if type(orderingJob) == "table" then
+    orderingJob.cancelRequested = true
+    orderingJob.completed = true
+    ToDo._taskListOrderingJob = nil
+  end
+  if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+    ToDo.StopNearestTaskListEstimateRefresh()
+  end
+  for questID in pairs(accepted) do
+    for _, taskIndex in ipairs(index.sourceByQuest[questID] or {}) do
+      local task = sourceTasks[taskIndex]
+      local plannedQuestID = type(task) == "table"
+        and tonumber(task.plannedForAvailableQuestID or task.questID)
+      if plannedQuestID and accepted[plannedQuestID] then
+        task.futureUntilAccepted = nil
+        task.futureQuestStage = nil
+        task.plannedForAvailableQuestID = nil
+        task.exclusiveAlternative = nil
+        task.exclusiveWithQuestID = nil
+        task.exclusiveAlternatives = nil
+        if task.kind == "availableQuest" then task.objectiveSatisfied = true end
+        if type(task.requiredStopKeys) == "table" then
+          local required = {}
+          for _, key in ipairs(task.requiredStopKeys) do
+            if key ~= "quest-accept:" .. tostring(plannedQuestID) then
+              required[#required + 1] = key
+            end
+          end
+          task.requiredStopKeys = #required > 0 and required or nil
+        end
+      end
+    end
+  end
+
+  for taskIndex = #sourceTasks, 1, -1 do
+    local task = sourceTasks[taskIndex]
+    local taskQuestID = type(task) == "table"
+      and tonumber(task.plannedForAvailableQuestID or task.questID)
+    if taskQuestID and affected[taskQuestID] and not accepted[taskQuestID] then
+      table.remove(sourceTasks, taskIndex)
+    end
+  end
+  ToDo._taskListQuestProgressIndex = nil
+  ToDo._taskListQuestCompletionCache = nil
+  local remainingTasks, remainingSteps = {}, {}
+  for _, task in ipairs(sourceTasks) do remainingTasks[task] = true end
+  for _, step in ipairs(ToDo._taskListSteps or {}) do
+    if remainingTasks[step] then remainingSteps[#remainingSteps + 1] = step end
+  end
+  ToDo._taskListSteps = remainingSteps
+  local repositioned, repositionError = ToDo.RepositionTaskListQuests(affected)
+  if not repositioned then
+    return false, tostring(repositionError
+      or "The accepted quest tasks could not be repositioned.")
+  end
+  return true
+end
+
+ToDo.RefreshNearestTaskListFromLoadedSources = function(completedQuestIDs, refreshTrace)
+  if not ToDo._taskListMode or ToDo._taskListPathActive == true then
+    return false, "The nearest task list is not active."
+  end
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db and db.taskListOrdering)
+  if not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+    and ordering ~= "time" and ordering ~= "chain" then
+    return false, "The current task-list ordering cannot be refreshed from a snapshot."
+  end
+  local inputs = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(inputs) == "table" and inputs.Get()
+  if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
+    return false, "The current planner task snapshot is unavailable."
+  end
+  if inputs.staleReason then
+    return false, tostring(inputs.staleReason)
+  end
+  if type(inputs.MatchesSettings) ~= "function"
+    or not inputs.MatchesSettings(snapshot.planningContext, db) then
+    return false, "The loaded planner snapshot no longer matches current settings."
+  end
+  if not plannerValuesEqual(snapshot.filters, currentPlannerFilters()) then
+    return false, "The loaded planner snapshot no longer matches current task filters."
+  end
+  if ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+    and type(completedQuestIDs) == "table"
+    and next(completedQuestIDs) then
+    local activated, activationError = ToDo.ActivateTaskListQuests(
+      completedQuestIDs)
+    if activated then return true end
+    if type(ToDo.LogDiagnostic) == "function" then
+      ToDo.LogDiagnostic("Task list quest activation",
+        tostring(activationError or "Localized activation was unavailable."))
+    end
+  end
+
+  local previousSourceTasks = ToDo._taskListSourceTasks
+  if type(previousSourceTasks) ~= "table" then
+    return false, "The loaded task-list source is unavailable."
+  end
+  local sourceTasks = previousSourceTasks
+  local orderingJob = ToDo._taskListOrderingJob
+  if type(orderingJob) == "table" then
+    orderingJob.cancelRequested = true
+    orderingJob.completed = true
+    ToDo._taskListOrderingJob = nil
+  end
+  if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
+    ToDo.StopNearestTaskListEstimateRefresh()
+  end
+  local previousTaskReferences = {}
+  for index, task in ipairs(previousSourceTasks) do
+    previousTaskReferences[index] = task
+  end
+  local accepted = {}
+  for rawID, value in pairs(type(completedQuestIDs) == "table"
+      and completedQuestIDs or {}) do
+    local questID = value == true and tonumber(rawID) or tonumber(value)
+    if questID and questID > 0 then accepted[questID] = true end
+  end
+  local unavailableExclusiveQuestIDs = {}
+  for _, task in ipairs(sourceTasks) do
+    local questID = type(task) == "table" and tonumber(task.questID)
+    if questID and accepted[questID] then
+      if type(task.exclusiveAlternatives) == "table" then
+        for _, alternative in ipairs(task.exclusiveAlternatives) do
+          local alternativeID = type(alternative) == "table"
+            and tonumber(alternative.questID)
+          if alternativeID then unavailableExclusiveQuestIDs[alternativeID] = true end
+        end
+      end
+      local chosenQuestID = task.exclusiveAlternative
+        and tonumber(task.exclusiveWithQuestID)
+      if chosenQuestID then unavailableExclusiveQuestIDs[chosenQuestID] = true end
+    end
+  end
+  if next(unavailableExclusiveQuestIDs) then
+    local retainedTasks = {}
+    for _, task in ipairs(sourceTasks) do
+      local questID = type(task) == "table"
+        and tonumber(task.plannedForAvailableQuestID or task.questID)
+      if not questID or not unavailableExclusiveQuestIDs[questID] then
+        retainedTasks[#retainedTasks + 1] = task
+      end
+    end
+    sourceTasks = retainedTasks
+  end
+  local seenPickups, sourceIndexByRouteKey = {}, {}
+  for index, task in ipairs(sourceTasks) do
+    local routeKey = type(task) == "table" and task.routeKey
+    if type(routeKey) == "string" then
+      sourceIndexByRouteKey[routeKey] = index
+    end
+    if type(task) == "table" then
+      local questID = tonumber(task.plannedForAvailableQuestID or task.questID)
+      if questID and accepted[questID] then
+        task.futureUntilAccepted = nil
+        task.futureQuestStage = nil
+        task.plannedForAvailableQuestID = nil
+        task.exclusiveAlternative = nil
+        task.exclusiveWithQuestID = nil
+        task.exclusiveAlternatives = nil
+        if type(task.requiredStopKeys) == "table" then
+          local required = {}
+          for _, key in ipairs(task.requiredStopKeys) do
+            if key ~= "quest-accept:" .. tostring(questID) then
+              required[#required + 1] = key
+            end
+          end
+          task.requiredStopKeys = #required > 0 and required or nil
+        end
+      end
+      if task.kind == "availableQuest" then
+        local pickupQuestID = tonumber(task.questID)
+        if pickupQuestID then
+          seenPickups[pickupQuestID] = true
+          if accepted[pickupQuestID] then task.objectiveSatisfied = true end
+        end
+      end
+    end
+  end
+  local function isCompletedTask(task)
+    if type(task) ~= "table" then return false end
+    if task.objectiveSatisfied == true or task.heldItemsCovered == true then return true end
+    if task.objectiveCurrentKnown == false then return false end
+    local current = tonumber(task.inventoryCurrent or task.objectiveCurrent)
+    local required = tonumber(task.inventoryRequired or task.objectiveRequired)
+    return required and required > 0 and current and current >= required
+  end
+  for previousIndex, task in ipairs(previousTaskReferences) do
+    local questID = type(task) == "table" and tonumber(task.questID)
+    local acceptedPickup = type(task) == "table" and task.kind == "availableQuest"
+      and questID and accepted[questID] and not seenPickups[questID]
+    local routeKey = type(task) == "table" and task.routeKey
+    local plannedQuestID = type(task) == "table"
+      and tonumber(task.plannedForAvailableQuestID or task.questID)
+    if (acceptedPickup or isCompletedTask(task))
+      and not (plannedQuestID and unavailableExclusiveQuestIDs[plannedQuestID]) then
+      if acceptedPickup then
+        task.objectiveSatisfied = true
+        seenPickups[questID] = true
+      end
+      local existingIndex = type(routeKey) == "string"
+        and sourceIndexByRouteKey[routeKey]
+      if existingIndex then
+        sourceTasks[existingIndex] = task
+      elseif type(routeKey) ~= "string" or not sourceIndexByRouteKey[routeKey] then
+        local insertIndex = #sourceTasks + 1
+        if type(routeKey) == "string" then
+          for nextIndex = previousIndex + 1, #previousSourceTasks do
+            local nextTask = previousTaskReferences[nextIndex]
+            local nextKey = type(nextTask) == "table" and nextTask.routeKey
+            local currentIndex = type(nextKey) == "string"
+              and sourceIndexByRouteKey[nextKey]
+            if currentIndex then
+              insertIndex = currentIndex
+              break
+            end
+          end
+          if insertIndex == #sourceTasks + 1 then
+            for priorIndex = previousIndex - 1, 1, -1 do
+              local priorTask = previousTaskReferences[priorIndex]
+              local priorKey = type(priorTask) == "table" and priorTask.routeKey
+              local currentIndex = type(priorKey) == "string"
+                and sourceIndexByRouteKey[priorKey]
+              if currentIndex then
+                insertIndex = currentIndex + 1
+                break
+              end
+            end
+          end
+        end
+        table.insert(sourceTasks, insertIndex, task)
+        for key, index in pairs(sourceIndexByRouteKey) do
+          if index >= insertIndex then sourceIndexByRouteKey[key] = index + 1 end
+        end
+        if type(routeKey) == "string" then
+          sourceIndexByRouteKey[routeKey] = insertIndex
+        end
+      end
+    end
+  end
+
+  local previousSteps = ToDo._taskListSteps
+  ToDo._taskListSourceTasks = sourceTasks
+  ToDo._taskListQuestCompletionCache = nil
+  ToDo._taskListQuestProgressIndex = nil
+  ToDo.TaskListQuestProgressIndices({})
+  if type(previousSteps) == "table" and next(accepted) then
+    local sourceByRouteKey, pendingAcceptedTasks = {}, {}
+    for _, task in ipairs(sourceTasks) do
+      if type(task) == "table" and type(task.routeKey) == "string" then
+        sourceByRouteKey[task.routeKey] = task
+      end
+      local questID = type(task) == "table"
+        and tonumber(task.plannedForAvailableQuestID or task.questID)
+      if questID and accepted[questID] then
+        pendingAcceptedTasks[questID] = pendingAcceptedTasks[questID] or {}
+        pendingAcceptedTasks[questID][#pendingAcceptedTasks[questID] + 1] = {
+          task = task,
+        }
+      end
+    end
+    local steps, seenRouteKeys, insertedQuestTasks = {}, {}, {}
+    local function appendAcceptedTasks(questID)
+      if not questID or insertedQuestTasks[questID] then return end
+      insertedQuestTasks[questID] = true
+      for _, row in ipairs(pendingAcceptedTasks[questID] or {}) do
+        local task = row.task
+        if type(task.routeKey) ~= "string" or not seenRouteKeys[task.routeKey] then
+          steps[#steps + 1] = task
+          if type(task.routeKey) == "string" then
+            seenRouteKeys[task.routeKey] = true
+          end
+        end
+      end
+    end
+    for _, oldStep in ipairs(previousSteps) do
+      if type(oldStep) == "table" then
+        local routeKey = oldStep.routeKey
+        local task = type(routeKey) == "string" and sourceByRouteKey[routeKey]
+        if task then
+          steps[#steps + 1] = task
+          seenRouteKeys[routeKey] = true
+        end
+        local questID = type(task) == "table"
+          and tonumber(task.plannedForAvailableQuestID or task.questID)
+          or tonumber(oldStep.plannedForAvailableQuestID or oldStep.questID)
+        if questID and accepted[questID] then appendAcceptedTasks(questID) end
+      end
+    end
+    for questID in pairs(pendingAcceptedTasks) do appendAcceptedTasks(questID) end
+    ToDo._taskListSteps = steps
+    ToDo._taskListOrderTravelTime = ToDo._taskListTravelTime
+    local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
+    local origin = playerOK and HasWorldPoint(playerPoint) and playerPoint or nil
+    ToDo._taskListEdges = ToDo.RouteOrdering.BuildTaskListEdges(
+      steps, origin, ToDo._taskListTravelTime, ordering)
+    activeStepIndex = nil
+    for index, step in ipairs(steps) do
+      local complete = step.objectiveSatisfied == true or step.heldItemsCovered == true
+      if not complete and step.objectiveCurrentKnown ~= false then
+        local current = tonumber(step.inventoryCurrent or step.objectiveCurrent)
+        local required = tonumber(step.inventoryRequired or step.objectiveRequired)
+        complete = required and required > 0 and current and current >= required
+      end
+      if not complete then
+        activeStepIndex = index
+        break
+      end
+    end
+    if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
+  end
+
+  local started, reason = ToDo.SetTaskListOrdering(ordering, true, nil, refreshTrace)
+  if started ~= true then
+    if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
+    return false, reason
+  end
+  return true
+end
+
+ToDo.RequestNearestTaskListRefresh = function(
+    trigger, reloadSources, completedQuestIDs, refreshQuestIDs)
+  local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+    db and db.taskListOrdering)
   if not ToDo._taskListMode
     or windows.frame and windows.frame.buildingRoute
-    or ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering) ~= "nearest" then
+    or not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+      and ordering ~= "time" and ordering ~= "chain" then
     return false
   end
   local state = ToDo._nearestTaskListState
+  if not state.refreshPending then
+    state.refreshReloadSources = reloadSources ~= false
+    state.refreshCompletedQuestIDs = nil
+    state.refreshQuestIDs = nil
+    state.refreshDiagnostic = {
+      requestedAt = ToDo.RouteEventTraceState.NowMilliseconds(),
+      triggers = {},
+    }
+  elseif reloadSources ~= false then
+    state.refreshReloadSources = true
+  end
+  local refreshDiagnostic = state.refreshDiagnostic
+  if type(refreshDiagnostic) == "table" then
+    local triggerText = tostring(trigger or "unknown")
+    local seenTrigger = false
+    for _, existingTrigger in ipairs(refreshDiagnostic.triggers) do
+      if existingTrigger == triggerText then
+        seenTrigger = true
+        break
+      end
+    end
+    if not seenTrigger then
+      refreshDiagnostic.triggers[#refreshDiagnostic.triggers + 1] = triggerText
+    end
+  end
+  if type(completedQuestIDs) == "table" then
+    state.refreshCompletedQuestIDs = type(state.refreshCompletedQuestIDs) == "table"
+      and state.refreshCompletedQuestIDs or {}
+    for rawID, value in pairs(completedQuestIDs) do
+      state.refreshCompletedQuestIDs[rawID] = value
+    end
+  end
+  if type(refreshQuestIDs) == "table" then
+    state.refreshQuestIDs = type(state.refreshQuestIDs) == "table"
+      and state.refreshQuestIDs or {}
+    for rawID, value in pairs(refreshQuestIDs) do
+      local id = value == true and tonumber(rawID) or tonumber(value)
+      if id then state.refreshQuestIDs[id] = true end
+    end
+  end
   state.refreshPending = true
   if state.refreshScheduled then return true end
   state.refreshScheduled = true
   local function attempt()
     state.refreshScheduled = false
     if not state.refreshPending or not ToDo._taskListMode then return end
-    if ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering) ~= "nearest" then
+    local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+      db and db.taskListOrdering)
+    if not ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+      and ordering ~= "time" and ordering ~= "chain" then
       state.refreshPending = false
+      state.refreshReloadSources = nil
+      state.refreshCompletedQuestIDs = nil
+      state.refreshQuestIDs = nil
+      state.refreshDiagnostic = nil
       return
     end
-    if activePlannerInputSnapshotJob or ToDo._taskListTravelModelJob then
+    if activePlannerInputSnapshotJob or ToDo._taskListTravelModelJob
+      or ToDo._questProgressUpdateScheduled then
       state.refreshScheduled = true
       if ToDo.Ports.After(0.1, attempt, "nearest task-list refresh retry") == false then
         state.refreshScheduled = false
       end
       return
     end
+    local shouldReloadSources = state.refreshReloadSources ~= false
+    local acceptedQuestIDs = state.refreshCompletedQuestIDs
+    local refreshIDs = state.refreshQuestIDs
+    local trace = state.refreshDiagnostic
     state.refreshPending = false
-    local started = ToDo.LoadTaskList()
-    if started == false then
+    state.refreshReloadSources = nil
+    state.refreshCompletedQuestIDs = nil
+    state.refreshQuestIDs = nil
+    state.refreshDiagnostic = nil
+    if type(trace) == "table" then
+      trace.callbackStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+    end
+    local started, reason
+    if shouldReloadSources then
+      started, reason = ToDo.LoadTaskList()
+    elseif type(refreshIDs) == "table" and next(refreshIDs) then
+      started, reason = ToDo.RefreshNearestTaskListQuestSources(
+        refreshIDs, acceptedQuestIDs)
+      if started == false then
+        local detail = tostring(reason or "The changed quest tasks could not be refreshed.")
+        if type(ToDo.LogDiagnostic) == "function" then
+          ToDo.LogDiagnostic("Task List quest source", detail)
+        end
+        RouteBuildLog(trigger, "Could not refresh changed quest tasks: "
+          .. detail .. "; other task sources were not reloaded.")
+        SetStatus("Quest task refresh failed: " .. detail
+          .. ". Other task sources were not reloaded.")
+        return
+      end
+    else
+      started, reason =
+        ToDo.RefreshNearestTaskListFromLoadedSources(acceptedQuestIDs, trace)
+      if started == false then
+        if type(trace) == "table" and type(ToDo.LogDiagnostic) == "function" then
+          local failedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+          ToDo.LogDiagnostic("Task list ordering", string.format(
+            "Event-driven task-list refresh failed before ordering: trigger=%s queue=%.0f ms refresh=%.0f ms endToEnd=%.0f ms (%s).",
+            table.concat(trace.triggers or {}, ","),
+            math.max(0, (trace.callbackStartedAt or failedAt) - (trace.requestedAt or failedAt)),
+            math.max(0, failedAt - (trace.callbackStartedAt or failedAt)),
+            math.max(0, failedAt - (trace.requestedAt or failedAt)),
+            tostring(reason)))
+        end
+        RouteBuildLog(trigger, "Could not update the nearest task list from loaded inputs: "
+          .. tostring(reason) .. "; task sources were not reloaded.")
+        SetStatus("Task list was not refreshed from loaded data: " .. tostring(reason)
+          .. ". Reload it manually to refresh task sources.")
+        return
+      end
+    end
+    if started == false and not (type(refreshIDs) == "table" and next(refreshIDs)) then
       state.refreshPending = true
+      state.refreshReloadSources = true
+      state.refreshDiagnostic = trace
       state.refreshScheduled = true
       if ToDo.Ports.After(0.1, attempt, "nearest task-list refresh retry") == false then
         state.refreshScheduled = false
@@ -13242,16 +18971,21 @@ end
 function ToDo.RouteActionIntegration.MarkSearchLiveProgress(frame, snapshot)
   frame.goalSearchLiveInputs = snapshot
   frame.goalSearchLiveProgress = true
+  frame.goalSearchReconciledProgress = true
   if type(routeSteps.goalSearch) == "table" then
     frame.goalSearchNeedsRouteValidation = true
     local alreadyPending = routeSteps.goalSearch.validationPending == true
     routeSteps.goalSearch.exact = false
+    routeSteps.goalSearch.approximate = true
     routeSteps.goalSearch.validationPending = true
     if not alreadyPending then RenderOpenWindows() end
   end
 end
 
 function ToDo.RouteActionIntegration.ObservePlannerCharacterInput(kind)
+  if kind == "bags" and activePlannerInputSnapshotJob then
+    return false, nil, false, {}, nil
+  end
   if kind == "xp" and activePlannerInputSnapshotJob then
     local job = activePlannerInputSnapshotJob
     local xp, reason = ToDo.QuestXPProjection.FromClient(ToDo.Ports.Get("wow"))
@@ -13269,7 +19003,7 @@ function ToDo.RouteActionIntegration.ObservePlannerCharacterInput(kind)
   end
   local inputs = ToDo.RoutePlannerInputSnapshot
   local previous = inputs.Get()
-  local changed, reason, relevant, itemChanges =
+  local changed, reason, relevant, itemChanges, timings =
     ToDo.RouteActionIntegration.RefreshPlannerCharacterInput(kind)
   if changed ~= false and activePlannerInputSnapshotJob then
     activePlannerInputSnapshotJob.cancelRequested = true
@@ -13285,7 +19019,7 @@ function ToDo.RouteActionIntegration.ObservePlannerCharacterInput(kind)
     if kind == "bags" and changed == true and relevant == false and not inputs.staleReason then
       if frame.routeBuildPlannerInputs == previous then frame.routeBuildPlannerInputs = updated end
       if frame.goalSearchLiveInputs == previous then frame.goalSearchLiveInputs = updated end
-      return changed, reason, relevant, itemChanges
+      return changed, reason, relevant, itemChanges, timings
     end
     if kind == "bags" and changed == true and not inputs.staleReason
       and frame.goalSearchRevalidationReady
@@ -13303,17 +19037,20 @@ function ToDo.RouteActionIntegration.ObservePlannerCharacterInput(kind)
       end
       if not decreases then
         ToDo.RouteActionIntegration.MarkSearchLiveProgress(frame, updated)
-        return changed, reason, relevant, itemChanges
+        return changed, reason, relevant, itemChanges, timings
       end
     end
     if kind == "xp" and changed == true and not inputs.staleReason
       and type(oldXP) == "table" and type(newXP) == "table"
-      and Number(oldXP.xp) and Number(newXP.xp) and newXP.xp > oldXP.xp
-      and newXP.level == oldXP.level and newXP.maxLevel == oldXP.maxLevel
+      and Number(oldXP.xp) and Number(newXP.xp)
+      and Number(oldXP.level) and Number(newXP.level)
+      and (newXP.level > oldXP.level
+        or newXP.level == oldXP.level and newXP.xp > oldXP.xp)
+      and newXP.maxLevel == oldXP.maxLevel
       and (frame.routeBuildPlannerInputs == previous
         or frame.goalSearchLiveInputs == previous) then
       ToDo.RouteActionIntegration.MarkSearchLiveProgress(frame, updated)
-      return changed, reason, relevant, itemChanges
+      return changed, reason, relevant, itemChanges, timings
     end
     frame.goalSearchSnapshotChanged = true
     if changed == true and not inputs.staleReason
@@ -13325,8 +19062,9 @@ function ToDo.RouteActionIntegration.ObservePlannerCharacterInput(kind)
       frame.routeBuildRestartAfterReconciliation = false
       if reason then RouteBuildLog("Character state", tostring(reason)) end
     end
-    return changed, reason, relevant, itemChanges
+    return changed, reason, relevant, itemChanges, timings
   end
+  return changed, reason, relevant, itemChanges, timings
 end
 
 ToDo.HandleAddonEventNow = function(event, ...)
@@ -13356,7 +19094,10 @@ ToDo.HandleAddonEventNow = function(event, ...)
     or event == "PLAYER_ENTERING_WORLD" then
     RefreshWalkNavigation(event)
     if event == "ZONE_CHANGED_NEW_AREA" or event == "PLAYER_ENTERING_WORLD" then
-      ToDo.RequestNearestTaskListRefresh(event)
+      if event == "PLAYER_ENTERING_WORLD"
+        or db and db.taskListResortAfterMovement == true then
+        ToDo.RequestNearestTaskListRefresh(event, event ~= "ZONE_CHANGED_NEW_AREA")
+      end
     end
     if event == "PLAYER_CONTROL_GAINED" then
       interpretHook("player control restored; walk navigation refreshed")
@@ -13394,9 +19135,17 @@ ToDo.HandleAddonEventNow = function(event, ...)
   if event == "BAG_UPDATE_DELAYED" then
     HandleBankEvent(event)
     questItemKeep.HandleEvent(event)
-    local _, _, _, itemChanges =
+    if activePlannerInputSnapshotJob then
+      interpretHook("bag refresh deferred until Target Goals finish loading")
+      finishHook("bag state will refresh when Target Goals loading completes")
+      return
+    end
+    local observerStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+    local _, _, _, itemChanges, refreshTimings =
       ToDo.RouteActionIntegration.ObservePlannerCharacterInput("bags")
-    ScheduleBagItemProgressReconciliation(ToDo.RouteEventTraceState.NowMilliseconds())
+    local observerMs = ToDo.RouteEventTraceState.NowMilliseconds() - observerStartedAt
+    ScheduleBagItemProgressReconciliation(
+      ToDo.RouteEventTraceState.NowMilliseconds(), itemChanges)
     local changes = {}
     for _, change in ipairs(type(itemChanges) == "table" and itemChanges or {}) do
       if #changes == 3 then break end
@@ -13405,8 +19154,22 @@ ToDo.HandleAddonEventNow = function(event, ...)
       changes[#changes + 1] = string.format("item #%s %s",
         tostring(change.itemID), direction)
     end
-    interpretHook(#changes > 0 and table.concat(changes, ", ")
-      or "bag contents changed")
+    local message = #changes > 0 and table.concat(changes, ", ")
+      or "bag contents changed"
+    if type(refreshTimings) == "table" then
+      message = message .. string.format(
+        " [bag ms observer=%.1f capture=%.1f delta=%.1f refs=%.1f apply=%.1f publish=%.1f explorer=%.1f rows=%.1f render=%.1f]",
+        observerMs,
+        refreshTimings.captureMs or 0,
+        refreshTimings.deltaMs or 0,
+        refreshTimings.referenceMs or 0,
+        refreshTimings.applyMs or 0,
+        refreshTimings.publishMs or 0,
+        refreshTimings.explorerMs or 0,
+        refreshTimings.explorerRowsMs or 0,
+        refreshTimings.explorerRenderMs or 0)
+    end
+    interpretHook(message)
     finishHook("bag state interpreted; item-progress reconciliation scheduled")
     return
   end
@@ -13425,26 +19188,19 @@ ToDo.HandleAddonEventNow = function(event, ...)
   end
   if event == "PLAYER_STARTED_MOVING" then
     ToDo._nearestTaskListState.moving = true
-    ToDo._nearestTaskListState.refreshAfterOrdering = false
-    if type(ToDo.StartNearestTaskListEstimateRefresh) == "function" then
-      ToDo.StartNearestTaskListEstimateRefresh()
-    end
+    ToDo.CheckTaskListMovementResort()
   elseif event == "PLAYER_STOPPED_MOVING" then
     ToDo._nearestTaskListState.moving = false
-    if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
-      ToDo.StopNearestTaskListEstimateRefresh()
-    end
-    if ToDo._taskListMode
-      and ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering) == "nearest" then
-      if ToDo._taskListOrderingJob then
-        ToDo._nearestTaskListState.refreshAfterOrdering = true
-      elseif not activePlannerInputSnapshotJob and not ToDo._taskListTravelModelJob
-        and type(ToDo._taskListSourceTasks) == "table" then
-        ToDo.SetTaskListOrdering("nearest", true)
-      end
-    end
+    ToDo.StopTaskListMovementResortCheck()
+    ToDo.CheckTaskListMovementResort()
   end
   local eventStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+  local eventPhaseTimings = {}
+  local function recordEventPhase(name, startedAt)
+    local elapsed = math.max(0,
+      ToDo.RouteEventTraceState.NowMilliseconds() - startedAt)
+    eventPhaseTimings[name] = (eventPhaseTimings[name] or 0) + elapsed
+  end
   if hearthstoneUsed and windows.frame and windows.frame.buildingRoute
     and (windows.frame.goalSearchActive or windows.frame.goalRouteBuild) then
     windows.frame.goalSearchSnapshotChanged = true
@@ -13481,7 +19237,10 @@ ToDo.HandleAddonEventNow = function(event, ...)
         -- collection. Avoid doing that expensive scan while the addon loads.
         local loaded, reason = masterCatalog.Initialize(true)
         if not loaded then
-          SetStatus("Master catalog load failed: " .. tostring(reason))
+          local logged = type(ToDo.LogDiagnostic) == "function"
+            and ToDo.LogDiagnostic("Master catalog load error", tostring(reason)) ~= false
+          SetStatus(logged and "Master catalog load failed. See /todotracker log."
+            or "Master catalog load failed; diagnostic logging is unavailable.")
         end
       end
     end
@@ -13522,12 +19281,19 @@ ToDo.HandleAddonEventNow = function(event, ...)
       ToDo.AddonEventLog.AttachExisting()
       local masterCatalog = ToDo.MasterDataCatalog
       if type(masterCatalog) == "table" and type(masterCatalog.Initialize) == "function" then
-        masterCatalog.Initialize()
+        local loaded, reason = masterCatalog.Initialize()
+        if not loaded then
+          local logged = type(ToDo.LogDiagnostic) == "function"
+            and ToDo.LogDiagnostic("Master catalog load error", tostring(reason)) ~= false
+          SetStatus(logged and "Master catalog load failed. See /todotracker log."
+            or "Master catalog load failed; diagnostic logging is unavailable.")
+        end
       end
     end
     local questLogStateChanged, questLogDiff
     local routeActionHandled = false
     local routeActionNeedsRefresh = false
+    local taskListProgressUpdated = false
     local hearthstoneDestinationChanged = false
     local inventoryChanges, inventoryError
     if event == "BAG_UPDATE_DELAYED"
@@ -13576,8 +19342,16 @@ ToDo.HandleAddonEventNow = function(event, ...)
       end
     end
     if levelChanged then
-      ToDo.RouteActionIntegration.InvalidateActiveSearch(
-        "The player level changed; reload Target Goals to refresh the planning window.", event)
+      local frame = windows.frame
+      local continued = frame and frame.buildingRoute
+        and (frame.goalSearchActive or frame.goalRouteBuild)
+        and ToDo.RouteActionIntegration.ObservePlannerCharacterInput("xp") == true
+        and frame.goalSearchLiveInputs == ToDo.RoutePlannerInputSnapshot.Get()
+        and not frame.goalSearchSnapshotChanged
+      if not continued then
+        ToDo.RouteActionIntegration.InvalidateActiveSearch(
+          "The player level changed; reload Target Goals to refresh the planning window.", event)
+      end
       ToDo.RouteStaleness.UpdateTaskExplorer()
       routeActionHandled =
         ToDo.RouteActionIntegration.ReconcileAvailableQuestCoverage(event, {
@@ -13592,7 +19366,9 @@ ToDo.HandleAddonEventNow = function(event, ...)
       or event == "QUEST_ACCEPTED" or event == "QUEST_TURNED_IN"
       or checkingWorld then
       local questError
+      local questStateStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
       questLogStateChanged, questLogDiff, questError = RecordQuestLogState(event, false, event, name)
+      recordEventPhase("questState", questStateStartedAt)
       if event == "PLAYER_ENTERING_WORLD" and questError then
         ToDo.RouteActionIntegration.InvalidateActiveSearch(
           "Could not compare the quest log after entering the world: " .. tostring(questError), event)
@@ -13642,8 +19418,8 @@ ToDo.HandleAddonEventNow = function(event, ...)
       and not (questLogStateTracker.snapshot
         and questLogStateTracker.snapshot[tonumber(name)]) then
       for _, step in ipairs(routeSteps) do
-        if (step.kind == "turnin" or step.kind == "bookTurnIn")
-          and tonumber(step.questID or step.bookQuestID) == tonumber(name) then
+        if step.kind == "turnin"
+          and tonumber(step.questID) == tonumber(name) then
           local message = "Quest #" .. tostring(name)
             .. " turn-in could not be confirmed from the quest log."
           ToDo.RoutePlannerInputSnapshot.MarkStale(message .. " Reload Target Goals.")
@@ -13667,8 +19443,10 @@ ToDo.HandleAddonEventNow = function(event, ...)
           or frame.routeBuildRestartAfterReconciliation)
         and type(snapshot) == "table" and not inputs.staleReason then
         local confirmation = ToDo.RouteActionConfirmation
+        local taskListSourceTasks = ToDo._taskListMode == true
+          and ToDo._taskListSourceTasks or nil
         local expected = confirmation.IsExpectedPlannerQuestChange(
-          snapshot, event, name, questLogDiff)
+          snapshot, event, name, questLogDiff, taskListSourceTasks)
         if not expected and event ~= "QUEST_TURNED_IN"
           and not next(questLogDiff.addedQuestIDs or {})
           and next(questLogDiff.removedQuestIDs or {}) then
@@ -13697,7 +19475,8 @@ ToDo.HandleAddonEventNow = function(event, ...)
           end
         end
         local pendingTurnIn = confirmation.IsPendingPlannerTurnInProgress(
-          snapshot, questLogDiff, questLogStateTracker.pendingTurnIns)
+          snapshot, questLogDiff, questLogStateTracker.pendingTurnIns,
+          taskListSourceTasks)
         if expected or pendingTurnIn then
           questRevision, expectedQuestChange = inputs.revision or 0, questLogDiff
           continuingProgress = frame.goalSearchRevalidationReady
@@ -13710,6 +19489,7 @@ ToDo.HandleAddonEventNow = function(event, ...)
     routeSignatureBeforeEvent = not taxiCapturePending
       and ToDo.RouteEventTraceState.RouteSignature(routeSteps) or nil
     if questLogStateChanged and questLogDiff then
+      local questReconcileStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
       local confirmed = event ~= "QUEST_TURNED_IN"
         and questLogDiff.confirmedTurnInQuestIDs
       if type(confirmed) == "table" and next(confirmed) then
@@ -13731,22 +19511,26 @@ ToDo.HandleAddonEventNow = function(event, ...)
             changedQuestIDs = { [questID] = true },
             quests = { [questID] = questLogDiff.quests[questID] }, objectives = {},
           }
-          local handled, needsRefresh = ToDo.RouteActionIntegration.ReconcileQuest(
+          local handled, needsRefresh, _, taskListUpdated =
+            ToDo.RouteActionIntegration.ReconcileQuest(
             "QUEST_TURNED_IN", questID, turnInDiff)
           routeActionHandled = handled or routeActionHandled
           routeActionNeedsRefresh = needsRefresh or routeActionNeedsRefresh
+          taskListProgressUpdated = taskListUpdated == true or taskListProgressUpdated
         end
         questLogDiff = remainingDiff
       end
-      local handled, needsRefresh = ToDo.RouteActionIntegration.ReconcileQuest(
-        event, name, questLogDiff)
+      local handled, needsRefresh, _, taskListUpdated =
+        ToDo.RouteActionIntegration.ReconcileQuest(event, name, questLogDiff)
       routeActionHandled = handled or routeActionHandled
       routeActionNeedsRefresh = needsRefresh or routeActionNeedsRefresh
+      taskListProgressUpdated = taskListUpdated == true or taskListProgressUpdated
       local routeChangedDuringBuild = routeBuildLifecycle:MarkRouteChangedDuringBuild(windows.frame,
         routeSignatureBeforeEvent, ToDo.RouteEventTraceState.RouteSignature(routeSteps))
       if routeActionHandled or routeChangedDuringBuild then
         RememberRouteForBuildRecovery(true)
       end
+      recordEventPhase("questReconcile", questReconcileStartedAt)
     end
     if continuingProgress or cancelledQuestBuild and cancelledQuestBuild.buildingRoute then
       local inputs = ToDo.RoutePlannerInputSnapshot
@@ -13776,7 +19560,9 @@ ToDo.HandleAddonEventNow = function(event, ...)
           end
         end
       end
-      if continuingProgress and reconciled and windows.frame.buildingRoute then
+      if continuingProgress and ToDo._questProgressUpdateScheduled then
+        -- Deferred snapshot reconciliation will resume the live search.
+      elseif continuingProgress and reconciled and windows.frame.buildingRoute then
         ToDo.RouteActionIntegration.MarkSearchLiveProgress(windows.frame, snapshot)
       else
         if continuingProgress then cancelledQuestBuild = CancelRouteBuildForQuestStateChange(event) end
@@ -13788,8 +19574,56 @@ ToDo.HandleAddonEventNow = function(event, ...)
         end
       end
     end
-    if questLogStateChanged then
-      ToDo.RequestNearestTaskListRefresh(event)
+    local taskListRefreshScheduled = false
+    local taskListOrdering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+      db and db.taskListOrdering)
+    if questLogStateChanged and ToDo.RouteEventPolicy.QuestDiffRequiresTaskListReordering(
+        questLogDiff, taskListOrdering) then
+      local taskListRefreshStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+      local addedOrRemoved = questLogDiff
+        and (next(questLogDiff.addedQuestIDs or {})
+          or next(questLogDiff.removedQuestIDs or {}))
+      if ToDo.RouteSettings.IsTravelTaskListOrdering(taskListOrdering) then
+        local changedQuestIDs = {}
+        for rawID in pairs(type(questLogDiff) == "table" and questLogDiff.quests or {}) do
+          local id = tonumber(rawID)
+          if id then changedQuestIDs[id] = true end
+        end
+        for _, changedIDs in ipairs({
+            type(questLogDiff) == "table" and questLogDiff.addedQuestIDs or {},
+            type(questLogDiff) == "table" and questLogDiff.removedQuestIDs or {},
+          }) do
+          for rawID in pairs(changedIDs) do
+            local id = tonumber(rawID)
+            if id then changedQuestIDs[id] = true end
+          end
+        end
+        for _, change in ipairs(type(questLogDiff) == "table"
+            and questLogDiff.objectives or {}) do
+          local id = type(change) == "table" and tonumber(change.questID)
+          if id then changedQuestIDs[id] = true end
+        end
+        if addedOrRemoved
+          or ToDo.RouteEventPolicy.QuestDiffRequiresTaskSourceRefresh(questLogDiff) then
+          taskListRefreshScheduled =
+            ToDo.RequestNearestTaskListRefresh(
+              event, false, questLogDiff.addedQuestIDs, changedQuestIDs) == true
+        else
+          local repositioned, repositionError =
+            ToDo.RepositionTaskListQuests(changedQuestIDs)
+          taskListProgressUpdated = repositioned == true or taskListProgressUpdated
+          if not repositioned then
+            RouteBuildLog(event, "Could not reposition changed quest tasks: "
+              .. tostring(repositionError))
+            SetStatus("Quest progress updated, but its Task List position was not refreshed: "
+              .. tostring(repositionError))
+          end
+        end
+      else
+        taskListRefreshScheduled = ToDo.RequestNearestTaskListRefresh(event, false,
+          questLogDiff and questLogDiff.addedQuestIDs) == true
+      end
+      recordEventPhase("taskListSchedule", taskListRefreshStartedAt)
     end
     if event == "QUEST_TURNED_IN" and not routeActionHandled then
       RenderOpenWindows()
@@ -13863,6 +19697,7 @@ ToDo.HandleAddonEventNow = function(event, ...)
               if frame.routeBuildPendingForCombat then
                 local forceRebuild = frame.routeBuildPendingForce == true
                 local trigger = frame.routeBuildPendingTrigger
+                local taskListPath = frame.routeBuildPendingTaskListPath == true
                 frame.routeBuildPendingForCombat = nil
                 frame.routeBuildPendingForce = nil
                 frame.routeBuildPendingTrigger = nil
@@ -13870,11 +19705,14 @@ ToDo.HandleAddonEventNow = function(event, ...)
                   frame.routeBuildPendingManual = nil
                   local inputs = frame.routeBuildPendingPlannerInputs
                   frame.routeBuildPendingPlannerInputs = nil
+                  frame.routeBuildPendingTaskListPath = nil
                   if inputs then
-                    local started, reason = ToDo.RouteAnalysis.BuildRoute(inputs)
+                    local started, reason =
+                      ToDo.RouteAnalysis.BuildRoute(inputs, taskListPath)
                     if not started then SetStatus(tostring(reason)) end
                   else
-                    BuildRoute(false, nil, trigger or "Manual build")
+                    BuildRoute(false, nil, trigger or "Manual build", nil,
+                      taskListPath)
                   end
                 elseif ToDo.RouteAutoRebuild.CanRun() then
                   BuildRoute(true, forceRebuild, trigger)
@@ -13905,7 +19743,22 @@ ToDo.HandleAddonEventNow = function(event, ...)
       eventStateChanged = hearthstoneDestinationChanged
     end
     local eventDecision = ToDo.RouteEventPolicy.Decide(
-      event, eventRefreshEnabled, eventStateChanged, questLogDiff)
+      event, eventRefreshEnabled, eventStateChanged, questLogDiff,
+      routeActionHandled and not routeActionNeedsRefresh)
+    local eventSourceRefreshes = eventDecision.sourceRefreshes
+    local requiresOtherSourceRefresh = type(eventSourceRefreshes) == "table"
+      and eventSourceRefreshes.availableQuests == true
+    local localizedTaskListRefresh = ToDo._taskListMode == true
+      and ToDo._taskListPathActive ~= true
+      and ToDo.RouteSettings.IsTravelTaskListOrdering(
+        ToDo.RouteSettings.NormalizeTaskListOrdering(db and db.taskListOrdering))
+      and questLogStateChanged == true and taskListRefreshScheduled == true
+      and not requiresOtherSourceRefresh
+    if localizedTaskListRefresh then
+      eventDecision = { needsEvaluation = false, sourceRefreshes = {} }
+      RouteBuildLog("Route event response",
+        "Skipped full source evaluation; the changed quest was refreshed in the nearest Task List.")
+    end
     local eventRefreshSources = eventDecision.sourceRefreshes
     local eventRefreshAllowed = eventDecision.needsEvaluation
     if eventRefreshAllowed then
@@ -13923,9 +19776,13 @@ ToDo.HandleAddonEventNow = function(event, ...)
     local trace =     ToDo.RouteEventTraceState.NewRouteEventTrace(event, eventStartedAt,
       eventStateChanged,
       questLogDiff, inventoryChanges, inventoryError, spellID, traceSources)
+    trace.taskListRefresh = taskListRefreshScheduled
+    trace.taskListAction = taskListRefreshScheduled and "refresh scheduled"
+      or taskListProgressUpdated and "progress updated in place" or nil
+    trace.phases = eventPhaseTimings
     local routeEventTraceRelevant =
       ToDo.RouteEventDiagnostics.ShouldTraceEvent(
-        event, hearthstoneUsed, false)
+        event, hearthstoneUsed)
 
     local sourceRefreshRequested = (not routeActionHandled or routeActionNeedsRefresh)
       and (eventRefreshAllowed
@@ -14014,6 +19871,7 @@ if ToDo.AttachPlannerWindows then
     BuildRoute = BuildRoute,
     LoadTaskList = ToDo.LoadTaskList,
     SetTaskListOrdering = ToDo.SetTaskListOrdering,
+    StartTaskListEstimateRefresh = ToDo.StartNearestTaskListEstimateRefresh,
     StepLocation = StepLocation,
     RenderOpenWindows = RenderOpenWindows,
     StartSourceTaskCountRefresh = StartSourceTaskCountRefresh,

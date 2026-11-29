@@ -3,7 +3,7 @@
 ## Project layout
 
 - `core/` is the shared, runner-agnostic Lua library: state transitions
-  (ActionState), goal/action components, the goal planner, quest/book/skill
+  (ActionState), goal/action components, the goal planner, quest/skill
   task sources, the master-data catalog, travel-time model, and the
   integration ports.
 - `game/` is in-game-only code: addon UI and route orchestration
@@ -108,15 +108,42 @@
 - Reuse one `planner_service` Runtime for related probes so QuestieDB and
   MapWise initialization is not repeated. Avoid full-plan builds unless the
   candidate and task snapshots do not explain the behavior.
+- When diagnosing long Task List ordering, identify the active progress stage.
+  `collecting source point` and `checking drop target` are direct item-source
+  estimation, before crafting alternatives are evaluated; missing recipe data
+  does not explain time spent in those stages. The named-state Task List profile
+  currently does not seed the export's root-level `recipeCatalog`,
+  `knownRecipes`, or `professions`, so verify those inputs before using that
+  profile to draw conclusions about crafting alternatives. Recipe definitions
+  are captured from `C_TradeSkillUI` when a profession window is opened.
 
 ## Tests and existing project workflow
 
-- Before changing test behavior or fixtures, read [tests/README.md](tests/README.md).
-  Lua 5.1 is installed in the development environment. Prefer running focused
-  Lua tests and syntax checks directly with `lua`/`luac` where practical.
-  `lua tests\run_lua.lua` runs the integrated QuestieDB/CBOR and offline
-  planner-service coverage. Prefer the existing FakeWoW client and focused Lua
-  specs; do not introduce a separate test framework.
+- Follow [tests/README.md](tests/README.md) and the
+  [testing and diagnostics skill](.github/skills/testing-diagnostics/SKILL.md).
+  Lua 5.1 is installed. `lua tests\run_lua.lua` is the fast default FakeWoW/unit
+  regression suite; use an exact test-name filter while iterating. It must not
+  load the real QuestieDB/MapWise catalogs, run a broad production plan, or
+  benchmark planner performance.
+- Run `lua tests\run_lua.lua --integration` only when real catalog or offline
+  service integration is relevant. Use `--quest-tasks [IDs]` for focused
+  Questie-backed task diagnostics; `--quest-task-coverage` is a broad audit,
+  not a routine regression command. Keep planner performance experiments in
+  their separate opt-in benchmark workflows.
+- Do not add automated tests for human-visible interface behavior such as
+  layout, rendering, labels, or click/scroll interaction. Ask for or perform
+  manual inspection in the actual browser/WoW UI. Continue to unit-test the
+  underlying state, data, and planning behavior independently of presentation.
+- Before extending behavior, clarify the intended outcome and inspect whether
+  existing ownership boundaries or abstractions are wrong. Prefer a focused
+  failing regression, a small fix, and in-scope refactoring over layering on
+  another workaround. Use the existing FakeWoW client and Lua harness; do not
+  introduce another test framework.
+- For planner-search performance changes, follow
+  [.github/skills/planner-search-research/SKILL.md](.github/skills/planner-search-research/SKILL.md)
+  and update [tests/PLANNER_SEARCH_RESEARCH.md](tests/PLANNER_SEARCH_RESEARCH.md).
+  Keep benchmark workloads comparable and append raw results through the
+  benchmark harness rather than replacing prior records.
 - Keep changes surgical and preserve the addon’s established source, cache,
   and client-port boundaries. When moving flight code into `Taxi/`, update
   addon load order and the corresponding tests/fakes along with the code.
@@ -137,6 +164,11 @@
   architecture choices could materially change the implementation. Confirm
   alignment before making consequential assumptions; do not treat asking as a
   blocker or wait until implementation is complete.
+- For bug reports, trace the full data and event path to find why the invalid
+  state was produced, including the relevant ownership boundaries, caches,
+  snapshots, and consumers. Review whether the architecture or state transition
+  is wrong before adding defensive checks, deduplication, or other symptom
+  workarounds. Fix the underlying cause and add a regression at that boundary.
 
 ## Simplification and acceptance criteria
 

@@ -4,9 +4,10 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 class Element {
-  constructor(value = "") { this.value = value; this.children = []; this.listeners = {}; this.checked = true; this.dataset = {}; this.style = {}; }
+  constructor(value = "") { this.value = value; this.tagName = value; this.children = []; this.listeners = {}; this.checked = true; this.dataset = {}; this.style = {}; }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return (this.text || "") + this.children.map(child => child.textContent).join(" "); }
+  setAttribute(name, value) { this.attributes ||= {}; this.attributes[name] = String(value); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.text = ""; this.children = children; }
   addEventListener(name, fn) { this.listeners[name] = fn; }
@@ -17,16 +18,23 @@ async function main() {
   const html = fs.readFileSync(path.join(__dirname, "..", "offline", "world_map.html"), "utf8");
   const elements = Object.fromEntries(["map", "filters", "min", "max", "unknown", "world",
     "search", "reset", "status", "details", "hover", "hover-area", "color-mode", "level-legend",
-    "walk-network", "network-legend", "time-legend", "cluster-legend", "route-overlay", "include-pvp"]
+    "walk-network", "network-legend", "time-legend", "cluster-legend", "route-overlay", "include-pvp",
+    "route-radius", "route-radius-value", "route-center-pick", "route-center-clear", "route-center-status",
+    "radius-overlay", "route-crossing-legend", "route-analysis-status", "route-results-body",
+    "zone-graph-search", "zone-quest-export", "zone-graph-status", "zone-graph-legend",
+    "zone-level-min", "zone-level-max", "zone-level-bar", "zone-graph", "zone-quest-list-body",
+    "zone-graph-tooltip"]
     .map(id => [id, new Element()]));
   elements.min.value = html.match(/id="min"[^>]*value="([^"]+)"/)[1];
   elements.max.value = html.match(/id="max"[^>]*value="([^"]+)"/)[1];
+  elements["route-radius"].value = html.match(/id="route-radius"[^>]*value="([^"]+)"/)[1];
+  elements["route-radius-value"].textContent = html.match(/id="route-radius-value"[^>]*>([^<]+)</)[1];
   elements.unknown.checked = true;
   elements["walk-network"].checked = false;
   elements["include-pvp"].checked = false;
   elements["color-mode"].value = "type";
   const kinds = ["pickup", "turnin", "objective"].map(kind => new Element(kind));
-  const pickupSources = ["npc", "mobItem", "object", "objectItem", "vendorItem", "book", "other"]
+  const pickupSources = ["npc", "mobItem", "object", "objectItem", "vendorItem", "other"]
     .map(kind => new Element(kind));
   elements.map.getBoundingClientRect = () => ({ width: 1000, height: 600, left: 0, top: 0 });
   elements.map.clientWidth = 998; elements.map.clientHeight = 598;
@@ -34,6 +42,7 @@ async function main() {
   elements.map.setPointerCapture = () => {};
   const markers = [], networkDots = [], networkLines = [];
   const routeStrokes = [];
+  const radiusStrokes = [], radiusLines = [];
   let start, mapBounds;
   elements.map.getContext = () => ({
     clearRect() { markers.length = 0; networkDots.length = 0; networkLines.length = 0; },
@@ -54,9 +63,25 @@ async function main() {
     lineTo(x, y) { routePath.push(["line", x, y]); },
     stroke() { routePath.color = this.strokeStyle; routeStrokes.push(routePath); },
   });
+  let radiusPath;
+  elements["radius-overlay"].getContext = () => ({
+    clearRect() { radiusStrokes.length = 0; radiusLines.length = 0; },
+    beginPath() { radiusPath = { points: [] }; },
+    moveTo(x, y) { radiusPath.points.push(["move", x, y]); },
+    lineTo(x, y) { radiusPath.points.push(["line", x, y]); },
+    ellipse(x, y, radiusX, radiusY) { Object.assign(radiusPath, { x, y, radiusX, radiusY }); },
+    fill() {},
+    setLineDash(dash) { this.lineDash = dash; },
+    stroke() {
+      radiusPath.dash = this.lineDash;
+      if (radiusPath.radiusX != null) radiusStrokes.push(radiusPath);
+      else radiusLines.push({ ...radiusPath, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
+    },
+  });
   const document = {
     getElementById: id => elements[id],
     createElement: () => new Element(),
+    createElementNS: (_, name) => new Element(name),
     querySelectorAll: selector => {
       if (selector === ".kind:checked") return kinds.filter(e => e.checked);
       if (selector === ".kind") return kinds;
@@ -71,6 +96,7 @@ async function main() {
       { mapID: 1429, name: "Elwynn Forest", points: [[0.15, 0.15], [0.25, 0.15], [0.25, 0.25], [0.15, 0.25]] },
     ], walkNetwork: { nodes: [0.5, 0.5, 0.7, 0.5], edges: [1, 2, 100], baseSpeed: 7 } },
     { id: "Kalimdor", aspect: 1, boundaries: [] }],
+    zoneNames: { "1429": "Elwynn Forest" },
     tasks: [
       { questID: 6, title: "Garrick", kind: "pickup", label: "pickup", questLevel: 4, requiredLevel: 2, travelSeconds: 300, activitySeconds: 600, completionSeconds: 900, completionApproximate: true,
         points: [["Azeroth", 0.5, 0.5, 1429, 50, 50, "Marshal", "QuestieDB: NPC (#10)"]] },
@@ -100,7 +126,7 @@ async function main() {
   };
   let request;
   const context = vm.createContext({
-    document, window: { addEventListener() {} },
+    document, window: { addEventListener(name, fn) { this.listeners ||= {}; this.listeners[name] = fn; } },
     fetch: async (url, options) => {
       request = { url, body: JSON.parse(options.body) };
       return { ok: true, json: async () => ({
@@ -111,7 +137,11 @@ async function main() {
       }) };
     },
   });
+  const routeCrossings = fs.readFileSync(path.join(__dirname, "..", "offline", "route_crossings.js"), "utf8");
+  vm.runInContext(routeCrossings, context);
   assert.match(html, /Level 1<\/span>.*Level 62\+<\/span>/);
+  assert.match(html, /<script src="\/route_crossings\.js"><\/script>/);
+  assert.match(html, /id="route-radius" type="range"/);
   for (const source of pickupSources) {
     assert.match(html, new RegExp(`class="pickup-source"[^>]*value="${source.value}"[^>]*checked`));
   }
@@ -158,6 +188,7 @@ async function main() {
   assert.equal(routeStrokes.length, 2, "duplicate hits from one quest draw its itinerary once");
   assert.equal(routeStrokes[0].color, routeStrokes[1].color, "one quest uses one arrow color");
   assert.equal(elements.hover.children[0].style.color, routeStrokes[0].color);
+  const firstQuestColor = routeStrokes[0].color;
   assert.match(elements.hover.children[0].textContent, /Garrick \(#6\)/);
   assert.deepEqual(routeStrokes[0].slice(0, 2), [["move", 442, 242], ["line", 500, 358]]);
   assert.deepEqual(routeStrokes[1].slice(0, 2), [["move", 500, 358], ["line", 616, 300]]);
@@ -167,7 +198,11 @@ async function main() {
   assert.equal(routeStrokes.length, 0, "unknown quest draws no invented itinerary");
   elements.map.listeners.pointermove({ clientX: 616, clientY: 300 });
   assert.equal(routeStrokes.length, 1, "hovering another quest shows only its itinerary");
+  const standaloneQuestColor = routeStrokes[0].color;
+  assert.notEqual(standaloneQuestColor, firstQuestColor, "unlinked quests have distinct colors");
   assert.deepEqual(routeStrokes[0].slice(0, 2), [["move", 616, 300], ["line", 674, 300]]);
+  elements.map.listeners.pointermove({ clientX: 500, clientY: 300 });
+  assert.equal(routeStrokes[0].color, firstQuestColor, "quest colors stay stable when the hover target changes");
   elements["color-mode"].value = "type"; elements["color-mode"].listeners.change();
   assert.equal(networkDots.length, 0, "network is off by default");
   elements["walk-network"].checked = true; elements["walk-network"].listeners.change();
@@ -315,10 +350,21 @@ async function main() {
     "connector ends at the next quest's pickup");
   assert.equal(new Set(routeStrokes.map(stroke => stroke.color)).size, 2,
     "hovered quests in one chain and out-of-range stages share a color");
-  assert.equal(elements.hover.children[0].style.color, elements.hover.children[1].style.color);
-  assert.notEqual(elements.hover.children[0].style.color, elements.hover.children[2].style.color);
-  assert.equal(elements.hover.children[0].style.color, elements.hover.children[3].style.color,
-    "a hovered unmapped stage still highlights its mapped chain");
+  assert.equal(elements.hover.children.length, 2, "legend has one entry per linked group");
+  assert.match(elements.hover.children[0].textContent, /Linked group #6 \(3\/4 mapped\)/);
+  assert.match(elements.hover.children[1].textContent, /Linked group #8 \(2\/2 mapped\)/);
+  const firstChainColor = elements.hover.children[0].style.color;
+  const secondChainColor = elements.hover.children[1].style.color;
+  assert.equal(firstChainColor, routeStrokes[0].color, "all stages of a chain share its stable color");
+  assert.notEqual(firstChainColor, secondChainColor, "different chains have distinct colors");
+  elements.map.listeners.pointermove({
+    clientX: mapBounds.x + mapBounds.width * 0.8,
+    clientY: mapBounds.y + mapBounds.height * 0.5,
+  });
+  assert.equal(routeStrokes[0].color, secondChainColor, "a chain keeps its color when hovered elsewhere");
+  elements.map.listeners.pointermove({ clientX: 500, clientY: 300 });
+  assert.equal(elements.hover.children[0].style.color, firstChainColor);
+  assert.equal(elements.hover.children[1].style.color, secondChainColor);
   assert.match(elements.hover.textContent, /3\/4 mapped; 1 excluded/);
   assert.match(elements.hover.textContent, /Branches may be alternatives/);
   assert.match(elements.hover.textContent, /1 hovered quest\(s\) have no estimated itinerary/);
@@ -417,10 +463,8 @@ async function main() {
   assert.match(detailText, /Source: QuestieDB: item Page \(#83\) from container item Lockbox/);
 
   const mobContainer = "QuestieDB: item Page (#83) from container item Lockbox (#84) from NPC drop (#44)";
-  const book = "OneForAll: library book coordinates";
   fixture.sourceInfo[mobContainer] = { entityKind: "npc", entityID: 44, relation: "NPC drop",
     items: [{ id: 83, name: "Page" }, { id: 84, name: "Lockbox" }] };
-  fixture.sourceInfo[book] = { entityKind: "book" };
   fixture.tasks.push({
     questID: 60, title: "Filter pickup sources", kind: "pickup", label: "pickup", questLevel: 4,
     points: [
@@ -430,7 +474,6 @@ async function main() {
       ["Azeroth", 0.7, 0.5, 1429, 70, 50, "Chest", object],
       ["Azeroth", 0.8, 0.5, 1429, 80, 50, "Chest", nested],
       ["Azeroth", 0.3, 0.5, 1429, 30, 50, "Salma", vendor],
-      ["Azeroth", 0.4, 0.5, 1429, 40, 50, "Library", book],
       ["Azeroth", 0.6, 0.5, 1429, 60, 50, "", "Unknown source"],
     ],
   }, {
@@ -445,12 +488,12 @@ async function main() {
   elements["walk-network"].checked = false;
   elements.filters.listeners.submit({ preventDefault() {} });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(markers.length, 10, "all pickup sources are visible by default");
+  assert.equal(markers.length, 9, "all pickup sources are visible by default");
   pickupSources.forEach(source => { source.checked = false; });
   pickupSources[0].listeners.change();
   assert.equal(markers.length, 2, "pickup filters leave objectives and turn-ins visible");
   for (const [source, pickupCount] of [["npc", 1], ["mobItem", 2], ["object", 1],
-    ["objectItem", 1], ["vendorItem", 1], ["book", 1], ["other", 1]]) {
+    ["objectItem", 1], ["vendorItem", 1], ["other", 1]]) {
     const option = pickupSources.find(entry => entry.value === source);
     option.checked = true; option.listeners.change();
     assert.equal(markers.length, 2 + pickupCount, `${source} shows only its pickup locations`);
@@ -479,9 +522,137 @@ async function main() {
   pickupSources.forEach(source => { source.checked = true; });
   elements.filters.listeners.submit({ preventDefault() {} });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(markers.length, 10, "older responses retain pickups as unknown sources");
+  assert.equal(markers.length, 10,
+    `older responses retain pickups as unknown sources: ${elements.status.textContent}`);
   assert.match(elements.status.textContent, /Entity details unavailable; restart the server/);
   fixture.sourceInfo = savedSources;
+  fixture.maps[0].worldBounds = [2000, 0, 1000, 0];
+
+  fixture.tasks.push(
+    { questID: 100, title: "Boundary route", kind: "pickup", label: "pickup", questLevel: 4,
+      points: [["Azeroth", 0.3, 0.5, 1429, 30, 50, "Outside pickup"]] },
+    { questID: 100, title: "Boundary route", kind: "objective", label: "objective", questLevel: 4,
+      points: [["Azeroth", 0.5, 0.55, 1429, 50, 55, "Inside objective"]] },
+    { questID: 100, title: "Boundary route", kind: "turnin", label: "turnin", questLevel: 4,
+      points: [["Azeroth", 0.2, 0.5, 1429, 20, 50, "Outside hand-in"]] },
+  );
+  fixture.travelPaths = {
+    "100": [["Azeroth", 0.3, 0.5], ["Azeroth", 0.5, 0.55], ["Azeroth", 0.2, 0.5]],
+  };
+  for (const [questID, questLevel, outsideX] of [[101, 8, 0.25], [102, 9, 0.2]]) {
+    fixture.tasks.push(
+      { questID, title: `Boundary route ${questID}`, kind: "pickup", label: "pickup", questLevel,
+        points: [["Azeroth", outsideX, 0.5, 1429, outsideX * 100, 50, "Outside pickup"]] },
+      { questID, title: `Boundary route ${questID}`, kind: "objective", label: "objective", questLevel,
+        points: [["Azeroth", 0.5, 0.55, 1429, 50, 55, "Inside objective"]] },
+      { questID, title: `Boundary route ${questID}`, kind: "turnin", label: "turnin", questLevel,
+        points: [["Azeroth", 0.1, 0.5, 1429, 10, 50, "Outside hand-in"]] },
+    );
+    fixture.travelPaths[String(questID)] = [
+      ["Azeroth", outsideX, 0.5], ["Azeroth", 0.5, 0.55], ["Azeroth", 0.1, 0.5],
+    ];
+  }
+  elements.search.value = "";
+  elements.min.value = "1"; elements.max.value = "100"; elements.unknown.checked = true;
+  elements.world.value = "Azeroth";
+  elements.reset.listeners.click();
+  elements.filters.listeners.submit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  elements["route-center-pick"].listeners.click();
+  assert.equal(elements["route-center-pick"].attributes["aria-pressed"], "true");
+  assert.match(elements["route-center-status"].textContent, /Move over the map to preview the radius/);
+  const centerX = mapBounds.x + mapBounds.width / 2;
+  const centerY = mapBounds.y + mapBounds.height / 2;
+  const previewX = mapBounds.x + mapBounds.width * 0.35;
+  const previewY = mapBounds.y + mapBounds.height * 0.65;
+  elements.map.listeners.pointermove({ clientX: previewX, clientY: previewY });
+  assert.equal(radiusStrokes.length, 1, "center cursor previews the radius circle");
+  assert.equal(radiusStrokes[0].x, previewX, "preview follows horizontal cursor position");
+  assert.equal(radiusStrokes[0].y, previewY, "preview follows vertical cursor position");
+  assert.equal(radiusStrokes[0].radiusX, 100 * mapBounds.width / 2000);
+  assert.equal(radiusStrokes[0].radiusY, 100 * mapBounds.height / 1000);
+  assert.equal(elements.hover.hidden, true, "center cursor hides marker tooltips over the radius preview");
+  elements.map.listeners.pointermove({ clientX: centerX, clientY: centerY });
+  elements.map.listeners.pointerdown({ clientX: centerX, clientY: centerY, pointerId: 2 });
+  elements.map.listeners.pointerup({ clientX: centerX, clientY: centerY });
+  assert.equal(elements["route-center-pick"].attributes["aria-pressed"], "true",
+    "center cursor remains active to reposition the circle");
+  assert.equal(elements["route-results-body"].children.length, 6);
+  assert.match(elements["route-results-body"].textContent,
+    /→ Into circle 100 4 Pickup: Outside pickup \(Map 1429: 30\.00, 50\.00\) Objective: Inside objective/);
+  assert.match(elements["route-results-body"].textContent,
+    /→ Out of circle 100 4 Objective: Inside objective \(Map 1429: 50\.00, 55\.00\) Hand-in: Outside hand-in/);
+  assert.match(elements["route-analysis-status"].textContent, /3 into and 3 out of the circle/);
+  const crossingLegend = elements["route-crossing-legend"];
+  assert.equal(crossingLegend.hidden, false);
+  assert.equal(crossingLegend.children.length, 2);
+  assert.match(crossingLegend.textContent, /Levels 4–8\s+Levels 9–13/);
+  const arrowColorForOutside = outsideX => radiusLines.find(line =>
+    line.strokeStyle !== "#10212c" && line.points[0]?.[1] === mapBounds.x + outsideX * mapBounds.width
+  )?.strokeStyle;
+  assert.equal(arrowColorForOutside(0.3), arrowColorForOutside(0.25),
+    "levels four and eight share the first five-level color bin");
+  assert.notEqual(arrowColorForOutside(0.25), arrowColorForOutside(0.2),
+    "level nine uses the next color bin");
+  const outsidePixel = [mapBounds.x + 0.3 * mapBounds.width, mapBounds.y + 0.5 * mapBounds.height];
+  const insidePixel = [mapBounds.x + 0.5 * mapBounds.width, mapBounds.y + 0.55 * mapBounds.height];
+  assert.ok(radiusLines.some(line => line.points.some(([kind, x, y]) =>
+    kind === "move" && x === outsidePixel[0] && y === outsidePixel[1])
+    && line.points.some(([kind, x, y]) => kind === "line" && x === insidePixel[0] && y === insidePixel[1])),
+  "draws a directed connector from the outside step to the inside step");
+  elements.map.listeners.pointermove({ clientX: mapBounds.x + mapBounds.width * 0.75, clientY: centerY });
+  assert.equal(radiusStrokes.length, 2, "selected and cursor-preview circles are both visible");
+  elements["route-radius"].value = "25";
+  elements["route-radius"].listeners.input();
+  assert.equal(elements["route-radius-value"].textContent, "25 yd");
+  assert.equal(radiusStrokes[1].radiusX, 25 * mapBounds.width / 2000);
+  assert.equal(radiusLines.length, 0, "removes crossing connectors when the smaller radius has no boundary crossings");
+  assert.equal(elements["route-results-body"].children.length, 0);
+  assert.match(elements["route-analysis-status"].textContent, /No quest route crosses/);
+  assert.equal(crossingLegend.hidden, true, "hides level-bin legend when no crossings remain");
+  context.window.listeners.keydown({ key: "Escape", preventDefault() {} });
+  assert.equal(elements["route-center-pick"].attributes["aria-pressed"], "false");
+  assert.equal(radiusStrokes.length, 1, "Escape exits center cursor mode but keeps the selected circle");
+  elements["route-center-clear"].listeners.click();
+  assert.equal(elements["route-center-status"].textContent, "No center selected.");
+  assert.equal(radiusStrokes.length, 0, "clearing the center removes the circle");
+
+  fixture.zoneNames = {
+    "1429": "Elwynn Forest",
+    "1436": "Westfall",
+    "1453": "Stormwind City",
+  };
+  fixture.tasks.push(
+    { questID: 103, title: "Northshire delivery", kind: "pickup", questLevel: 9,
+      points: [["Azeroth", 0.12, 0.15, 1429, 12, 15, "Northshire"]] },
+    { questID: 103, title: "Northshire delivery", kind: "turnin", questLevel: 9,
+      points: [["Azeroth", 0.2, 0.15, 1436, 20, 15, "Westfall"]] },
+    { questID: 104, title: "Westfall return", kind: "pickup", questLevel: 4,
+      points: [["Azeroth", 0.25, 0.15, 1436, 25, 15, "Westfall"]] },
+    { questID: 104, title: "Westfall return", kind: "turnin", questLevel: 4,
+      points: [["Azeroth", 0.3, 0.15, 1453, 30, 15, "Stormwind"]] },
+  );
+  fixture.travelPaths["103"] = [["Azeroth", 0.12, 0.15], ["Azeroth", 0.2, 0.15]];
+  fixture.travelPaths["104"] = [["Azeroth", 0.25, 0.15], ["Azeroth", 0.3, 0.15]];
+  elements.filters.listeners.submit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  const graphRows = elements["zone-quest-list-body"].children;
+  assert.equal(graphRows.length, 2);
+  assert.equal(graphRows[0].children[0].textContent, "4",
+    "the complete quest list is sorted by quest level");
+  assert.equal(graphRows[0].children[2].textContent, "Westfall return");
+  assert.equal(graphRows[1].children[3].textContent, "Elwynn Forest → Westfall");
+  assert.equal(elements["zone-graph"].children.filter(child => child.tagName === "path").length, 2,
+    "the graph renders one directed edge per cross-zone quest");
+  assert.match(elements["zone-graph-status"].textContent, /2 of 2 cross-zone quest/);
+  const graphEdge = elements["zone-graph"].children.find(child => child.tagName === "path");
+  graphEdge.listeners.pointermove({ clientX: 200, clientY: 100 });
+  assert.match(elements["zone-graph-tooltip"].textContent, /Quest 104: Westfall return/);
+  assert.match(elements["zone-graph-tooltip"].textContent, /Westfall → Stormwind City/);
+  elements["zone-graph-search"].value = "103";
+  elements["zone-graph-search"].listeners.input();
+  assert.equal(elements["zone-quest-list-body"].children.length, 1);
+  assert.equal(elements["zone-graph"].children.filter(child => child.tagName === "path").length, 1);
   console.log("PASS offline world map filters and location details");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

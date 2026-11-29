@@ -37,6 +37,7 @@ core\GoalActionModel.lua
 core\GoalActionProvider.lua
 core\GoalActionCost.lua
 core\GoalSearchOrder.lua
+core\BestRouteTemplate.lua
 core\HearthstoneAvailability.lua
 core\GoalPlanner.lua
 core\GoalQuestDiscovery.lua
@@ -44,7 +45,6 @@ core\RecipeCatalog.lua
 core\QuestieSources.lua
 core\PolestarSources.lua
 core\GoalXPGrind.lua
-core\BookSources.lua
 core\PlayerStateProvider.lua
 core\MasterDataCatalog.lua
 core\TaskGoalCatalog.lua
@@ -58,6 +58,7 @@ core\RouteOptimizer.lua
 core\RouteSettings.lua
 game\PlannerWindows.lua
 game\QuestItemKeep.lua
+game\BestRouteData.lua
 game\FlowUpPlanner.lua
 game\PlannerBindings.lua
 game\TaskExplorer.lua

@@ -147,6 +147,76 @@ function FakeWoWClient.new(options)
   client.UnitLevel = function() return client.level end
   client.UnitClassBase = function() return client.class end
   client.UnitRace = function() return client.race, client.race end
+  local function professionRows()
+    local rows, seen = {}, {}
+    local function addProfession(key, profession)
+      if type(profession) ~= "table" then return end
+      local name = profession.name or profession.profession
+      if type(name) ~= "string" or name == "" then
+        if type(key) ~= "string" then return end
+        name = key
+      end
+      local skillLine = tonumber(profession.skillLine) or tonumber(key)
+      local identity = skillLine or name
+      if seen[identity] then return end
+      seen[identity] = true
+      rows[#rows + 1] = {
+        name = name,
+        skill = profession.skill or profession.value,
+        maxSkill = profession.maxSkill or profession.maxValue,
+        skillLine = skillLine,
+      }
+    end
+    local professions = client.actionState.professions or {}
+    local keys = {}
+    for key in pairs(professions) do keys[#keys + 1] = key end
+    table.sort(keys, function(first, second)
+      local firstID, secondID = tonumber(first), tonumber(second)
+      if firstID and secondID then return firstID < secondID end
+      return tostring(first) < tostring(second)
+    end)
+    for _, key in ipairs(keys) do
+      addProfession(key, professions[key])
+    end
+    for slot = 1, 6 do
+      local selected = (client.actionState.professionSlots or {})[slot]
+      if type(selected) == "table" then
+        addProfession(slot, selected)
+      elseif type(selected) == "string" then
+        local profession = professions[selected]
+        if not profession then
+          for _, candidate in pairs(professions) do
+            if type(candidate) == "table"
+              and (candidate.name == selected or candidate.profession == selected) then
+              profession = candidate
+              break
+            end
+          end
+        end
+        addProfession(selected, profession or { name = selected })
+      end
+    end
+    return rows
+  end
+  client.GetProfessions = function()
+    local indexes = {}
+    for index = 1, math.min(6, #professionRows()) do
+      indexes[index] = index
+    end
+    return unpackValues(indexes)
+  end
+  client.GetProfessionInfo = function(index)
+    local profession = professionRows()[tonumber(index) or index]
+    if not profession then return end
+    return profession.name, nil, profession.skill, profession.maxSkill, nil, nil,
+      profession.skillLine
+  end
+  client.GetNumSkillLines = function() return #professionRows() end
+  client.GetSkillLineInfo = function(index)
+    local profession = professionRows()[tonumber(index) or index]
+    if not profession then return end
+    return profession.name, false, nil, profession.skill, nil, nil, profession.maxSkill
+  end
   client.InCombatLockdown = function() return client.inCombat end
   client.GetTime = function() return client.clock end
   client.debugprofilestop = function() return client.clock * 1000 end
@@ -524,24 +594,6 @@ function FakeWoWClient:SetBagCount(itemID, count)
   count = tonumber(count) or 0
   self:ApplyAction({
     type = "setBagCount",
-    itemID = itemID,
-    count = count,
-  })
-end
-
-function FakeWoWClient:PickUpBook(itemID, count)
-  count = tonumber(count) or 1
-  self:ApplyAction({
-    type = "lootItem",
-    itemID = itemID,
-    count = count,
-  })
-end
-
-function FakeWoWClient:MoveBookToBank(itemID, count)
-  count = tonumber(count) or self:GetBagCount(itemID)
-  self:ApplyAction({
-    type = "moveToBank",
     itemID = itemID,
     count = count,
   })

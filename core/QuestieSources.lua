@@ -21,7 +21,6 @@ local mapYardScaleCache = {}
 local professionDefinitionsCache
 local questieDBSource
 local itemDropCache, itemDropWorld = {}, nil
-local uniqueItemCache, uniqueItemClient = {}, nil
 -- Failed reads or map conversions must not publish incomplete definitions.
 local definitionFailures = 0
 
@@ -416,6 +415,10 @@ npcInfo = function(lib, id)
   return result
 end
 
+local function isHostileToFaction(info, enemyFaction)
+  return type(info) == "table" and info.friendly == enemyFaction
+end
+
 local function loadNPCLevels(lib, id, info)
   if info.experienceLoaded then return true end
   local ok, packed = pcall(lib.Npc.GetAll, id, { "minLevel", "maxLevel", "rank" })
@@ -434,7 +437,7 @@ end
 
 function Q.NearestEnemyNPCLevels(locations, faction)
   if type(locations) ~= "table" then
-    return nil, "Book locations are unavailable for nearby NPC-level lookup."
+    return nil, "Quest objective locations are unavailable for nearby NPC-level lookup."
   end
   local enemyFaction = faction == "Alliance" and "H"
     or faction == "Horde" and "A"
@@ -476,7 +479,7 @@ function Q.NearestEnemyNPCLevels(locations, faction)
   end
   local idsOK, ids = pcall(lib.Npc.GetAllIds)
   if not idsOK or type(ids) ~= "table" then
-    return nil, "QuestieDB could not enumerate NPCs for book danger levels: "
+    return nil, "QuestieDB could not enumerate NPCs for objective danger levels: "
       .. tostring(ids)
   end
 
@@ -487,10 +490,9 @@ function Q.NearestEnemyNPCLevels(locations, faction)
       local infoOK, info = pcall(npcInfo, lib, id)
       if not infoOK then
         return nil, "QuestieDB could not read NPC #" .. tostring(id)
-          .. " for book danger levels: " .. tostring(info)
+          .. " for objective danger levels: " .. tostring(info)
       end
-      if type(info) == "table"
-        and (info.friendly == enemyFaction or info.friendly == nil) then
+      if isHostileToFaction(info, enemyFaction) then
         local matchingSpawns = {}
         for rawAreaID, rows in pairs(type(info.spawns) == "table" and info.spawns or {}) do
           local mapID = tonumber(areaMap[rawAreaID] or areaMap[tostring(rawAreaID)])
@@ -580,10 +582,11 @@ local function mapYardScale(mapID)
   return scale or nil
 end
 
--- Hostile and faction-less NPC spawns with known levels on the requested
--- maps. Built once per faction and map from the static NPC catalog. Levels
--- above any real creature's (QuestieDB records "??" event bosses such as
--- Season of Discovery's Alondrius as 9999) are placeholders, not dangers.
+-- NPC spawns explicitly marked hostile to the player faction, with known
+-- levels on the requested maps. Built once per faction and map from the
+-- static NPC catalog. Levels above any real creature's (QuestieDB records
+-- "??" event bosses such as Season of Discovery's Alondrius as 9999) are
+-- placeholders, not dangers.
 local MAX_DANGER_NPC_LEVEL = 63
 
 local function dangerSpawns(lib, enemyFaction, mapIDs)
@@ -614,8 +617,7 @@ local function dangerSpawns(lib, enemyFaction, mapIDs)
         return nil, "QuestieDB could not read NPC #" .. tostring(id)
           .. " for danger levels: " .. tostring(info)
       end
-      if type(info) == "table"
-        and (info.friendly == enemyFaction or info.friendly == nil) then
+      if isHostileToFaction(info, enemyFaction) then
         local level
         for rawAreaID, rows in pairs(type(info.spawns) == "table" and info.spawns or {}) do
           local mapID = tonumber(areaMap[rawAreaID] or areaMap[tostring(rawAreaID)])
@@ -650,8 +652,8 @@ local function dangerSpawns(lib, enemyFaction, mapIDs)
 end
 
 -- For each { mapID, x, y } location (0-100 map percent), the highest-level
--- hostile or faction-less NPC spawn within radiusYards on the same map, or
--- false when none is in range.
+-- NPC explicitly marked hostile to the player faction within radiusYards on
+-- the same map, or false when none is in range.
 function Q.EnemyDangerLevels(locations, faction, radiusYards)
   if type(locations) ~= "table" then
     return nil, "Locations are unavailable for the danger-level lookup."
@@ -773,8 +775,7 @@ function Q.NearestEnemyNPCSpawns(locations, faction)
         return nil, "QuestieDB could not read NPC #" .. tostring(id)
           .. " for XP grinding: " .. tostring(info)
       end
-      if type(info) == "table"
-        and (info.friendly == enemyFaction or info.friendly == nil) then
+      if isHostileToFaction(info, enemyFaction) then
         local matchingSpawns = {}
         for rawAreaID, rows in pairs(type(info.spawns) == "table" and info.spawns or {}) do
           local mapID = tonumber(areaMap[rawAreaID] or areaMap[tostring(rawAreaID)])
@@ -1173,11 +1174,12 @@ local function currentProfessionStates(projectedState)
   local function add(name, skill, maxSkill, skillLine)
     local key = currentProfessionKey(name, skillLine)
     if key then
+      local previous = result[key] or {}
       result[key] = {
-        key = key, name = name or key,
-        skill = number(skill) and skill or nil,
-        maxSkill = number(maxSkill) and maxSkill or nil,
-        skillLine = number(skillLine) and skillLine or nil,
+        key = key, name = name or previous.name or key,
+        skill = number(skill) and skill or previous.skill,
+        maxSkill = number(maxSkill) and maxSkill or previous.maxSkill,
+        skillLine = number(skillLine) and skillLine or previous.skillLine,
       }
     end
   end
@@ -1578,7 +1580,7 @@ local function trackerObjectivePoints(api, questID, objectiveIndex, label)
   return points
 end
 
-local function collectAuctioneerPoints(api, lib, areaMap, progress)
+local function collectAuctioneerPoints(lib, areaMap, progress)
   if auctioneerPointCacheBuilt then return auctioneerPointCache or {} end
   if type(ToDo.WorldContext) ~= "table"
     or type(ToDo.WorldContext.World) ~= "function" then
@@ -1604,70 +1606,11 @@ local function collectAuctioneerPoints(api, lib, areaMap, progress)
   return points
 end
 
--- Returns pcall-packed GetItemInfo results ({ ok, name, ... }); WoW Forever
--- exposes only C_Item.GetItemInfo, without the legacy global.
-local function clientItemInfo(api, itemID)
-  local getInfo = api.GetItemInfo
-  if type(getInfo) ~= "function" and type(api.C_Item) == "table" then
-    getInfo = api.C_Item.GetItemInfo
-  end
-  if type(getInfo) ~= "function" then return {} end
-  return { pcall(getInfo, itemID) }
-end
-
-local function itemIsUnique(api, itemID)
-  if uniqueItemClient ~= api then uniqueItemClient, uniqueItemCache = api, {} end
-  if uniqueItemCache[itemID] ~= nil then return uniqueItemCache[itemID] end
-  local tooltip = type(api.C_TooltipInfo) == "table" and api.C_TooltipInfo.GetItemByID
-  local unique, multiple = api.ITEM_UNIQUE, api.ITEM_UNIQUE_MULTIPLE
-  if type(tooltip) ~= "function" or type(unique) ~= "string"
-    or type(multiple) ~= "string" then
-    return nil, "The client does not provide item uniqueness tooltip data."
-  end
-  local prefix, suffix = multiple:match("^(.-)%%d(.-)$")
-  if not prefix then return nil, "The client uniqueness label is not recognized." end
-  local info = clientItemInfo(api, itemID)
-  if not info[1] or type(info[2]) ~= "string" then
-    if type(api.C_Item) == "table" and type(api.C_Item.RequestLoadItemDataByID) == "function" then
-      api.C_Item.RequestLoadItemDataByID(itemID)
-    end
-    return nil, "The item data is not loaded, so uniqueness is unverified."
-  end
-  local ok, data = pcall(tooltip, itemID)
-  if not ok then return nil, "Could not read the item tooltip: " .. tostring(data) end
-  if type(data) ~= "table" or type(data.lines) ~= "table"
-    or #data.lines < 2 or type(data.lines[1]) ~= "table"
-    or data.lines[1].leftText ~= info[2] then
-    return nil, "The item tooltip is incomplete, so uniqueness is unverified."
-  end
-  for _, line in ipairs(data.lines) do
-    local text = type(line) == "table" and line.leftText
-    if type(text) == "string" then
-      if text == unique then uniqueItemCache[itemID] = true; return true end
-      if text:sub(1, #prefix) == prefix
-        and (#suffix == 0 or text:sub(-#suffix) == suffix) then
-        local count = text:sub(#prefix + 1, #text - #suffix)
-        if count:match("^%d+$") then uniqueItemCache[itemID] = true; return true end
-      end
-    end
-  end
-  uniqueItemCache[itemID] = false
-  return false
-end
-
-local function libraryBook(itemID)
-  local books = ToDo.BookSources
-  return type(books) == "table" and type(books.FindByItem) == "function"
-    and books.FindByItem(itemID) or nil
-end
-
 local function itemName(lib, itemID)
   if lib and lib.Item and type(lib.Item.GetAll) == "function" then
     local packed = lib.Item.GetAll(itemID, { "name" })
     if type(packed) == "table" and type(packed[1]) == "string" then return packed[1] end
   end
-  local info = clientItemInfo(wow(), itemID)
-  if info[1] and type(info[2]) == "string" then return info[2] end
   return "Item #" .. tostring(itemID)
 end
 
@@ -1690,11 +1633,8 @@ local function hasEntries(value)
 end
 
 local TRADE_CLASSES = { [5] = true, [7] = true }
-local MISC_CLASS, MISC_REAGENT_SUBCLASS = 15, 1
-
 -- Looted only from objects, and not a trade good/reagent (ore, cloth, herbs,
--- clams). QuestieDB often mislabels these quest objects' loot as consumables;
--- live WoW Forever reports them quest-bound, and object-only books as BoP.
+-- clams). QuestieDB often mislabels these quest objects' loot as consumables.
 local function objectLootOnly(record)
   return hasEntries(record[5]) and not hasEntries(record[3])
     and not hasEntries(record[4]) and not hasEntries(record[6])
@@ -1703,31 +1643,23 @@ end
 
 -- Quest drops that cannot be bought or collected before the quest: party-loot
 -- drops, dropped weapons/armor (quest-bound or bind-on-pickup; crafted
--- objective gear has no drop source), and object-only loot other than books.
--- Vendor-sold items are excluded.
+-- objective gear has no drop source), and object-only loot. Vendor-sold items
+-- are excluded.
 local function questOnlyDrop(record)
   if hasEntries(record[3]) then return false end
   if hasFlag(record[2], MULTI_DROP_FLAG) then return true end
-  if objectLootOnly(record) and not (tonumber(record[1]) == MISC_CLASS
-    and tonumber(record[7]) == MISC_REAGENT_SUBCLASS) then
-    return true
-  end
+  if objectLootOnly(record) then return true end
   return GEAR_CLASSES[tonumber(record[1])] == true
     and (hasEntries(record[4]) or hasEntries(record[5]))
 end
-
-local QUEST_BIND = 4
 
 local function itemCanBePrecollected(lib, itemID)
   local record = itemRecord(lib, itemID)
   if questOnlyDrop(record) then return false end
   local itemClass, flags = record[1], record[2]
-  local api = wow()
   local enum = lib and lib.Enum
   local questClass = enum and enum.itemClasses and enum.itemClasses.QUEST or 12
-  local info = clientItemInfo(api, itemID)
-  if info[1] and tonumber(info[15]) == QUEST_BIND then return false end
-  local itemFlags = (enum and enum.itemFlags) or (api.Enum and api.Enum.ItemFlags)
+  local itemFlags = enum and enum.itemFlags
   local questFlag = type(itemFlags) == "table"
     and (itemFlags.QUEST_ITEM or itemFlags.QuestItem)
   if hasFlag(flags, questFlag) then return false end
@@ -1735,40 +1667,23 @@ local function itemCanBePrecollected(lib, itemID)
     return tonumber(itemClass) ~= tonumber(questClass)
   end
   if number(flags) and number(questFlag) then return true end
-
-  local clientClass = info[1] and tonumber(info[13])
-  if number(clientClass) then return clientClass ~= tonumber(questClass) end
   return false
 end
 
 local function itemAuctionable(lib, itemID)
-  local api = wow()
   local record = itemRecord(lib, itemID)
   if questOnlyDrop(record) or objectLootOnly(record) then return false, true end
   local itemClass, flags = record[1], record[2]
   local enum = lib and lib.Enum
   local questClass = enum and enum.itemClasses and enum.itemClasses.QUEST or 12
   if tonumber(itemClass) == tonumber(questClass) then return false, true end
-  local itemFlags = (enum and enum.itemFlags) or (api.Enum and api.Enum.ItemFlags)
+  local itemFlags = enum and enum.itemFlags
   local questFlag = type(itemFlags) == "table"
     and (itemFlags.QUEST_ITEM or itemFlags.QuestItem)
   local noAuctionFlag = type(itemFlags) == "table"
     and (itemFlags.NO_AUCTION or itemFlags.NoAuction)
   if hasFlag(flags, questFlag) or hasFlag(flags, noAuctionFlag) then return false, true end
-
-  local info = clientItemInfo(api, itemID)
-  if info[1] and info[2] then
-    local clientClass = tonumber(info[13])
-    local bindType = tonumber(info[15])
-    if clientClass == tonumber(questClass) or bindType == 1 or bindType == QUEST_BIND then
-      return false, true
-    end
-    if bindType ~= nil then return true, true end
-  end
-  if type(api.C_Item) == "table" and type(api.C_Item.RequestLoadItemDataByID) == "function" then
-    pcall(api.C_Item.RequestLoadItemDataByID, itemID)
-  end
-  return true, false
+  return true, true
 end
 
 local function itemVendorPoints(lib, areaMap, itemID)
@@ -1852,7 +1767,7 @@ local function itemDropSources(lib, itemID, areaMap)
     questieObjectDropKnown = false,
     questieObjectDropUsesDungeonEntrance = false,
     details = {},
-    fallbackDetails = { auctionHouse = {}, farming = {}, crafting = {} },
+    fallbackDetails = { auctionHouse = {}, farming = {}, crafting = {}, vendor = {} },
   }
   if not number(itemID) then return result end
   local questieDropSeen = {}
@@ -2016,24 +1931,31 @@ local function craftStationPoints(lib, tools)
   return points
 end
 
-local function itemObjectiveSources(api, itemID, progress, categories, strictAuctionEligibility)
+local function itemObjectiveSources(_, itemID, progress, categories)
   itemID = tonumber(itemID)
   local lib = questieDB()
   local areaMap = lib and questieAreaMap(lib)
   local result = itemDropSources(lib, itemID, areaMap)
   result.points, result.auctionHousePoints = {}, {}
   result.farmingPoints, result.gatheringPoints, result.farmingMobIDs = {}, {}, {}
+  result.vendorPoints = {}
   result.crafts = {}
   result.precollectable = false
   if not number(itemID) then return result end
   result.precollectable = itemCanBePrecollected(lib, itemID)
-  local unique, uniqueReason = itemIsUnique(wow(), itemID)
-  result.unique = unique
-  result.uniquenessWarning = uniqueReason
-  local restrictCommerce = unique == true
-  -- Friendly vendors (e.g. the Dry Times (116) drinks) are always a source.
-  result.vendorPoints = not restrictCommerce and lib and areaMap
-    and itemVendorPoints(lib, areaMap, itemID) or {}
+  local selectedCategories = {
+    auctionHouse = false, farming = false, crafting = false, vendor = false,
+  }
+  if type(categories) == "table" then
+    for _, category in ipairs(categories) do
+      if selectedCategories[category] ~= nil then selectedCategories[category] = true end
+    end
+  else
+    for category in pairs(selectedCategories) do selectedCategories[category] = true end
+  end
+  if selectedCategories.vendor then
+    result.vendorPoints = lib and areaMap and itemVendorPoints(lib, areaMap, itemID) or {}
+  end
   local vendorNames, vendorNameSeen = {}, {}
   for _, point in ipairs(result.vendorPoints) do
     point.locationSource = "QuestieDB vendor"
@@ -2048,9 +1970,6 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
     result.fallbackDetails.vendor = {
       "Vendor: buy it from " .. table.concat(vendorNames, ", ") .. ".",
     }
-    if uniqueReason then
-      result.fallbackDetails.vendor[#result.fallbackDetails.vendor + 1] = uniqueReason
-    end
   end
   local pointSeen, farmingMobIDSeen = {}, {}
   local categorySeen = { auctionHouse = {}, farming = {} }
@@ -2064,44 +1983,24 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
     local details = result.fallbackDetails[category]
     details[#details + 1] = text
   end
-  local selectedCategories = { auctionHouse = false, farming = false, crafting = false }
-  if type(categories) == "table" then
-    for _, category in ipairs(categories) do
-      if selectedCategories[category] ~= nil then selectedCategories[category] = true end
-    end
-  else
-    for category in pairs(selectedCategories) do selectedCategories[category] = true end
-  end
   if selectedCategories.auctionHouse then
-    local auctionable, auctionabilityConfirmed = itemAuctionable(lib, itemID)
-    if not auctionable and auctionabilityConfirmed then
+    if not itemAuctionable(lib, itemID) then
       addDetail("auctionHouse",
-        "QuestieDB or WoW client metadata marks this item as non-auctionable.")
-    elseif restrictCommerce then
-      addDetail("auctionHouse", "Unique items are not offered as purchases.")
-    elseif unique == nil and not auctionabilityConfirmed then
-      -- Without tooltip uniqueness, only client bind data can rule out a
-      -- bound quest item, so unverified items stay off the Auction House.
-      addDetail("auctionHouse", (uniqueReason or "Uniqueness is unverified.")        .. " Purchases need client item data confirming the item is tradeable.")
-    elseif auctionable and (auctionabilityConfirmed or not strictAuctionEligibility) then
+        "QuestieDB item/drop data marks this item as non-auctionable.")
+    else
       if lib and areaMap then
-        local points = collectAuctioneerPoints(api, lib, areaMap, progress)
+        local points = collectAuctioneerPoints(lib, areaMap, progress)
         for _, point in ipairs(points) do addPoint("auctionHouse", point) end
         if #points > 0 then
           addDetail("auctionHouse",
-            "Auction House: buy the finished item or missing materials if listed."
-          )
-          if uniqueReason then
-            addDetail("auctionHouse", uniqueReason .. " Purchases are still offered.")
-          end
+            "Auction House: assume the finished item or missing materials can be bought if listed.")
         else
           addDetail("auctionHouse",
-            "This item is auctionable, but QuestieDB has no friendly Auction House coordinates.")
+            "This item is treated as auctionable, but QuestieDB has no friendly Auction House coordinates.")
         end
       else
         addDetail("auctionHouse",
-          "This item is auctionable, but QuestieDB location data is unavailable for routing to an Auction House."
-        )
+          "This item is treated as auctionable, but QuestieDB location data is unavailable for routing to an Auction House.")
       end
     end
   end
@@ -2218,7 +2117,7 @@ local function itemObjectiveSources(api, itemID, progress, categories, strictAuc
         "No recorded recipe makes this item. Open each profession window once so ToDo Tracker can record its recipes.")
     end
   end
-  for _, category in ipairs({ "auctionHouse", "farming", "crafting" }) do
+  for _, category in ipairs({ "auctionHouse", "farming", "crafting", "vendor" }) do
     for _, detail in ipairs(result.fallbackDetails[category]) do
       result.details[#result.details + 1] = detail
     end
@@ -2449,36 +2348,81 @@ local function questRelationPoints(api, questID, relationName, excludeItemSource
   if type(relation) ~= "table" then return {}, "QuestieDB has no quest location records." end
 
   local points, names, usedDungeonEntrance = {}, {}, false
-  -- A start item with drop sources takes precedence over NPC/object starters,
-  -- matching what Questie draws: it places item droppers first and they fill
-  -- its per-quest icon budget, so extra starters (often stale data) go unseen.
-  if relationName == "startedBy" and not excludeItemSources then
-    for _, itemID in ipairs(type(relation[3]) == "table" and relation[3] or {}) do
-      local sources = itemObjectiveSources(api, itemID, nil, { "farming" })
-      local candidates = type(sources) == "table" and sources.points or {}
-      for _, point in ipairs(candidates) do points[#points + 1] = point end
+  if relationName == "startedBy" then
+    local hasNonNPCStarter, unknownItemStarter = false, false
+    local itemIDs = type(relation[3]) == "table" and relation[3] or {}
+    if type(lib.Item) == "table" and type(lib.Item.GetAll) == "function" then
+      for _, itemID in pairs(itemIDs) do
+        local itemOK, itemFields = pcall(lib.Item.GetAll, tonumber(itemID), { "startQuest" })
+        local startQuest = type(itemFields) == "table" and tonumber(itemFields[1])
+        if not itemOK or not startQuest then
+          unknownItemStarter = true
+        elseif startQuest == tonumber(questID) then
+          hasNonNPCStarter = true
+          if not excludeItemSources then
+            local sources = itemObjectiveSources(api, itemID, nil, { "farming" })
+            local candidates = type(sources) == "table" and sources.points or {}
+            for _, point in ipairs(candidates) do points[#points + 1] = point end
+          end
+        end
+      end
     end
-    if #points > 0 then return points, nil, names, false end
+    local objectIDs = type(relation[2]) == "table" and relation[2] or {}
+    local sharedNPCGivers = {}
+    local questAvailability = ToDo.QuestAvailability
+    if not hasNonNPCStarter and not unknownItemStarter
+      and type(questAvailability) == "table"
+      and type(questAvailability.SharedNPCGiverIDs) == "function" then
+      local finishOK, finishers =
+        pcall(lib.Quest.Get, tonumber(questID), "finishedBy")
+      if finishOK and type(finishers) == "table" then
+        sharedNPCGivers = questAvailability.SharedNPCGiverIDs(
+          relation[1], finishers[1])
+      end
+    end
+    if #sharedNPCGivers > 0 then
+      local npcPoints, _, npcNames = questEntityPoints("npc", sharedNPCGivers)
+      for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
+      for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
+    else
+      if next(objectIDs) ~= nil then hasNonNPCStarter = true end
+      if not hasNonNPCStarter and not unknownItemStarter then
+        local npcPoints, _, npcNames = questEntityPoints("npc", relation[1])
+        for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
+        for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
+      end
+      local objectPoints, _, objectNames, objectEntrance =
+        questEntityPoints("object", relation[2])
+      for _, point in ipairs(objectPoints or {}) do points[#points + 1] = point end
+      for _, name in ipairs(objectNames or {}) do names[#names + 1] = name end
+      usedDungeonEntrance = objectEntrance == true
+    end
+  elseif relationName == "finishedBy" then
+    local npcIDs = type(relation[1]) == "table" and relation[1] or {}
+    local objectIDs = type(relation[2]) == "table" and relation[2] or {}
+    local locationError
+    if #npcIDs > 0 then
+      local npcPoints, npcError, npcNames, usedEntrance =
+        questFinisherPoints(api, questID)
+      for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
+      for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
+      usedDungeonEntrance = usedEntrance == true
+      locationError = npcError
+    end
+    if #objectIDs > 0 then
+      local objectPoints, objectError, objectNames, usedEntrance =
+        questEntityPoints("object", objectIDs)
+      for _, point in ipairs(objectPoints or {}) do points[#points + 1] = point end
+      for _, name in ipairs(objectNames or {}) do names[#names + 1] = name end
+      usedDungeonEntrance = usedDungeonEntrance or usedEntrance == true
+      locationError = locationError or objectError
+    end
+    if #points == 0 then
+      return points, locationError
+        or "QuestieDB finishers have no routeable NPC or object locations.",
+        names, usedDungeonEntrance
+    end
   end
-  if relationName == "finishedBy" then
-    local npcPoints, _, npcNames, usedEntrance = questFinisherPoints(api, questID)
-    for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
-    for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
-    usedDungeonEntrance = usedEntrance == true
-  else
-    local npcPoints, _, npcNames = questEntityPoints("npc", relation[1])
-    for _, point in ipairs(npcPoints or {}) do points[#points + 1] = point end
-    for _, name in ipairs(npcNames or {}) do names[#names + 1] = name end
-  end
-  local books = ToDo.BookSources
-  local bookQuest = relationName == "startedBy"
-    and type(books) == "table" and type(books.IsBookHandInQuest) == "function"
-    and books.IsBookHandInQuest(questID)
-  local objectPoints, _, objectNames, objectEntrance =
-    questEntityPoints("object", not bookQuest and relation[2] or nil)
-  for _, point in ipairs(objectPoints or {}) do points[#points + 1] = point end
-  for _, name in ipairs(objectNames or {}) do names[#names + 1] = name end
-  usedDungeonEntrance = usedDungeonEntrance or objectEntrance == true
   return points, nil, names, usedDungeonEntrance
 end
 
@@ -2631,18 +2575,6 @@ local function questTaskPlan(questID)
       for _, point in ipairs(type(candidates) == "table" and candidates or {}) do
         goal.points[#goal.points + 1] = point
       end
-      local books = ToDo.BookSources
-      local book = libraryBook(id)
-      if #goal.points == 0 and book and tonumber(book.questId) == questID
-        and type(books.GetBookPoint) == "function" then
-        local point, reason = books.GetBookPoint(book)
-        if point then
-          goal.points[1] = point
-          goal.locationDetail = "Using the OneForAll library-book location."
-        else
-          goal.locationError = reason
-        end
-      end
       goal.sources = itemSources
       goal.npcIDs = itemSources.questieMobDropIDs or {}
     elseif kind == "spell" and tonumber(relatedItemID) then
@@ -2712,24 +2644,41 @@ local function questTaskPlan(questID)
   plan.extraObjectiveLocationsByIndex = {}
   local extrasOK, extraObjectives = pcall(lib.Quest.Get, questID, "extraObjectives")
   local extraLocationSeen = {}
+  local sourceGoalCount, soleItemGoal = 0, nil
+  for _, goal in ipairs(plan.goals) do
+    if goal.kind == "npc" or goal.kind == "object"
+      or goal.kind == "item" or goal.kind == "spell" then
+      sourceGoalCount = sourceGoalCount + 1
+      if goal.kind == "item" then soleItemGoal = goal end
+    end
+  end
+  if sourceGoalCount ~= 1 then soleItemGoal = nil end
+  local extraItemPointSeen = {}
   for _, extra in ipairs(extrasOK and type(extraObjectives) == "table"
       and extraObjectives or {}) do
     local objectiveIndex = type(extra) == "table" and tonumber(extra[4])
-    if objectiveIndex and objectiveIndex > 0 and objectiveIndex == math.floor(objectiveIndex)
+    if objectiveIndex and objectiveIndex >= 0 and objectiveIndex == math.floor(objectiveIndex)
       and type(extra[1]) == "table" then
       local points = eventPoints(extra[1], extra[3])
       if #points > 0 then
-        local location = plan.extraObjectiveLocationsByIndex[objectiveIndex]
-        if not location then
-          location = {
-            label = extra[3],
-            points = {},
-          }
-          plan.extraObjectiveLocationsByIndex[objectiveIndex] = location
-          extraLocationSeen[objectiveIndex] = {}
-        end
-        for _, point in ipairs(points) do
-          addUniquePoint(location.points, extraLocationSeen[objectiveIndex], point)
+        if objectiveIndex == 0 and soleItemGoal then
+          soleItemGoal.extraObjectivePoints = soleItemGoal.extraObjectivePoints or {}
+          for _, point in ipairs(points) do
+            addUniquePoint(soleItemGoal.extraObjectivePoints, extraItemPointSeen, point)
+          end
+        elseif objectiveIndex > 0 then
+          local location = plan.extraObjectiveLocationsByIndex[objectiveIndex]
+          if not location then
+            location = {
+              label = extra[3],
+              points = {},
+            }
+            plan.extraObjectiveLocationsByIndex[objectiveIndex] = location
+            extraLocationSeen[objectiveIndex] = {}
+          end
+          for _, point in ipairs(points) do
+            addUniquePoint(location.points, extraLocationSeen[objectiveIndex], point)
+          end
         end
       end
     end

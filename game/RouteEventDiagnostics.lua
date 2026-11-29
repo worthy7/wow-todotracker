@@ -6,7 +6,6 @@ ToDo.RouteEventDiagnostics = Diagnostics
 
 local eventActions = {
   BAG_UPDATE_DELAYED = "Bag contents changed",
-  ITEM_PUSH = "Item pushed into a bag",
   HEARTHSTONE_BOUND = "Hearthstone bind changed",
   PLAYER_ENTERING_WORLD = "Player entered the world",
   PLAYER_LEVEL_UP = "Player leveled up",
@@ -99,12 +98,8 @@ end
 
 function Diagnostics.DescribeAction(eventName, stateChanged, questDiff, inventoryChanges,
     inventoryError, spellID)
-  if eventName == "ITEM_PUSH" then
-    return stateChanged == true and "A needed library book was added"
-      or "The pushed item is not a needed library book"
-  end
   if eventName == "BAG_UPDATE_DELAYED" then
-    return "Bag contents changed; route refresh uses quest and book events"
+    return "Bag contents changed; inventory progress reconciled"
   end
   if eventName == "UNIT_SPELLCAST_SUCCEEDED" and tonumber(spellID) == 8690 then
     return "Player used Hearthstone"
@@ -151,9 +146,8 @@ function Diagnostics.DescribeAction(eventName, stateChanged, questDiff, inventor
   return tostring(eventName or "Unknown event")
 end
 
-function Diagnostics.ShouldTraceEvent(eventName, hearthstoneUsed, neededBook)
+function Diagnostics.ShouldTraceEvent(eventName, hearthstoneUsed)
   if eventName == "UNIT_SPELLCAST_SUCCEEDED" then return hearthstoneUsed == true end
-  if eventName == "ITEM_PUSH" then return neededBook == true end
   return true
 end
 
@@ -175,16 +169,24 @@ function Diagnostics.Format(record)
     and table.concat(record.sources, ",") or "none"
   local timings = type(record.timings) == "table" and record.timings or {}
   local eventText = string.format("%.1f", math.max(0, tonumber(timings.event) or 0))
-  if tonumber(timings.render) then
-    eventText = eventText .. string.format(" (render=%.1f)", math.max(0, timings.render))
+  local taskListText = tostring(record.taskListAction
+    or (record.taskListRefresh == true and "refresh scheduled" or "none"))
+  local phases = {}
+  for _, phase in ipairs(sortedKeys(record.phases)) do
+    phases[#phases + 1] = string.format("%s=%sms",
+      tostring(phase), formatMilliseconds(record.phases[phase]))
   end
+  local phaseText = #phases > 0 and table.concat(phases, ",") or "none"
   return string.format(
-    "Event=%s | Action=%s | Refresh=%s | Route=%s | Time(ms): event=%s wait=%.1f sources={%s} sourceTotal=%.1f compare=%.1f order=%.1f other=%.1f build=%.1f total=%.1f",
+    "Event=%s | Action=%s | Refresh=%s | Route=%s | TaskList=%s | Time(ms, event handler): handler=%s (render=%s) phases={%s} wait=%.1f sources={%s} sourceTotal=%.1f compare=%.1f order=%.1f other=%.1f build=%.1f total=%.1f",
     tostring(record.event or "Unknown"),
     tostring(record.action or "Unknown"),
     requested,
     tostring(record.route or "unknown"),
+    taskListText,
     eventText,
+    formatMilliseconds(timings.render),
+    phaseText,
     math.max(0, tonumber(timings.wait) or 0),
     sourceText,
     math.max(0, tonumber(timings.sourceTotal) or 0),

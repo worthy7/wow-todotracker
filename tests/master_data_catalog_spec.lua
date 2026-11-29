@@ -1,5 +1,5 @@
 return function(Harness, fixtures, loadAddonChunk)
-  Harness.test("master catalog reconciles flight levels without scanning taxi maps", function()
+  Harness.test("master catalog does not reconcile flight levels or scan taxi maps", function()
     local ToDo = {}
     loadAddonChunk("IntegrationPorts.lua", ToDo)
     loadAddonChunk("MasterDataCatalog.lua", ToDo)
@@ -108,7 +108,8 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(ToDo.MasterDataCatalog.Initialize())
     local snapshot = ToDo.MasterDataCatalog.GetSnapshot()
     Harness.assertEqual("ready", snapshot.status)
-    Harness.assertEqual(1, flightPathReconciliationCalls)
+    Harness.assertEqual(0, flightPathReconciliationCalls,
+      "character-specific flight-path levels are not master catalog data")
     Harness.assertEqual(0, taxiCalls)
     Harness.assertEqual(0, game:PendingTimerCount(),
       "the provider catalogs initialize without a world-map scan")
@@ -123,6 +124,53 @@ return function(Harness, fixtures, loadAddonChunk)
     ToDo.MasterDataCatalog.Initialize()
     Harness.assertEqual(0, taxiCalls, "global taxi nodes are never queried")
     Harness.assertEqual(1, mapWiseCalls, "MapWise's static catalog is captured once")
+  end)
+
+  Harness.test("master catalog caches MapWise banker locations with provenance", function()
+    local ToDo = {}
+    loadAddonChunk("IntegrationPorts.lua", ToDo)
+    loadAddonChunk("MasterDataCatalog.lua", ToDo)
+    local entityCalls = 0
+    local mapwise = {
+      RoutePlanner = { Data = function() return { nodes = {} } end },
+      Provider = {
+        kinds = {
+          npc = {
+            { gameId = 12, name = "Banker", services = { "banker" } },
+            { gameId = 13, name = "Vendor", services = { "vendor" } },
+          },
+        },
+        Entity = function(_, record)
+          entityCalls = entityCalls + 1
+          return {
+            name = record.name,
+            faction = "Alliance",
+            positionSource = "QuestieDB",
+            positions = { { zone = 1429, x = 0.25, y = 0.75 } },
+          }
+        end,
+      },
+    }
+    ToDo.Ports.Set("mapwise", mapwise)
+    ToDo.WorldContext = {
+      World = function(mapID, x, y, name)
+        return { c = 0, x = x * 100, y = y * 100, zone = tostring(mapID), name = name }
+      end,
+    }
+
+    Harness.assertTrue(ToDo.MasterDataCatalog.Initialize())
+    local snapshot = ToDo.MasterDataCatalog.GetSnapshot()
+    Harness.assertEqual("ready", snapshot.sources.bankers.status)
+    Harness.assertEqual(1, snapshot.sources.bankers.locationCount)
+    local points = ToDo.MasterDataCatalog.GetBankerPoints()
+    Harness.assertEqual(1, #points)
+    Harness.assertEqual("Banker", points[1].name)
+    Harness.assertEqual(12, points[1].bankNPCID)
+    Harness.assertEqual("MapWise", points[1].masterDataSource)
+    Harness.assertEqual(1, entityCalls, "non-banker NPCs are not resolved")
+    Harness.assertEqual(points, ToDo.MasterDataCatalog.GetBankerPoints(),
+      "the converted catalog is reused")
+    Harness.assertEqual(1, entityCalls)
   end)
 
   Harness.test("quest availability shares one cached Questie catalog provider", function()

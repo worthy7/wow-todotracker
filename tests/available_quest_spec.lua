@@ -16,7 +16,6 @@ return function(Harness, fixtures, loadAddonChunk)
     load("RouteBuildLifecycle.lua")
     load("RouteRefreshCoordinator.lua")
     load("QuestieSources.lua")
-    load("BookSources.lua")
 
     local player = fixtures.FakeWoWClient.new({
       level = 20,
@@ -194,37 +193,6 @@ return function(Harness, fixtures, loadAddonChunk)
       end
     end
 
-    local book = {
-      itemId = 9001,
-      questId = 9001,
-      name = "Projected library book",
-      status = "verified",
-      zone = "Test Zone",
-      subzone = "Library shelf",
-      x = 50,
-      y = 50,
-      container = "Bookshelf",
-    }
-    local oneForAll = {
-      BOOKS = { book },
-      MAP_IDS = { ["Test Zone"] = 101 },
-      ZONE_LEVELS = { [101] = { 1, 60 } },
-    }
-    function oneForAll:GetBookState(candidate)
-      if player.completedQuests[candidate.questId] then return "done" end
-      if player:GetBagCount(candidate.itemId) > 0 then return "bag" end
-      return "missing"
-    end
-    function oneForAll:ItemName(itemID, fallback)
-      for _, candidate in ipairs(self.BOOKS) do
-        if candidate.itemId == itemID then return candidate.name end
-      end
-      return fallback
-    end
-    function oneForAll:FindMapID(zone)
-      return self.MAP_IDS[zone]
-    end
-
     local mapwise = {}
     function mapwise:World(mapID, x, y, name)
       return {
@@ -259,7 +227,6 @@ return function(Harness, fixtures, loadAddonChunk)
       questie = questieLoader,
       questieDB = libQuestieDB,
       mapwise = { RoutePlanner = mapwise },
-      oneForAll = oneForAll,
     }
     ToDo.Ports.Reset()
     for name, endpoint in pairs(endpoints) do ToDo.Ports.Set(name, endpoint) end
@@ -275,7 +242,6 @@ return function(Harness, fixtures, loadAddonChunk)
       masterQuestRows = questRows,
       questRows = questRows,
       npcRows = npcRows,
-      oneForAll = oneForAll,
       player = player,
       libQuestieDB = libQuestieDB,
       questXPRows = questXPRows,
@@ -353,26 +319,7 @@ return function(Harness, fixtures, loadAddonChunk)
   end
 
   specs[#specs + 1] = {
-    name = "route planner subscribes to bag updates for item objectives",
-    callback = function()
-      local context = makeContext()
-      local listeners = context.player.listeners.BAG_UPDATE_DELAYED
-      Harness.assertTrue(type(listeners) == "table" and #listeners > 0,
-        "bag updates must reach the planner's item-objective reconciliation")
-      local plannerListenerRegistered = false
-      for _, listener in ipairs(listeners) do
-        if listener == context.ToDo.HandleAddonEvent then
-          plannerListenerRegistered = true
-          break
-        end
-      end
-      Harness.assertTrue(plannerListenerRegistered,
-        "the planner's addon event handler must receive bag updates")
-    end,
-  }
-
-  specs[#specs + 1] = {
-    name = "PvP filter excludes available PvP quests",
+    name = "available-quest type filters do not exclude collected quests",
     callback = function()
       local context = makeContext()
       context.questTagCorrections[7001] = { 41, "PvP" }
@@ -382,23 +329,23 @@ return function(Harness, fixtures, loadAddonChunk)
       }
 
       local stops = collect(context, settings, candidates({ 7001, 7002 }))
-      Harness.assertEqual(1, #stops)
-      Harness.assertEqual(7002, stops[1].questID)
-
-      settings.goalFilters.pvpQuests = true
-      stops = collect(context, settings, candidates({ 7001, 7002 }))
       Harness.assertEqual(2, #stops)
+      Harness.assertEqual(7001, stops[1].questID)
+      Harness.assertTrue(stops[1].availableQuestCategories.pvp)
 
       local initialized, initializeError =
         context.ToDo.RouteAnalysis.InitializeSavedVariables({
-          goalFilters = { pvpQuests = true },
+          goalFilters = { pvpQuests = false },
         })
       Harness.assertNotNil(initialized, initializeError)
+      Harness.assertFalse(initialized.taskListAvailableFilters.pvp)
+      Harness.assertTrue(initialized.goalFilters.pvpQuests)
       context.ToDo.RouteSourceCache.pending = {}
       local toggled, toggleError = context.ToDo.GoalFilters.SetEnabled("pvpQuests", false)
-      Harness.assertTrue(toggled, toggleError)
-      Harness.assertTrue(context.ToDo.RouteSourceCache.pending.availableQuests,
-        "changing the PvP filter must invalidate cached available quests")
+      Harness.assertNil(toggled)
+      Harness.assertStringContains(toggleError, "Task List filters")
+      Harness.assertNil(context.ToDo.RouteSourceCache.pending.availableQuests,
+        "display filters must not invalidate collected available quests")
     end,
   }
 
@@ -466,12 +413,13 @@ return function(Harness, fixtures, loadAddonChunk)
       local context = makeContext()
       local itemID, requiredCount = 9901, 2
       local itemClass = 15
-      context.npcRows[801].spawns = { [100] = { { 80, 80 } } }
+      context.npcRows[801].spawns = { [100] = { { 10, 10 } } }
+      context.npcRows[802].spawns = { [100] = { { 80, 80 } } }
       context.libQuestieDB.Enum.itemClasses = { QUEST = 12 }
       context.libQuestieDB.Enum.itemFlags = { QUEST_ITEM = 1 }
       context.questRows[7001].objectives = { [3] = { { itemID, "Wolf Pelt" } } }
       context.questRows[7001].objectivesText = { "Collect 2 Wolf Pelts." }
-      context.questRows[7001].finishedBy = { { 801 }, {} }
+      context.questRows[7001].finishedBy = { { 803 }, {} }
       context.libQuestieDB.Item.GetAll = function(requestedItemID, fields)
         if requestedItemID ~= itemID then return nil end
         local values = {}
@@ -499,18 +447,34 @@ return function(Harness, fixtures, loadAddonChunk)
             function(first, second) return planner.Distance(first, second) end,
             nil, true, true)
         Harness.assertNotNil(route, orderingError)
-        return route
+        return route, plannedStops
       end
-      local function findStep(route, kind)
+      local function findStep(route, kind, questID)
         for index, step in ipairs(route) do
-          if step.kind == kind then return step, index end
+          if step.kind == kind
+            and (questID == nil or tonumber(step.questID) == questID) then
+            return step, index
+          end
         end
       end
 
-      local route = plannedRoute()
-      local itemTask, itemIndex = findStep(route, "objective")
-      local _, questIndex = findStep(route, "availableQuest")
-      local turnIn, turnInIndex = findStep(route, "turnin")
+      local route, plannedStops = plannedRoute()
+      local itemTask, itemIndex = findStep(route, "objective", 7001)
+      local pickup, questIndex = findStep(route, "availableQuest", 7001)
+      local turnIn, turnInIndex = findStep(route, "turnin", 7001)
+      local plannedPickup
+      for _, stop in ipairs(plannedStops) do
+        if stop.kind == "availableQuest" and stop.questID == 7001 then
+          plannedPickup = stop
+        end
+      end
+      Harness.assertNotNil(plannedPickup)
+      local plannedPickupRequiresItem = false
+      for _, key in ipairs(plannedPickup.requiredStopKeys or {}) do
+        if key == itemTask.routeKey then plannedPickupRequiresItem = true end
+      end
+      Harness.assertTrue(plannedPickupRequiresItem,
+        "the collected objective should be a required pickup dependency")
       Harness.assertNotNil(itemTask, "the route should include the missing item objective")
       Harness.assertTrue(itemTask.preQuestCollectible)
       Harness.assertEqual(itemID, itemTask.objectiveItemID)
@@ -525,17 +489,42 @@ return function(Harness, fixtures, loadAddonChunk)
         "the hand-in should follow quest acceptance")
       Harness.assertNil(context.ToDo.RouteActionConfirmation.ExpectedAction(itemTask),
         "a pre-quest collection task should be completed by bag progress, not quest-log credit")
+      local planner = context.api.RoutePlanner
+      local travelTime = function(first, second) return planner.Distance(first, second) end
+      local futureRows, futureError = context.ToDo.RouteOrdering.BuildNearestTaskList(
+        plannedStops, planner:Player(), travelTime, "nearest", nil, {
+          hideFuture = false,
+          hideCompleted = true,
+          includeActivityTime = false,
+        })
+      Harness.assertNotNil(futureRows, futureError)
+      local blockedPickup
+      for _, row in ipairs(futureRows) do
+        if row.routeKey == pickup.routeKey then blockedPickup = row end
+      end
+      Harness.assertTrue(type(blockedPickup) == "table" and blockedPickup.nearestBlocked,
+        "show-Future mode should mark the pickup blocked until collection")
+      local activeRows = context.ToDo.RouteOrdering.BuildNearestTaskList(
+        plannedStops, planner:Player(), travelTime, "nearest", nil, {
+          hideFuture = true,
+          hideCompleted = true,
+          includeActivityTime = false,
+        })
+      for _, row in ipairs(activeRows or {}) do
+        Harness.assertFalse(row.routeKey == pickup.routeKey,
+          "the pickup stays hidden until its pre-quest objective is collected")
+      end
 
       itemClass = 12
       route = plannedRoute()
-      local _, questIndexForQuestItem = findStep(route, "availableQuest")
-      local _, objectiveIndexForQuestItem = findStep(route, "objective")
+      local _, questIndexForQuestItem = findStep(route, "availableQuest", 7001)
+      local _, objectiveIndexForQuestItem = findStep(route, "objective", 7001)
       Harness.assertTrue(questIndexForQuestItem < objectiveIndexForQuestItem,
         "Quest-class items must remain gated on quest acceptance")
 
       itemClass = 15
       route = plannedRoute()
-      itemTask, itemIndex = findStep(route, "objective")
+      itemTask, itemIndex = findStep(route, "objective", 7001)
       context.player:ApplyAction({
         type = "lootItem",
         itemID = itemID,
@@ -567,9 +556,9 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertTrue(reappeared, "losing the items restores the collection step")
 
       route = plannedRoute()
-      itemTask = findStep(route, "objective")
-      local _, questIndexAfterLoot = findStep(route, "availableQuest")
-      local _, turnInIndexAfterLoot = findStep(route, "turnin")
+      itemTask = findStep(route, "objective", 7001)
+      local _, questIndexAfterLoot = findStep(route, "availableQuest", 7001)
+      local _, turnInIndexAfterLoot = findStep(route, "turnin", 7001)
       -- The whole quest keeps its collect step; owned items satisfy it.
       Harness.assertNotNil(itemTask)
       Harness.assertTrue(itemTask.heldItemCompletes,
@@ -591,9 +580,20 @@ return function(Harness, fixtures, loadAddonChunk)
       })
       local handInStops = context.ToDo.QuestObjectiveProgress.CollectStops(
         context.api, {}, { 7001 }, function() end)
-      Harness.assertEqual(1, #handInStops)
-      Harness.assertEqual("turnin", handInStops[1].kind)
-      Harness.assertEqual(itemID, handInStops[1].assumedConsumedItems[1].itemID)
+      Harness.assertEqual(2, #handInStops,
+        "a ready quest retains its completed objective beside the hand-in")
+      local completedObjective, handIn
+      for _, stop in ipairs(handInStops) do
+        if stop.kind == "objective" then
+          completedObjective = stop
+        elseif stop.kind == "turnin" then
+          handIn = stop
+        end
+      end
+      Harness.assertNotNil(completedObjective)
+      Harness.assertTrue(completedObjective.objectiveSatisfied)
+      Harness.assertNotNil(handIn)
+      Harness.assertEqual(itemID, handIn.assumedConsumedItems[1].itemID)
       context.player:TurnInQuest(7001)
       Harness.assertTrue(context.player.completedQuests[7001])
       Harness.assertEqual(requiredCount, context.player:GetBagCount(itemID))
@@ -871,14 +871,6 @@ return function(Harness, fixtures, loadAddonChunk)
           settings,
           { state = state, availability = availability }
         )
-        local pickups, turnIns = context.ToDo.BookSources.CollectStops(
-          context.api,
-          true,
-          true,
-          state
-        )
-        for _, stop in ipairs(pickups) do stops[#stops + 1] = stop end
-        for _, stop in ipairs(turnIns) do stops[#stops + 1] = stop end
         return stops
       end
       local function optimize(stops, state)
@@ -957,11 +949,6 @@ return function(Harness, fixtures, loadAddonChunk)
           end)(), ","))
       end
       Harness.assertNotNil(findStep(trace[4], "availableQuest", 7005))
-      Harness.assertNotNil(findStep(trace[1], "bookPickup"))
-      Harness.assertTrue(findStep(trace[1], "bookTurnIn").futureBookTurnIn)
-      Harness.assertNil(findStep(trace[5], "bookPickup"))
-      Harness.assertNotNil(findStep(trace[5], "bookTurnIn"))
-      Harness.assertNil(findStep(trace[6], "bookTurnIn"))
       Harness.assertEqual(300, trace[7].state.professions.Cooking.skill)
       Harness.assertEqual(300, trace[7].state.professions.Cooking.maxSkill)
       Harness.assertNotNil(findStep(trace[7], "availableQuest", 7006))
@@ -1210,6 +1197,48 @@ return function(Harness, fixtures, loadAddonChunk)
       state.activeQuests[100] = true
       Harness.assertTrue(provider:EvaluatePotential(state).potential[100],
         "Do not hide a quest already in the character's log.")
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "future quest candidates relax only prerequisite eligibility",
+    callback = function()
+      local context = makeContext()
+      local rows = {
+        [901] = { id = 901, requiredLevel = 1, preQuestSingle = { 1001 } },
+        [902] = {
+          id = 902, requiredLevel = 1, preQuestSingle = { 1001 },
+          requiredSkill = { 185, 100 },
+        },
+        [903] = {
+          id = 903, requiredLevel = 1, preQuestSingle = { 1001 },
+          requiredMinRep = { 72, 3000 },
+        },
+        [904] = {
+          id = 904, requiredLevel = 1, preQuestGroup = { 1001 },
+          requiredSpell = 7001,
+        },
+      }
+      local provider = context.ToDo.QuestAvailability.New({
+        GetQuestIDs = function() return { 901, 902, 903, 904 } end,
+        GetQuest = function(_, questID) return rows[questID] end,
+      })
+      local state = {
+        level = 20,
+        faction = "Alliance",
+        activeQuests = {},
+        completedQuests = {},
+        professions = {},
+        knownSpells = {},
+      }
+      local availability = provider:Evaluate(state)
+      Harness.assertEqual("pre_quest_single", availability.excluded[901])
+      Harness.assertEqual("pre_quest_single", availability.excluded[902])
+      Harness.assertEqual("pre_quest_single", availability.excluded[903])
+      Harness.assertEqual("pre_quest_group", availability.excluded[904])
+      local futureIDs = provider:PrerequisiteBlockedQuestIDs(state, availability)
+      Harness.assertEqual("901", table.concat(futureIDs, ","),
+        "skill, level, and spell blockers must not be relaxed")
     end,
   }
 

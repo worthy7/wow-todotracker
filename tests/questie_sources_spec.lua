@@ -62,7 +62,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       [303] = {
         "Sand Crawler",
         "",
-        nil,
+        "H",
         0,
         { [100] = { { 60, 60 } } },
       },
@@ -73,10 +73,18 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         0,
         { [100] = { { 70, 70 } } },
       },
+      [305] = {
+        "Stoneback",
+        "",
+        "H",
+        0,
+        { [100] = { { 80, 80 } } },
+      },
     }
     local npcExperienceLevels = {
       [303] = { 12, 14, 0 },
       [304] = { 20, 20, 1 },
+      [305] = { 16, 16, 0 },
     }
     local questieDB = {
       Enum = { npcFlags = { TRAINER = 16 } },
@@ -141,6 +149,34 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       sources = ToDo.QuestieSources,
     }
   end
+
+  Harness.test("fake client exposes saved profession skill levels", function()
+    local context = makeContext()
+    local previousGame = context.ToDo.Ports.Get("wow")
+    local game = fixtures.FakeWoWClient.new({
+      professions = {
+        [356] = { name = "Fishing", skill = 225, maxSkill = 225, skillLine = 356 },
+      },
+    })
+    context.ToDo.Ports.Set("wow", game)
+    local indexes = { game.GetProfessions() }
+    Harness.assertEqual(1, indexes[1])
+    local name, _, skill, _, _, _, skillLine = game.GetProfessionInfo(indexes[1])
+    Harness.assertEqual("Fishing", name)
+    Harness.assertEqual(225, skill)
+    Harness.assertEqual(356, skillLine)
+    local states = context.sources.CurrentProfessionStates()
+    context.ToDo.Ports.Set("wow", previousGame)
+    local fishing
+    for _, profession in pairs(states) do
+      if tonumber(profession.skillLine) == 356 then fishing = profession break end
+    end
+    local stateNames = {}
+    for key in pairs(states) do stateNames[#stateNames + 1] = tostring(key) end
+    Harness.assertNotNil(fishing,
+      "profession state keys: " .. table.concat(stateNames, ", "))
+    Harness.assertEqual(225, fishing.skill)
+  end)
 
   local function classSkillStops(context, projectedState)
     return context.sources.CollectClassSkillStops(context.api, {
@@ -356,11 +392,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   }
 
   specs[#specs + 1] = {
-    name = "Questie nearby enemy spawns are ordered by distance and exclude friendly NPCs",
+    name = "Questie nearby enemy spawns exclude friendly and unclassified NPCs",
     callback = function()
       local context = makeContext()
       context.questieDB.Npc.GetAllIds = function()
-        return { 301, 302, 303, 304 }
+        return { 301, 302, 303, 304, 305 }
       end
       local spawns, spawnError =
         context.sources.NearestEnemyNPCSpawns({
@@ -372,7 +408,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
       Harness.assertEqual(303, spawns[1][1].npcID)
       Harness.assertEqual("Sand Crawler", spawns[1][1].name)
       Harness.assertEqual(60, spawns[1][1].x)
-      Harness.assertEqual(304, spawns[1][2].npcID)
+      Harness.assertEqual(305, spawns[1][2].npcID)
 
       local resolved, resolutionError = context.sources.NearbyEnemyLocations({
         c = 0, x = 5000, y = 5000, zone = "101", mx = 0.5, my = 0.5,
@@ -406,11 +442,43 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   }
 
   specs[#specs + 1] = {
-    name = "Questie item object drops provide objective and dungeon-entry locations",
+    name = "Questie enemy level and danger lookups ignore unclassified NPCs",
+    callback = function()
+      local context = makeContext()
+      context.questieDB.Npc.GetAllIds = function() return { 303, 304 } end
+      local getAll = context.questieDB.Npc.GetAll
+      context.questieDB.Npc.GetAll = function(id, fields)
+        local values = getAll(id, fields)
+        if tonumber(id) == 304 and fields[1] ~= "minLevel" then
+          values = {
+            values[1], values[2], values[3], values[4],
+            { [100] = { { 60, 60 } } },
+          }
+        end
+        return values
+      end
+
+      local location = { mapID = 101, x = 60, y = 60 }
+      local levels, levelError =
+        context.sources.NearestEnemyNPCLevels({ location }, "Alliance")
+      Harness.assertNotNil(levels, levelError)
+      Harness.assertEqual(14, levels[1])
+
+      local dangers, dangerError =
+        context.sources.EnemyDangerLevels({ location }, "Alliance", 110)
+      Harness.assertNotNil(dangers, dangerError)
+      Harness.assertEqual(303, dangers[1].npcID)
+      Harness.assertEqual(14, dangers[1].level)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "Questie item object drops provide objective and dungeon entrance locations",
     callback = function()
       local context = makeContext()
       context.questieDB.Item.GetAll = function(itemID, fields)
         if tonumber(itemID) ~= 6012 then return end
+        if fields[1] == "startQuest" then return { 9102 } end
         if fields[1] == "name" then return { "Test Relic" } end
         if fields[1] == "npcDrops" then return { { 303 }, { 904, 905 } } end
       end
@@ -637,11 +705,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   }
 
   specs[#specs + 1] = {
-    name = "PvP item AH alternatives require confirmed eligibility",
+    name = "crafted item AH fallbacks use Questie data without client item reads",
     callback = function()
       local context = makeContext()
       local originalNPCGetAll = context.questieDB.Npc.GetAll
-      local itemBindType
       context.questieDB.Enum.npcFlags.AUCTIONEER = 4096
       context.questieDB.Npc.GetAllIds = function()
         return { 301, 302, 303, 304, 305 }
@@ -670,16 +737,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         return values
       end
       context.player.GetItemInfo = function()
-        if itemBindType == nil then return nil end
-        return "Craftable Quest Item", nil, nil, nil, nil, nil, nil, nil, nil, nil,
-          nil, 15, 1, itemBindType, 10
+        error("item planning must not query GetItemInfo")
       end
-      context.player.ITEM_UNIQUE = "Unique"
-      context.player.ITEM_UNIQUE_MULTIPLE = "Unique (%d)"
-      context.player.C_TooltipInfo = { GetItemByID = function()
-        return { lines = { { leftText = "Craftable Quest Item" },
-          { leftText = "Non-unique item" } } }
-      end }
+      context.player.C_Item = {
+        GetItemInfo = function() error("item planning must not query C_Item") end,
+        RequestLoadItemDataByID = function()
+          error("item planning must not request client item data")
+        end,
+      }
+      context.player.C_TooltipInfo = {
+        GetItemByID = function() error("item planning must not read item tooltips") end,
+      }
       context.ToDo.Ports.Set("oneForAll", {
         REAGENT_SOURCES = { [6011] = { d = { 303 } } },
         REAGENT_MOBS = { [303] = { "Sand Crawler", 100, 60, 60 } },
@@ -690,51 +758,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         reagents = { { itemID = 2589, count = 1 } } } })
       recipes.SetCharacter({})
 
-      context.player.GetProfessions = function() return nil end
       local withoutProfession = context.sources.ItemObjectiveSources(
-        context.api, 6011, function() end)
-      Harness.assertEqual(0, #withoutProfession.auctionHousePoints,
-        "unknown uniqueness without client bind data is not bought")
-
-      local unknownPvPItem = context.sources.ItemObjectiveSources(
-        context.api, 6011, function() end, nil, true)
-      Harness.assertEqual(0, #unknownPvPItem.auctionHousePoints,
-        "unknown binding data must not be assumed auctionable for PvP quest items")
-      Harness.assertFalse(table.concat(
-        unknownPvPItem.fallbackDetails.auctionHouse, " "):find("binding data", 1, true) ~= nil)
+        context.api, 6011, function() end, { "auctionHouse", "farming", "crafting" })
+      Harness.assertTrue(#withoutProfession.auctionHousePoints > 0,
+        "unclassified crafted items default to an Auction House source")
+      Harness.assertTrue(table.concat(
+        withoutProfession.fallbackDetails.auctionHouse, " "):find("assume", 1, true) ~= nil)
       Harness.assertTrue(#withoutProfession.farmingPoints > 0)
       Harness.assertEqual(0, #withoutProfession.crafts,
         "an unlearned recipe is not a craft option")
 
-      itemBindType = 1
-      local boundItem = context.sources.ItemObjectiveSources(
-        context.api, 6011, function() end, nil, true)
-      Harness.assertEqual(0, #boundItem.auctionHousePoints,
-        "bind-on-pickup items must not produce an Auction House option")
-
-      itemBindType = 2
-      local auctionableItem = context.sources.ItemObjectiveSources(
-        context.api, 6011, function() end, nil, true)
-      Harness.assertTrue(#auctionableItem.auctionHousePoints > 0,
-        "confirmed bind-on-equip items may be bought from the Auction House")
-
-      -- WoW Forever exposes only C_Item.GetItemInfo (no legacy global).
-      local legacyGetItemInfo = context.player.GetItemInfo
-      context.player.GetItemInfo = nil
-      context.player.C_Item = { GetItemInfo = legacyGetItemInfo }
-      itemBindType = 4
-      local cItemQuestBound = context.sources.ItemObjectiveSources(
-        context.api, 6011, function() end, nil, true)
-      Harness.assertEqual(0, #cItemQuestBound.auctionHousePoints,
-        "C_Item quest-bound items must not produce an Auction House option")
-      Harness.assertFalse(cItemQuestBound.precollectable)
-      context.player.C_Item = nil
-      context.player.GetItemInfo = legacyGetItemInfo
-      itemBindType = 2
-
       recipes.SetCharacter({ knownRecipes = { [9001] = true } })
       local withProfession = context.sources.ItemObjectiveSources(
-        context.api, 6011, function() end)
+        context.api, 6011, function() end, { "auctionHouse", "farming", "crafting" })
       recipes.Set({})
       recipes.SetCharacter({})
       Harness.assertTrue(#withProfession.auctionHousePoints > 0)
@@ -747,10 +783,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   }
 
   specs[#specs + 1] = {
-    name = "unique objective items do not offer purchase sources but may be crafted",
+    name = "Questie NO_AUCTION flags suppress purchase but not vendor or crafting sources",
     callback = function()
       local context = makeContext()
       local npcGetAll = context.questieDB.Npc.GetAll
+      context.questieDB.Enum.itemFlags = { QUEST_ITEM = 2, NO_AUCTION = 1 }
       context.questieDB.Enum.npcFlags.AUCTIONEER = 4096
       context.questieDB.Npc.GetAllIds = function() return { 301, 305 } end
       context.questieDB.Npc.GetAll = function(id, fields)
@@ -766,54 +803,28 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
           elseif field == "npcDrops" then result[index] = { 303 }
           elseif field == "vendors" then result[index] = { 301 }
           elseif field == "class" then result[index] = 15
-          elseif field == "flags" then result[index] = 0 end
+          elseif field == "flags" then result[index] = 1 end
         end
         return result
       end
-      context.player.GetItemInfo = function(id)
-        return "Item " .. id, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-          nil, 15, 1, 2
+      context.player.GetItemInfo = function()
+        error("item planning must not query GetItemInfo")
       end
-      context.player.ITEM_UNIQUE = "Einzigartig"
-      context.player.ITEM_UNIQUE_MULTIPLE = "Einzigartig (%d)"
-      local loaded = false
-      context.player.C_TooltipInfo = { GetItemByID = function(id)
-        if not loaded then return { lines = { { leftText = "Retrieving item information" } } } end
-        local label = id == 6011 and "Einzigartig"
-          or id == 6012 and "Einzigartig (2)" or "Other"
-        return { lines = { { leftText = "Item " .. id }, { leftText = label } } }
-      end }
+      context.player.C_TooltipInfo = {
+        GetItemByID = function() error("item planning must not read item tooltips") end,
+      }
       local recipes = context.ToDo.RecipeCatalog
       local reagents = { { itemID = 2589, count = 1 } }
       recipes.Set({
         [9001] = { name = "Item 6011", outputItemID = 6011, reagents = reagents },
-        [9002] = { name = "Item 6012", outputItemID = 6012, reagents = reagents },
-        [9003] = { name = "Item 6013", outputItemID = 6013, reagents = reagents },
       })
-      recipes.SetCharacter({ knownRecipes = { [9001] = true, [9002] = true, [9003] = true } })
-      local unavailable = context.sources.ItemObjectiveSources(context.api, 6011)
-      Harness.assertNil(unavailable.unique)
-      Harness.assertNotNil(unavailable.uniquenessWarning)
-      -- Unknown uniqueness keeps purchase and craft options available.
-      Harness.assertTrue(#unavailable.auctionHousePoints > 0)
-      Harness.assertTrue(#unavailable.vendorPoints > 0)
-      Harness.assertTrue(#unavailable.questieMobDropPoints > 0)
-      loaded = true
-      for _, itemID in ipairs({ 6011, 6012 }) do
-        local sources = context.sources.ItemObjectiveSources(context.api, itemID)
-        Harness.assertTrue(sources.unique)
-        Harness.assertEqual(0, #sources.auctionHousePoints)
-        Harness.assertEqual(0, #sources.vendorPoints)
-        Harness.assertEqual(1, #sources.crafts,
-          "a unique item the character can craft is still a craft option")
-        Harness.assertTrue(#sources.questieMobDropPoints > 0)
-        Harness.assertTrue(sources.precollectable)
-      end
-      local ordinary = context.sources.ItemObjectiveSources(context.api, 6013)
-      Harness.assertFalse(ordinary.unique)
-      Harness.assertTrue(#ordinary.auctionHousePoints > 0)
-      Harness.assertTrue(#ordinary.vendorPoints > 0)
-      Harness.assertEqual(1, #ordinary.crafts)
+      recipes.SetCharacter({ knownRecipes = { [9001] = true } })
+      local sources = context.sources.ItemObjectiveSources(context.api, 6011)
+      Harness.assertEqual(0, #sources.auctionHousePoints)
+      Harness.assertTrue(#sources.vendorPoints > 0)
+      Harness.assertTrue(#sources.questieMobDropPoints > 0)
+      Harness.assertEqual(1, #sources.crafts)
+      Harness.assertTrue(sources.precollectable)
       recipes.Set({})
       recipes.SetCharacter({})
     end,

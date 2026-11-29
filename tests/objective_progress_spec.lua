@@ -16,7 +16,6 @@ return function(Harness, fixtures, loadAddonChunk)
   load("RouteBuildLifecycle.lua")
   load("RouteRefreshCoordinator.lua")
   load("QuestieSources.lua")
-  load("BookSources.lua")
   ToDo.Ports.Set("wow", player)
   ToDo.Ports.Set("questie", {})
   ToDo.Ports.Set("questieDB", {})
@@ -28,6 +27,9 @@ return function(Harness, fixtures, loadAddonChunk)
   Harness.assertNotNil(objectiveAPI, "QuestObjectiveProgress should be exposed")
 
   Harness.test("planner input objectives count as planned during route reconciliation", function()
+    local taskListSourceTasks = {
+      { kind = "objective", questID = 626, questObjectiveIndex = 1 },
+    }
     local index = ToDo.RouteActionConfirmation.BuildPlannedQuestTaskIndex(
       { { kind = "objective", questID = 617, questObjectiveIndex = 2 } },
       {},
@@ -37,6 +39,14 @@ return function(Harness, fixtures, loadAddonChunk)
         },
         optionalTasks = {
           { kind = "availableQuest", questID = 618 },
+        },
+        conditionalTasks = {
+          { kind = "turnin", questID = 622 },
+          { kind = "objective", questID = 623, questObjectiveIndex = 1,
+            plannedForAvailableQuestID = 623 },
+        },
+        taskListSeedTasks = {
+          { kind = "objective", questID = 624, questObjectiveIndex = 1 },
         },
         planningContext = {
           conditionalTasks = {
@@ -48,19 +58,54 @@ return function(Harness, fixtures, loadAddonChunk)
             { task = { kind = "objective", questID = 620, questObjectiveIndex = 3 } },
           },
         },
-      })
+      }, taskListSourceTasks)
 
     Harness.assertTrue(index.objectives[617][1],
       "the initial task snapshot covers objectives not on the current route")
     Harness.assertTrue(index.objectives[617][2],
       "current route tasks remain covered")
     Harness.assertTrue(index.accepts[618], "optional tasks remain covered")
+    Harness.assertTrue(index.turnIns[622],
+      "top-level conditional hand-ins remain covered")
+    Harness.assertTrue(index.accepts[623],
+      "top-level conditional stages identify their planned acceptance")
     Harness.assertTrue(index.turnIns[619], "conditional tasks remain covered")
     Harness.assertTrue(index.accepts[621], "future stages identify their planned acceptance")
+    Harness.assertTrue(index.quests[624],
+      "loaded Task List seed tasks count as known quest work")
     Harness.assertTrue(index.objectives[620][3],
       "unmapped initial tasks remain covered")
+    Harness.assertTrue(index.objectives[626][1],
+      "loaded Task List source tasks count as planned even when hidden")
+    Harness.assertNil(index.quests[625],
+      "quests absent from every planner input remain unexplained")
     Harness.assertNil(index.objectives[617][3],
       "objectives absent from all planner inputs remain unplanned")
+
+    local progressDiff = {
+      changedQuestIDs = { [626] = true },
+      objectives = {
+        {
+          questID = 626,
+          objectiveID = 1,
+          previous = {
+            type = "item", text = "Gather the relics",
+            numFulfilled = 0, numRequired = 1,
+          },
+          current = {
+            type = "item", text = "Gather the relics",
+            numFulfilled = 1, numRequired = 1,
+          },
+        },
+      },
+    }
+    local snapshot = { tasks = {}, planningContext = { goalState = {} } }
+    Harness.assertFalse(ToDo.RouteActionConfirmation.IsExpectedPlannerQuestChange(
+      snapshot, "QUEST_LOG_UPDATE", nil, progressDiff),
+      "an objective missing from all loaded inputs remains unexpected")
+    Harness.assertTrue(ToDo.RouteActionConfirmation.IsExpectedPlannerQuestChange(
+      snapshot, "QUEST_LOG_UPDATE", nil, progressDiff, taskListSourceTasks),
+      "a completed hidden Task List objective is recognized as planned")
   end)
 
   Harness.test("bag snapshots read only requested item counts when supported", function()
@@ -102,33 +147,60 @@ return function(Harness, fixtures, loadAddonChunk)
         { kind = "turnin", questID = 33, questTitle = "The wolf hunt" },
         { kind = "availableQuest", questID = 34, questTitle = "Pelts for Paxton",
           precollectItemRequirements = { { itemID = 6010, required = 5 } } },
-        { kind = "bookTurnIn", bookItemID = 7001, bookName = "Lore of the Wolf" },
+        { kind = "objective", questID = 35, questTitle = "The wolf lore",
+          objectiveItemID = 7001, objectiveRequired = 1 },
+      },
+      taskListSeedTasks = {
+        { kind = "objective", questID = 35, questTitle = "The wolf lore",
+          objectiveItemID = 7001, objectiveRequired = 1 },
       },
       conditionalTasks = {},
     })
 
     local ok, failure = pcall(function()
-      local lines, hook = {}, nil
+      local itemIndex, indexPending = ToDo.QuestItemKeepIndex()
+      local lines, hook, tooltipShown = {}, nil, false
       local tooltip = {
-        SetBagItem = function() end,
-        GetItem = function() return "Wolf Pelt", "|Hitem:6010:0|h[Wolf Pelt]|h" end,
-        AddLine = function(_, text) lines[#lines + 1] = text end,
-        Show = function() lines[#lines + 1] = "<resized>" end,
-      }
-      Harness.assertTrue(ToDo.QuestItemKeepGuard.InstallTooltip(tooltip,
-        function(_, method, callback)
-          Harness.assertEqual("SetBagItem", method)
+        HookScript = function(_, script, callback)
+          Harness.assertEqual("OnTooltipSetItem", script)
           hook = callback
-        end))
-      hook(tooltip, 0, 1)
+        end,
+        GetItem = function() return "Wolf Pelt", "|Hitem:6010:0|h[Wolf Pelt]|h" end,
+        IsShown = function() return tooltipShown end,
+        AddLine = function(_, text) lines[#lines + 1] = text end,
+        Show = function()
+          tooltipShown = true
+          lines[#lines + 1] = "<resized>"
+        end,
+      }
+      Harness.assertTrue(ToDo.QuestItemKeepGuard.InstallTooltip(tooltip))
+      hook(tooltip)
+      Harness.assertEqual(0, #lines,
+        "tooltip annotations wait for the asynchronous loaded-task index")
+      tooltipShown = true
+      while indexPending do
+        Harness.assertTrue(game:RunNextTimer(),
+          "the cooperative item index should schedule its next slice")
+        itemIndex, indexPending = ToDo.QuestItemKeepIndex()
+      end
+      Harness.assertEqual("The wolf lore", itemIndex[7001][1].title)
+      Harness.assertNil(itemIndex[6011])
       Harness.assertEqual(table.concat({
         "Do not sell: needed for a quest (ToDo Tracker)",
         "The wolf hunt · need 3",
         "Pelts for Paxton · need 5 (not yet accepted)",
         "<resized>",
       }, "\n"), table.concat(lines, "\n"))
-      Harness.assertTrue(ToDo.QuestItemKeepIndex()[7001][1].book)
-      Harness.assertNil(ToDo.QuestItemKeepIndex()[6011])
+      lines = {}
+      tooltipShown = false
+      hook(tooltip)
+      Harness.assertEqual(table.concat({
+        "Do not sell: needed for a quest (ToDo Tracker)",
+        "The wolf hunt · need 3",
+        "Pelts for Paxton · need 5 (not yet accepted)",
+        "<resized>",
+      }, "\n"), table.concat(lines, "\n"),
+        "item annotations are added even before the default tooltip is shown")
 
       ToDo.HandleAddonEvent("MERCHANT_SHOW")
       game.bags[6011] = 0
@@ -150,6 +222,162 @@ return function(Harness, fixtures, loadAddonChunk)
 
     ToDo.MasterDataCatalog = previousCatalog
     ToDo.Ports.Set("wow", previousGame)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("quest item index builds in slices and survives bag-only snapshot copies", function()
+    local game = fixtures.FakeWoWClient.new()
+    local previousGame = ToDo.Ports.Get("wow")
+    local previousCatalog = ToDo.MasterDataCatalog
+    local previousState = ToDo._questItemKeepIndexState
+    local service = ToDo.RoutePlannerInputSnapshot
+    local previousSnapshot = service.current
+    local previousRevision = service.revision
+    local previousReason = service.reason
+    local previousStaleReason = service.staleReason
+    local previousBagRegistration = service.bagUpdateEventRegistered
+    local tasks, optionalTasks, conditionalTasks = {}, {}, {}
+    local catalogCalls = 0
+    for questID = 1, 64 do
+      tasks[questID] = {
+        kind = "objective",
+        questID = questID,
+        questTitle = "Quest " .. questID,
+        objectiveItemID = 50000 + questID,
+        objectiveRequired = 1,
+      }
+    end
+    optionalTasks[1] = {
+      kind = "objective",
+      questID = 65,
+      questTitle = "Optional quest",
+      objectiveItemID = 60065,
+      objectiveRequired = 1,
+    }
+    conditionalTasks[1] = {
+      kind = "objective",
+      questID = 66,
+      questTitle = "Conditional quest",
+      objectiveItemID = 60066,
+      objectiveRequired = 1,
+    }
+    ToDo.Ports.Set("wow", game)
+    ToDo.MasterDataCatalog = {
+      GetQuestTaskData = function()
+        catalogCalls = catalogCalls + 1
+        return { goals = {} }
+      end,
+    }
+    ToDo._questItemKeepIndexState = {}
+    service.bagUpdateEventRegistered = false
+
+    local ok, failure = pcall(function()
+      service.Set({
+        tasks = tasks,
+        taskListSeedTasks = tasks,
+        optionalTasks = optionalTasks,
+        planningContext = { conditionalTasks = conditionalTasks },
+      }, false)
+      local index, pending = ToDo.QuestItemKeepIndex()
+      Harness.assertNil(index)
+      Harness.assertTrue(pending)
+      Harness.assertEqual(0, catalogCalls,
+        "index construction must start on a timer, not inside snapshot publication")
+
+      Harness.assertTrue(game:RunNextTimer())
+      index, pending = ToDo.QuestItemKeepIndex()
+      Harness.assertTrue(pending,
+        "large quest indexes must yield between bounded timer slices")
+      Harness.assertEqual(0, catalogCalls,
+        "the initial task scan should yield before catalog expansion")
+
+      while pending do
+        Harness.assertTrue(game:RunNextTimer(),
+          "each index slice should schedule a continuation")
+        index, pending = ToDo.QuestItemKeepIndex()
+      end
+      Harness.assertEqual(66, catalogCalls)
+      Harness.assertEqual("Quest 64", index[50064][1].title)
+      Harness.assertEqual("Optional quest", index[60065][1].title)
+      Harness.assertEqual("Conditional quest", index[60066][1].title)
+
+      local bagUpdatedTasks = {}
+      for indexInTasks, task in ipairs(tasks) do
+        local copy = {}
+        for key, value in pairs(task) do copy[key] = value end
+        copy.objectiveSatisfied = true
+        bagUpdatedTasks[indexInTasks] = copy
+      end
+      local bagUpdatedOptionalTasks = {}
+      for indexInTasks, task in ipairs(optionalTasks) do
+        local copy = {}
+        for key, value in pairs(task) do copy[key] = value end
+        copy.objectiveSatisfied = true
+        bagUpdatedOptionalTasks[indexInTasks] = copy
+      end
+      local bagUpdatedConditionalTasks = {}
+      for indexInTasks, task in ipairs(conditionalTasks) do
+        local copy = {}
+        for key, value in pairs(task) do copy[key] = value end
+        copy.objectiveSatisfied = true
+        bagUpdatedConditionalTasks[indexInTasks] = copy
+      end
+      service.Set({
+        tasks = bagUpdatedTasks,
+        taskListSeedTasks = tasks,
+        optionalTasks = bagUpdatedOptionalTasks,
+        planningContext = { conditionalTasks = bagUpdatedConditionalTasks },
+      }, false)
+      local reused, stillPending = ToDo.QuestItemKeepIndex()
+      Harness.assertTrue(reused == index,
+        "inventory-only snapshots should keep the loaded quest index")
+      Harness.assertFalse(stillPending)
+      Harness.assertEqual(66, catalogCalls,
+        "bag-only snapshot changes must not repeat quest catalog reads")
+
+      local refreshedTasks = {}
+      for indexInTasks, task in ipairs(tasks) do
+        refreshedTasks[indexInTasks] = task
+      end
+      refreshedTasks[65] = {
+        kind = "objective",
+        questID = 67,
+        questTitle = "Quest 67",
+        objectiveItemID = 50067,
+        objectiveRequired = 1,
+      }
+      local plannerOnlyTasks = {}
+      for indexInTasks, task in ipairs(tasks) do
+        plannerOnlyTasks[indexInTasks] = task
+      end
+      plannerOnlyTasks[65] = refreshedTasks[65]
+      local callsBeforeRefresh = catalogCalls
+      service.Set({
+        tasks = plannerOnlyTasks,
+        taskListSeedTasks = tasks,
+        optionalTasks = optionalTasks,
+        planningContext = { conditionalTasks = conditionalTasks },
+      }, false)
+      index, pending = ToDo.QuestItemKeepIndex()
+      Harness.assertTrue(pending,
+        "planner tasks absent from the Task List seed should refresh the index")
+      while pending do
+        Harness.assertTrue(game:RunNextTimer(),
+          "the refreshed index should schedule each continuation")
+        index, pending = ToDo.QuestItemKeepIndex()
+      end
+      Harness.assertEqual(callsBeforeRefresh + 67, catalogCalls)
+      Harness.assertEqual("Quest 67", index[50067][1].title)
+    end)
+
+    ToDo._questItemKeepIndexState = previousState
+    ToDo.MasterDataCatalog = previousCatalog
+    ToDo.Ports.Set("wow", previousGame)
+    service.current = previousSnapshot
+    service.revision = previousRevision
+    service.reason = previousReason
+    service.staleReason = previousStaleReason
+    service.bagUpdateEventRegistered = previousBagRegistration
     Harness.assertTrue(ok, tostring(failure))
   end)
 
@@ -197,6 +425,126 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(snapshot.onQuest)
   end)
 
+  Harness.test("ready active quests produce current hand-ins without a turn-in source selection", function()
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local handInPoint = { c = 0, x = 40, y = 50 }
+    local stops, missing, reason = library.QuestStopCollector.Collect({ 35 }, {}, {
+      getQuestTaskData = function()
+        return { goals = {}, turnIns = { { name = "Marshal", points = { handInPoint } } } }
+      end,
+      getQuestSnapshot = function()
+        return { title = "Ready quest", onQuest = true, complete = true, objectives = {} }
+      end,
+      displayTitle = function() return "Ready quest" end,
+      candidatePoint = function(point) return point end,
+      getObjectiveData = function() return nil end,
+      questXPReward = function() return 100, 2 end,
+      questXPDetail = function() return "100 XP" end,
+    })
+    Harness.assertNotNil(stops, reason)
+    Harness.assertEqual(0, missing)
+    local handIn
+    for _, stop in ipairs(stops) do
+      if stop.kind == "turnin" then handIn = stop end
+    end
+    Harness.assertNotNil(handIn, "the current quest should still have its hand-in task")
+    Harness.assertNil(handIn.futureTurnIn)
+    Harness.assertNil(handIn.futureUntilAccepted)
+    Harness.assertNil(handIn.futureQuestStage)
+  end)
+
+  Harness.test("duplicate quest IDs collect each active objective only once", function()
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local firstPoint = { c = 0, x = 10, y = 20 }
+    local secondPoint = { c = 0, x = 30, y = 40 }
+    local taskReads, snapshotReads = 0, 0
+    local stops, _, err = library.QuestStopCollector.Collect(
+      { 98403, 98403 }, {}, {
+        getQuestTaskData = function()
+          taskReads = taskReads + 1
+          return { goals = {
+            { kind = "npc", id = 4, count = 1, label = "Defeat the first foe",
+              points = { firstPoint } },
+            { kind = "npc", id = 5, count = 1, label = "Defeat the second foe",
+              points = { secondPoint } },
+          }, turnIns = {} }
+        end,
+        getQuestSnapshot = function()
+          snapshotReads = snapshotReads + 1
+          return { onQuest = true, objectives = {
+            { index = 1, key = "a", kind = "monster",
+              text = "Defeat the first foe", current = 0, required = 1,
+              numFulfilled = 0, numRequired = 1 },
+            { index = 2, key = "b", kind = "monster",
+              text = "Defeat the second foe", current = 0, required = 1,
+              numFulfilled = 0, numRequired = 1 },
+          } }
+        end,
+        displayTitle = function() return "Duplicate-row quest" end,
+        candidatePoint = function(point) return point end,
+        getObjectiveData = function()
+          return {
+            { Type = "monster", Id = 4 },
+            { Type = "monster", Id = 5 },
+          }
+        end,
+        questXPReward = function() return 100, 2 end,
+        questXPDetail = function() return "100 XP" end,
+      })
+
+    Harness.assertNotNil(stops, err)
+    Harness.assertEqual(2, #stops)
+    Harness.assertEqual("objective", stops[1].kind)
+    Harness.assertEqual("objective", stops[2].kind)
+    Harness.assertEqual(firstPoint, stops[1].points[1])
+    Harness.assertEqual(secondPoint, stops[2].points[1])
+    Harness.assertEqual(2, taskReads)
+    Harness.assertEqual(2, snapshotReads)
+  end)
+
+  Harness.test("future event objectives map by planned goal order when ambiguous", function()
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local firstEventPoint = { c = 0, x = 10, y = 20 }
+    local secondEventPoint = { c = 0, x = 30, y = 40 }
+    local handInPoint = { c = 0, x = 50, y = 60 }
+    local plan = {
+      goals = {
+        { kind = "event", label = "Complete the event", points = { firstEventPoint } },
+        { kind = "event", label = "Complete the event", points = { secondEventPoint } },
+      },
+      turnIns = { { name = "Marshal", points = { handInPoint } } },
+    }
+    local stops, missing, err = library.QuestStopCollector.Collect({}, {}, {
+      getQuestTaskData = function() return plan end,
+      getQuestSnapshot = function() return { onQuest = false } end,
+      displayTitle = function() return "The event quest" end,
+      candidatePoint = function(point) return point end,
+      getObjectiveData = function()
+        return { { Type = "event" }, { Type = "event" } }
+      end,
+      questXPReward = function() return 100, 2 end,
+      questXPDetail = function() return "100 XP" end,
+    }, { futureQuestIDs = { 34 } })
+
+    Harness.assertNotNil(stops, err)
+    Harness.assertEqual(0, missing)
+    local objectiveStops = {}
+    for _, stop in ipairs(stops) do
+      if stop.kind == "objective" then
+        objectiveStops[#objectiveStops + 1] = stop
+      end
+    end
+    Harness.assertEqual(2, #objectiveStops)
+    Harness.assertEqual(firstEventPoint, objectiveStops[1].points[1])
+    Harness.assertEqual(secondEventPoint, objectiveStops[2].points[1])
+  end)
+
   Harness.test("vendor-sold quest items route to the vendor, not the hand-in", function()
     -- Dry Times (116) drinks have no drops; Questie lists only vendors.
     local library = {}
@@ -224,10 +572,16 @@ return function(Harness, fixtures, loadAddonChunk)
       questXPReward = function() return 100, 8 end,
       questXPDetail = function() return "100 XP" end,
       pvpQuestStatus = function() return false end,
-      itemFallback = { id = "none", categories = {} },
-      itemFallbackIncludes = function() return false end,
+      itemSourceSelection = { categories = { "vendor" } },
       itemSources = function()
         return { precollectable = false, vendorPoints = loaded and { vendor } or {},
+          crafts = { {
+            recipe = {
+              recipeID = 4401, name = "Test Item", outputQuantity = 1,
+              reagents = {}, tools = {},
+            },
+            stationPoints = { vendor },
+          } },
           fallbackDetails = { vendor = { "Vendor: buy it from Barkeep Dobbins." } } }
       end,
       itemCandidates = rules.ItemSourceCandidates,
@@ -239,6 +593,17 @@ return function(Harness, fixtures, loadAddonChunk)
         "unavailable item data must not offer a vendor")
     end
     loaded = true
+    sources.itemSourceSelection.categories = {}
+    local filteredStops, filteredMissing, filteredError =
+      library.QuestStopCollector.Collect({ 116 }, {}, sources)
+    Harness.assertNotNil(filteredStops, filteredError)
+    Harness.assertTrue(filteredMissing > 0,
+      "a vendor is not a solution when its source checkbox is off")
+    for _, stop in ipairs(filteredStops) do
+      Harness.assertFalse(stop.kind == "objective",
+        "disabled vendor sources do not create an objective stop")
+    end
+    sources.itemSourceSelection.categories = { "vendor" }
     local stops, missing, err = library.QuestStopCollector.Collect({ 116 }, {}, sources)
     Harness.assertNotNil(stops, err)
     Harness.assertEqual(0, missing)
@@ -250,14 +615,31 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("Barkeep Dobbins", objective.points[1].targetName)
     Harness.assertEqual("vendor", objective.points[1].itemSourceCategory)
     Harness.assertTrue(library.QuestXPProjection.IsInstantItemSource(objective.points[1]))
+    for _, stop in ipairs(stops) do
+      Harness.assertFalse(stop.kind == "craft",
+        "an unchecked crafting source does not add a craft step")
+    end
+
+    sources.itemSourceSelection.categories = { "crafting" }
+    local craftStops, craftMissing, craftError =
+      library.QuestStopCollector.Collect({ 116 }, {}, sources)
+    Harness.assertNotNil(craftStops, craftError)
+    Harness.assertEqual(0, craftMissing)
+    local craftCount = 0
+    for _, stop in ipairs(craftStops) do
+      if stop.kind == "craft" then craftCount = craftCount + 1 end
+    end
+    Harness.assertEqual(1, craftCount,
+      "a checked crafting source adds the learned recipe step")
   end)
 
-  Harness.test("pickup started by an in-dungeon drop waits for the dungeon entry", function()
+  Harness.test("in-dungeon pickups carry region metadata without an entry task", function()
     -- The Unsent Letter (373) starts from an item VanCleef drops inside The
     -- Deadmines; its starter location is only the dungeon entrance.
     local library = {}
     loadAddonChunk("QuestObjectiveRules.lua", library)
     loadAddonChunk("QuestStopCollector.lua", library)
+    loadAddonChunk("DungeonTravel.lua", library)
     local collector = library.QuestStopCollector
     local entrance = { c = 0, x = -10, y = 1500, dungeonKey = "deadmines",
       dungeonName = "The Deadmines" }
@@ -299,16 +681,75 @@ return function(Harness, fixtures, loadAddonChunk)
       end,
     })
     Harness.assertNotNil(stops, warning)
-    local entry, entryCount = nil, 0
+    local entryCount = 0
     for _, stop in ipairs(stops) do
-      if stop.kind == "dungeonEntry" then entry, entryCount = stop, entryCount + 1 end
+      if stop.kind == "dungeonEntry" then entryCount = entryCount + 1 end
     end
-    Harness.assertEqual(1, entryCount)
-    Harness.assertEqual("dungeon-entry:deadmines", entry.routeKey)
+    Harness.assertEqual(0, entryCount)
+    Harness.assertEqual("dungeon:deadmines", pickup.dungeonRegion.regionKey)
     Harness.assertEqual("quest-accept:373", pickup.routeKey)
-    Harness.assertEqual("dungeon-entry:deadmines", pickup.requiredStopKeys[1])
+    Harness.assertNil(pickup.requiredStopKeys)
     Harness.assertEqual("deadmines", pickup.requiredDungeonKey)
-    Harness.assertEqual("dungeon-entry:deadmines", questiePickup.requiredStopKeys[1])
+    Harness.assertEqual("dungeon:deadmines", questiePickup.dungeonRegion.regionKey)
+    Harness.assertNil(questiePickup.requiredStopKeys)
+    local prepared, preparationError = library.DungeonTravel.Prepare(stops)
+    Harness.assertNotNil(prepared, preparationError)
+    local preparedPickup
+    for _, stop in ipairs(prepared) do
+      if stop.kind == "availableQuest" and stop.questID == 373 then
+        preparedPickup = stop
+      end
+    end
+    Harness.assertNotNil(preparedPickup)
+    Harness.assertEqual("dungeon:deadmines", preparedPickup.dungeonRegionKey)
+  end)
+
+  Harness.test("matched dungeon objectives keep Questie region markers", function()
+    local library = {}
+    loadAddonChunk("QuestObjectiveRules.lua", library)
+    loadAddonChunk("QuestStopCollector.lua", library)
+    local entrance = {
+      c = 0, x = 44, y = 12, questieDungeonEntrance = true,
+      questieDungeonID = 1337, questieDungeonName = "Uldaman", dungeonKey = "ulda",
+    }
+    local handIn = { c = 0, x = 50, y = 20 }
+    local snapshot = {
+      onQuest = true,
+      complete = false,
+      objectives = { {
+        index = 1, key = "objective:1", kind = "object",
+        text = "Open the Uldaman door", current = 0, required = 1,
+        numFulfilled = 0, numRequired = 1,
+      } },
+    }
+    local stops, missing, collectionError =
+      library.QuestStopCollector.Collect({ 8401 }, {}, {
+        getQuestTaskData = function()
+          return {
+            goals = { {
+              kind = "object", label = "Open the Uldaman door", points = { entrance },
+            } },
+            turnIns = { { name = "Uldaman quest giver", points = { handIn } } },
+          }
+        end,
+        getQuestSnapshot = function() return snapshot end,
+        displayTitle = function() return "Uldaman task" end,
+        candidatePoint = function(point) return point end,
+        getObjectiveData = function() return { { Type = "object" } } end,
+        dungeonEntrancePoints = function() return {} end,
+        questXPReward = function() return 100, 40 end,
+        questXPDetail = function() return "100 XP" end,
+      })
+    Harness.assertNotNil(stops, collectionError)
+    Harness.assertEqual(0, missing)
+    local objectiveStop
+    for _, stop in ipairs(stops) do
+      if stop.kind == "objective" then objectiveStop = stop end
+    end
+    Harness.assertNotNil(objectiveStop)
+    Harness.assertEqual("dungeon:ulda", objectiveStop.dungeonRegion.regionKey)
+    Harness.assertEqual("Uldaman", objectiveStop.dungeonRegion.dungeonName)
+    Harness.assertNil(objectiveStop.requiredStopKeys)
   end)
 
   Harness.test("unmapped objectives use only same-quest objective locations", function()
@@ -442,7 +883,7 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(1, #points, "a chest-only item still has a location")
     Harness.assertEqual("farming", points[1].itemSourceCategory)
     points = itemCandidates({ questieObjectDropPoints = { chest } }, {})
-    Harness.assertEqual("questData", points[1].itemSourceCategory)
+    Harness.assertEqual(0, #points, "no selected source disables object fallbacks")
   end)
 
   Harness.test("task icons vary by quest objective kind", function()
@@ -528,13 +969,13 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(2, required)
     Harness.assertFalse(satisfied)
 
-    player:PickUpBook(6010)
+    player:SetBagCount(6010, 1)
     count, required, satisfied = objectiveAPI.ItemProgress(goal, objective)
     Harness.assertEqual(1, count)
     Harness.assertEqual(2, required)
     Harness.assertFalse(satisfied)
 
-    player:PickUpBook(6010)
+    player:SetBagCount(6010, 2)
     count, required, satisfied = objectiveAPI.ItemProgress(goal, objective)
     Harness.assertEqual(2, count)
     Harness.assertTrue(satisfied)
@@ -859,8 +1300,11 @@ return function(Harness, fixtures, loadAddonChunk)
       route, 1, { status = "mismatch" })
     Harness.assertFalse(mismatchApplied)
     Harness.assertEqual(route, unchanged)
-    Harness.assertFalse(ToDo.RouteEventPolicy.ShouldRefresh(
+    Harness.assertTrue(ToDo.RouteEventPolicy.ShouldRefresh(
       "QUEST_WATCH_UPDATE", { questSources = true }, true, diff))
+    Harness.assertFalse(ToDo.RouteEventPolicy.ShouldRefresh(
+      "QUEST_WATCH_UPDATE", { questSources = true }, true, diff, true),
+      "in-place route reconciliation suppresses duplicate source evaluation")
   end)
 
   Harness.test("turn-in confirmation advances a known route only after the quest log changes", function()
@@ -1072,45 +1516,6 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(202, route[2].questID)
   end)
 
-  Harness.test("picking up a planned book removes its task and activates its hand-in", function()
-    local confirmation = ToDo.RouteActionConfirmation
-    local route = {
-      {
-        kind = "bookPickup",
-        bookItemID = 1234,
-        routeKey = "book-pickup:1234",
-      },
-      {
-        kind = "bookTurnIn",
-        bookItemID = 1234,
-        bookName = "Test book",
-        routeKey = "book-turn-in:1234",
-        requiredStopKeys = { "book-pickup:1234" },
-        futureBookTurnIn = true,
-        bookTasks = {
-          { itemID = 1234, questID = 5678, name = "Test book", future = true },
-        },
-      },
-      { kind = "objective", questID = 9012 },
-    }
-    route.routeObjective = "travelTime"
-
-    local updated, removedIndex, activated, applied =
-      confirmation.ApplyBookPickup(route, 1234)
-
-    Harness.assertTrue(applied)
-    Harness.assertEqual(1, removedIndex)
-    Harness.assertEqual(1, activated)
-    Harness.assertEqual(2, #updated)
-    Harness.assertEqual("bookTurnIn", updated[1].kind)
-    Harness.assertNil(updated[1].futureBookTurnIn)
-    Harness.assertNil(updated[1].requiredStopKeys)
-    Harness.assertNil(updated[1].bookTasks[1].future)
-    Harness.assertTrue(updated[1].bookTasks[1].held)
-    Harness.assertEqual("travelTime", updated.routeObjective)
-    Harness.assertEqual("objective", updated[2].kind)
-  end)
-
   Harness.test("target button tries each safe mob name in order", function()
     local names = ToDo.Targeting.NamesForStep({
       point = { targetName = "Crag Crawler" },
@@ -1154,7 +1559,7 @@ return function(Harness, fixtures, loadAddonChunk)
         locationEntityType = "npc" }
     end
     local route = {
-      { kind = "availableQuest", questID = 1, point = point(900, "Current") },
+      { kind = "availableQuest", point = point(900, "Current") },
       { kind = "objective", questID = 2,
         point = { c = 0, x = 100, y = 0, targetName = "Wolf", locationEntityType = "enemy" },
         mobTargetName = "Wolf" },
@@ -1192,6 +1597,27 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertStringContains(macro, "Wolf")
     Harness.assertStringContains(macro, "Giver")
     Harness.assertTrue(#macro <= 255)
+  end)
+
+  Harness.test("target macro keeps nearby targets within the focused quest", function()
+    local function point(x, name)
+      return { c = 0, x = x, y = 0, targetName = name,
+        locationEntityType = "enemy" }
+    end
+    local route = {
+      { kind = "objective", questID = 20, routeKey = "quest-20-focused",
+        point = point(0, "Focused wolf"), mobTargetName = "Focused wolf" },
+      { kind = "objective", questID = 21, routeKey = "quest-21",
+        point = point(10, "Other quest wolf"), mobTargetName = "Other quest wolf" },
+      { kind = "objective", questID = 20, routeKey = "quest-20-next",
+        point = point(20, "Same quest wolf"), mobTargetName = "Same quest wolf" },
+    }
+    local projection = { state = { activeQuests = { [20] = true, [21] = true } } }
+    local names = ToDo.Targeting.NamesForRoute(route, 1, false,
+      { c = 0, x = 0, y = 0 }, projection, function(questID)
+        return { onQuest = questID == 20 or questID == 21, complete = false }
+      end)
+    Harness.assertEqual("Focused wolf,Same quest wolf", table.concat(names, ","))
   end)
 
   Harness.test("target macro uses nearby spawn identity and current quest state", function()
@@ -1246,6 +1672,8 @@ return function(Harness, fixtures, loadAddonChunk)
     local targeting = ToDo.Targeting
     local oldButton, oldBody, oldSync = targeting.button, targeting.buttonBody,
       targeting.SyncSavedMacro
+    local oldWatcher, oldWatcherOnUpdate, oldWatcherActive =
+      targeting.watcher, targeting.watcherOnUpdate, targeting.watcherActive
     local oldDiagnostic, oldPosition = ToDo.LogDiagnostic, ToDo.WorldContext.Player
     local oldPositionError, oldMacroError = targeting.lastPositionError,
       targeting.lastMacroSyncError
@@ -1260,6 +1688,12 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual("/stopmacro", button.macrotext)
     end)
     targeting.button, targeting.buttonBody, targeting.SyncSavedMacro = oldButton, oldBody, oldSync
+    targeting.watcher, targeting.watcherOnUpdate, targeting.watcherActive =
+      oldWatcher, oldWatcherOnUpdate, oldWatcherActive
+    if oldWatcher and type(oldWatcher.SetScript) == "function" then
+      oldWatcher:SetScript("OnUpdate",
+        oldWatcherActive and oldWatcherOnUpdate or nil)
+    end
     ToDo.LogDiagnostic, ToDo.WorldContext.Player = oldDiagnostic, oldPosition
     targeting.lastPositionError, targeting.lastMacroSyncError = oldPositionError, oldMacroError
     Harness.assertTrue(ok, tostring(failure))
@@ -1313,16 +1747,13 @@ return function(Harness, fixtures, loadAddonChunk)
     local cache = ToDo.RouteSourceCache
     cache.pending = {}
     cache.Queue({ questObjectives = true })
-    cache.Queue({ books = true })
     local inFlight = cache.Take()
     Harness.assertTrue(inFlight.questObjectives)
-    Harness.assertTrue(inFlight.books)
 
     cache.Queue({ classSkills = true })
     cache.Finish(inFlight, false)
     local retried = cache.Take()
     Harness.assertTrue(retried.questObjectives)
-    Harness.assertTrue(retried.books)
     Harness.assertTrue(retried.classSkills)
 
     cache.Queue(nil)

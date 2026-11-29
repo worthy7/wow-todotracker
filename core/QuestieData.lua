@@ -29,7 +29,7 @@ local QUEST_FIELDS = {
 }
 local NPC_FIELDS = { "name", "spawns", "friendlyToFaction", "subName", "npcFlags" }
 local OBJECT_FIELDS = { "name", "spawns" }
-local ITEM_FIELDS = { "name", "npcDrops", "objectDrops", "vendors" }
+local ITEM_FIELDS = { "name", "startQuest", "npcDrops", "objectDrops", "vendors" }
 
 local databases = {}
 local zoneDatabases = {}
@@ -57,6 +57,16 @@ end
 
 local function nonZero(value)
   return value ~= 0 and value or nil
+end
+
+function QuestieData.EffectiveQuestLevel(quest, playerLevel)
+  if type(quest) ~= "table" then return nil end
+  local questLevel = tonumber(quest.questLevel or quest.level)
+  if questLevel ~= -1 then return questLevel end
+  local requiredLevel = tonumber(quest.requiredLevel)
+  playerLevel = tonumber(playerLevel)
+  if requiredLevel == nil or playerLevel == nil then return nil end
+  return math.max(requiredLevel, playerLevel)
 end
 
 -- Mirrors Questie's QuestieDB.GetQuest ObjectiveData: database objectives in
@@ -142,6 +152,10 @@ function QuestieData.New(lib, policy)
     quest.ObjectiveData = objectiveData(lib, id, quest.objectives, quest.triggerEnd)
     questCache[id] = quest
     return quest
+  end
+
+  function database.GetEffectiveQuestLevel(id, playerLevel)
+    return QuestieData.EffectiveQuestLevel(database.GetQuest(id), playerLevel)
   end
 
   function database.IsHidden(id)

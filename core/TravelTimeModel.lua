@@ -1,15 +1,50 @@
 local _, ToDo = ...
 
 local UNREACHABLE_TRAVEL_TIME = 1000000000
+local NEARBY_PLAYER_STRAIGHT_WALK_YARDS = 400
 local HUB_TRAVEL_MODEL_MESSAGE =
   "Calculating walking, flight, ship, and tram travel times..."
 local ROUTE_ORDER_MESSAGE = "Optimizing route order and travel times..."
 local TravelTimeModel = {}
 ToDo.TravelTimeModel = TravelTimeModel
 TravelTimeModel.UNREACHABLE_TRAVEL_TIME = UNREACHABLE_TRAVEL_TIME
+TravelTimeModel.NEARBY_PLAYER_STRAIGHT_WALK_YARDS =
+  NEARBY_PLAYER_STRAIGHT_WALK_YARDS
 
 local function Number(value)
   return type(value) == "number" and value - value == 0
+end
+
+local function FlightHeapPush(heap, entry)
+  local index = #heap + 1
+  while index > 1 do
+    local parent = math.floor(index / 2)
+    if heap[parent].seconds <= entry.seconds then break end
+    heap[index] = heap[parent]
+    index = parent
+  end
+  heap[index] = entry
+end
+
+local function FlightHeapPop(heap)
+  local first = heap[1]
+  local last = table.remove(heap)
+  if #heap > 0 then
+    local index = 1
+    while true do
+      local left, right = index * 2, index * 2 + 1
+      if left > #heap then break end
+      local child = left
+      if right <= #heap and heap[right].seconds < heap[left].seconds then
+        child = right
+      end
+      if last.seconds <= heap[child].seconds then break end
+      heap[index] = heap[child]
+      index = child
+    end
+    heap[index] = last
+  end
+  return first
 end
 
 local function HasWorldPoint(point)
@@ -31,19 +66,16 @@ function TravelTimeModel.ValidateStops(stops, origin, travelTime, options)
     end
   end
   local groups, byKey = {}, {}
-  for listIndex, list in ipairs({ stops, options.potentialStops or {},
-      options.projectedFlightStops or {} }) do
+  for _, list in ipairs({ stops, options.potentialStops or {} }) do
     for _, stop in ipairs(list) do
-      if listIndex ~= 3 or stop.kind == "flightPath" then
-        local key = type(stop.routeKey) == "string" and stop.routeKey or stop
-        local group = byKey[key]
-        if not group then
-          group = { stop = stop, alternatives = {}, check = listIndex ~= 3 }
-          byKey[key] = group
-          groups[#groups + 1] = group
-        end
-        group.alternatives[#group.alternatives + 1] = stop
+      local key = type(stop.routeKey) == "string" and stop.routeKey or stop
+      local group = byKey[key]
+      if not group then
+        group = { stop = stop, alternatives = {} }
+        byKey[key] = group
+        groups[#groups + 1] = group
       end
+      group.alternatives[#group.alternatives + 1] = stop
     end
   end
   local function canReach(point)
@@ -79,27 +111,10 @@ function TravelTimeModel.ValidateStops(stops, origin, travelTime, options)
     end
     return false
   end
-  local changed = true
-  while changed do
-    changed = false
-    for _, group in ipairs(groups) do
-      local stop = group.stop
-      local id = stop.kind == "flightPath" and tonumber(stop.flightPathID or stop.nodeID)
-      if id and state.knownFlightPaths[id] ~= true and reachable(group) then
-        local nextState = { knownFlightPaths = {}, flightPathStatuses = {} }
-        for key, value in pairs(state.knownFlightPaths) do nextState.knownFlightPaths[key] = value end
-        for key, value in pairs(state.flightPathStatuses) do nextState.flightPathStatuses[key] = value end
-        nextState.knownFlightPaths[id] = true
-        nextState.flightPathStatuses[id] = "discovered"
-        state = nextState
-        changed = true
-      end
-    end
-  end
   local missing = {}
   for _, group in ipairs(groups) do
     if options.checkpoint then options.checkpoint() end
-    if group.check and not reachable(group) then
+    if not reachable(group) then
       local stop = group.stop
       local title = stop.questTitle or stop.name or stop.objectiveText or stop.routeKey or stop.kind or "Task"
       if stop.questID then title = title .. " (quest #" .. tostring(stop.questID) .. ")" end
@@ -170,10 +185,25 @@ function TravelTimeModel.Build(options)
     return nil, "A valid player faction is required for travel estimates."
   end
 
+  local canYieldSetup = coroutine.running() ~= nil
+    and type(options.yield) == "function"
+  local setupWorkSinceClockCheck = 0
+  local setupWorkSliceStartedAt = canYieldSetup and nowMilliseconds() or 0
+  local function CheckpointSetupWork(workUnits)
+    if not canYieldSetup then return end
+    setupWorkSinceClockCheck = setupWorkSinceClockCheck
+      + (Number(workUnits) and workUnits or 1)
+    if setupWorkSinceClockCheck < 64 then return end
+    setupWorkSinceClockCheck = 0
+    if nowMilliseconds() - setupWorkSliceStartedAt < 5 then return end
+    yieldProgress(HUB_TRAVEL_MODEL_MESSAGE)
+    setupWorkSliceStartedAt = nowMilliseconds()
+  end
+
   local faction = playerFaction == "Horde" and "H" or "A"
   local hubs, hubByKey, taxiByID, taxiByIDString = {}, {}, {}, {}
-  local taxiPointsByID, initialTaxiIDs, transitEdges, flightEdges =
-    {}, {}, {}, {}
+  local taxiPointsByID, taxiIDByString, initialTaxiIDs, transitEdges,
+    flightEdges, flightRideGraph = {}, {}, {}, {}, {}, {}
   local function AddHub(key, point)
     if not HasWorldPoint(point) then return nil end
     local existing = hubByKey[key]
@@ -205,13 +235,17 @@ function TravelTimeModel.Build(options)
     and flightPathProfile.nodes or {}
   local knownFlightPaths = type(flightPathProfile.knownFlightPaths) == "table"
     and flightPathProfile.knownFlightPaths or {}
+  local assumeAllFlightPathsDiscovered =
+    options.assumeAllFlightPathsDiscovered == true
   for id, point in pairs(data.nodes) do
     if point.z and HasWorldPoint(point) and IsFactionAllowed(point) then
       local key = tostring(id)
       taxiPointsByID[key] = point
+      taxiIDByString[key] = id
       local knowledge = flightPathNodes[key] or flightPathNodes[id]
         or knownFlightPaths[key] or knownFlightPaths[id]
-      if knowledge == true or knowledge == "discovered"
+      if assumeAllFlightPathsDiscovered
+        or knowledge == true or knowledge == "discovered"
         or type(knowledge) == "table" and knowledge.status == "discovered" then
         local hub = AddHub("taxi:" .. key, point)
         if hub then
@@ -221,6 +255,7 @@ function TravelTimeModel.Build(options)
         end
       end
     end
+    CheckpointSetupWork()
   end
 
   for fromID, destinations in pairs(data.flights or {}) do
@@ -228,26 +263,83 @@ function TravelTimeModel.Build(options)
     for toID, flight in pairs(destinations) do
       local toKey = tostring(toID)
       if taxiPointsByID[fromKey] and taxiPointsByID[toKey]
-        and type(flight) == "table" and Number(flight.s) then
-        local edge = {
-          fromID = fromKey,
-          toID = toKey,
-          seconds = flight.s + 10,
-          transit = {
-            kind = "flight",
-            wait = 10,
-            ride = flight.s,
-            fromTaxi = fromID,
-            toTaxi = toID,
-          },
-        }
-        flightEdges[#flightEdges + 1] = edge
-        local from = taxiByID[fromID] or taxiByIDString[fromKey]
-        local to = taxiByID[toID] or taxiByIDString[toKey]
-        if from and to then
-          AddTransitEdge(from, to, edge.seconds, edge.transit)
+        and type(flight) == "table" and Number(flight.s) and flight.s >= 0 then
+        local fromPoint, toPoint = taxiPointsByID[fromKey], taxiPointsByID[toKey]
+        if fromPoint.c == toPoint.c then
+          local outgoing = flightRideGraph[fromKey]
+          if not outgoing then
+            outgoing = {}
+            flightRideGraph[fromKey] = outgoing
+          end
+          outgoing[#outgoing + 1] = { toID = toKey, ride = flight.s }
+        else
+          local edge = {
+            fromID = fromKey,
+            toID = toKey,
+            seconds = flight.s + 10,
+            transit = {
+              kind = "flight",
+              wait = 10,
+              ride = flight.s,
+              fromTaxi = fromID,
+              toTaxi = toID,
+            },
+          }
+          flightEdges[#flightEdges + 1] = edge
+          local from = taxiByID[fromID] or taxiByIDString[fromKey]
+          local to = taxiByID[toID] or taxiByIDString[toKey]
+          if from and to then
+            AddTransitEdge(from, to, edge.seconds, edge.transit)
+          end
         end
       end
+      CheckpointSetupWork()
+    end
+  end
+
+  local flightRideProfiles = {}
+  local function FlightRideTimesFrom(sourceID, checkpoint)
+    local cached = flightRideProfiles[sourceID]
+    if cached then return cached end
+
+    local distances, queue = { [sourceID] = 0 }, {}
+    FlightHeapPush(queue, { id = sourceID, seconds = 0 })
+    while #queue > 0 do
+      local current = FlightHeapPop(queue)
+      if current.seconds == distances[current.id] then
+        for _, edge in ipairs(flightRideGraph[current.id] or {}) do
+          local estimate = current.seconds + edge.ride
+          local previous = distances[edge.toID]
+          if not previous or estimate < previous then
+            distances[edge.toID] = estimate
+            FlightHeapPush(queue, { id = edge.toID, seconds = estimate })
+          end
+          if checkpoint then checkpoint() end
+        end
+      end
+      if checkpoint then checkpoint() end
+    end
+    flightRideProfiles[sourceID] = distances
+    return distances
+  end
+
+  for fromKey, fromHub in pairs(taxiByIDString) do
+    local fromPoint = taxiPointsByID[fromKey]
+    local rideTimes = FlightRideTimesFrom(fromKey, CheckpointSetupWork)
+    for toKey, toHub in pairs(taxiByIDString) do
+      local toPoint = taxiPointsByID[toKey]
+      local ride = rideTimes[toKey]
+      if fromKey ~= toKey and fromPoint.c == toPoint.c and Number(ride) then
+        local transit = {
+          kind = "flight",
+          wait = 10,
+          ride = ride,
+          fromTaxi = taxiIDByString[fromKey],
+          toTaxi = taxiIDByString[toKey],
+        }
+        AddTransitEdge(fromHub, toHub, ride + transit.wait, transit)
+      end
+      CheckpointSetupWork()
     end
   end
 
@@ -274,6 +366,7 @@ function TravelTimeModel.Build(options)
         end
         stopIndexes[stopIndex] = AddHub("ship:" .. shipKey .. ":" .. stopIndex, point)
       end
+      CheckpointSetupWork()
     end
 
     for startIndex = 1, #stops do
@@ -294,6 +387,7 @@ function TravelTimeModel.Build(options)
             ride = math.max(0, total - initialWait),
             onboard = step > 1,
           })
+          CheckpointSetupWork()
         end
       end
     end
@@ -346,10 +440,19 @@ function TravelTimeModel.Build(options)
   end
   for _, edge in ipairs(transitEdges) do
     includeTransitSpeed(hubs[edge.from], hubs[edge.to], edge.seconds)
+    CheckpointSetupWork()
+  end
+  for fromID, outgoing in pairs(flightRideGraph) do
+    for _, edge in ipairs(outgoing) do
+      includeTransitSpeed(taxiPointsByID[fromID],
+        taxiPointsByID[edge.toID], edge.ride)
+      CheckpointSetupWork()
+    end
   end
   for _, edge in ipairs(flightEdges) do
     includeTransitSpeed(taxiPointsByID[edge.fromID],
       taxiPointsByID[edge.toID], edge.seconds)
+    CheckpointSetupWork()
   end
   local distanceSpeedCeiling =
     localDistanceBoundSafe and transitDataSafe and maximumTravelSpeed > 0
@@ -380,8 +483,14 @@ function TravelTimeModel.Build(options)
     end
     nodes[#nodes + 1] = point
   end
-  for _, hub in ipairs(hubs) do addTransportNode(hub) end
-  for _, point in pairs(taxiPointsByID) do addTransportNode(point) end
+  for _, hub in ipairs(hubs) do
+    addTransportNode(hub)
+    CheckpointSetupWork()
+  end
+  for _, point in pairs(taxiPointsByID) do
+    addTransportNode(point)
+    CheckpointSetupWork()
+  end
   local transportAccessCache = setmetatable({}, { __mode = "k" })
   -- Seconds to walk from a point to its nearest transport node, or nil when
   -- its continent has none or the bound is unsafe.
@@ -442,6 +551,7 @@ function TravelTimeModel.Build(options)
     end
     workSliceStartedAt = nowMilliseconds()
   end
+
   local walkCache = {}
   local function WalkTimeBetween(a, b, deferCheckpoint)
     -- Only validated pairs are cached, so a hit needs no point checks.
@@ -471,6 +581,27 @@ function TravelTimeModel.Build(options)
     return seconds
   end
 
+  local function NearbyPlayerStraightTime(a, b, playerOrigin)
+    if not HasWorldPoint(playerOrigin) or not HasWorldPoint(a)
+      or not HasWorldPoint(b) or a.c ~= b.c or a.c ~= playerOrigin.c then
+      return nil
+    end
+    local destination
+    if a.x == playerOrigin.x and a.y == playerOrigin.y then
+      destination = b
+    elseif b.x == playerOrigin.x and b.y == playerOrigin.y then
+      destination = a
+    else
+      return nil
+    end
+    local distance = geometry.Distance(playerOrigin, destination)
+    if not Number(distance) or distance > NEARBY_PLAYER_STRAIGHT_WALK_YARDS then
+      return nil
+    end
+    local seconds = geometry.WalkTime(distance, movement)
+    return Number(seconds) and seconds >= 0 and seconds or nil
+  end
+
   local hubMatrixStartedAt = eventNowMilliseconds()
   local networkCache = options.networkCache
   local networkKey
@@ -484,6 +615,7 @@ function TravelTimeModel.Build(options)
       if type(option) == "table" then
         append(option.speed)
         append(option.cast)
+        CheckpointSetupWork()
       end
     end
     parts[#parts + 1] = "hubs"
@@ -491,12 +623,14 @@ function TravelTimeModel.Build(options)
       append(point.c)
       append(point.x)
       append(point.y)
+      CheckpointSetupWork()
     end
     parts[#parts + 1] = "edges"
     for _, edge in ipairs(transitEdges) do
       append(edge.from)
       append(edge.to)
       append(edge.seconds)
+      CheckpointSetupWork()
     end
     networkKey = table.concat(parts, "|")
   end
@@ -588,6 +722,7 @@ function TravelTimeModel.Build(options)
   end
 
   local accessCache, profileCache, routeCostCache = {}, {}, {}
+  local routeCostByCoordinate = {}
   -- Planner points are often equal-coordinate copies, so identity-cache misses
   -- fall back to a coordinate key before rebuilding hub access.
   local accessByCoordinate, profileByCoordinate = {}, {}
@@ -623,6 +758,7 @@ function TravelTimeModel.Build(options)
       return cached
     end
     local access, profile = AccessCosts(point), {}
+    local ordered = {}
     for destination = 1, #hubs do
       local best
       for origin = 1, #hubs do
@@ -635,7 +771,15 @@ function TravelTimeModel.Build(options)
       end
       CheckpointWork(#hubs)
       profile[destination] = best
+      if best then
+        ordered[#ordered + 1] = { hub = destination, seconds = best }
+      end
     end
+    table.sort(ordered, function(left, right)
+      if left.seconds == right.seconds then return left.hub < right.hub end
+      return left.seconds < right.seconds
+    end)
+    profile.ordered = ordered
     profileCache[point] = profile
     if key then profileByCoordinate[key] = profile end
     return profile
@@ -707,7 +851,7 @@ function TravelTimeModel.Build(options)
     end
     return best
   end
-  local function ClosestStopPoint(stop, point, checkpoint)
+  local function ClosestStopPoint(stop, point, checkpoint, playerOrigin)
     if stop.noLocation then return point, 0 end
     local points = stop.points or {}
     if #points == 0 then return nil, nil end
@@ -741,7 +885,8 @@ function TravelTimeModel.Build(options)
         end
       end
       if directPoint then
-        local directSeconds = WalkTimeBetween(point, directPoint)
+        local directSeconds = NearbyPlayerStraightTime(
+          point, directPoint, playerOrigin) or WalkTimeBetween(point, directPoint)
         if Number(directSeconds) then
           bestPoint, bestSeconds, bestIndex =
             directPoint, directSeconds, directIndex
@@ -752,7 +897,8 @@ function TravelTimeModel.Build(options)
             local squared = geometry.DistanceSquared(point, candidate)
             if Number(squared) and (not bestSeconds or not walkSpeedCeiling
               or squared <= (bestSeconds * walkSpeedCeiling) ^ 2) then
-              local seconds = WalkTimeBetween(point, candidate)
+              local seconds = NearbyPlayerStraightTime(
+                point, candidate, playerOrigin) or WalkTimeBetween(point, candidate)
               if Number(seconds) and (not bestSeconds or seconds < bestSeconds
                 or seconds == bestSeconds and index < bestIndex) then
                 bestPoint, bestSeconds, bestIndex = candidate, seconds, index
@@ -764,7 +910,8 @@ function TravelTimeModel.Build(options)
     else
       for index, candidate in ipairs(points) do
         if checkpoint then checkpoint("Choosing route task locations...") end
-        local directSeconds = WalkTimeBetween(point, candidate)
+        local directSeconds = NearbyPlayerStraightTime(
+          point, candidate, playerOrigin) or WalkTimeBetween(point, candidate)
         if Number(directSeconds)
           and (not bestSeconds or directSeconds < bestSeconds
             or (directSeconds == bestSeconds and index < bestIndex)) then
@@ -827,26 +974,37 @@ function TravelTimeModel.Build(options)
     if bestPoint then return bestPoint, bestSeconds end
     return points[1], UNREACHABLE_TRAVEL_TIME
   end
-  local function TravelTime(a, b)
+  local function TravelTime(a, b, playerOrigin)
+    local nearbySeconds = NearbyPlayerStraightTime(a, b, playerOrigin)
+    if nearbySeconds ~= nil then return nearbySeconds end
     if a == b then return 0 end
     local row = routeCostCache[a]
     if row and row[b] ~= nil then return row[b] end
+    local fromKey, toKey = CoordinateKey(a), CoordinateKey(b)
+    local coordinateRow = fromKey and routeCostByCoordinate[fromKey]
+    local coordinateCached = coordinateRow and toKey and coordinateRow[toKey]
+    if coordinateCached ~= nil then return coordinateCached end
 
     local best = WalkTimeBetween(a, b)
-    local profile, access = TravelProfile(a), AccessCosts(b)
-    local hubCount = #hubs
-    for hub = 1, hubCount do
-      local toHub, fromHub = profile[hub], access[hub]
-      if toHub and fromHub then
-        local estimate = toHub + fromHub
+    local profile = TravelProfile(a)
+    for _, approach in ipairs(profile.ordered or {}) do
+      if best and approach.seconds >= best then break end
+      local fromHub = WalkTimeBetween(hubs[approach.hub], b, true)
+      if fromHub then
+        local estimate = approach.seconds + fromHub
         if not best or estimate < best then best = estimate end
       end
     end
-    CheckpointWork(hubCount)
+    CheckpointWork(#hubs)
     best = best or UNREACHABLE_TRAVEL_TIME
     row = row or {}
     routeCostCache[a] = row
     row[b] = best
+    if fromKey and toKey then
+      coordinateRow = coordinateRow or {}
+      routeCostByCoordinate[fromKey] = coordinateRow
+      coordinateRow[toKey] = best
+    end
     return best
   end
 
@@ -906,6 +1064,25 @@ function TravelTimeModel.Build(options)
         taxiIndexes[id] = index
       end
       return index
+    end
+    for fromID in pairs(activeIDs) do
+      local rideTimes = FlightRideTimesFrom(fromID, CheckpointWork)
+      for toID in pairs(activeIDs) do
+        if fromID ~= toID and (not initialTaxiIDs[fromID] or not initialTaxiIDs[toID])
+          and taxiPointsByID[fromID].c == taxiPointsByID[toID].c then
+          local ride = rideTimes[toID]
+          if Number(ride) then
+            local from = getTaxiIndex(fromID)
+            local to = getTaxiIndex(toID)
+            local outgoing = activeFlightEdges[from]
+            if not outgoing then
+              outgoing = {}
+              activeFlightEdges[from] = outgoing
+            end
+            outgoing[#outgoing + 1] = { to = to, seconds = ride + 10 }
+          end
+        end
+      end
     end
     for _, edge in ipairs(flightEdges) do
       if activeIDs[edge.fromID] and activeIDs[edge.toID]
@@ -1002,10 +1179,12 @@ function TravelTimeModel.Build(options)
     return distances
   end
 
-  local function TravelTimeForState(a, b, state)
+  local function TravelTimeForState(a, b, state, playerOrigin)
+    local nearbySeconds = NearbyPlayerStraightTime(a, b, playerOrigin)
+    if nearbySeconds ~= nil then return nearbySeconds end
     if a == b then return 0 end
     local context = dynamicContext(state)
-    if not context then return TravelTime(a, b) end
+    if not context then return TravelTime(a, b, playerOrigin) end
 
     local row = context.routeCosts[a]
     if row and row[b] ~= nil then return row[b] end
@@ -1029,9 +1208,12 @@ function TravelTimeModel.Build(options)
     return best
   end
 
-  local function ClosestStopPointForState(stop, point, state, checkpoint)
+  local function ClosestStopPointForState(
+      stop, point, state, checkpoint, playerOrigin)
     local context = dynamicContext(state)
-    if not context then return ClosestStopPoint(stop, point, checkpoint) end
+    if not context then
+      return ClosestStopPoint(stop, point, checkpoint, playerOrigin)
+    end
     if stop.noLocation then return point, 0 end
 
     local points = stop.points or {}
@@ -1039,7 +1221,7 @@ function TravelTimeModel.Build(options)
     local bestPoint, bestSeconds, bestIndex
     for index, candidate in ipairs(points) do
       if checkpoint then checkpoint("Choosing route task locations...") end
-      local seconds = TravelTimeForState(point, candidate, state)
+      local seconds = TravelTimeForState(point, candidate, state, playerOrigin)
       if Number(seconds) and seconds < UNREACHABLE_TRAVEL_TIME
         and (not bestSeconds or seconds < bestSeconds
           or (seconds == bestSeconds and index < bestIndex)) then

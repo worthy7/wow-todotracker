@@ -227,7 +227,7 @@ Harness.test("FakeWoWClient mutates state before emitting WoW-shaped events", fu
 
   client:LevelUp(13)
   client:SetPosition(11, 0.3, 0.4, "New Zone")
-  client:PickUpBook(7002)
+  client:SetBagCount(7002, 1)
   client:TurnInQuest(7001, 7002, 40, 5)
 
   Harness.assertTrue(levelObserved)
@@ -997,26 +997,6 @@ local buildRouteEventDiagnosticsSpecs =
   dofile(TESTS_DIR .. "\\route_event_diagnostics_spec.lua")
 buildRouteEventDiagnosticsSpecs(Harness, loadAddonChunk)
 
-local buildBookSpecs = dofile(TESTS_DIR .. "\\book_sources_spec.lua")
-local bookSpecs = buildBookSpecs(
-  Harness,
-  fixtures,
-  ToDo,
-  loadAddonChunk,
-  PORT_NAMES
-)
-
-for _, spec in ipairs(bookSpecs) do
-  if contractProblem then
-    Harness.skip(
-      "BookSources: " .. spec.name,
-      "integration-port prerequisite is unavailable: " .. contractProblem
-    )
-  else
-    Harness.test("BookSources: " .. spec.name, spec.callback)
-  end
-end
-
 local buildQuestieSpecs = dofile(TESTS_DIR .. "\\questie_sources_spec.lua")
 local questieSpecs = buildQuestieSpecs(
   Harness,
@@ -1086,7 +1066,7 @@ if RUN_REAL_DATA_TESTS == true then
   dofile(TESTS_DIR .. "\\quest_task_spec.lua")(Harness, { runtime = plannerRuntime })
 else
   Harness.skip("real QuestieDB integration tests",
-    "run lua tests\\run_lua.lua without --unit-only to load QuestieDB and MapWise")
+    "run lua tests\\run_lua.lua --integration to load QuestieDB and MapWise")
 end
 
 local registerFakeQuestieTestSuite =

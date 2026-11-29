@@ -1,0 +1,1053 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Northshire Quest Route</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px/1.45 "Segoe UI", sans-serif;
+      background: #10151b;
+      color: #e6edf3;
+    }
+    body { margin: 0 auto; max-width: 1500px; padding: 24px; }
+    a { color: #9ecbff; }
+    header, section {
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      margin: 16px 0;
+      padding: 16px;
+    }
+    h1 { margin: 0 0 4px; }
+    p { color: #b7c3cf; }
+    button {
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #263b51;
+      color: #e6edf3;
+      cursor: pointer;
+      font: inherit;
+      padding: 8px 12px;
+    }
+    #status { color: #8bd5a5; min-height: 1.5em; white-space: pre-wrap; }
+    #status.error { color: #ff9a9a; }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+    }
+    .summary div {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 5px;
+      padding: 10px;
+    }
+    .label { color: #93a4b5; display: block; font-size: 13px; }
+    .assumptions { color: #b7c3cf; }
+    .muted { color: #93a4b5; }
+    .route-list { list-style: none; margin: 12px 0 0; padding: 0; }
+    .route-divider {
+      align-items: center;
+      color: #b7c3cf;
+      display: flex;
+      gap: 9px;
+      margin: 14px 0 6px;
+    }
+    .route-divider::after {
+      background: linear-gradient(90deg, #536474, transparent);
+      content: "";
+      height: 1px;
+      flex: 1;
+    }
+    .divider-mark {
+      align-items: center;
+      background: #263b51;
+      border: 1px solid #536474;
+      border-radius: 50%;
+      color: #c9e2ff;
+      display: inline-flex;
+      flex: 0 0 24px;
+      height: 24px;
+      justify-content: center;
+      font-size: 13px;
+    }
+    .tier-divider .divider-mark { color: #ffdb83; }
+    .divider-title { font-size: 13px; font-weight: 700; }
+    .divider-caption { color: #93a4b5; font-size: 12px; }
+    .route-step {
+      align-items: start;
+      border: 1px solid transparent;
+      border-bottom-color: #293744;
+      border-radius: 6px;
+      display: grid;
+      gap: 10px;
+      grid-template-columns: 34px 30px minmax(0, 1fr) minmax(110px, auto);
+      padding: 7px 8px;
+    }
+    .route-step:hover { background: #202b36; border-color: #344250; }
+    .route-number {
+      color: #8293a3;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      padding-top: 7px;
+      text-align: right;
+    }
+    .route-action-icon {
+      align-items: center;
+      background: #111820;
+      border: 1px solid #465563;
+      border-radius: 6px;
+      color: #d7e4f0;
+      display: inline-flex;
+      font-size: 16px;
+      height: 28px;
+      justify-content: center;
+      line-height: 1;
+      width: 28px;
+    }
+    .route-action-icon.quest-marker {
+      border-color: #8d7440;
+      color: #ffdb66;
+      font-size: 19px;
+      font-weight: 800;
+    }
+    .route-step-main { min-width: 0; }
+    .route-title-line {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 22px;
+    }
+    .route-task-title {
+      color: #e6edf3;
+      font-size: 14px;
+      font-weight: 650;
+      overflow-wrap: anywhere;
+    }
+    .route-kind, .route-quest-id, .route-hearthstone {
+      border: 1px solid #3c4b58;
+      border-radius: 999px;
+      color: #aebdca;
+      font-size: 10px;
+      line-height: 1.4;
+      padding: 1px 7px;
+      white-space: nowrap;
+    }
+    .route-kind { background: #1b2b38; color: #b7d6ef; }
+    .route-hearthstone { border-color: #786744; color: #f0d99c; }
+    .route-step-detail, .route-step-location {
+      color: #93a4b5;
+      font-size: 12px;
+      line-height: 1.35;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .route-step-location { color: #a6b6c5; }
+    .route-metrics {
+      color: #93a4b5;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+      justify-content: flex-end;
+      padding-top: 4px;
+      text-align: right;
+    }
+    .route-metric { font-size: 11px; white-space: nowrap; }
+    .route-metric strong { color: #c6d5e2; font-weight: 600; }
+    .route-metric-warning, .route-metric-warning strong { color: #ffd080; }
+    .route-xp-readout, .route-xp-readout strong { color: #a7d8ff; }
+    .level-up-divider .divider-mark {
+      background: #1f3829;
+      border-color: #48764d;
+      color: #b5f0be;
+    }
+    .timeline {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      margin: 12px 0 16px;
+      padding: 12px;
+    }
+    .timeline-heading {
+      align-items: baseline;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 16px;
+      justify-content: space-between;
+    }
+    .timeline-heading strong { color: #e6edf3; }
+    .timeline-note { font-size: 12px; margin: 3px 0 0; }
+    .timeline-status {
+      color: #b7c3cf;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .timeline-chart { margin: 12px 14px 0; }
+    .timeline-track {
+      height: 82px;
+      position: relative;
+      touch-action: none;
+    }
+    #xp-chart {
+      height: 100%;
+      inset: 0;
+      overflow: visible;
+      pointer-events: none;
+      position: absolute;
+      width: 100%;
+    }
+    #xp-grid line {
+      stroke: #2c3946;
+      stroke-width: .4;
+      vector-effect: non-scaling-stroke;
+    }
+    #xp-level-line {
+      fill: none;
+      stroke: #80d2ff;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      stroke-width: .9;
+      vector-effect: non-scaling-stroke;
+    }
+    .xp-level-up circle {
+      fill: #ffd56a;
+      stroke: #10151b;
+      stroke-width: .5;
+      vector-effect: non-scaling-stroke;
+    }
+    .timeline-window {
+      background: rgba(87, 155, 210, .16);
+      border: 1px solid rgba(126, 196, 255, .9);
+      border-radius: 4px;
+      bottom: 3px;
+      cursor: grab;
+      position: absolute;
+      top: 3px;
+      touch-action: none;
+      z-index: 2;
+    }
+    .timeline-window.dragging { cursor: grabbing; }
+    .timeline-handle {
+      background: #263b51;
+      border: 1px solid #9ecbff;
+      border-radius: 4px;
+      box-shadow: 0 2px 6px #0008;
+      cursor: ew-resize;
+      height: 40px;
+      left: 0;
+      padding: 0;
+      position: absolute;
+      top: 50%;
+      touch-action: none;
+      transform: translate(-50%, -50%);
+      width: 18px;
+      z-index: 3;
+    }
+    .timeline-handle::after {
+      border-left: 1px solid #cfe7ff;
+      border-right: 1px solid #cfe7ff;
+      content: "";
+      display: block;
+      height: 18px;
+      margin: auto;
+      width: 4px;
+    }
+    .timeline-handle:focus-visible {
+      outline: 2px solid #ffd56a;
+      outline-offset: 2px;
+    }
+    .timeline-tooltip {
+      background: #0d1218;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      bottom: calc(100% + 5px);
+      box-shadow: 0 4px 12px #0009;
+      color: #e6edf3;
+      font-size: 12px;
+      left: 0;
+      max-width: min(360px, 85vw);
+      padding: 6px 8px;
+      pointer-events: none;
+      position: absolute;
+      transform: translateX(-50%);
+      white-space: normal;
+      z-index: 4;
+    }
+    .timeline-tooltip[hidden] { display: none; }
+    .timeline-scale {
+      color: #93a4b5;
+      display: flex;
+      font-size: 11px;
+      justify-content: space-between;
+      margin-top: 3px;
+    }
+    .route-map-panel {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      margin-top: 14px;
+      padding: 12px;
+    }
+    .route-map-toolbar {
+      align-items: end;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      justify-content: space-between;
+    }
+    .route-map-toolbar h3 { margin: 0; }
+    .route-map-toolbar p { margin: 3px 0 0; }
+    .route-map-toolbar label {
+      color: #b7c3cf;
+      display: grid;
+      font-size: 12px;
+      gap: 3px;
+    }
+    .route-map-toolbar select {
+      background: #18212b;
+      border: 1px solid #536474;
+      border-radius: 4px;
+      color: #e6edf3;
+      font: inherit;
+      padding: 6px;
+    }
+    .route-map-canvas {
+      background: #101820;
+      border: 1px solid #293744;
+      border-radius: 5px;
+      display: block;
+      height: 480px;
+      margin-top: 10px;
+      width: 100%;
+    }
+    .route-map-legend {
+      color: #b7c3cf;
+      display: flex;
+      flex-wrap: wrap;
+      font-size: 12px;
+      gap: 6px 14px;
+      margin-top: 8px;
+    }
+    .route-map-key { align-items: center; display: inline-flex; gap: 5px; }
+    .route-map-key i {
+      background: var(--key-color);
+      border-radius: 50%;
+      display: inline-block;
+      height: 9px;
+      width: 9px;
+    }
+    .route-map-status { font-size: 12px; margin: 7px 0 0; }
+    @media (max-width: 720px) {
+      body { padding: 12px; }
+      .route-step {
+        gap: 7px;
+        grid-template-columns: 27px 30px minmax(0, 1fr);
+        padding: 7px 4px;
+      }
+      .route-metrics {
+        grid-column: 3;
+        justify-content: flex-start;
+        padding-top: 0;
+        text-align: left;
+      }
+      .timeline-chart { margin-left: 10px; margin-right: 10px; }
+      .timeline-track { height: 72px; }
+      .route-map-canvas { height: 360px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Saved Northshire quest route</h1>
+    <p><a href="/">Back to FakeWoW Scenario Explorer</a></p>
+    <p id="status" role="status" aria-live="polite">Loading saved route...</p>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+  <section id="overview" hidden>
+    <h2>Best route found</h2>
+    <div class="summary" id="summary"></div>
+    <h3>Planning assumptions</h3>
+    <ul class="assumptions" id="assumptions"></ul>
+  </section>
+  <section>
+    <h2>Route steps</h2>
+    <p class="muted" id="route-help">
+      Grouped by travel region and quest-level tier. Quest level is not the simulated player level.
+      Extreme activity estimates are flagged as out of range, not literal durations.
+    </p>
+    <div id="timeline" class="timeline" hidden>
+      <div class="timeline-heading">
+        <div>
+          <strong>Player level over the route</strong>
+          <p class="muted timeline-note">
+            Drag either handle to adjust the visible steps; drag the selected window to move it.
+            This filters both the map and list, not the saved route.
+          </p>
+        </div>
+        <div id="timeline-range-label" class="timeline-status"></div>
+      </div>
+      <div class="timeline-chart">
+        <div id="timeline-track" class="timeline-track">
+          <svg id="xp-chart" viewBox="0 0 100 60" preserveAspectRatio="none"
+            role="img" aria-label="Projected player level and XP across route steps">
+            <g id="xp-grid"></g>
+            <path id="xp-level-line"></path>
+            <g id="xp-level-ups"></g>
+          </svg>
+          <div id="timeline-window" class="timeline-window"
+            title="Drag to move the selected step range"></div>
+          <button id="range-start" class="timeline-handle" type="button" role="slider"
+            aria-label="First visible route step"></button>
+          <button id="range-end" class="timeline-handle" type="button" role="slider"
+            aria-label="Last visible route step"></button>
+          <div id="timeline-tooltip" class="timeline-tooltip" role="status" hidden></div>
+        </div>
+        <div class="timeline-scale">
+          <span id="timeline-start-state"></span>
+          <span id="timeline-end-state"></span>
+        </div>
+      </div>
+    </div>
+    <div id="route-map-panel" class="route-map-panel" hidden>
+      <div class="route-map-toolbar">
+        <div>
+          <h3>Map of the selected steps</h3>
+          <p class="muted">Schematic map locations, not walking paths. The selected timeline range controls these markers.</p>
+        </div>
+        <label>
+          World
+          <select id="route-map-world">
+            <option value="all">All continents</option>
+          </select>
+        </label>
+      </div>
+      <canvas id="route-map-canvas" class="route-map-canvas"
+        role="img" aria-label="Map of route steps selected by the timeline"></canvas>
+      <div class="route-map-legend" aria-label="Route map legend">
+        <span class="route-map-key"><i style="--key-color:#ffd166"></i>Pickup</span>
+        <span class="route-map-key"><i style="--key-color:#e8a1ff"></i>Objective</span>
+        <span class="route-map-key"><i style="--key-color:#ff9955"></i>Hand-in</span>
+        <span class="route-map-key"><i style="--key-color:#b7c8dc"></i>Other</span>
+        <span class="route-map-key"><i style="--key-color:#45ff96"></i>Route order</span>
+      </div>
+      <p id="route-map-status" class="muted route-map-status" role="status">Loading map geometry...</p>
+      <p id="route-map-hover" class="muted route-map-status" role="status" hidden></p>
+    </div>
+    <p class="muted" id="empty">No complete route has been saved yet.</p>
+    <ol class="route-list" id="route-steps" hidden></ol>
+  </section>
+  <script src="/route_map.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const formatNumber = (value) => Number(value).toLocaleString(undefined,
+      { maximumFractionDigits: 0 });
+    const hasNumber = (value) => value !== null && value !== undefined
+      && Number.isFinite(Number(value));
+    const routeView = {
+      steps: [],
+      start: 0,
+      end: -1,
+      identity: null,
+      drag: null,
+    };
+    let routeMapData = null;
+    let routeMapLoad = null;
+    let routeMapError = null;
+    let routeMapMarkers = [];
+    let routeMapDrawPending = false;
+    const routeMapCanvas = $("route-map-canvas");
+    const routeMapContext = routeMapCanvas.getContext("2d");
+    const seconds = (value) => Number.isFinite(Number(value))
+      ? `${(Number(value) / 60).toFixed(1)} min` : "—";
+    const ROUTE_ACTION_ICONS = {
+      availableQuest: "!",
+      turnin: "?",
+      objective: "\u{1F5FA}\uFE0F",
+      objectiveKill: "\u2694\uFE0F",
+      objectiveCollect: "\u{1F45D}",
+      dungeonEntry: "\u{1F6AA}",
+      dungeonExit: "\u{1F6AA}",
+      classSkill: "\u{1F4DC}",
+      flightPath: "\u{1F985}",
+      xpGrind: "\u2B06\uFE0F",
+    };
+    const ROUTE_KIND_LABELS = {
+      availableQuest: "Pick up",
+      turnin: "Turn in",
+      objective: "Objective",
+      dungeonEntry: "Dungeon",
+      dungeonExit: "Dungeon",
+      classSkill: "Class skill",
+      flightPath: "Flight path",
+      xpGrind: "XP grind",
+    };
+    const REGION_NAMES = new Map([
+      ["0", "Eastern Kingdoms"],
+      ["1", "Kalimdor"],
+      ["2991", "Zephras Isle"],
+    ]);
+    function scheduleRouteMapDraw() {
+      if (routeMapDrawPending) return;
+      routeMapDrawPending = true;
+      requestAnimationFrame(() => {
+        routeMapDrawPending = false;
+        drawRouteMap();
+      });
+    }
+
+    function drawRouteMap() {
+      if ($("route-map-panel").hidden) return;
+      const width = Math.max(1, routeMapCanvas.clientWidth);
+      const height = Math.max(1, routeMapCanvas.clientHeight);
+      const ratio = window.devicePixelRatio || 1;
+      if (routeMapCanvas.width !== Math.round(width * ratio)
+        || routeMapCanvas.height !== Math.round(height * ratio)) {
+        routeMapCanvas.width = Math.round(width * ratio);
+        routeMapCanvas.height = Math.round(height * ratio);
+      }
+      routeMapContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+      routeMapContext.clearRect(0, 0, width, height);
+      routeMapMarkers = [];
+      if (!routeMapData) {
+        $("route-map-status").textContent = routeMapError || "Loading map geometry...";
+        return;
+      }
+
+      const maps = Array.isArray(routeMapData.maps) ? routeMapData.maps : [];
+      const view = ToDoRouteMap.createView(
+        maps, $("route-map-world").value, width, height);
+      if (!view) {
+        $("route-map-status").textContent = "No map geometry is available for this selection.";
+        return;
+      }
+      view.drawBackground(routeMapContext);
+      const steps = routeView.steps.slice(routeView.start, routeView.end + 1);
+      const result = view.drawPath(routeMapContext, steps, {
+        color: "rgba(69,255,150,.32)",
+        lineWidth: 1,
+        radius: 3,
+        connectOrigin: false,
+        indexOffset: routeView.start,
+        markerColor: step => ToDoRouteMap.taskStyle(step).color,
+      });
+      routeMapContext.setLineDash([]);
+      routeMapMarkers = result.markers;
+      const notShown = Math.max(0, steps.length - result.markers.length - result.missing);
+      $("route-map-status").textContent =
+        `${result.markers.length.toLocaleString()} of ${steps.length.toLocaleString()} selected steps `
+        + `have locations on this map view; ${result.missing.toLocaleString()} lack coordinates and `
+        + `${notShown.toLocaleString()} are location-free or on another map. `
+        + "Dots show task locations; the line connects steps in route order, not actual travel paths.";
+    }
+
+    async function loadRouteMap() {
+      if (routeMapData || routeMapLoad) return routeMapLoad;
+      routeMapError = null;
+      $("route-map-status").textContent = "Loading map geometry...";
+      routeMapLoad = (async () => {
+        try {
+          const response = await fetch("/api/world-geometry");
+          const result = await response.json();
+          if (!response.ok) {
+            throw new Error(result.error || `Map request failed (${response.status}).`);
+          }
+          if (result.status !== "ready" || !Array.isArray(result.maps)) {
+            throw new Error("The server did not return world map geometry.");
+          }
+          routeMapData = result;
+          const select = $("route-map-world");
+          const previous = select.value;
+          select.replaceChildren();
+          const all = document.createElement("option");
+          all.value = "all";
+          all.textContent = "All continents";
+          select.append(all);
+          for (const map of result.maps) {
+            const option = document.createElement("option");
+            option.value = String(map.continent);
+            option.textContent = ToDoRouteMap.mapLabel(map);
+            select.append(option);
+          }
+          select.value = previous === "all" || !result.maps.some(
+            map => String(map.continent) === previous) ? "all" : previous;
+          scheduleRouteMapDraw();
+        } catch (error) {
+          routeMapError = `Could not load map geometry: ${error.message}`;
+          $("route-map-status").textContent = routeMapError;
+        } finally {
+          routeMapLoad = null;
+        }
+      })();
+      return routeMapLoad;
+    }
+
+    function updateRouteMapHover(event) {
+      if (event.pointerType === "touch") return;
+      const rect = routeMapCanvas.getBoundingClientRect();
+      const x = event.clientX - rect.left, y = event.clientY - rect.top;
+      const marker = [...routeMapMarkers].reverse().find(point =>
+        Math.hypot(point.x - x, point.y - y) <= 10);
+      const tip = $("route-map-hover");
+      if (!marker) {
+        tip.hidden = true;
+        return;
+      }
+      const step = marker.step;
+      const details = [`Step ${marker.index + 1}`, step.task || step.routeKey || "Route task"];
+      if (step.kind) details.push(ROUTE_KIND_LABELS[step.kind] || step.kind);
+      if (step.questID != null) details.push(`Quest ${step.questID}`);
+      tip.textContent = details.join(" · ");
+      tip.hidden = false;
+    }
+
+    const MAX_RELIABLE_ACTIVITY_SECONDS = 24 * 60 * 60;
+    const makeElement = (tag, text, className) => {
+      const element = document.createElement(tag);
+      if (text !== undefined) element.textContent = text;
+      if (className) element.className = className;
+      return element;
+    };
+    const regionForStep = (step) => {
+      const point = step.point || {};
+      const zone = step.zoneName ?? point.zoneName ?? point.zone;
+      if (typeof zone === "string" && zone.trim()) {
+        return { key: `zone:${zone.toLowerCase()}`, label: zone, type: "zone" };
+      }
+      if (zone != null && Number.isFinite(Number(zone))) {
+        return { key: `zone:${Number(zone)}`, label: `Zone ${Number(zone)}`, type: "zone" };
+      }
+      const key = String(point.c ?? "");
+      const label = REGION_NAMES.get(key) || (key ? `Map ${key}` : null);
+      return label ? { key: `region:${key}`, label, type: "region" } : null;
+    };
+    const routeLocation = (step, region) => {
+      if (step.noLocation) return "No mapped location";
+      const point = step.point;
+      if (!point) return "Location unavailable";
+      const x = Number(point.x), y = Number(point.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return "Location unavailable";
+      return `${region?.label || `Map ${point.c ?? "?"}`} · ${x.toFixed(1)}, ${y.toFixed(1)}`;
+    };
+    const routeActionIcon = (step) => {
+      const glyph = ROUTE_ACTION_ICONS[step.kind] || "\u2192";
+      const icon = makeElement("span", glyph,
+        `route-action-icon${glyph === "!" || glyph === "?" ? " quest-marker" : ""}`);
+      icon.setAttribute("aria-hidden", "true");
+      icon.title = ROUTE_KIND_LABELS[step.kind] || "Route task";
+      return icon;
+    };
+    const appendDivider = (list, type, title, caption) => {
+      const item = makeElement("li", undefined, `route-divider ${type}-divider`);
+      const glyph = type === "tier" ? "\u2605" : type === "level-up" ? "\u2191" : "\u21AA";
+      const mark = makeElement("span", glyph, "divider-mark");
+      mark.setAttribute("aria-hidden", "true");
+      item.append(mark, makeElement("span", title, "divider-title"));
+      if (caption) item.append(makeElement("span", caption, "divider-caption"));
+      list.append(item);
+    };
+    const appendMetric = (container, label, value) => {
+      const duration = Number(value);
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      const metric = makeElement("span", undefined, "route-metric");
+      if (label === "Activity" && duration > MAX_RELIABLE_ACTIVITY_SECONDS) {
+        metric.classList.add("route-metric-warning");
+        metric.title = "Out of range: extreme level-gap scaling is not a literal activity duration.";
+        metric.setAttribute("aria-label", "Activity estimate out of range");
+        metric.append(
+          document.createTextNode(`${label} `),
+          makeElement("strong", "Out of range"),
+        );
+        container.append(metric);
+        return;
+      }
+      metric.append(
+        document.createTextNode(`${label} `),
+        makeElement("strong", `${(duration / 60).toFixed(1)}m`),
+      );
+      container.append(metric);
+    };
+    const addSummary = (label, value) => {
+      const box = document.createElement("div");
+      const title = document.createElement("span");
+      title.className = "label";
+      title.textContent = label;
+      const text = document.createElement("strong");
+      text.textContent = value;
+      box.append(title, text);
+      $("summary").append(box);
+    };
+
+    const progressValue = (level, xp, threshold) => Number(level)
+      + (hasNumber(threshold) && Number(threshold) > 0
+        ? Math.max(0, Math.min(1, Number(xp) / Number(threshold))) : 0);
+    const progressText = (level, xp, threshold) => {
+      if (!hasNumber(level)) return "Player level unavailable";
+      const currentXP = hasNumber(xp) ? formatNumber(xp) : "—";
+      const nextLevelXP = hasNumber(threshold) ? ` / ${formatNumber(threshold)}` : "";
+      return `Level ${formatNumber(level)} · ${currentXP}${nextLevelXP} XP`;
+    };
+    const formatXP = (value) => `+${formatNumber(value)}`;
+    const hasCompleteXPTrace = (steps) => steps.length > 0 && steps.every((step) =>
+      hasNumber(step.playerLevelBefore) && hasNumber(step.playerXPBefore)
+        && hasNumber(step.playerLevelAfter) && hasNumber(step.playerXPAfter));
+    const createSVGElement = (name) =>
+      document.createElementNS("http://www.w3.org/2000/svg", name);
+
+    function renderLevelChart(steps) {
+      const grid = $("xp-grid");
+      const levelUps = $("xp-level-ups");
+      grid.replaceChildren();
+      levelUps.replaceChildren();
+
+      const states = [{
+        level: Number(steps[0].playerLevelBefore),
+        xp: Number(steps[0].playerXPBefore),
+        threshold: steps[0].playerXPToNextLevelBefore,
+      }];
+      for (const step of steps) {
+        states.push({
+          level: Number(step.playerLevelAfter),
+          xp: Number(step.playerXPAfter),
+          threshold: step.playerXPToNextLevelAfter,
+        });
+      }
+      const values = states.map((state) =>
+        progressValue(state.level, state.xp, state.threshold));
+      let minLevel = Math.min(...values);
+      let maxLevel = Math.max(...values);
+      if (minLevel === maxLevel) {
+        minLevel -= 0.5;
+        maxLevel += 0.5;
+      }
+      const yFor = (level) => 55 - ((level - minLevel) / (maxLevel - minLevel)) * 50;
+
+      for (let index = 0; index <= 4; index += 1) {
+        const y = 5 + index * 12.5;
+        const line = createSVGElement("line");
+        line.setAttribute("x1", "0");
+        line.setAttribute("x2", "100");
+        line.setAttribute("y1", String(y));
+        line.setAttribute("y2", String(y));
+        grid.append(line);
+      }
+
+      let path = `M 0 ${yFor(values[0])}`;
+      steps.forEach((step, index) => {
+        const x = ((index + 1) / steps.length) * 100;
+        path += ` L ${x} ${yFor(values[index])} L ${x} ${yFor(values[index + 1])}`;
+        if (Number(step.playerLevelAfter) > Number(step.playerLevelBefore)) {
+          const circle = createSVGElement("circle");
+          circle.setAttribute("cx", String(x));
+          circle.setAttribute("cy", String(yFor(values[index + 1])));
+          circle.setAttribute("r", "1.25");
+          const marker = createSVGElement("g");
+          marker.setAttribute("class", "xp-level-up");
+          const title = createSVGElement("title");
+          title.textContent = `Step ${index + 1}: level ${step.playerLevelBefore} to ${step.playerLevelAfter} after ${step.task || "route task"}`;
+          marker.append(circle, title);
+          levelUps.append(marker);
+        }
+      });
+      $("xp-level-line").setAttribute("d", path);
+    }
+
+    function updateRangeControls() {
+      const { steps } = routeView;
+      if (!steps.length) return;
+      const count = steps.length;
+      const start = routeView.start;
+      const end = routeView.end;
+      const startStep = steps[start];
+      const endStep = steps[end];
+      const startHandle = $("range-start");
+      const endHandle = $("range-end");
+      $("timeline-window").style.left = `${(start / count) * 100}%`;
+      $("timeline-window").style.width = `${((end - start + 1) / count) * 100}%`;
+      startHandle.style.left = `${(start / count) * 100}%`;
+      endHandle.style.left = `${((end + 1) / count) * 100}%`;
+      startHandle.setAttribute("aria-valuemin", "1");
+      startHandle.setAttribute("aria-valuemax", String(end + 1));
+      startHandle.setAttribute("aria-valuenow", String(start + 1));
+      startHandle.setAttribute("aria-valuetext",
+        `Step ${start + 1} of ${count}, ${steps[start].task || "route task"}`);
+      endHandle.setAttribute("aria-valuemin", String(start + 1));
+      endHandle.setAttribute("aria-valuemax", String(count));
+      endHandle.setAttribute("aria-valuenow", String(end + 1));
+      endHandle.setAttribute("aria-valuetext",
+        `Step ${end + 1} of ${count}, ${steps[end].task || "route task"}`);
+      $("timeline-range-label").textContent =
+        `Steps ${formatNumber(start + 1)}–${formatNumber(end + 1)} of ${formatNumber(count)}`;
+      $("timeline-start-state").textContent = `Start: ${progressText(
+        startStep.playerLevelBefore, startStep.playerXPBefore,
+        startStep.playerXPToNextLevelBefore)}`;
+      $("timeline-end-state").textContent = `End: ${progressText(
+        endStep.playerLevelAfter, endStep.playerXPAfter,
+        endStep.playerXPToNextLevelAfter)}`;
+    }
+
+    function renderFilteredRoute() {
+      const { steps } = routeView;
+      const routeList = $("route-steps");
+      routeList.replaceChildren();
+      if (!steps.length) return;
+
+      let currentRegion = null;
+      let currentTier = null;
+      for (let index = routeView.start; index <= routeView.end; index += 1) {
+        const step = steps[index];
+        const region = regionForStep(step);
+        if (region && region.key !== currentRegion) {
+          appendDivider(routeList, "region", region.label,
+            region.type === "zone" ? "Zone transition" : "Region transition");
+          currentRegion = region.key;
+        }
+        const level = Number(step.questLevel);
+        const hasLevel = step.questLevel != null && Number.isFinite(level);
+        const tierKey = hasLevel ? `level:${level}` : "level:unknown";
+        if (tierKey !== currentTier) {
+          appendDivider(routeList, "tier",
+            hasLevel ? `Quest level ${level}` : "Unknown quest level",
+            hasLevel ? "Quest tier" : "Deferred tier");
+          currentTier = tierKey;
+        }
+
+        const row = makeElement("li", undefined, "route-step");
+        row.append(makeElement("span", String(index + 1), "route-number"));
+        row.append(routeActionIcon(step));
+        const content = makeElement("div", undefined, "route-step-main");
+        const titleLine = makeElement("div", undefined, "route-title-line");
+        titleLine.append(makeElement("strong",
+          step.task || step.routeKey || "Unnamed task", "route-task-title"));
+        titleLine.append(makeElement("span",
+          ROUTE_KIND_LABELS[step.kind] || step.kind || "Task",
+          "route-kind"));
+        if (step.questID != null) {
+          titleLine.append(makeElement("span", `Quest ${step.questID}`, "route-quest-id"));
+        }
+        if (step.hearthstone) {
+          titleLine.append(makeElement("span", "Hearthstone", "route-hearthstone"));
+        }
+        content.append(titleLine);
+
+        const detailParts = [];
+        if (step.objectiveText) detailParts.push(step.objectiveText);
+        if (step.targetName && step.kind !== "objective") {
+          detailParts.push(`At ${step.targetName}`);
+        }
+        const detail = detailParts.join(" · ");
+        if (detail) content.append(makeElement("div", detail, "route-step-detail"));
+        content.append(makeElement("div", routeLocation(step, region), "route-step-location"));
+        row.append(content);
+
+        const metrics = makeElement("div", undefined, "route-metrics");
+        appendMetric(metrics, "Travel", step.estimatedTravelSeconds);
+        appendMetric(metrics, "Activity", step.estimatedTaskSeconds);
+        if (hasNumber(step.projectedXP) && Number(step.projectedXP) > 0) {
+          const xpMetric = makeElement("span", undefined, "route-metric route-xp-readout");
+          xpMetric.append(
+            document.createTextNode("XP "),
+            makeElement("strong", formatXP(step.projectedXP)),
+          );
+          metrics.append(xpMetric);
+        }
+        routeList.append(row);
+
+        if (Number(step.playerLevelAfter) > Number(step.playerLevelBefore)) {
+          appendDivider(routeList, "level-up",
+            `Player level ${step.playerLevelAfter}`,
+            `After step ${index + 1} · ${progressText(step.playerLevelAfter,
+              step.playerXPAfter, step.playerXPToNextLevelAfter)}`);
+        }
+      }
+    }
+
+    function setRange(start, end, render = true) {
+      const count = routeView.steps.length;
+      if (!count) return;
+      routeView.start = Math.max(0, Math.min(count - 1, start));
+      routeView.end = Math.max(routeView.start, Math.min(count - 1, end));
+      updateRangeControls();
+      if (render) renderFilteredRoute();
+      scheduleRouteMapDraw();
+    }
+
+    function setRouteSteps(steps) {
+      const identity = JSON.stringify(steps.map((step) => step.routeKey || step.task || ""));
+      if (identity !== routeView.identity) {
+        routeView.start = 0;
+        routeView.end = steps.length - 1;
+        routeView.identity = identity;
+      } else if (steps.length) {
+        routeView.start = Math.max(0, Math.min(steps.length - 1, routeView.start));
+        routeView.end = Math.max(routeView.start, Math.min(steps.length - 1, routeView.end));
+      }
+      routeView.steps = steps;
+      const hasTrace = hasCompleteXPTrace(steps);
+      $("timeline").hidden = !hasTrace;
+      if (hasTrace) renderLevelChart(steps);
+      $("empty").hidden = steps.length > 0;
+      $("route-steps").hidden = steps.length === 0;
+      $("route-map-panel").hidden = steps.length === 0;
+      if (hasTrace) updateRangeControls();
+      renderFilteredRoute();
+      if (steps.length) loadRouteMap();
+      scheduleRouteMapDraw();
+    }
+
+    function pointerIndex(event) {
+      const rect = $("timeline-track").getBoundingClientRect();
+      const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      return Math.min(routeView.steps.length - 1,
+        Math.round(fraction * (routeView.steps.length - 1)));
+    }
+
+    function beginTimelineDrag(event, mode) {
+      if (!routeView.steps.length) return;
+      if (mode === "window") event.preventDefault();
+      const track = $("timeline-track");
+      routeView.drag = {
+        mode,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        start: routeView.start,
+        end: routeView.end,
+      };
+      track.setPointerCapture(event.pointerId);
+      if (mode === "window") $("timeline-window").classList.add("dragging");
+      if (mode === "start") setRange(Math.min(pointerIndex(event), routeView.end),
+        routeView.end, false);
+      if (mode === "end") setRange(routeView.start, pointerIndex(event), false);
+    }
+
+    function moveTimelineDrag(event) {
+      const drag = routeView.drag;
+      if (!drag || drag.pointerId !== event.pointerId) return false;
+      if (drag.mode === "window") {
+        const rect = $("timeline-track").getBoundingClientRect();
+        const delta = Math.round(((event.clientX - drag.startX) / rect.width)
+          * routeView.steps.length);
+        const length = drag.end - drag.start;
+        const start = Math.max(0, Math.min(routeView.steps.length - length - 1,
+          drag.start + delta));
+        setRange(start, start + length, false);
+      } else if (drag.mode === "start") {
+        setRange(Math.min(pointerIndex(event), routeView.end), routeView.end, false);
+      } else {
+        setRange(routeView.start, pointerIndex(event), false);
+      }
+      return true;
+    }
+
+    for (const [id, mode] of [
+      ["range-start", "start"],
+      ["range-end", "end"],
+      ["timeline-window", "window"],
+    ]) {
+      $(id).addEventListener("pointerdown", (event) => beginTimelineDrag(event, mode));
+    }
+    $("timeline-track").addEventListener("pointermove", (event) => {
+      if (moveTimelineDrag(event)) return;
+      if (!hasCompleteXPTrace(routeView.steps) || event.pointerType === "touch") return;
+      const index = pointerIndex(event);
+      const step = routeView.steps[index];
+      const rect = $("timeline-track").getBoundingClientRect();
+      const fraction = Math.max(0.08, Math.min(0.92,
+        (event.clientX - rect.left) / rect.width));
+      const tooltip = $("timeline-tooltip");
+      tooltip.textContent = `Step ${index + 1}: ${step.task || "route task"} · ${progressText(
+        step.playerLevelBefore, step.playerXPBefore, step.playerXPToNextLevelBefore
+      )} → ${progressText(step.playerLevelAfter, step.playerXPAfter,
+        step.playerXPToNextLevelAfter)} · ${formatXP(step.projectedXP || 0)} XP`;
+      tooltip.style.left = `${fraction * 100}%`;
+      tooltip.hidden = false;
+    });
+    $("timeline-track").addEventListener("pointerup", (event) => {
+      if (!routeView.drag || routeView.drag.pointerId !== event.pointerId) return;
+      routeView.drag = null;
+      $("timeline-window").classList.remove("dragging");
+      renderFilteredRoute();
+      if ($("timeline-track").hasPointerCapture(event.pointerId)) {
+        $("timeline-track").releasePointerCapture(event.pointerId);
+      }
+    });
+    $("timeline-track").addEventListener("pointercancel", () => {
+      routeView.drag = null;
+      $("timeline-window").classList.remove("dragging");
+      renderFilteredRoute();
+    });
+    $("timeline-track").addEventListener("pointerleave", () => {
+      if (!routeView.drag) $("timeline-tooltip").hidden = true;
+    });
+    for (const [id, mode] of [["range-start", "start"], ["range-end", "end"]]) {
+      $(id).addEventListener("keydown", (event) => {
+        const count = routeView.steps.length;
+        if (!count) return;
+        const current = mode === "start" ? routeView.start : routeView.end;
+        let next = current;
+        if (event.key === "ArrowLeft" || event.key === "ArrowDown") next -= 1;
+        else if (event.key === "ArrowRight" || event.key === "ArrowUp") next += 1;
+        else if (event.key === "PageDown") next -= 10;
+        else if (event.key === "PageUp") next += 10;
+        else if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = count - 1;
+        else return;
+        event.preventDefault();
+        if (mode === "start") setRange(Math.min(next, routeView.end), routeView.end);
+        else setRange(routeView.start, Math.max(next, routeView.start));
+      });
+    }
+    $("route-map-world").addEventListener("change", scheduleRouteMapDraw);
+    routeMapCanvas.addEventListener("pointermove", updateRouteMapHover);
+    routeMapCanvas.addEventListener("pointerleave", () => { $("route-map-hover").hidden = true; });
+    window.addEventListener("resize", scheduleRouteMapDraw);
+
+    async function refresh() {
+      $("status").classList.remove("error");
+      $("status").textContent = "Reading the persisted planner job...";
+      try {
+        const response = await fetch("/api/quest-route", { cache: "no-store" });
+        if (!response.ok) throw new Error(response.status === 404
+          ? "No saved quest-route job exists yet. Start it with the CLI."
+          : `Could not read the route (${response.status}).`);
+        const job = await response.json();
+        const status = `${job.status || "unknown"} — ${job.progress || "No progress detail"}`;
+        const resultMessage = job.error
+          || (job.status === "done" ? job.summary?.message : null);
+        $("status").classList.toggle("error", job.status === "failed");
+        $("status").textContent = status
+          + (resultMessage && resultMessage !== job.progress ? `\n${resultMessage}` : "");
+        $("overview").hidden = false;
+        $("summary").replaceChildren();
+        if (job.best) {
+          addSummary("Best route", `${job.best.stopCount || 0} steps`);
+          addSummary("Travel objective", seconds(job.best.costSeconds));
+          addSummary("Search status", job.best.exact
+            ? "Exact search complete"
+            : "Best found so far; optimality not proven");
+          addSummary("Expanded states", String(job.best.expandedStates ?? "—"));
+        } else {
+          addSummary("Best route", "Not found yet");
+          addSummary("Search status", job.status || "Initializing");
+        }
+        $("assumptions").replaceChildren();
+        for (const [key, value] of Object.entries(job.assumptions || {})) {
+          const item = document.createElement("li");
+          item.textContent = `${key}: ${typeof value === "object"
+            ? JSON.stringify(value) : String(value)}`;
+          $("assumptions").append(item);
+        }
+        setRouteSteps(job.best?.steps || []);
+      } catch (error) {
+        $("status").classList.add("error");
+        $("status").textContent = String(error);
+      }
+    }
+    $("refresh").addEventListener("click", refresh);
+    refresh();
+  </script>
+</body>
+</html>

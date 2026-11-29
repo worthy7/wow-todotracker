@@ -110,7 +110,12 @@ end
 
 function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
   local selected, candidates, seen, detailsByCategory = {}, {}, {}, {}
-  for _, category in ipairs(categories or {}) do selected[category] = true end
+  local sourceCategories = { "auctionHouse", "farming", "crafting", "vendor" }
+  if categories == nil then
+    for _, category in ipairs(sourceCategories) do selected[category] = true end
+  else
+    for _, category in ipairs(categories) do selected[category] = true end
+  end
   -- World objects such as chests are a last resort: they are used only when
   -- no mob drop, vendor, Auction House, crafting, or marker location exists.
   local objectDropKeys, deferredObjectDrops = {}, {}
@@ -139,7 +144,7 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
       end
     end
   end
-  for _, category in ipairs({ "auctionHouse", "farming", "crafting" }) do
+  for _, category in ipairs(sourceCategories) do
     if selected[category] then
       if category == "auctionHouse" then
         addCandidates(category, itemSources and itemSources.auctionHousePoints)
@@ -149,6 +154,8 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
         addCandidates(category, extraFarmingPoints)
         -- Ore nodes the character can mine are a real source, not a chance chest.
         addCandidates(category, itemSources and itemSources.gatheringPoints, true)
+      elseif category == "vendor" then
+        addCandidates(category, itemSources and itemSources.vendorPoints)
       end
       local details = {}
       local fallbackDetails = itemSources and itemSources.fallbackDetails
@@ -159,20 +166,16 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
       detailsByCategory[category] = details
     end
   end
-  if not next(selected) then
-    addCandidates("questData", itemSources and itemSources.questieMobDropPoints)
-    addCandidates("questData", extraFarmingPoints)
-  end
-  -- Vendor purchases are part of the quest's own data, not a sourcing choice.
-  addCandidates("vendor", itemSources and itemSources.vendorPoints)
-  if #candidates == 0 and (selected.farming or not next(selected)) then
-    local category = selected.farming and "farming" or "questData"
+  if #candidates == 0 and selected.farming then
+    local category = "farming"
     addCandidates(category, objectDropPoints, true)
     addCandidates(category, deferredObjectDrops, true)
   end
   local vendorDetails = itemSources and itemSources.fallbackDetails
     and itemSources.fallbackDetails.vendor
-  if type(vendorDetails) == "table" then detailsByCategory.vendor = vendorDetails end
+  if selected.vendor and type(vendorDetails) == "table" then
+    detailsByCategory.vendor = vendorDetails
+  end
   return candidates, detailsByCategory
 end
 
@@ -203,8 +206,9 @@ end
 -- The nearest candidate per source category from `origin` (the previous
 -- task's location when the plan was made). The planned source comes first,
 -- then the alternatives by travel time.
-function Rules.ItemSourceOptions(stop, origin, travelTime)
-  if not Rules.HasItemSourceOptions(stop) or type(travelTime) ~= "function" then
+function Rules.ItemSourceOptions(stop, origin, travelTime, includeSingleCategory)
+  if type(stop) ~= "table" or type(travelTime) ~= "function"
+    or not Rules.HasItemSourceOptions(stop) and includeSingleCategory ~= true then
     return {}
   end
   origin = origin or stop.point
@@ -240,7 +244,7 @@ function Rules.ItemSourceOptions(stop, origin, travelTime)
     end
     options[#options + 1] = option
   end
-  if #options < 2 then return {} end
+  if #options < 2 and includeSingleCategory ~= true then return {} end
   table.sort(options, function(left, right)
     if left.planned ~= right.planned then return left.planned == true end
     local leftSeconds, rightSeconds = left.seconds or math.huge, right.seconds or math.huge
@@ -339,14 +343,21 @@ Rules.NormalizeClusterRadius = function(value)
   if not Number(value) then return Rules.POINT_CLUSTER_RADIUS end
   return math.max(0, math.min(Rules.MAX_POINT_CLUSTER_RADIUS, math.floor(value)))
 end
-Rules.ClusterPoints = function(points, radius)
+Rules.ClusterPoints = function(points, radius, onWork)
   if type(points) ~= "table" or #points < 2 then return points end
   radius = Rules.NormalizeClusterRadius(radius)
   if radius <= 0 then return points end
 
+  local function continueWork(detail)
+    return type(onWork) ~= "function" or onWork(detail) ~= false
+  end
   local clusters, buckets = {}, {}
   local radiusSquared = radius * radius
-  for _, point in ipairs(points) do
+  for index, point in ipairs(points) do
+    if not continueWork(string.format(
+        "clustering source points %d/%d", index, #points)) then
+      return nil, false
+    end
     if type(point) == "table" and Number(point.c)
       and Number(point.x) and Number(point.y) then
       local cellX, cellY = math.floor(point.x / radius), math.floor(point.y / radius)
@@ -363,6 +374,9 @@ Rules.ClusterPoints = function(points, radius)
           for offsetY = -1, 1 do
             local cell = column[cellY + offsetY]
             for _, cluster in ipairs(cell or {}) do
+              if not continueWork("checking nearby point clusters") then
+                return nil, false
+              end
               local dx, dy = point.x - cluster.anchor.x, point.y - cluster.anchor.y
               if dx * dx + dy * dy <= radiusSquared then
                 match = cluster
@@ -397,9 +411,15 @@ Rules.ClusterPoints = function(points, radius)
   end
 
   local representatives = {}
-  for _, cluster in ipairs(clusters) do
+  for clusterIndex, cluster in ipairs(clusters) do
+    if not continueWork(string.format(
+        "selecting cluster representative %d/%d",
+        clusterIndex, #clusters)) then
+      return nil, false
+    end
     local sumX, sumY = 0, 0
     for _, point in ipairs(cluster.points) do
+      if not continueWork("averaging cluster points") then return nil, false end
       if type(point) == "table" and Number(point.x) and Number(point.y) then
         sumX, sumY = sumX + point.x, sumY + point.y
       end
@@ -407,6 +427,9 @@ Rules.ClusterPoints = function(points, radius)
     local centerX, centerY = sumX / #cluster.points, sumY / #cluster.points
     local bestPoint, bestDistanceSquared
     for _, point in ipairs(cluster.points) do
+      if not continueWork("choosing cluster representative") then
+        return nil, false
+      end
       if type(point) == "table" and Number(point.x) and Number(point.y) then
         local dx, dy = point.x - centerX, point.y - centerY
         local distanceSquared = dx * dx + dy * dy

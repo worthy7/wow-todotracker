@@ -117,7 +117,6 @@ local function normalizeState(state)
   state.position.mapID, state.position.x, state.position.y = mapID, x, y
   ensureTable(state, "activeQuests")
   ensureTable(state, "completedQuests")
-  ensureTable(state, "completedBooks")
   ensureTable(state, "questObjectives")
   ensureTable(state, "questReadyToTurnIn")
   ensureTable(state, "plannedItemReservations")
@@ -132,9 +131,6 @@ local function normalizeState(state)
   ensureTable(state, "professions")
   ensureTable(state, "professionSlots")
   ensureTable(state, "classTrainerSpellsDue")
-  if state.booksHandedIn ~= nil then
-    state.booksHandedIn = nonnegativeCount(state.booksHandedIn, "books handed in")
-  end
   return state
 end
 
@@ -171,7 +167,6 @@ function ActionState.Reduce(current, action)
     quests = {},
     objectives = {},
     items = {},
-    books = {},
     flightPaths = {},
     invalidatedSources = {},
   }
@@ -257,12 +252,10 @@ function ActionState.Reduce(current, action)
     changed("questReadyToTurnIn")
     invalidate("questObjectives")
     invalidate("availableQuests")
-    invalidate("books")
     for _, itemID in ipairs(consumedItems) do
       delta.items[itemID] = { bags = true }
       changed("bagItems")
       invalidate("questObjectives")
-      invalidate("books")
       inventoryChange(events, itemID)
     end
     events[#events + 1] = event("QUEST_REMOVED", {
@@ -274,59 +267,6 @@ function ActionState.Reduce(current, action)
       moneyReward = tonumber(action.moneyReward) or 0,
     }, questID, tonumber(action.xpReward) or 0, tonumber(action.moneyReward) or 0)
     events[#events + 1] = event("QUEST_LOG_UPDATE", { questID = questID })
-  elseif actionType == "handInBook" then
-    local itemID = positiveID(action.itemID, "itemID")
-    local count = positiveCount(action.count or 1, "book count")
-    local handedIn = nonnegativeCount(nextState.booksHandedIn, "books handed in")
-    if nextState.completedBooks[itemID] then
-      error("book item " .. tostring(itemID) .. " is already handed in", 2)
-    end
-    local owned = nextState.bagItems[itemID] or 0
-    if owned < count then
-      error(string.format("cannot hand in book item %d: need %d, have %d",
-        itemID, count, owned), 2)
-    end
-    nextState.bagItems = shallowCopy(nextState.bagItems)
-    nextState.bagItems[itemID] = owned > count and owned - count or nil
-    nextState.completedBooks = shallowCopy(nextState.completedBooks)
-    nextState.completedBooks[itemID] = true
-    nextState.booksHandedIn = handedIn + count
-    delta.items[itemID] = { bags = true }
-    delta.books[itemID] = { handedIn = true }
-    changed("bagItems")
-    changed("completedBooks")
-    changed("booksHandedIn")
-    invalidate("books")
-    invalidate("availableQuests")
-    inventoryChange(events, itemID)
-    local questID = action.questID ~= nil
-      and positiveID(action.questID, "questID") or nil
-    if questID then
-      nextState.activeQuests = shallowCopy(nextState.activeQuests)
-      nextState.activeQuests[questID] = nil
-      nextState.completedQuests = shallowCopy(nextState.completedQuests)
-      nextState.completedQuests[questID] = true
-      nextState.questObjectives = shallowCopy(nextState.questObjectives)
-      nextState.questObjectives[questID] = nil
-      nextState.questReadyToTurnIn = shallowCopy(nextState.questReadyToTurnIn)
-      nextState.questReadyToTurnIn[questID] = nil
-      delta.quests[questID] = { active = false, completed = true }
-      changed("activeQuests")
-      changed("completedQuests")
-      changed("questObjectives")
-      changed("questReadyToTurnIn")
-      invalidate("questObjectives")
-      events[#events + 1] = event("QUEST_LOG_UPDATE", { questID = questID })
-      events[#events + 1] = event("QUEST_TURNED_IN", {
-        questID = questID,
-        bookItemID = itemID,
-      }, questID, 0, 0)
-    end
-    events[#events + 1] = event("BOOK_TURNED_IN", {
-      itemID = itemID,
-      count = count,
-      questID = questID,
-    }, itemID, count, questID)
   elseif actionType == "reserveQuestItem" then
     local questID = positiveID(action.questID, "questID")
     local itemID = positiveID(action.itemID, "itemID")
@@ -344,7 +284,6 @@ function ActionState.Reduce(current, action)
     delta.items[itemID] = { bags = true }
     changed("bagItems")
     invalidate("questObjectives")
-    invalidate("books")
     inventoryChange(events, itemID)
   elseif actionType == "setBagCount" then
     local itemID = positiveID(action.itemID, "itemID")
@@ -354,7 +293,6 @@ function ActionState.Reduce(current, action)
     delta.items[itemID] = { bags = true }
     changed("bagItems")
     invalidate("questObjectives")
-    invalidate("books")
     inventoryChange(events, itemID)
   elseif actionType == "moveToBank" then
     local itemID = positiveID(action.itemID, "itemID")
@@ -375,7 +313,6 @@ function ActionState.Reduce(current, action)
     changed("bagItems")
     changed("bankItems")
     invalidate("questObjectives")
-    invalidate("books")
     inventoryChange(events, itemID)
   elseif actionType == "consumeItem" then
     local itemID = positiveID(action.itemID, "itemID")
@@ -389,7 +326,6 @@ function ActionState.Reduce(current, action)
     delta.items[itemID] = { bags = true }
     changed("bagItems")
     invalidate("questObjectives")
-    invalidate("books")
     inventoryChange(events, itemID)
   elseif actionType == "completeQuestObjective" then
     local questID = positiveID(action.questID, "questID")
@@ -446,7 +382,6 @@ function ActionState.Reduce(current, action)
     invalidate("questObjectives")
     invalidate("availableQuests")
     invalidate("classSkills")
-    invalidate("books")
     events[#events + 1] = event("PLAYER_LEVEL_UP", { level = level }, level, 0, 0, 0)
   elseif actionType == "setCombat" then
     if type(action.inCombat) ~= "boolean" then
@@ -654,7 +589,7 @@ function ActionState.ValidateQuestLogCapacity(activeQuestIDs, stops)
         peak = math.max(peak, count)
       end
     elseif type(stop) == "table" and stop.handInOnly ~= true
-      and (stop.kind == "turnin" or stop.kind == "bookTurnIn") then
+      and stop.kind == "turnin" then
       local function release(rawQuestID)
         local questID = tonumber(rawQuestID)
         if finiteNumber(questID) and held[questID] then
@@ -662,10 +597,7 @@ function ActionState.ValidateQuestLogCapacity(activeQuestIDs, stops)
           count = count - 1
         end
       end
-      release(stop.questID or stop.bookQuestID)
-      for _, book in ipairs(type(stop.bookTasks) == "table" and stop.bookTasks or {}) do
-        if type(book) == "table" then release(book.questID or book.bookQuestID) end
-      end
+      release(stop.questID)
     end
   end
   return firstOverflowIndex, peak, issue

@@ -6,7 +6,6 @@ ToDo.GoalModel = GoalModel
 
 GoalModel.TYPE_LEVEL = "reachLevel"
 GoalModel.TYPE_QUEST = "completeQuest"
-GoalModel.TYPE_BOOKS = "handInBooks"
 
 local MAX_LEVEL = 60
 
@@ -31,9 +30,14 @@ function GoalModel.NormalizePlan(value)
     tonumber(value.planningHorizonLevels or constraints.planningHorizonLevels)
   local rawMinimumQuestXP =
     tonumber(value.minimumQuestXPPercent or constraints.minimumQuestXPPercent)
+  local rawApplyQuestFiltersToQuestLog = value.applyQuestFiltersToQuestLog
+  if rawApplyQuestFiltersToQuestLog == nil then
+    rawApplyQuestFiltersToQuestLog = constraints.applyQuestFiltersToQuestLog
+  end
   local normalizedConstraints = ToDo.RouteConstraints.Normalize({
     planningHorizonLevels = rawPlanningHorizon,
     minimumQuestXPPercent = rawMinimumQuestXP,
+    applyQuestFiltersToQuestLog = rawApplyQuestFiltersToQuestLog,
   })
   local planningHorizonValid =
     ToDo.RouteConstraints.IsValidPlanningHorizon(rawPlanningHorizon)
@@ -42,6 +46,7 @@ function GoalModel.NormalizePlan(value)
     nextID = 1,
     planningHorizonLevels = normalizedConstraints.planningHorizonLevels,
     minimumQuestXPPercent = normalizedConstraints.minimumQuestXPPercent,
+    applyQuestFiltersToQuestLog = normalizedConstraints.applyQuestFiltersToQuestLog,
   }
   local seen, warnings, maximumID = {}, {}, 0
   if value.planningHorizonLevels ~= nil and not planningHorizonValid then
@@ -55,8 +60,7 @@ function GoalModel.NormalizePlan(value)
       local valid = integer(id, 1, 2147483647)
         and not seen[id]
         and ((goalType == GoalModel.TYPE_LEVEL and integer(target, 1, MAX_LEVEL))
-          or (goalType == GoalModel.TYPE_QUEST and integer(target, 1, 2147483647))
-          or (goalType == GoalModel.TYPE_BOOKS and integer(target, 1, 100000)))
+          or (goalType == GoalModel.TYPE_QUEST and integer(target, 1, 2147483647)))
       if valid then
         local normalized = { id = id, type = goalType, target = target }
         if goalType == GoalModel.TYPE_QUEST
@@ -87,7 +91,6 @@ function GoalModel.Add(plan, goalType, target, title)
   target = tonumber(target)
   local valid = (goalType == GoalModel.TYPE_LEVEL and integer(target, 1, MAX_LEVEL))
     or (goalType == GoalModel.TYPE_QUEST and integer(target, 1, 2147483647))
-    or (goalType == GoalModel.TYPE_BOOKS and integer(target, 1, 100000))
   if not valid then
     return nil, "The goal type or target value is invalid."
   end
@@ -124,6 +127,7 @@ function GoalModel.SetPlanningHorizonLevels(plan, value)
     ToDo.RouteConstraints.SetPlanningHorizonLevels({
       planningHorizonLevels = plan.planningHorizonLevels,
       minimumQuestXPPercent = plan.minimumQuestXPPercent,
+      applyQuestFiltersToQuestLog = plan.applyQuestFiltersToQuestLog,
     }, value)
   if not constraints then return nil, reason end
   plan.planningHorizonLevels = constraints.planningHorizonLevels
@@ -137,9 +141,23 @@ function GoalModel.SetMinimumQuestXPPercent(plan, value)
     ToDo.RouteConstraints.SetMinimumQuestXPPercent({
       planningHorizonLevels = plan.planningHorizonLevels,
       minimumQuestXPPercent = plan.minimumQuestXPPercent,
+      applyQuestFiltersToQuestLog = plan.applyQuestFiltersToQuestLog,
     }, value)
   if not constraints then return nil, reason end
   plan.minimumQuestXPPercent = constraints.minimumQuestXPPercent
+  return plan
+end
+
+function GoalModel.SetApplyQuestFiltersToQuestLog(plan, value)
+  plan = GoalModel.NormalizePlan(plan)
+  local constraints, reason =
+    ToDo.RouteConstraints.SetApplyQuestFiltersToQuestLog({
+      planningHorizonLevels = plan.planningHorizonLevels,
+      minimumQuestXPPercent = plan.minimumQuestXPPercent,
+      applyQuestFiltersToQuestLog = plan.applyQuestFiltersToQuestLog,
+    }, value)
+  if not constraints then return nil, reason end
+  plan.applyQuestFiltersToQuestLog = constraints.applyQuestFiltersToQuestLog
   return plan
 end
 
@@ -168,8 +186,6 @@ function GoalModel.Describe(goal)
     local title = type(goal.title) == "string" and goal.title ~= ""
       and goal.title or ("Quest #" .. tostring(goal.target))
     return "Complete " .. title
-  elseif goal.type == GoalModel.TYPE_BOOKS then
-    return "Hand in " .. tostring(goal.target) .. " books"
   end
   return "Unknown goal"
 end
@@ -213,19 +229,6 @@ function GoalModel.Evaluate(goal, state)
       result.complete = complete
       result.status = complete and "complete" or "inProgress"
       result.progress = complete and "Completed" or "Not completed"
-    end
-  elseif goal.type == GoalModel.TYPE_BOOKS then
-    local count = tonumber(state.booksHandedIn)
-    if captureAvailability and captureAvailability.booksHandedIn == false
-      or not number(count) or count < 0 then
-      result.known = false
-      result.status = "unknown"
-      result.progress = "Book hand-in count unavailable"
-    else
-      count = math.floor(count)
-      result.complete = count >= goal.target
-      result.status = result.complete and "complete" or "inProgress"
-      result.progress = string.format("%d / %d handed in", math.min(count, goal.target), goal.target)
     end
   else
     result.known = false

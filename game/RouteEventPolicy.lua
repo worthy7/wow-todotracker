@@ -141,7 +141,7 @@ local function captureQuestLogSignature(api)
   for _, quest in ipairs(quests) do
     appendSignatureValue(signature, quest.signature)
   end
-  return table.concat(signature), snapshot, signatures
+  return table.concat(signature), snapshot, signatures, #quests
 end
 
 function Policy.ReadQuestLogSnapshot(api)
@@ -297,22 +297,24 @@ function Policy.NewQuestLogTracker()
 end
 
 function QuestLogTracker:Prime(api)
-  local signature, snapshotOrReason, signatures = captureQuestLogSignature(api)
+  local signature, snapshotOrReason, signatures, questCount = captureQuestLogSignature(api)
   if not signature then return false, snapshotOrReason end
   self.signature = signature
   self.snapshot = snapshotOrReason
   self.signatures = signatures
+  self.questCount = questCount
   return true
 end
 
 function QuestLogTracker:Observe(api)
-  local signature, snapshotOrReason, signatures = captureQuestLogSignature(api)
+  local signature, snapshotOrReason, signatures, questCount = captureQuestLogSignature(api)
   if not signature then return nil, nil, snapshotOrReason end
   local changed = self.signature == nil or self.signature ~= signature
   local diff = diffQuestSnapshots(self.snapshot, snapshotOrReason)
   self.signature = signature
   self.snapshot = snapshotOrReason
   self.signatures = signatures
+  self.questCount = questCount
   return changed, diff
 end
 
@@ -340,6 +342,7 @@ function QuestLogTracker:ApplyRemoval(questID, eventName)
   end
   snapshot[questID] = nil
   self.snapshot = snapshot
+  if previous and self.questCount then self.questCount = self.questCount - 1 end
   self.signatures = type(self.signatures) == "table" and self.signatures or {}
   self.signatures[questID] = nil
   self.signature = composeQuestLogSignature(self.signatures)
@@ -374,11 +377,65 @@ function QuestLogTracker:ObserveQuest(api, questID, requirePresent)
 
   self.snapshot = type(self.snapshot) == "table" and self.snapshot or {}
   self.snapshot[questID] = record
+  if self.questCount then
+    if not previous and record then self.questCount = self.questCount + 1
+    elseif previous and not record then self.questCount = self.questCount - 1 end
+  end
   self.signatures = type(self.signatures) == "table" and self.signatures or {}
   self.signatures[questID] = recordSignature
   self.signature = composeQuestLogSignature(self.signatures)
   local changed = next(diff.changedQuestIDs) ~= nil
   return changed, diff
+end
+
+function QuestLogTracker:ObserveKnownQuests(api)
+  local questLog = type(api) == "table" and api.C_QuestLog
+  if type(self.snapshot) ~= "table"
+    or type(questLog) ~= "table"
+    or type(questLog.GetLogIndexForQuestID) ~= "function" then
+    return self:Observe(api)
+  end
+
+  local previous = self.snapshot
+  local questIDs = {}
+  for questID in pairs(previous) do questIDs[#questIDs + 1] = questID end
+  table.sort(questIDs)
+  local snapshot, signatures = {}, {}
+  local missingKnownQuest = false
+  for _, questID in ipairs(questIDs) do
+    local record, signature, reason = captureQuestLogQuest(api, questID)
+    if reason then return nil, nil, reason end
+    if record then
+      snapshot[questID] = record
+      signatures[questID] = signature
+    else
+      missingKnownQuest = true
+    end
+  end
+
+  if missingKnownQuest then
+    return self:Observe(api)
+  end
+
+  local signature = composeQuestLogSignature(signatures)
+  local changed = self.signature == nil or self.signature ~= signature
+  local diff = diffQuestSnapshots(previous, snapshot)
+  if changed then
+    self.signature = signature
+    self.snapshot = snapshot
+    self.signatures = signatures
+    return true, diff
+  end
+
+  local currentQuestCount = Policy.ReadQuestLogEntryCount(api)
+  if currentQuestCount == nil then return self:Observe(api) end
+  if currentQuestCount ~= self.questCount then return self:Observe(api) end
+
+  self.signature = signature
+  self.snapshot = snapshot
+  self.signatures = signatures
+  self.questCount = currentQuestCount
+  return false, emptyQuestDiff()
 end
 
 function QuestLogTracker:ObserveEvent(eventName, api, eventQuestID)
@@ -419,6 +476,10 @@ function QuestLogTracker:ObserveEvent(eventName, api, eventQuestID)
   if eventName == "QUEST_ACCEPTED" or eventName == "QUEST_WATCH_UPDATE" then
     return confirmPending(self:ObserveQuest(api, eventQuestID, eventName == "QUEST_ACCEPTED"))
   end
+  if eventName == "QUEST_LOG_UPDATE" then
+    local changed, diff, reason = self:ObserveKnownQuests(api)
+    if reason or changed ~= nil then return confirmPending(changed, diff, reason) end
+  end
   return confirmPending(self:Observe(api))
 end
 
@@ -426,13 +487,32 @@ local questDiffAffectsRouteTasks
 local questDiffAffectsAvailability
 local questActionConfirmed
 
-function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff)
-  enabled = type(enabled) == "table" and enabled or {}
-  if eventName == "QUEST_LOG_UPDATE" then
+function Policy.QuestDiffRequiresTaskSourceRefresh(questDiff)
+  if type(questDiff) ~= "table" or type(questDiff.quests) ~= "table" then
     return false
   end
-  if eventName == "QUEST_WATCH_UPDATE" then
-    return false
+  for _, change in pairs(questDiff.quests) do
+    local previous, current = change.previous, change.current
+    if type(previous) == "table" and type(current) == "table"
+      and (current.complete == true and previous.complete ~= true
+        or current.failed == true and previous.failed ~= true) then
+      return true
+    end
+  end
+  return false
+end
+
+function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff,
+    actionReconciled)
+  enabled = type(enabled) == "table" and enabled or {}
+  if eventName == "QUEST_LOG_UPDATE" or eventName == "QUEST_WATCH_UPDATE" then
+    if actionReconciled == true or eventStateChanged ~= true
+      or not Policy.QuestDiffRequiresTaskSourceRefresh(questDiff) then
+      return false
+    end
+    local refreshes = Policy.SourcesToRefresh(
+      eventName, enabled, questDiff, eventStateChanged)
+    return type(refreshes) == "table" and next(refreshes) ~= nil
   end
   if questActionEvents[eventName] then
     return false
@@ -443,9 +523,6 @@ function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff)
   if eventName == "BAG_UPDATE_DELAYED" then
     return false
   end
-  if eventName == "ITEM_PUSH" then
-    return false
-  end
   if eventName == "PLAYER_LEVEL_UP" then
     return false
   end
@@ -453,6 +530,32 @@ function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff)
   if eventName == "PLAYER_ENTERING_WORLD" or eventName == "ZONE_CHANGED_NEW_AREA"
     or eventName == "HEARTHSTONE_BOUND" then
     return false
+  end
+  return false
+end
+
+function Policy.QuestDiffRequiresTaskListReordering(diff, ordering)
+  if type(diff) ~= "table" then return true end
+  if next(diff.addedQuestIDs or {}) or next(diff.removedQuestIDs or {}) then
+    return true
+  end
+  if ordering ~= "nearest" and ordering ~= "travel" then return true end
+  for _, change in pairs(diff.quests or {}) do
+    local previous = type(change) == "table" and change.previous
+    local current = type(change) == "table" and change.current
+    if type(current) == "table" and current.complete == true
+      and (type(previous) ~= "table" or previous.complete ~= true) then
+      return true
+    end
+  end
+  for _, change in ipairs(diff.objectives or {}) do
+    local current = type(change) == "table" and change.current
+    local fulfilled = type(current) == "table" and tonumber(current.numFulfilled)
+    local required = type(current) == "table" and tonumber(current.numRequired)
+    if type(current) == "table" and (current.finished == true
+      or fulfilled and required and required > 0 and fulfilled >= required) then
+      return true
+    end
   end
   return false
 end
@@ -556,9 +659,6 @@ function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChang
   if eventName == "BAG_UPDATE_DELAYED" then
     return {}
   end
-  if eventName == "ITEM_PUSH" then
-    return {}
-  end
   if eventName == "QUEST_LOG_UPDATE" or eventName == "QUEST_WATCH_UPDATE" then
     if eventStateChanged ~= true or questDiffAffectsRouteTasks(questDiff) ~= true then
       return {}
@@ -636,7 +736,8 @@ function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChang
     addAvailableQuestRefresh(refresh, settings)
     return refresh
   end
-  if eventName == "ZONE_CHANGED_NEW_AREA" or eventName == "Hearthstone used" then
+  if eventName == "ZONE_CHANGED_NEW_AREA" then return {} end
+  if eventName == "Hearthstone used" then
     local refresh = {}
     addAvailableQuestRefresh(refresh, settings)
     return refresh
@@ -654,9 +755,10 @@ function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChang
   end
 end
 
-function Policy.Decide(eventName, settings, eventStateChanged, questDiff)
+function Policy.Decide(eventName, settings, eventStateChanged, questDiff,
+    actionReconciled)
   local needsEvaluation = Policy.ShouldRefresh(
-    eventName, settings, eventStateChanged, questDiff)
+    eventName, settings, eventStateChanged, questDiff, actionReconciled)
   local sourceRefreshes = {}
   if needsEvaluation then
     local selectedSources = Policy.SourcesToRefresh(

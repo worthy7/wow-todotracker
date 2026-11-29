@@ -330,6 +330,7 @@
   <header>
     <h1>FakeWoW Scenario Explorer</h1>
     <p><a href="/world_map.html">Open the offline world quest map</a></p>
+    <p><a href="/quest_route.html">Open the saved Northshire quest route</a></p>
     <p>Choose a starting state, inspect the actions available there, and optionally build a full plan from that same simulated state.</p>
     <p class="muted">Route optimization uses GoalPlanner. Optional tree capture applies the diagnostic expansion limit below and may return an unproven result. Without it, the search has no diagnostic expansion limit, but other limitations can prevent an optimality proof. All changes stay in FakeWoW and never affect the live WoW character.</p>
     <div id="status" class="status" role="status">Loading state templates...</div>
@@ -597,7 +598,7 @@
       { id: "availableQuestOther", label: "Other quest starters" },
       { id: "pvpQuests", label: "PvP quests" },
       { id: "includeDungeons", label: "Include dungeon quests" },
-      { id: "bookQuests", label: "Book quests" },
+      { id: "bookQuests", label: "Bookgiver NPC quests" },
       { id: "classSkills", label: "Class skills" },
       { id: "flightPathsUndiscovered", label: "Undiscovered flight paths" }
     ];
@@ -611,8 +612,6 @@
       objective: "Quest progress task",
       turnin: "Quest turn-in",
       dungeonEntry: "Dungeon entry",
-      bookPickup: "Book pickup",
-      bookTurnIn: "Book turn-in",
       classSkill: "Class skill",
       flightPath: "Flight path",
       xpGrind: "XP grind"
@@ -624,8 +623,6 @@
       objectiveKill: "\u2694\uFE0F",
       objectiveCollect: "\u{1F45D}",
       dungeonEntry: "\u{1F6AA}",
-      bookPickup: "\u{1F4D6}",
-      bookTurnIn: "\u{1F4D5}",
       classSkill: "\u{1F4DC}",
       flightPath: "\u{1F985}",
       xpGrind: "\u2B06\uFE0F"
@@ -727,6 +724,14 @@
       return { ...(currentFilters || DEFAULT_GOAL_FILTERS) };
     }
 
+    function plannerSourceFilters() {
+      const filters = effectiveGoalFilters();
+      const includeDungeons = filters.includeDungeons;
+      delete filters.includeDungeons;
+      delete filters.flightPathsUndiscovered;
+      return { goalFilters: filters, includeDungeons };
+    }
+
     function updateTargetModeVisibility() {
       const target = planTargetValues();
       const levelMode = $("target-reach-level").checked;
@@ -764,8 +769,7 @@
 
     function settingsWithSourceFilters(base = {}) {
       const settings = JSON.parse(JSON.stringify(base));
-      const filters = effectiveGoalFilters();
-      const { includeDungeons, ...goalFilters } = filters;
+      const { goalFilters, includeDungeons } = plannerSourceFilters();
       settings.goalFilters = goalFilters;
       settings.includeDungeons = includeDungeons;
       const target = planTargetValues();
@@ -1104,7 +1108,7 @@
       request.settings = settingsWithSourceFilters(request.settings
         || activePlannerSettings || currentStateSnapshot?.state?.plannerSettings || {});
       if (Object.hasOwn(request, "goalFilters")) {
-        request.goalFilters = effectiveGoalFilters();
+        request.goalFilters = plannerSourceFilters().goalFilters;
       }
       return request;
     }
@@ -1847,8 +1851,6 @@
         objective: "Complete this quest objective",
         classSkill: "Learn this class skill",
         flightPath: "Discover this flight path",
-        bookPickup: "Collect this book",
-        bookTurnIn: "Turn in this book",
         dungeonEntry: "Enter the dungeon",
         xpGrind: "Defeat enemies to earn XP"
       };
@@ -1874,14 +1876,10 @@
         case "turnInQuest":
           return `Turn in ${questTitle}.`;
         case "lootItem": {
-          const itemID = action.itemID ?? task.objectiveItemID ?? task.bookItemID;
+          const itemID = action.itemID ?? task.objectiveItemID;
           const count = Number(action.count);
           const quantity = Number.isFinite(count) && count > 1 ? `${count} × ` : "";
-          return `Collect ${quantity}${task.bookName || `item #${itemID ?? "unknown"}`}.`;
-        }
-        case "handInBook": {
-          const itemID = action.itemID ?? task.bookItemID;
-          return `Hand in ${task.bookName || `book item #${itemID ?? "unknown"}`}.`;
+          return `Collect ${quantity}item #${itemID ?? "unknown"}.`;
         }
         case "learnFlightPath": {
           const flightPath = task.questTitle || task.name
@@ -2243,11 +2241,7 @@
                 ? `Discover: ${title}`
                 : stop.kind === "classSkill"
                   ? `Learn: ${title}`
-                  : stop.kind === "bookPickup"
-                    ? `Collect: ${title}`
-                    : stop.kind === "bookTurnIn"
-                      ? `Hand in: ${title}`
-                      : stop.kind === "xpGrind"
+                  : stop.kind === "xpGrind"
                         ? `Earn XP: ${title}`
                         : title,
         kind: stop.kind || "action",
@@ -2259,8 +2253,6 @@
         progressText: stop.progressText,
         objectiveRequired: stop.objectiveRequired,
         objectiveItemID: stop.objectiveItemID,
-        bookItemID: stop.bookItemID,
-        bookName: stop.bookName,
         locationName: stop.targetName || stop.name || candidate.point?.name || candidate.point?.n,
         point: stop.noLocation ? null : candidate.point || stop.point,
         noLocation: stop.noLocation === true,

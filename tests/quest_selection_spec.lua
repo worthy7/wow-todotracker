@@ -64,6 +64,20 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(0, #turnIns)
   end)
 
+  Harness.test("duplicate quest-log rows select each quest only once", function()
+    local objectives, turnIns = select({
+      { id = 98403, complete = false },
+      { id = 98403, complete = false },
+    }, {
+      goalFilters = { quests = true, turnIns = true },
+      pvpStatus = function() return false end,
+    })
+
+    Harness.assertEqual(1, #objectives)
+    Harness.assertEqual(98403, objectives[1])
+    Harness.assertEqual(0, #turnIns)
+  end)
+
   Harness.test("quest task selection does not apply the path-level constraint", function()
     local rows = {
       { id = 11, complete = false, level = 41 },

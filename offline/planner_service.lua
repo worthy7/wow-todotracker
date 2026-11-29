@@ -18,7 +18,6 @@ Service.GOAL_FILTER_IDS = {
   includeDungeons = true,
   bookQuests = true,
   classSkills = true,
-  flightPathsUndiscovered = true,
 }
 
 local source = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("/", "\\")
@@ -265,7 +264,7 @@ function Runtime:get_world_catalog(minLevel, maxLevel, includeUnknown, includePv
 end
 
 function Runtime:get_world_geometry()
-  if not self._runtime then return nil end
+  self:_ensureEnvironment()
   return self._runtime.WorldGeometry()
 end
 
@@ -416,9 +415,6 @@ local function validateBuildOptions(options)
     or maxExpansions ~= math.floor(maxExpansions)
     or maxExpansions < 1 or maxExpansions > 1000000) then
     fail("The diagnostic expansion limit must be a whole number from 1 to 1,000,000.")
-  end
-  if maxExpansions ~= nil and not captureTree then
-    fail("An expansion limit requires search-tree capture.")
   end
   if searchAlgorithm ~= nil and searchAlgorithm ~= "depthFirst"
     and searchAlgorithm ~= "aStar" and searchAlgorithm ~= "dijkstra" then

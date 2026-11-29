@@ -16,17 +16,57 @@
     input, select, button { background: #263b51; color: inherit; border: 1px solid #536474; border-radius: 4px; padding: 6px; font: inherit; }
     input[type=number] { width: 65px; }
     input[type=checkbox] { accent-color: #9ecbff; }
+    input[type=range] { accent-color: #ffde59; }
     button { cursor: pointer; }
     .layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(260px, 1fr); gap: 12px; }
     .map-panel { position: relative; min-width: 0; overflow: hidden; }
     canvas { width: 100%; height: 70vh; min-height: 400px; background: #132635; border: 1px solid #536474; touch-action: none; cursor: grab; }
     canvas:active { cursor: grabbing; }
     #route-overlay { position: absolute; z-index: 0; top: 0; left: 0; min-height: 0; border: 0; background: transparent; pointer-events: none; }
-    #hover { position: absolute; z-index: 1; left: 12px; top: 12px; max-width: min(460px, 85%); padding: 6px 9px; background: #10151b; border: 1px solid #8da1b3; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
-    #hover-area { position: absolute; z-index: 2; box-sizing: border-box; border: 1px solid white; box-shadow: 0 0 0 1px #10151b; transform: translate(-50%, -50%); pointer-events: none; }
+    #radius-overlay { position: absolute; z-index: 1; top: 0; left: 0; min-height: 0; border: 0; background: transparent; pointer-events: none; }
+    #hover { position: absolute; z-index: 2; left: 12px; top: 12px; max-width: min(460px, 85%); padding: 6px 9px; background: #10151b; border: 1px solid #8da1b3; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
+    #hover-area { position: absolute; z-index: 3; box-sizing: border-box; border: 1px solid white; box-shadow: 0 0 0 1px #10151b; transform: translate(-50%, -50%); pointer-events: none; }
     aside { background: #18212b; border: 1px solid #344250; padding: 12px; max-height: 70vh; overflow: auto; }
     aside h2 { margin-top: 0; }
     .entry { border-top: 1px solid #344250; padding: 8px 0; overflow-wrap: anywhere; }
+    #route-analysis { border-top: 1px solid #344250; margin-top: 16px; padding-top: 12px; }
+    #route-analysis h2 { font-size: 1.1em; }
+    #route-analysis-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+    #route-analysis-controls input[type=range] { width: min(220px, 42vw); padding: 0; }
+    #route-radius-value { min-width: 4.5em; color: #ffde59; }
+    #route-center-pick[aria-pressed="true"] { border-color: #5fd6e8; background: #174b59; }
+    #route-crossing-legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+    #route-crossing-legend[hidden] { display: none; }
+    .route-crossing-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+    .route-crossing-swatch { display: inline-block; width: 12px; height: 12px; border: 1px solid #8da1b3; }
+    #route-results-wrap { max-height: 36vh; overflow: auto; margin-top: 8px; }
+    #route-results { border-collapse: collapse; width: 100%; }
+    #route-results th, #route-results td { border-bottom: 1px solid #344250; padding: 5px; text-align: left; vertical-align: top; }
+    #zone-quest-graph { margin-top: 24px; padding-top: 16px; border-top: 1px solid #344250; }
+    #zone-quest-graph h2 { margin: 0; }
+    .zone-graph-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+    #zone-graph-status { min-height: 1.5em; }
+    #zone-graph-legend { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    #zone-level-bar { display: inline-block; width: 180px; height: 12px; border: 1px solid #8da1b3; background: linear-gradient(to right, hsl(220, 90%, 65%), hsl(110, 90%, 65%), hsl(0, 90%, 65%)); }
+    .zone-graph-scroll { max-height: 78vh; overflow: auto; border: 1px solid #536474; background: #101923; }
+    #zone-graph { display: block; width: 100%; min-width: 1150px; min-height: 620px; }
+    .zone-edge { fill: none; stroke-width: 1.5; opacity: .48; pointer-events: stroke; }
+    .zone-edge:hover, .zone-edge.selected { stroke-width: 3; opacity: 1; }
+    .zone-edge.dimmed { opacity: .06; }
+    .zone-node rect { fill: #1d2b37; stroke: #668098; stroke-width: 1.5; }
+    .zone-node text { fill: #e6edf3; text-anchor: middle; pointer-events: none; }
+    .zone-node .node-name { font-size: 13px; font-weight: 600; }
+    .zone-node .node-meta { fill: #a9bac8; font-size: 10px; }
+    .zone-node.dimmed { opacity: .14; }
+    .zone-node.start rect { fill: #493b19; stroke: #ffde59; stroke-width: 3; }
+    .zone-node.unreachable rect { stroke-dasharray: 4 3; }
+    .zone-quest-list-wrap { max-height: 48vh; overflow: auto; margin-top: 10px; }
+    #zone-quest-list { width: 100%; border-collapse: collapse; }
+    #zone-quest-list th, #zone-quest-list td { border-bottom: 1px solid #344250; padding: 5px 8px; text-align: left; vertical-align: top; }
+    #zone-quest-list tbody tr { cursor: pointer; }
+    #zone-quest-list tbody tr:hover, #zone-quest-list tbody tr.selected { background: #263b51; }
+    #zone-graph-tooltip { position: fixed; z-index: 20; max-width: min(440px, 85vw); padding: 8px 10px; background: #10151b; border: 1px solid #8da1b3; border-radius: 5px; white-space: pre-wrap; pointer-events: none; box-shadow: 0 5px 18px #0009; }
+    #zone-graph-tooltip[hidden] { display: none; }
     .pickup { color: #ffe078; } .turnin { color: #8bd1ff; } .objective { color: #ff9a84; }
     .controls:not([data-color-mode="type"]) .pickup, .controls:not([data-color-mode="type"]) .turnin,
     .controls:not([data-color-mode="type"]) .objective { color: inherit; }
@@ -41,8 +81,8 @@
 </head>
 <body>
   <h1>Offline world quest map</h1>
-  <p><a href="/">Scenario explorer</a> | QuestieDB quest definitions and MapWise zone outlines, not character availability. No external map service is used.</p>
-  <p>Quest pickups, turn-ins, objectives and OneForAll library books are shown wherever the data provides coordinates. Questie's statically hidden quests and repeatable quests are excluded; known PvP quests are hidden by default. Prerequisites, faction, class, current events and completion are not checked. Flight discovery, trainers and other character-specific activities are not included. Missing locations, dungeon interiors and objectives without map coordinates may be absent.</p>
+  <p><a href="/">Scenario explorer</a> | <a href="#zone-quest-graph">Quest zone graph and level-ordered list</a> | QuestieDB quest definitions and MapWise zone outlines, not character availability. No external map service is used.</p>
+  <p>Quest pickups, turn-ins and objectives are shown wherever QuestieDB data provides coordinates. Questie's statically hidden quests and repeatable quests are excluded; known PvP quests are hidden by default. Prerequisites, faction, class, current events and completion are not checked. Flight discovery, trainers and other character-specific activities are not included. Missing locations, dungeon interiors and objectives without map coordinates may be absent.</p>
   <form id="filters" class="controls">
     <label>Quest level <input id="min" type="number" min="1" max="100" value="1" required> to <input id="max" type="number" min="1" max="100" value="62" required></label>
     <label><input id="unknown" type="checkbox"> Include unknown/dynamic levels</label>
@@ -60,7 +100,6 @@
       <label><input class="pickup-source" type="checkbox" value="object" checked> Object quest giver</label>
       <label><input class="pickup-source" type="checkbox" value="objectItem" checked> Item: object drop</label>
       <label><input class="pickup-source" type="checkbox" value="vendorItem" checked> Item: vendor</label>
-      <label><input class="pickup-source" type="checkbox" value="book" checked> Library book</label>
       <label><input class="pickup-source" type="checkbox" value="other" checked> Other/unknown</label>
     </fieldset>
     <label><input id="walk-network" type="checkbox"> Walking network</label>
@@ -72,26 +111,80 @@
   <div id="time-legend" hidden><span>0 min</span><span id="time-bar"></span><span>30+ min</span><span><span class="unknown-swatch"></span> Unknown</span><span>Approximate walking plus kill and collection activity; assumes no progress and player level equal to quest level (maximum 60). No transport or character restrictions.</span></div>
   <p id="cluster-legend" hidden>Nearby objective markers within 200 yards of a cluster anchor share a color. Pickup and turn-in markers retain their task-type colors. This is geographic grouping only; character-level eligibility is not applied.</p>
   <p id="network-legend" hidden>Cyan lines show baked walking connections; they are not detailed walking itineraries. In Eastern Kingdoms and Kalimdor, endpoints snap to quest-location nodes within 400 yards and use precomputed detour ratios. Some Eastern Kingdoms connections use reviewed roads with estimated approaches. Zephras uses reviewed road segments with uncapped estimated approaches. Uncovered or disconnected pairs have no walking estimate. The network is independent of quest filters; hover or click nodes and lines for their baked costs.</p>
-  <p>Hover over a zone or marker for its name. The square shows which markers are included; zone names refer to the cursor position. Marker details group NPCs, enemies, objects and other locations with their related quests and item sources. Only loaded, visible quest markers are represented, not all possible drops. Click for the full list. Colored arrows show estimated quest legs for markers in the square; the tooltip identifies each quest's color. These are not actual walking paths, and the estimate may use a different spawn from the hovered marker. Scroll to zoom and drag to pan. The coordinates shown are from the originating UI map; outlines are approximate.</p>
+  <p>Hover over a zone or marker for its name. The square shows which markers are included; zone names refer to the cursor position. Marker details group NPCs, enemies, objects and other locations with their related quests and item sources. Only loaded, visible quest markers are represented, not all possible drops. Click for the full list. Colored arrows show estimated quest legs for markers in the square; each linked quest group or standalone quest keeps its own color, and the tooltip identifies the group. These are not actual walking paths, and the estimate may use a different spawn from the hovered marker. Scroll to zoom and drag to pan. The coordinates shown are from the originating UI map; outlines are approximate.</p>
   <div class="layout">
-    <div class="map-panel"><canvas id="map" aria-label="World quest map"></canvas><canvas id="route-overlay" aria-hidden="true"></canvas><div id="hover-area" aria-hidden="true" hidden></div><div id="hover" role="status" hidden></div></div>
-    <aside><h2>Selected locations</h2><div id="details">Click a marker to see quests at that location.</div></aside>
+    <div class="map-panel"><canvas id="map" aria-label="World quest map"></canvas><canvas id="route-overlay" aria-hidden="true"></canvas><canvas id="radius-overlay" aria-hidden="true"></canvas><div id="hover-area" aria-hidden="true" hidden></div><div id="hover" role="status" hidden></div></div>
+    <aside>
+      <h2>Selected locations</h2><div id="details">Click a marker to see quests at that location.</div>
+      <section id="route-analysis" aria-labelledby="route-analysis-heading">
+        <h2 id="route-analysis-heading">Quests crossing the circle</h2>
+        <p>Switch to the center cursor to preview the radius and click the map to set or move its center. Lines and rows show only quest steps that cross the circle boundary: both entering and leaving are included, while routes that stay inside or outside are omitted. Arrows point in the quest's travel direction; colors group quest levels in bins of five. Drag to pan as usual; press Escape or switch back to the map cursor when done. The slider changes the radius, and the circle stays visible around the selected center.</p>
+        <div id="route-analysis-controls">
+          <label for="route-radius">Radius <input id="route-radius" type="range" min="10" max="1000" step="10" value="100" aria-label="Radius in yards"><output id="route-radius-value" for="route-radius">100 yd</output></label>
+          <button id="route-center-pick" type="button" aria-pressed="false">Cursor: map</button>
+          <button id="route-center-clear" type="button">Clear</button>
+        </div>
+        <p id="route-center-status" role="status">No center selected.</p>
+        <p id="route-analysis-status" role="status">Choose a center to calculate route steps.</p>
+        <div id="route-crossing-legend" aria-label="Arrow colors by quest-level bin" hidden></div>
+        <div id="route-results-wrap">
+          <table id="route-results">
+            <thead><tr><th>Direction</th><th>Quest ID</th><th>Level</th><th>From</th><th>To</th></tr></thead>
+            <tbody id="route-results-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </aside>
   </div>
+  <section id="zone-quest-graph" aria-labelledby="zone-quest-graph-heading">
+    <h2 id="zone-quest-graph-heading">Quest zone transitions</h2>
+    <p>Directed edges are estimated quest itineraries between zones, colored from lower to higher quest level. Hover an edge for quest details; select a quest below to highlight its route. The gold node marks the level-1 Human Northshire start (Elwynn Forest). Dashed nodes have no directed quest path from that start in this catalog; this is a relationship map, not proof of prerequisites or a playable route.</p>
+    <div class="zone-graph-controls">
+      <label>Filter quests <input id="zone-graph-search" type="search" placeholder="Quest, ID, or zone"></label>
+      <button id="zone-quest-export" type="button">Download quest list (CSV)</button>
+    </div>
+    <p id="zone-graph-status" role="status">Load the quest catalog to build zone transitions.</p>
+    <div id="zone-graph-legend" aria-label="Quest level color gradient" hidden>
+      <span id="zone-level-min"></span><span id="zone-level-bar"></span><span id="zone-level-max"></span>
+      <span><span class="unknown-swatch"></span> Unknown/dynamic</span>
+    </div>
+    <div class="zone-graph-scroll">
+      <svg id="zone-graph" role="img" aria-label="Directed graph of quest transitions between zones"></svg>
+    </div>
+    <div class="zone-quest-list-wrap">
+      <table id="zone-quest-list">
+        <thead><tr><th>Level</th><th>Quest ID</th><th>Quest</th><th>Zone route</th></tr></thead>
+        <tbody id="zone-quest-list-body"></tbody>
+      </table>
+    </div>
+  </section>
+  <div id="zone-graph-tooltip" role="status" hidden></div>
+  <script src="/route_crossings.js"></script>
   <script>
     "use strict";
     const $ = id => document.getElementById(id);
     const canvas = $("map"), ctx = canvas.getContext("2d");
     const routeCanvas = $("route-overlay"), routeCtx = routeCanvas.getContext("2d");
+    const radiusCanvas = $("radius-overlay"), radiusCtx = radiusCanvas.getContext("2d");
+    const zoneGraphSvg = $("zone-graph"), zoneGraphTooltip = $("zone-graph-tooltip");
     const hitRadius = 7, hoverArea = $("hover-area");
     hoverArea.style.width = hoverArea.style.height = `${hitRadius * 2}px`;
     const colors = { pickup: "#ffe078", turnin: "#8bd1ff", objective: "#ff9a84" };
-    const itineraryColors = ["#fff07c", "#73e5ff", "#ff91d2", "#a9fb84",
-      "#ffae70", "#b3a5ff", "#62f4ca", "#ff8090"];
-    function itineraryColor(index) {
-      return itineraryColors[index] || `hsl(${((index - itineraryColors.length) * 137.508) % 360}, 90%, 72%)`;
+    function itineraryColor(groupKey) {
+      let hash = 2166136261;
+      for (let index = 0; index < groupKey.length; index++) {
+        hash = Math.imul(hash ^ groupKey.charCodeAt(index), 16777619);
+      }
+      return `hsl(${(hash >>> 0) % 360}, 90%, 72%)`;
     }
     const names = { Azeroth: "Eastern Kingdoms", Kalimdor: "Kalimdor", "2991": "Zephras Isle" };
     let data = null, zoom = 1, panX = 0, panY = 0, visible = [], visibleNodes = [], dragging = null;
+    let routeCenter = null, choosingRouteCenter = false, routeCursor = null, routeCrossingResults = [];
+    let routeCrossingMinimumLevel = null;
+    let zoneGraphModel = null, zoneGraphLayout = null, zoneGraphVisibleQuests = [];
+    let hoveredZoneQuestKey = null, selectedZoneQuestKey = null;
+    let zoneQuestRows = new Map();
+    let zoneGraphQuestByKey = new Map(), zoneGraphColorMinimum = null, zoneGraphColorMaximum = null;
     let objectiveClusterByPoint = new WeakMap();
     function assignObjectiveClusters() {
       objectiveClusterByPoint = new WeakMap();
@@ -155,16 +248,511 @@
       $("time-legend").hidden = mode !== "time" || !data;
       $("cluster-legend").hidden = mode !== "cluster" || !data;
     }
+    function routeStageText(stage) {
+      const role = { pickup: "Pickup", objective: "Objective", turnin: "Hand-in" }[stage.kind] || stage.kind;
+      const location = stage.mapID != null && Number.isFinite(stage.mapX) && Number.isFinite(stage.mapY)
+        ? ` (Map ${stage.mapID}: ${stage.mapX.toFixed(2)}, ${stage.mapY.toFixed(2)})`
+        : "";
+      return `${role}: ${stage.name}${location}`;
+    }
+    function crossingBinColor(index) {
+      return `hsl(${(205 + index * 137.508) % 360}, 90%, 68%)`;
+    }
+    function crossingArrowColor(level) {
+      if (!Number.isFinite(level) || level <= 0 || routeCrossingMinimumLevel == null) return "#b8c0cc";
+      return crossingBinColor(Math.floor((level - routeCrossingMinimumLevel) / 5));
+    }
+    function updateRouteCrossingLegend(results) {
+      const legend = $("route-crossing-legend");
+      legend.replaceChildren();
+      routeCrossingMinimumLevel = null;
+      const levels = results.map(result => result.questLevel)
+        .filter(level => Number.isFinite(level) && level > 0);
+      if (!results.length) {
+        legend.hidden = true;
+        return;
+      }
+      if (levels.length) routeCrossingMinimumLevel = Math.min(...levels);
+      const bins = new Set();
+      let hasUnknown = false;
+      for (const result of results) {
+        if (Number.isFinite(result.questLevel) && result.questLevel > 0) {
+          bins.add(Math.floor((result.questLevel - routeCrossingMinimumLevel) / 5));
+        } else {
+          hasUnknown = true;
+        }
+      }
+      function addLegendItem(label, color) {
+        const item = document.createElement("span");
+        item.className = "route-crossing-legend-item";
+        const swatch = document.createElement("span");
+        swatch.className = "route-crossing-swatch";
+        swatch.style.backgroundColor = color;
+        const text = document.createElement("span");
+        text.textContent = label;
+        item.append(swatch, text);
+        legend.append(item);
+      }
+      for (const index of [...bins].sort((a, b) => a - b)) {
+        const start = routeCrossingMinimumLevel + index * 5;
+        addLegendItem(`Levels ${start}–${start + 4}`, crossingBinColor(index));
+      }
+      if (hasUnknown) addLegendItem("Unknown level", "#b8c0cc");
+      legend.hidden = false;
+    }
+    function updateRouteCrossings() {
+      const body = $("route-results-body");
+      body.replaceChildren();
+      routeCrossingResults = [];
+      updateRouteCrossingLegend([]);
+      if (!data || !routeCenter) {
+        $("route-analysis-status").textContent = data
+          ? "Choose a center to calculate route steps."
+          : "Load the quest catalog before calculating route steps.";
+        return;
+      }
+      const radius = Number($("route-radius").value);
+      try {
+        const results = RouteCrossings.findCircleTransitions(data, routeCenter, radius);
+        routeCrossingResults = results;
+        updateRouteCrossingLegend(results);
+        for (const result of results) {
+          const row = document.createElement("tr");
+          for (const value of [
+            result.direction === "in" ? "→ Into circle" : "→ Out of circle",
+            result.questID,
+            result.questLevel == null ? "Unknown" : result.questLevel,
+            routeStageText(result.from),
+            routeStageText(result.to),
+          ]) {
+            const cell = document.createElement("td");
+            cell.textContent = String(value);
+            row.append(cell);
+          }
+          body.append(row);
+        }
+        const center = `Center: ${routeCenter.mapID} x=${routeCenter.x.toFixed(6)}, y=${routeCenter.y.toFixed(6)} (normalized)`;
+        const entering = results.filter(result => result.direction === "in").length;
+        const leaving = results.length - entering;
+        $("route-analysis-status").textContent = results.length
+          ? `${results.length} boundary crossing(s): ${entering} into and ${leaving} out of the circle. ${center}; radius ${radius} yd.`
+          : `No quest route crosses this circle boundary. ${center}; radius ${radius} yd.`;
+      } catch (error) {
+        updateRouteCrossingLegend([]);
+        $("route-analysis-status").textContent = `Could not calculate route steps: ${error.message}`;
+      }
+    }
+    const svgNS = "http://www.w3.org/2000/svg";
+    function graphSvgElement(name, attributes = {}) {
+      const element = document.createElementNS(svgNS, name);
+      for (const [attribute, value] of Object.entries(attributes)) {
+        element.setAttribute(attribute, String(value));
+      }
+      return element;
+    }
+    function zoneQuestColor(level) {
+      if (!Number.isFinite(level) || level <= 0) return "#b8c0cc";
+      const minimum = zoneGraphColorMinimum ?? level;
+      const maximum = zoneGraphColorMaximum ?? level;
+      const fraction = maximum === minimum ? 0 : (level - minimum) / (maximum - minimum);
+      return `hsl(${Math.round(220 * (1 - Math.max(0, Math.min(1, fraction))))}, 90%, 65%)`;
+    }
+    function makeZoneGraphLayout(model) {
+      const outgoing = new Map();
+      for (const edge of model.edges) {
+        if (!outgoing.has(edge.fromKey)) outgoing.set(edge.fromKey, []);
+        outgoing.get(edge.fromKey).push(edge.toKey);
+      }
+      const distance = new Map([[model.startKey, 0]]);
+      const queue = [model.startKey];
+      for (let index = 0; index < queue.length; index++) {
+        const from = queue[index];
+        for (const to of outgoing.get(from) || []) {
+          if (distance.has(to)) continue;
+          distance.set(to, distance.get(from) + 1);
+          queue.push(to);
+        }
+      }
+      const maxDistance = Math.max(0, ...distance.values());
+      const unreachableDepth = maxDistance + 1;
+      const columns = new Map();
+      for (const node of model.nodes) {
+        const depth = distance.has(node.key) ? distance.get(node.key) : unreachableDepth;
+        if (!columns.has(depth)) columns.set(depth, []);
+        columns.get(depth).push(node);
+      }
+      for (const nodes of columns.values()) {
+        nodes.sort((left, right) => left.name.localeCompare(right.name));
+      }
+      const maxColumnSize = Math.max(1, ...[...columns.values()].map(nodes => nodes.length));
+      const height = Math.max(700, maxColumnSize * 54 + 100);
+      const width = 150 + (unreachableDepth + 1) * 300;
+      const positions = new Map();
+      for (const [depth, nodes] of columns) {
+        for (let index = 0; index < nodes.length; index++) {
+          const node = nodes[index];
+          positions.set(node.key, {
+            x: 110 + depth * 300,
+            y: node.start ? height / 2 : height * (index + 1) / (nodes.length + 1),
+            depth: distance.get(node.key),
+          });
+        }
+      }
+      return { positions, distance, height, width };
+    }
+    function zoneQuestDescription(edge) {
+      const level = Number.isFinite(edge.questLevel) ? `Level ${edge.questLevel}` : "Unknown level";
+      const quest = zoneGraphQuestByKey.get(edge.questKey);
+      return `${level} · Quest ${edge.questID}: ${edge.title}\n${edge.from} → ${edge.to}`
+        + (quest ? `\nFull route: ${quest.zones.join(" → ")}` : "");
+    }
+    function showZoneGraphTooltip(edge, event) {
+      zoneGraphTooltip.textContent = zoneQuestDescription(edge);
+      zoneGraphTooltip.hidden = false;
+      const width = window.innerWidth || 1200;
+      const height = window.innerHeight || 800;
+      zoneGraphTooltip.style.left = `${Math.max(8, Math.min(width - 460, event.clientX + 14))}px`;
+      zoneGraphTooltip.style.top = `${Math.max(8, Math.min(height - 100, event.clientY + 14))}px`;
+    }
+    function drawZoneGraph() {
+      zoneGraphSvg.replaceChildren();
+      if (!zoneGraphModel || !zoneGraphLayout) return;
+      zoneGraphSvg.setAttribute("viewBox",
+        `0 0 ${zoneGraphLayout.width} ${zoneGraphLayout.height}`);
+      zoneGraphSvg.setAttribute("height", String(zoneGraphLayout.height));
+      const defs = graphSvgElement("defs");
+      const visibleKeys = new Set(zoneGraphVisibleQuests.map(quest => quest.key));
+      const visibleEdges = zoneGraphModel.edges.filter(edge => visibleKeys.has(edge.questKey));
+      const activeQuestKey = hoveredZoneQuestKey || selectedZoneQuestKey;
+      const colorsByLevel = new Map();
+      for (const edge of visibleEdges) {
+        const color = zoneQuestColor(edge.questLevel);
+        if (!colorsByLevel.has(color)) colorsByLevel.set(color, `zone-arrow-${colorsByLevel.size}`);
+      }
+      for (const [color, markerID] of colorsByLevel) {
+        const marker = graphSvgElement("marker", {
+          id: markerID, viewBox: "0 0 8 8", refX: 7, refY: 4,
+          markerWidth: 7, markerHeight: 7, orient: "auto", markerUnits: "strokeWidth",
+        });
+        marker.append(graphSvgElement("path", { d: "M 0 0 L 8 4 L 0 8 Z", fill: color }));
+        defs.append(marker);
+      }
+      zoneGraphSvg.append(defs);
+      const parallelEdges = new Map();
+      for (const edge of visibleEdges) {
+        const key = `${edge.fromKey}>${edge.toKey}`;
+        if (!parallelEdges.has(key)) parallelEdges.set(key, []);
+        parallelEdges.get(key).push(edge);
+      }
+      const linkedNodes = new Set([zoneGraphModel.startKey]);
+      for (const edge of visibleEdges) {
+        const from = zoneGraphLayout.positions.get(edge.fromKey);
+        const to = zoneGraphLayout.positions.get(edge.toKey);
+        if (!from || !to) continue;
+        linkedNodes.add(edge.fromKey);
+        linkedNodes.add(edge.toKey);
+        const group = parallelEdges.get(`${edge.fromKey}>${edge.toKey}`);
+        const parallelIndex = group.indexOf(edge);
+        const spacing = Math.min(7, 180 / Math.max(1, group.length - 1));
+        const offset = (parallelIndex - (group.length - 1) / 2) * spacing;
+        const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy) || 1;
+        const unitX = dx / length, unitY = dy / length;
+        const startX = from.x + unitX * 78, startY = from.y + unitY * 18;
+        const endX = to.x - unitX * 78, endY = to.y - unitY * 18;
+        const controlX = (startX + endX) / 2 - unitY * offset;
+        const controlY = (startY + endY) / 2 + unitX * offset;
+        const color = zoneQuestColor(edge.questLevel);
+        const path = graphSvgElement("path", {
+          d: `M ${startX} ${startY} Q ${controlX} ${controlY} ${endX} ${endY}`,
+          class: `zone-edge${activeQuestKey && activeQuestKey === edge.questKey ? " selected" : ""}`
+            + (activeQuestKey && activeQuestKey !== edge.questKey ? " dimmed" : ""),
+          stroke: color,
+          "marker-end": `url(#${colorsByLevel.get(color)})`,
+        });
+        path.append(graphSvgElement("title", {}, zoneQuestDescription(edge)));
+        path.addEventListener("pointermove", event => showZoneGraphTooltip(edge, event));
+        path.addEventListener("pointerleave", () => { zoneGraphTooltip.hidden = true; });
+        path.addEventListener("click", () => {
+          selectedZoneQuestKey = edge.questKey;
+          for (const [key, row] of zoneQuestRows) {
+            row.className = key === selectedZoneQuestKey ? "selected" : "";
+          }
+          drawZoneGraph();
+        });
+        zoneGraphSvg.append(path);
+      }
+      for (const node of zoneGraphModel.nodes) {
+        const position = zoneGraphLayout.positions.get(node.key);
+        const reachable = zoneGraphLayout.distance.has(node.key);
+        const classes = ["zone-node"];
+        if (node.start) classes.push("start");
+        if (!reachable) classes.push("unreachable");
+        if (!linkedNodes.has(node.key)) classes.push("dimmed");
+        const group = graphSvgElement("g", { class: classes.join(" ") });
+        group.append(graphSvgElement("rect", {
+          x: position.x - 96, y: position.y - 22, width: 192, height: 44, rx: 9,
+        }));
+        const name = graphSvgElement("text", {
+          x: position.x, y: position.y - 3, class: "node-name",
+        });
+        name.textContent = node.name;
+        group.append(name);
+        const meta = graphSvgElement("text", {
+          x: position.x, y: position.y + 13, class: "node-meta",
+        });
+        meta.textContent = node.start
+          ? "START · Northshire, level-1 Human"
+          : reachable ? `Quest-path distance ${position.depth}`
+            : `No directed path from start · map ${node.mapIDs.join(", ")}`;
+        group.append(meta);
+        const title = graphSvgElement("title");
+        title.textContent = `${node.name}${node.start ? " — lvl-1 Northshire start" : ""}`
+          + ` (map ${node.mapIDs.join(", ")})`;
+        group.append(title);
+        zoneGraphSvg.append(group);
+      }
+    }
+    function updateZoneQuestGraph(rebuildModel = true) {
+      const body = $("zone-quest-list-body");
+      body.replaceChildren();
+      zoneQuestRows = new Map();
+      zoneGraphTooltip.hidden = true;
+      if (!data) {
+        zoneGraphModel = null;
+        zoneGraphLayout = null;
+        zoneGraphVisibleQuests = [];
+        zoneGraphQuestByKey = new Map();
+        zoneGraphColorMinimum = zoneGraphColorMaximum = null;
+        zoneGraphSvg.replaceChildren();
+        $("zone-graph-status").textContent = "Load the quest catalog to build zone transitions.";
+        $("zone-graph-legend").hidden = true;
+        return;
+      }
+      try {
+        if (rebuildModel || !zoneGraphModel) {
+          zoneGraphModel = RouteCrossings.buildQuestZoneGraph(data, {
+            startMapID: 1429, startZoneName: "Elwynn Forest",
+          });
+          zoneGraphQuestByKey = new Map(
+            zoneGraphModel.quests.map(quest => [quest.key, quest]));
+          zoneGraphLayout = makeZoneGraphLayout(zoneGraphModel);
+        }
+        const query = $("zone-graph-search").value.trim().toLocaleLowerCase();
+        zoneGraphVisibleQuests = zoneGraphModel.quests.filter(quest =>
+          !query || `${quest.questID} ${quest.title} ${quest.zones.join(" ")}`
+            .toLocaleLowerCase().includes(query));
+        const visibleQuestKeys = new Set(zoneGraphVisibleQuests.map(quest => quest.key));
+        if (selectedZoneQuestKey
+          && !visibleQuestKeys.has(selectedZoneQuestKey)) {
+          selectedZoneQuestKey = null;
+        }
+        if (hoveredZoneQuestKey
+          && !visibleQuestKeys.has(hoveredZoneQuestKey)) {
+          hoveredZoneQuestKey = null;
+        }
+        for (const quest of zoneGraphVisibleQuests) {
+          const row = document.createElement("tr");
+          row.className = quest.key === selectedZoneQuestKey ? "selected" : "";
+          const level = document.createElement("td");
+          level.textContent = quest.questLevel == null ? "Unknown" : String(quest.questLevel);
+          const id = document.createElement("td");
+          id.textContent = String(quest.questID);
+          const title = document.createElement("td");
+          title.textContent = quest.title;
+          const route = document.createElement("td");
+          route.textContent = quest.zones.join(" → ");
+          row.append(level, id, title, route);
+          row.addEventListener("mouseenter", () => {
+            hoveredZoneQuestKey = quest.key;
+            drawZoneGraph();
+          });
+          row.addEventListener("mouseleave", () => {
+            hoveredZoneQuestKey = null;
+            drawZoneGraph();
+          });
+          row.addEventListener("click", () => {
+            selectedZoneQuestKey = selectedZoneQuestKey === quest.key ? null : quest.key;
+            for (const [key, item] of zoneQuestRows) {
+              item.className = key === selectedZoneQuestKey ? "selected" : "";
+            }
+            drawZoneGraph();
+          });
+          body.append(row);
+          zoneQuestRows.set(quest.key, row);
+        }
+        const allLevels = zoneGraphModel.quests.map(quest => quest.questLevel)
+          .filter(level => Number.isFinite(level) && level > 0);
+        const minimum = allLevels.length ? Math.min(...allLevels) : null;
+        const maximum = allLevels.length ? Math.max(...allLevels) : null;
+        zoneGraphColorMinimum = minimum;
+        zoneGraphColorMaximum = maximum;
+        $("zone-level-min").textContent = minimum == null ? "No known levels" : `Level ${minimum}`;
+        $("zone-level-max").textContent = maximum == null ? "Unknown" : `Level ${maximum}`;
+        $("zone-graph-legend").hidden = zoneGraphModel.quests.length === 0;
+        const segmentCount = zoneGraphModel.edges
+          .filter(edge => visibleQuestKeys.has(edge.questKey)).length;
+        const unknownLevels = zoneGraphVisibleQuests.filter(quest => quest.questLevel == null).length;
+        $("zone-graph-status").textContent = `${zoneGraphVisibleQuests.length} of `
+          + `${zoneGraphModel.quests.length} cross-zone quest(s); ${segmentCount} zone leg(s), `
+          + `${zoneGraphModel.nodes.length} zone node(s). `
+          + `Sorted by quest level${unknownLevels ? `; ${unknownLevels} unknown/dynamic level(s) last` : ""}.`
+          + (zoneGraphModel.unmappedStageCount
+            ? ` ${zoneGraphModel.unmappedStageCount} unmapped route stage(s) omitted.` : "");
+        drawZoneGraph();
+      } catch (error) {
+        zoneGraphModel = null;
+        zoneGraphLayout = null;
+        zoneGraphSvg.replaceChildren();
+        $("zone-graph-status").textContent = `Could not build zone graph: ${error.message}`;
+      }
+    }
+    function exportZoneQuestList() {
+      const escapeCSV = value => `"${String(value).replaceAll('"', '""')}"`;
+      const rows = [["Quest level", "Quest ID", "Quest", "Zone route"]];
+      for (const quest of zoneGraphVisibleQuests) {
+        rows.push([
+          quest.questLevel == null ? "Unknown" : quest.questLevel,
+          quest.questID,
+          quest.title,
+          quest.zones.join(" -> "),
+        ]);
+      }
+      const csv = "\ufeff" + rows.map(row => row.map(escapeCSV).join(",")).join("\r\n");
+      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "zone-changing-quests.csv";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+    function setRouteCenter(x, y) {
+      if (!geometry()) {
+        $("route-analysis-status").textContent = "Choose a loaded map before setting the center.";
+        routeCursor = null;
+        drawRadiusIndicator();
+        return;
+      }
+      const center = mapPointAt(x, y);
+      if (!center) {
+        $("route-analysis-status").textContent = "Choose a point inside the displayed world map.";
+        routeCursor = null;
+        drawRadiusIndicator();
+        return;
+      }
+      routeCenter = center;
+      routeCursor = choosingRouteCenter ? center : null;
+      $("route-center-status").textContent = `Center set on ${names[center.mapID] || center.mapID}.`;
+      updateRouteCrossings();
+      drawRadiusIndicator();
+    }
+    function mapPointAt(x, y) {
+      const g = geometry();
+      if (!g) return null;
+      const normalizedX = (x - g.x) / g.width, normalizedY = (y - g.y) / g.height;
+      if (normalizedX < 0 || normalizedX > 1 || normalizedY < 0 || normalizedY > 1) return null;
+      return { mapID: String(g.map.id), x: normalizedX, y: normalizedY };
+    }
+    function setRouteCenterCursor(active) {
+      choosingRouteCenter = active;
+      routeCursor = null;
+      const button = $("route-center-pick");
+      button.setAttribute("aria-pressed", String(active));
+      button.textContent = active ? "Cursor: center" : "Cursor: map";
+      canvas.style.cursor = active ? "crosshair" : "";
+      $("route-center-status").textContent = active
+        ? "Center cursor active. Move over the map to preview the radius; click to set or move the center. Press Escape or switch back to the map cursor when done."
+        : routeCenter
+          ? `Center set on ${names[routeCenter.mapID] || routeCenter.mapID}.`
+          : "No center selected.";
+      drawRadiusIndicator();
+    }
+    function drawRadiusIndicator(g = geometry()) {
+      radiusCtx.clearRect(0, 0, radiusCanvas.width, radiusCanvas.height);
+      if (!g) return;
+      const radius = Number($("route-radius").value), bounds = g.map.worldBounds;
+      if (!Array.isArray(bounds) || bounds.length < 4
+        || !bounds.slice(0, 4).every(Number.isFinite)
+        || !Number.isFinite(radius) || radius <= 0) return;
+      const worldHeight = Math.abs(bounds[1] - bounds[0]);
+      const worldWidth = Math.abs(bounds[3] - bounds[2]);
+      if (worldHeight === 0 || worldWidth === 0) return;
+      const radiusX = radius * g.width / worldHeight;
+      const radiusY = radius * g.height / worldWidth;
+      function drawCrossingLines() {
+        if (!routeCenter || routeCenter.mapID !== String(g.map.id)) return;
+        function drawArrow(from, to, color) {
+          const dx = to.x - from.x, dy = to.y - from.y, length = Math.hypot(dx, dy);
+          if (length < 0.01) return;
+          const unitX = dx / length, unitY = dy / length;
+          const arrowSize = Math.min(9, length * 0.35);
+          const arrowWidth = arrowSize * 0.6;
+          function stroke(color, width) {
+            radiusCtx.beginPath();
+            radiusCtx.moveTo(from.x, from.y);
+            radiusCtx.lineTo(to.x, to.y);
+            radiusCtx.moveTo(to.x - unitX * arrowSize - unitY * arrowWidth,
+              to.y - unitY * arrowSize + unitX * arrowWidth);
+            radiusCtx.lineTo(to.x, to.y);
+            radiusCtx.lineTo(to.x - unitX * arrowSize + unitY * arrowWidth,
+              to.y - unitY * arrowSize - unitX * arrowWidth);
+            radiusCtx.strokeStyle = color;
+            radiusCtx.lineWidth = width;
+            radiusCtx.stroke();
+          }
+          stroke("#10212c", 4);
+          stroke(color, 2);
+        }
+        for (const result of routeCrossingResults) {
+          const path = data.travelPaths[String(result.questID)];
+          if (!Array.isArray(path) || result.transitionIndex < 1
+            || result.transitionIndex >= path.length) continue;
+          const from = path[result.transitionIndex - 1], to = path[result.transitionIndex];
+          if (String(from[0]) !== String(g.map.id) || String(to[0]) !== String(g.map.id)) continue;
+          drawArrow(
+            { x: g.x + from[1] * g.width, y: g.y + from[2] * g.height },
+            { x: g.x + to[1] * g.width, y: g.y + to[2] * g.height },
+            crossingArrowColor(result.questLevel),
+          );
+        }
+      }
+      drawCrossingLines();
+      function drawCircle(center, preview) {
+        const x = g.x + center.x * g.width, y = g.y + center.y * g.height;
+        radiusCtx.beginPath();
+        radiusCtx.ellipse(x, y, radiusX, radiusY, 0, 0, Math.PI * 2);
+        radiusCtx.fillStyle = preview ? "rgba(95, 214, 232, 0.1)" : "rgba(255, 222, 89, 0.1)";
+        radiusCtx.fill();
+        radiusCtx.setLineDash(preview ? [6, 4] : []);
+        radiusCtx.lineWidth = 2;
+        radiusCtx.strokeStyle = preview ? "rgba(95, 214, 232, 0.95)" : "rgba(255, 222, 89, 0.95)";
+        radiusCtx.stroke();
+        radiusCtx.setLineDash([]);
+      }
+      const selectedCenter = routeCenter && routeCenter.mapID === String(g.map.id) ? routeCenter : null;
+      const previewCenter = choosingRouteCenter && routeCursor
+        && routeCursor.mapID === String(g.map.id) ? routeCursor : null;
+      if (selectedCenter) drawCircle(selectedCenter, false);
+      if (previewCenter && (!selectedCenter
+        || previewCenter.x !== selectedCenter.x || previewCenter.y !== selectedCenter.y)) {
+        drawCircle(previewCenter, true);
+      }
+    }
     function size() {
       const rect = canvas.getBoundingClientRect();
       canvas.width = Math.round(rect.width);
       canvas.height = Math.round(rect.height);
       routeCanvas.width = canvas.width;
       routeCanvas.height = canvas.height;
+      radiusCanvas.width = canvas.width;
+      radiusCanvas.height = canvas.height;
       routeCanvas.style.left = `${canvas.clientLeft}px`;
       routeCanvas.style.top = `${canvas.clientTop}px`;
       routeCanvas.style.width = `${canvas.clientWidth}px`;
       routeCanvas.style.height = `${canvas.clientHeight}px`;
+      radiusCanvas.style.left = `${canvas.clientLeft}px`;
+      radiusCanvas.style.top = `${canvas.clientTop}px`;
+      radiusCanvas.style.width = `${canvas.clientWidth}px`;
+      radiusCanvas.style.height = `${canvas.clientHeight}px`;
       draw();
     }
     function geometry() {
@@ -182,7 +770,7 @@
       }
       if (info.entityKind === "npc" && info.relation === "NPC") return "npc";
       if (info.entityKind === "object" && info.relation === "object") return "object";
-      return info.entityKind === "book" ? "book" : "other";
+      return "other";
     }
     function draw() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -190,6 +778,7 @@
       $("hover").hidden = true;
       hoverArea.hidden = true;
       const g = geometry();
+      drawRadiusIndicator(g);
       if (!g) return;
       ctx.fillStyle = "#1d3841";
       ctx.fillRect(g.x, g.y, g.width, g.height);
@@ -392,8 +981,7 @@
       const kind = group.kind === "npc" ? group.enemy ? "Enemy NPC"
         : group.dropSource ? "Drop-source NPC" : "NPC"
         : group.kind === "object" ? "Object"
-        : group.kind === "event" ? "Event location"
-        : group.kind === "book" ? "Book location" : "Location";
+        : group.kind === "event" ? "Event location" : "Location";
       const name = group.name || (group.kind === "event" ? "Quest event" : "Unknown");
       const id = info.entityID != null ? ` (#${info.entityID})` : "";
       const subtitle = info.subName ? ` — ${info.subName}` : "";
@@ -479,14 +1067,13 @@
         const id = String(hit.task.questID);
         if (!quests.has(id)) quests.set(id, hit.task.title || "Quest");
       }
-      let colorIndex = 0;
       for (const id of quests.keys()) {
         const key = data.questChains && data.questChains[id];
         const groupKey = key == null ? `quest:${id}` : `chain:${key}`;
         if (chainGroups.has(groupKey)) continue;
         const chain = key != null && data.chains && data.chains[key];
         const stages = chain && Array.isArray(chain.stages) ? chain.stages : [id];
-        const color = itineraryColor(colorIndex);
+        const color = itineraryColor(groupKey);
         let mapped = 0;
         for (const stage of stages) {
           const stageID = String(stage), path = data.travelPaths && data.travelPaths[stageID];
@@ -501,8 +1088,8 @@
             if (from && to) connectors.push({ from: from.path[from.path.length - 1], to: to.path[0], color });
           }
         }
-        if (mapped) colorIndex++;
-        chainGroups.set(groupKey, { color, chain, mapped, total: stages.length });
+        const label = chain ? `Linked group #${key}` : `${quests.get(id)} (#${id})`;
+        chainGroups.set(groupKey, { color, chain, mapped, total: stages.length, label });
       }
       const groups = groupLocations(hits), lines = [];
       for (const group of groups.slice(0, 2)) lines.push(...describeLocation(group, true));
@@ -517,13 +1104,13 @@
         lines.push(`Linked quests: ${group.mapped}/${group.total} mapped; ${group.chain.excluded || 0} excluded. Branches may be alternatives; arrows show relationships, not a playable route.`);
       }
       tip.textContent = lines.join("\n");
-      for (const [id, title] of quests) {
-        const key = data.questChains && data.questChains[id];
-        const group = chainGroups.get(key == null ? `quest:${id}` : `chain:${key}`);
+      for (const group of chainGroups.values()) {
         if (!group.mapped) continue;
         const legend = document.createElement("div");
         legend.style.color = group.color;
-        legend.textContent = `↗ ${title} (#${id})`;
+        legend.textContent = group.chain
+          ? `↗ ${group.label} (${group.mapped}/${group.total} mapped)`
+          : `↗ ${group.label}`;
         tip.append(legend);
       }
       tip.hidden = lines.length === 0;
@@ -563,14 +1150,20 @@
         }
         $("world").value = data.maps.some(m => m.id === selected) ? selected : data.maps[0]?.id || "";
         $("details").textContent = "Click a marker to see quests at that location.";
-        zoom = 1; panX = panY = 0; draw();
+        zoom = 1; panX = panY = 0;
+        updateRouteCrossings();
+        updateZoneQuestGraph();
+        draw();
       } catch (error) {
         data = null; visible = []; visibleNodes = []; updateLegend(); ctx.clearRect(0, 0, canvas.width, canvas.height);
         $("status").textContent = `Could not load map: ${error.message}`;
+        updateZoneQuestGraph();
       } finally { button.disabled = false; }
     }
     $("filters").addEventListener("submit", e => { e.preventDefault(); load(); });
-    $("world").addEventListener("change", () => { zoom = 1; panX = panY = 0; draw(); });
+    $("zone-graph-search").addEventListener("input", () => updateZoneQuestGraph(false));
+    $("zone-quest-export").addEventListener("click", exportZoneQuestList);
+    $("world").addEventListener("change", () => { zoom = 1; panX = panY = 0; routeCursor = null; draw(); });
     $("color-mode").addEventListener("change", () => { updateLegend(); draw(); });
     $("walk-network").addEventListener("change", draw);
     $("search").addEventListener("input", draw);
@@ -580,6 +1173,29 @@
       draw();
     }));
     $("reset").addEventListener("click", () => { zoom = 1; panX = panY = 0; draw(); });
+    $("route-radius").addEventListener("input", () => {
+      $("route-radius-value").textContent = `${$("route-radius").value} yd`;
+      updateRouteCrossings();
+      drawRadiusIndicator();
+    });
+    $("route-center-pick").addEventListener("click", () => {
+      if (!data) {
+        $("route-analysis-status").textContent = "Load the quest catalog before choosing a center.";
+        return;
+      }
+      setRouteCenterCursor(!choosingRouteCenter);
+    });
+    $("route-center-clear").addEventListener("click", () => {
+      routeCenter = null;
+      setRouteCenterCursor(false);
+      updateRouteCrossings();
+    });
+    window.addEventListener("keydown", e => {
+      if (e.key === "Escape" && choosingRouteCenter) {
+        setRouteCenterCursor(false);
+        e.preventDefault();
+      }
+    });
     canvas.addEventListener("wheel", e => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
@@ -593,22 +1209,49 @@
     canvas.addEventListener("pointermove", e => {
       if (!dragging) {
         const rect = canvas.getBoundingClientRect();
-        hover(e.clientX - rect.left, e.clientY - rect.top);
+        const x = e.clientX - rect.left, y = e.clientY - rect.top;
+        if (choosingRouteCenter) {
+          routeCursor = mapPointAt(x, y);
+          $("hover").hidden = true;
+          hoverArea.hidden = true;
+          routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height);
+          drawRadiusIndicator();
+          return;
+        }
+        hover(x, y);
         return;
       }
       $("hover").hidden = true;
       const dx = e.clientX - dragging.x, dy = e.clientY - dragging.y;
       if (Math.abs(dx) + Math.abs(dy) > 0) dragging.moved = true;
-      panX += dx; panY += dy; dragging.x = e.clientX; dragging.y = e.clientY; draw();
+      panX += dx; panY += dy; dragging.x = e.clientX; dragging.y = e.clientY;
+      if (choosingRouteCenter) {
+        const rect = canvas.getBoundingClientRect();
+        routeCursor = mapPointAt(e.clientX - rect.left, e.clientY - rect.top);
+      }
+      draw();
     });
-    canvas.addEventListener("pointerleave", () => { $("hover").hidden = true; hoverArea.hidden = true; routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height); });
+    canvas.addEventListener("pointerleave", () => {
+      $("hover").hidden = true; hoverArea.hidden = true;
+      routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height);
+      routeCursor = null;
+      drawRadiusIndicator();
+    });
     canvas.addEventListener("pointerup", e => {
       if (dragging && !dragging.moved) {
-        const rect = canvas.getBoundingClientRect(); select(e.clientX - rect.left, e.clientY - rect.top);
+        const rect = canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
+        if (choosingRouteCenter) {
+          setRouteCenter(x, y);
+        } else select(x, y);
       }
       dragging = null;
     });
-    canvas.addEventListener("pointercancel", () => { dragging = null; $("hover").hidden = true; hoverArea.hidden = true; routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height); });
+    canvas.addEventListener("pointercancel", () => {
+      dragging = null; $("hover").hidden = true; hoverArea.hidden = true;
+      routeCtx.clearRect(0, 0, routeCanvas.width, routeCanvas.height);
+      routeCursor = null;
+      drawRadiusIndicator();
+    });
     window.addEventListener("resize", size);
     size(); load();
   </script>

@@ -113,8 +113,6 @@ local function captureSimulationState()
     worldPosition = wow.worldPosition,
     quests = wow.quests,
     completedQuests = wow.completedQuests,
-    completedBooks = state.completedBooks,
-    booksHandedIn = state.booksHandedIn,
     questObjectives = state.questObjectives,
     questReadyToTurnIn = state.questReadyToTurnIn,
     bags = wow.bags,
@@ -619,13 +617,13 @@ local function initializeMasterData()
       if type(ROUTE_SEARCH_ALGORITHM) == "string" then
         options.searchAlgorithm = ROUTE_SEARCH_ALGORITHM
       end
+      local maxExpansions = tonumber(ROUTE_SEARCH_MAX_EXPANSIONS)
+      if maxExpansions then options.maxExpansions = maxExpansions end
       local maxQueuedStates = tonumber(ROUTE_SEARCH_MAX_QUEUED_STATES)
       if maxQueuedStates then options.maxQueuedStates = maxQueuedStates end
     end
     if ROUTE_CAPTURE_SEARCH_TREE == true then
       options.captureSearchTree = true
-      local maxExpansions = tonumber(ROUTE_SEARCH_MAX_EXPANSIONS)
-      if maxExpansions then options.maxExpansions = maxExpansions end
     end
     if type(ROUTE_FIRST_SOLUTION_ONLY) == "boolean" then
       options.firstSolutionOnly = ROUTE_FIRST_SOLUTION_ONLY
@@ -976,7 +974,6 @@ local function discoverySources()
     end,
     reconcileQuestGoals = ToDo.TaskGoalReconciler.ReconcileQuestGoals,
     getSkillTasks = ToDo.ClassSkillTaskCatalog.GetCurrentTasks,
-    getFlightPaths = ToDo.FlightPathKnowledge.GetSnapshot,
   }
 end
 
@@ -1084,6 +1081,12 @@ function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
 end
 
 function runtime.WorldGeometry()
+  if not masterInitialized then
+    setClient(FakeWoWClient.new())
+    applyClientOverrides()
+    initializeMasterData()
+    applyClientOverrides()
+  end
   if not runtime.worldCatalog then
     runtime.worldCatalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(ToDo, mapwise)
   end

@@ -3,7 +3,10 @@ return function(Harness, ToDo)
     local targeting = ToDo.Targeting
     local previousButton, previousWatcher, previousBody =
       targeting.button, targeting.watcher, targeting.buttonBody
+    local previousWatcherOnUpdate, previousWatcherActive =
+      targeting.watcherOnUpdate, targeting.watcherActive
     targeting.button, targeting.watcher, targeting.buttonBody = nil, nil, nil
+    targeting.watcherOnUpdate, targeting.watcherActive = nil, nil
     local frames = {}
     local api = {
       UIParent = {},
@@ -23,11 +26,14 @@ return function(Harness, ToDo)
     }
     local ok, failure = pcall(function()
       local update = function() end
-      Harness.assertTrue(targeting.InitializeButton(api, update, false))
+      Harness.assertTrue(targeting.InitializeButton(api, update, false, false))
       local button = frames[1]
       Harness.assertEqual("ToDoTrackerTargetButton", button.name)
       Harness.assertEqual("SecureActionButtonTemplate", button.template)
       Harness.assertEqual("macro", button.attributes.type)
+      Harness.assertNil(frames[2].OnUpdate)
+      Harness.assertFalse(targeting.watcherActive)
+      Harness.assertTrue(targeting.SetWatcherActive(true))
       Harness.assertEqual(update, frames[2].OnUpdate)
       Harness.assertEqual("Target route task",
         api["BINDING_NAME_CLICK ToDoTrackerTargetButton:LeftButton"])
@@ -42,9 +48,16 @@ return function(Harness, ToDo)
       Harness.assertEqual("/targetexact Bear", button.attributes.macrotext)
       Harness.assertTrue(targeting.SyncButton("/stopmacro", false))
       Harness.assertEqual("/stopmacro", button.attributes.macrotext)
+      frames[2].targetElapsed, frames[2].targetPosition = 3, { x = 1, y = 2 }
+      Harness.assertTrue(targeting.SetWatcherActive(false))
+      Harness.assertNil(frames[2].OnUpdate)
+      Harness.assertEqual(0, frames[2].targetElapsed)
+      Harness.assertNil(frames[2].targetPosition)
     end)
     targeting.button, targeting.watcher, targeting.buttonBody =
       previousButton, previousWatcher, previousBody
+    targeting.watcherOnUpdate, targeting.watcherActive =
+      previousWatcherOnUpdate, previousWatcherActive
     Harness.assertTrue(ok, tostring(failure))
   end)
 

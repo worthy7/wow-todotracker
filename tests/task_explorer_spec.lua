@@ -1,5 +1,4 @@
 return function(Harness, fixtures, ToDo, loadAddonChunk)
-  loadAddonChunk("BookSources.lua", ToDo)
   loadAddonChunk("QuestAvailability.lua", ToDo)
   loadAddonChunk("TaskGoalCatalog.lua", ToDo)
   loadAddonChunk("TaskGoalReconciler.lua", ToDo)
@@ -26,20 +25,23 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     }
     local snapshot = {
       planningContext = {
-        allTasksTarget = true, settings = { areaSweepYards = 200 },
+        allTasksTarget = true, settings = { nearbyTaskRadiusYards = 200 },
         goalState = {
-          activeQuests = { [1] = true, [2] = true, [3] = true, [4] = true, [5] = true },
+          activeQuests = {
+            [1] = true, [2] = true, [3] = true, [4] = true, [5] = true, [6] = true,
+          },
           questObjectives = {
             [1] = { { current = 0, required = 5 } },
             [2] = { { current = 0, required = 5 } },
             [3] = { { current = 1, required = 5 } },
             [4] = { { required = 5 } },
             [5] = { { current = 0, required = 5 } },
+            [6] = { { current = 1, required = 5 } },
           },
         },
       },
       tasks = {
-        { kind = "objective", questID = 1, questTitle = "Held quest",
+        { kind = "objective", questID = 1, questTitle = "Held quest", questLevel = 10,
           points = { { c = 0, x = 1000, y = 0 } } },
         { kind = "objective", questID = 2, questTitle = "Too far",
           points = { { c = 0, x = 2000, y = 0 } } },
@@ -49,8 +51,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
           points = { { c = 0, x = 4000, y = 0 } } },
         { kind = "objective", questID = 5, questTitle = "Other continent",
           points = { { c = 0, x = 5000, y = 0 } } },
+        { kind = "objective", questID = 6, questTitle = "Logged nearby work", questLevel = 20,
+          points = { { c = 0, x = 200, y = 0 } } },
         { kind = "availableQuest", questID = 99, questTitle = "Nearby pickup",
-          routeCandidates = { { c = 0, x = 200, y = 0 } } },
+          routeCandidates = { { c = 0, x = 10, y = 0 } } },
         { kind = "objective", questID = 100, goalOptional = true,
           points = { { c = 0, x = -1, y = 0 } } },
       },
@@ -59,15 +63,145 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertNil(warning)
     Harness.assertEqual(1, #candidates)
     Harness.assertEqual(1, candidates[1].questID)
+    Harness.assertEqual(10, candidates[1].questLevel)
     Harness.assertEqual(200, candidates[1].distance)
-    Harness.assertEqual("Nearby pickup", candidates[1].nearbyTask)
+    Harness.assertEqual("Logged nearby work", candidates[1].nearbyTask)
+    Harness.assertEqual(6, candidates[1].nearbyQuestID)
+    Harness.assertEqual(20, candidates[1].nearbyQuestLevel)
+    Harness.assertEqual("objective", candidates[1].nearbyTaskKind)
     Harness.assertEqual("Giver", candidates[1].starter)
-    snapshot.planningContext.settings.areaSweepYards = 199
+    snapshot.planningContext.settings.nearbyTaskRadiusYards = 199
     Harness.assertEqual(0, #ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot),
       "the configured distance is inclusive and must not be exceeded")
     snapshot.planningContext.allTasksTarget = false
     Harness.assertEqual(0, #ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot))
     ToDo.QuestieSources = original
+  end)
+
+  Harness.test("abandon suggestions do not rely on another suggested quest", function()
+    if not ToDo.RouteSettings then loadAddonChunk("RouteSettings.lua", ToDo) end
+    if not ToDo.GoalQuestDiscovery then loadAddonChunk("GoalQuestDiscovery.lua", ToDo) end
+    local originalSources = ToDo.QuestieSources
+    local originalProjectAbandons = ToDo.GoalQuestDiscovery.ProjectAbandons
+    ToDo.QuestieSources = {
+      QuestStarterPoints = function(_, id)
+        local x = ({ [1] = 0, [2] = 100 })[id]
+        return x and { {
+          c = 0, x = x, y = 0, locationEntityType = "npc",
+        } } or {}
+      end,
+    }
+    local snapshot = {
+      planningContext = {
+        allTasksTarget = true,
+        settings = { nearbyTaskRadiusYards = 200 },
+        goalState = {
+          activeQuests = { [1] = true, [2] = true, [3] = true },
+          questObjectives = {
+            [1] = { { current = 0, required = 1 } },
+            [2] = { { current = 0, required = 1 } },
+            [3] = { { current = 1, required = 1 } },
+          },
+        },
+      },
+      tasks = {
+        { kind = "objective", questID = 1, points = { { c = 0, x = 1000, y = 0 } } },
+        { kind = "objective", questID = 2, points = { { c = 0, x = 10, y = 0 } } },
+        { kind = "objective", questID = 3, points = { { c = 0, x = 110, y = 0 } } },
+      },
+    }
+    local projectCalls = 0
+    ToDo.GoalQuestDiscovery.ProjectAbandons = function(base, recommendations)
+      projectCalls = projectCalls + 1
+      return base, recommendations, {}
+    end
+    local ok, err = pcall(function()
+      local _, recommendations, warning =
+        ToDo.TaskExplorer.ProjectRecommendedAbandons(snapshot)
+      Harness.assertEqual(1, #recommendations)
+      Harness.assertEqual(2, recommendations[1].questID,
+        "quest 1 is withheld because its nearby supporting quest 2 is also suggested")
+      Harness.assertEqual(3, recommendations[1].nearbyQuestID,
+        "the retained recommendation relies on logged work from quest 3")
+      Harness.assertEqual(2, projectCalls,
+        "the final projection excludes withheld recommendations")
+      Harness.assertStringContains(warning, "nearby supporting quest is also recommended")
+    end)
+    ToDo.QuestieSources = originalSources
+    ToDo.GoalQuestDiscovery.ProjectAbandons = originalProjectAbandons
+    if not ok then error(err) end
+  end)
+
+  Harness.test("Task Explorer Zone Prep shows incoming quests only", function()
+    local pickup = {
+      routeKey = "quest:92461:pickup",
+      kind = "availableQuest",
+      questID = 92461,
+      questTitle = "Cross-zone chain",
+      futureQuestStage = true,
+      plannedForAvailableQuestID = 92461,
+      routeCandidates = { { zone = 101, c = 0, x = 0.2, y = 0.3 } },
+    }
+    local objective = {
+      routeKey = "quest:92461:objective",
+      kind = "objective",
+      questID = 92461,
+      questTitle = "Cross-zone chain",
+      objectiveText = "Complete the objective",
+      futureQuestStage = true,
+      plannedForAvailableQuestID = 92461,
+      points = { { zone = 102, c = 0, x = 0.4, y = 0.5 } },
+    }
+    local turnin = {
+      routeKey = "quest:92461:turnin",
+      kind = "turnin",
+      questID = 92461,
+      questTitle = "Cross-zone chain",
+      futureQuestStage = true,
+      plannedForAvailableQuestID = 92461,
+      points = { { zone = 102, c = 0, x = 0.6, y = 0.7 } },
+    }
+    local localPickup = {
+      routeKey = "quest:100:pickup",
+      kind = "availableQuest",
+      questID = 100,
+      questTitle = "Local-only quest",
+      routeCandidates = { { zone = 102, c = 0, x = 0.2, y = 0.3 } },
+    }
+    local localObjective = {
+      routeKey = "quest:100:objective",
+      kind = "objective",
+      questID = 100,
+      questTitle = "Local-only quest",
+      objectiveText = "Complete it locally",
+      points = { { zone = 102, c = 0, x = 0.4, y = 0.5 } },
+    }
+    local rows, zones = ToDo.TaskExplorer.BuildZonePrepRows({
+      taskListSeedTasks = { pickup, objective, turnin, localPickup, localObjective },
+      tasks = { pickup, objective, turnin, localPickup, localObjective },
+      planningContext = {
+        availableQuestProjection = {
+          availability = { excluded = { [92461] = "pre_quest_chain" } },
+        },
+        goalState = { activeQuests = {} },
+      },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end)
+
+    Harness.assertEqual(2, #rows,
+      "only incoming pickups and objectives remain, without local-only or hand-in rows")
+    Harness.assertEqual(2, #zones)
+    Harness.assertEqual("102", zones[2].id)
+    local zone102 = {}
+    for _, row in ipairs(rows) do
+      Harness.assertEqual("Blocked · prerequisites", row.statusText)
+      Harness.assertEqual(92461, row.questID)
+      if row.zoneID == "102" then zone102[row.phase] = row end
+    end
+    Harness.assertTrue(zone102["Pick up before arrival"] ~= nil)
+    Harness.assertTrue(zone102["Do here"] ~= nil)
+    Harness.assertNil(zone102["Turn in here"])
   end)
 
   Harness.test("Task Explorer combines active and future quests in one catalog", function()
@@ -191,14 +325,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     ToDo.GoalFilters = {
       GetExplorerOptions = function()
         return {
-          { id = "quests" },
           { id = "availableQuests" },
-          { id = "availableQuestNPC" },
-          { id = "availableQuestMobDrops" },
-          { id = "availableQuestOther" },
-          { id = "turnIns" },
-          { id = "pvpQuests" },
-          { id = "includeDungeons" },
         }
       end,
       IsEnabled = function() return false end,
@@ -240,10 +367,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   end)
 
   Harness.test("Task Explorer has no Books tab or book-catalog dependency", function()
+    local skillReads = 0
     local oldGoalFilters = ToDo.GoalFilters
-    local oldBookReader = ToDo.BookSources.GetBookStates
     local oldSkillCatalog = ToDo.ClassSkillTaskCatalog
-    local bookReads, skillReads = 0, 0
     ToDo.GoalFilters = {
       GetExplorerOptions = function(tabID)
         if tabID == "skills" then return { { id = "classSkills" } } end
@@ -251,10 +377,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end,
       IsEnabled = function() return false end,
     }
-    ToDo.BookSources.GetBookStates = function()
-      bookReads = bookReads + 1
-      error("book catalog should not be read")
-    end
     ToDo.ClassSkillTaskCatalog = {
       GetCurrentTasks = function()
         skillReads = skillReads + 1
@@ -268,11 +390,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertStringContains(bookWarning, "Unknown Task Explorer tab")
     Harness.assertTrue(type(skills) == "table", skillWarning)
     Harness.assertEqual(0, #skills)
-    Harness.assertEqual(0, bookReads)
     Harness.assertEqual(0, skillReads)
 
     ToDo.GoalFilters = oldGoalFilters
-    ToDo.BookSources.GetBookStates = oldBookReader
     ToDo.ClassSkillTaskCatalog = oldSkillCatalog
   end)
 
@@ -642,7 +762,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteBuildLifecycle.lua",
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
-      "BookSources.lua",
       "RouteActionConfirmation.lua",
     }) do
       loadAddonChunk(fileName, projectionToDo)
@@ -715,7 +834,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteBuildLifecycle.lua",
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
-      "BookSources.lua",
       "RouteActionConfirmation.lua",
     }) do
       loadAddonChunk(fileName, flightToDo)
@@ -771,7 +889,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   Harness.test("Task Explorer API probes log map ancestry, children, and taxi rows", function()
     local probeToDo = {}
     loadAddonChunk("IntegrationPorts.lua", probeToDo)
-    loadAddonChunk("BookSources.lua", probeToDo)
     loadAddonChunk("MasterDataCatalog.lua", probeToDo)
     loadAddonChunk("TaskExplorer.lua", probeToDo)
     local game = fixtures.FakeWoWClient.new()
@@ -847,11 +964,29 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteBuildLifecycle.lua",
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
-      "BookSources.lua",
     }) do
       loadAddonChunk(fileName, flightToDo)
     end
     local game = fixtures.FakeWoWClient.new()
+    local dropdownInitializers, activeDropdownInitialization, dropdownButtons = {}, nil, {}
+    game.UIDropDownMenu_SetWidth = function() end
+    game.UIDropDownMenu_SetSelectedValue = function(dropdown, value)
+      dropdown.selectedValue = value
+    end
+    game.UIDropDownMenu_SetText = function(dropdown, text)
+      dropdown:SetText(text)
+    end
+    game.UIDropDownMenu_Initialize = function(dropdown, initialize)
+      dropdownInitializers[dropdown] = initialize
+    end
+    game.UIDropDownMenu_CreateInfo = function() return {} end
+    game.UIDropDownMenu_AddButton = function(info)
+      if activeDropdownInitialization then
+        local buttons = dropdownButtons[activeDropdownInitialization] or {}
+        dropdownButtons[activeDropdownInitialization] = buttons
+        buttons[#buttons + 1] = info
+      end
+    end
     flightToDo.Ports.Set("wow", game)
     flightToDo.Ports.Set("questie", {})
     flightToDo.Ports.Set("questieDB", {})
@@ -1002,6 +1137,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:SetSize(width) self.width = width end
       function frame:SetWidth(width) self.width = width end
       function frame:SetHeight(height) self.height = height end
+      function frame:SetJustifyH(justify) self.justifyH = justify end
       function frame:SetPoint(...) self.anchors[#self.anchors + 1] = { ... } end
       function frame:ClearAllPoints() self.anchors = {} end
       function frame:HookScript(name, callback) self.scripts[name] = callback end
@@ -1021,7 +1157,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:GetFontString() return newFrame() end
       return setmetatable(frame, {
         __index = function(_, key)
-          if key == "mapButton" or key == "abandonQuestButton" or key == "detailLabel"
+          if key == "routeButton" or key == "mapButton"
+            or key == "abandonQuestButton" or key == "detailLabel"
             or key == "detailXP" or key == "questMapButton" then
             return nil
           end
@@ -1042,13 +1179,25 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local oldSetPlanTarget = flightToDo.RouteAnalysis.SetPlanTarget
     local oldSetPlanningHorizonLevels =
       flightToDo.RouteAnalysis.SetPlanningHorizonLevels
+    local oldSetApplyQuestFiltersToQuestLog =
+      flightToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog
+    local oldSetQuestItemSources = flightToDo.RouteAnalysis.SetQuestItemSources
     local oldSetAutoOptimize = flightToDo.RouteAnalysis.SetAutoOptimize
     local oldGoalFilters = flightToDo.GoalFilters
+    local oldLoadTaskList = flightToDo.LoadTaskList
+    local oldTaskListMode, oldTaskListPathActive =
+      flightToDo._taskListMode, flightToDo._taskListPathActive
     local filterState = { quests = false }
     local taskLoadCount = 0
     local targetOptions = {
       planTarget = { mode = flightToDo.PlanTarget.ALL_TASKS, level = 60 },
-      constraints = { planningHorizonLevels = 4 },
+      questObjectiveSources = {
+        auctionHouse = true, farming = true, crafting = true, vendor = true,
+      },
+      constraints = {
+        planningHorizonLevels = 4,
+        applyQuestFiltersToQuestLog = false,
+      },
     }
     flightToDo.RouteAnalysis.GetTargetGoalOptions = function()
       return targetOptions
@@ -1059,6 +1208,14 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     end
     flightToDo.RouteAnalysis.SetPlanningHorizonLevels = function(value)
       targetOptions.constraints.planningHorizonLevels = tonumber(value)
+      return true
+    end
+    flightToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog = function(value)
+      targetOptions.constraints.applyQuestFiltersToQuestLog = value
+      return true
+    end
+    flightToDo.RouteAnalysis.SetQuestItemSources = function(value)
+      targetOptions.questObjectiveSources = value
       return true
     end
     flightToDo.RouteAnalysis.SetAutoOptimize = function(enabled)
@@ -1098,9 +1255,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     currentSettings.constraints.planningHorizonLevels = 5
     Harness.assertFalse(flightToDo.RoutePlannerInputSnapshot.MatchesSettings(
       { settings = loadedSettings }, currentSettings),
-      "a changed planning horizon still invalidates prepared Target Goals")
+      "a changed planning horizon still invalidates prepared planner inputs")
     local loadedPlannerSnapshot
     local completePlannerInputLoad
+    local failPlannerInputLoad
     flightToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot = function(onProgress, onComplete)
       taskLoadCount = taskLoadCount + 1
       loadedPlannerSnapshot = {
@@ -1138,11 +1296,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
             points = {},
           },
           {
-            routeKey = "book-pickup:444",
-            kind = "bookPickup",
-            bookQuestID = 8102,
-            bookName = "The Traveler's Handbook",
-            objectiveText = "Pick up this book",
+            routeKey = "available-quest:8102",
+            kind = "availableQuest",
+            questID = 8102,
+            questTitle = "The Traveler's Handbook",
+            objectiveText = "Accept this quest",
             points = {
               {
                 c = 0,
@@ -1156,11 +1314,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
             },
           },
           {
-            routeKey = "book-turn-in:444",
-            kind = "bookTurnIn",
-            bookQuestID = 8102,
-            bookName = "The Traveler's Handbook",
-            objectiveText = "Turn in this book",
+            routeKey = "turnin:8102",
+            kind = "turnin",
+            questID = 8102,
+            questTitle = "The Traveler's Handbook",
+            objectiveText = "Turn in this quest",
             points = {
               {
                 c = 0,
@@ -1191,6 +1349,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         flightToDo.RoutePlannerInputSnapshot.Set(loadedPlannerSnapshot, false)
         onComplete(loadedPlannerSnapshot)
       end
+      failPlannerInputLoad = function(reason)
+        onComplete(nil, reason)
+      end
       return true, {}
     end
     local staleReason = "Available quest #9001 was not in the planned route."
@@ -1202,15 +1363,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "Task Explorer opens before the map action")
     Harness.assertEqual(0, taskLoadCount, "opening Task Explorer does not load planner tasks")
     Harness.assertEqual("Load tasks", taskExplorerWindow.refreshButton.text)
-    Harness.assertEqual("Abandons: load tasks", taskExplorerWindow.abandonButton.text)
-    Harness.assertTrue(taskExplorerWindow.abandonButton.disabled)
+    Harness.assertNil(taskExplorerWindow.tabs.abandon,
+      "abandon recommendations no longer occupy a Settings tab control")
     Harness.assertTrue(taskExplorerWindow.allTasksRadio.checked,
-      "Target Goals starts with all tasks selected")
+      "Settings starts with all tasks selected")
     taskExplorerWindow.reachLevelRadio.scripts.OnClick()
     Harness.assertEqual(flightToDo.PlanTarget.REACH_LEVEL,
       targetOptions.planTarget.mode)
-    Harness.assertFalse(taskExplorerWindow.filterPanel.shown,
-      "manual source filters are hidden for reach-level planning")
+    Harness.assertTrue(taskExplorerWindow.filterPanel.shown,
+      "shared source filters remain editable for reach-level planning")
     taskExplorerWindow.allTasksRadio.scripts.OnClick()
     Harness.assertEqual(flightToDo.PlanTarget.ALL_TASKS,
       targetOptions.planTarget.mode)
@@ -1219,12 +1380,33 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     taskExplorerWindow.refreshButton.scripts.OnClick()
     Harness.assertEqual(1, taskLoadCount, "the Load tasks button builds one planner snapshot")
     Harness.assertEqual("Loading...", taskExplorerWindow.refreshButton.text)
-    Harness.assertEqual("Loading...", taskExplorerWindow.buildRouteButton.text)
-    Harness.assertTrue(taskExplorerWindow.buildRouteButton.disabled,
-      "route building stays disabled until async Target Goals loading completes")
-    Harness.assertStringContains(taskExplorerWindow.status.text, "Preparing Target Goals")
+    Harness.assertFalse(taskExplorerWindow.buildRouteButton.shown,
+      "route builds start from the Task List Path ordering, not this window")
+    Harness.assertStringContains(taskExplorerWindow.status.text, "Preparing planner inputs")
+    local originalDiagnostic = flightToDo.LogDiagnostic
+    local loadDiagnostics = {}
+    flightToDo.LogDiagnostic = function(source, message)
+      loadDiagnostics[#loadDiagnostics + 1] = { source = source, message = message }
+      return true
+    end
+    local detailedLoadError = "Quest provider initialization failed: "
+      .. string.rep("provider detail ", 25)
+    failPlannerInputLoad(detailedLoadError)
+    Harness.assertEqual("Could not load planner tasks. See /todotracker log.",
+      taskExplorerWindow.status.text)
+    Harness.assertEqual(taskExplorerWindow.status.text, taskExplorerWindow.empty.text)
+    Harness.assertEqual("Task Explorer load error", loadDiagnostics[1].source)
+    Harness.assertEqual(detailedLoadError, loadDiagnostics[1].message)
+    Harness.assertNil(taskExplorerWindow.status.text:find("provider detail", 1, true))
+    flightToDo.LogDiagnostic = originalDiagnostic
+    taskExplorerWindow.refreshButton.scripts.OnClick()
+    Harness.assertEqual(2, taskLoadCount, "retry starts a fresh planner snapshot")
     completePlannerInputLoad()
     Harness.assertEqual("Reload tasks", taskExplorerWindow.refreshButton.text)
+    Harness.assertNil(taskExplorerWindow.status.text:find("planner tasks", 1, true),
+      "the Quests tab omits the loaded-task summary")
+    Harness.assertNil(taskExplorerWindow.status.text:find("refreshed", 1, true),
+      "the Quests tab omits the refresh timestamp")
     Harness.assertFalse(taskExplorerWindow.columnHeader.shown,
       "the Quests tab does not display the planner task table")
     Harness.assertFalse(taskExplorerWindow.scroll.shown,
@@ -1250,10 +1432,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end,
     }
     local recommendationSnapshot = {
-      tasks = loadedPlannerSnapshot.tasks,
+      tasks = {
+        loadedPlannerSnapshot.tasks[1],
+        {
+          kind = "objective",
+          questID = 8102,
+          questTitle = "The Traveler's Handbook",
+          objectiveText = "Read the book",
+          points = loadedPlannerSnapshot.tasks[4].points,
+        },
+      },
       planningContext = {
-        allTasksTarget = true, settings = { areaSweepYards = 200 },
-        goalState = { activeQuests = { [9001] = true },
+        allTasksTarget = true, settings = { nearbyTaskRadiusYards = 200 },
+        goalState = { activeQuests = { [9001] = true, [8102] = true },
           questObjectives = { [9001] = { { current = 0, required = 5 } } } },
       },
     }
@@ -1261,17 +1452,26 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.GoalQuestDiscovery.ProjectAbandons = function(snapshot, recommendations)
       return snapshot, recommendations, {}
     end
+    flightToDo.RoutePlannerInputSnapshot.Set(recommendationSnapshot, false)
     Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
-    local header, recommendation
+    local abandonTabSelected, abandonTabError =
+      flightToDo.TaskExplorer.SelectTab("abandon")
+    Harness.assertFalse(abandonTabSelected,
+      "abandon recommendations open in their own window, not a Settings tab")
+    Harness.assertStringContains(abandonTabError, "opens from the Task List")
+    local abandonWindow = flightToDo.TaskExplorer.OpenAbandons()
+    Harness.assertTrue(abandonWindow:IsShown())
+    local recommendation
     for _, created in ipairs(createdFrames) do
-      if created.shown and created.text == "RECOMMENDED ABANDONS" then header = true end
-      if created.shown and created.text == "Quest giver: 20 yd from The Traveler's Handbook" then
-        recommendation = true
+      if created.shown and type(created.row) == "table"
+        and created.row.abandonQuestID == 9001 then
+        recommendation = created.row
       end
     end
-    Harness.assertTrue(header, "pre-build recommendations are rendered in Target Goals")
-    Harness.assertTrue(recommendation, "the matching pickup location and nearby task are shown")
-    Harness.assertEqual("Abandons: 1 suggested", taskExplorerWindow.abandonButton.text)
+    Harness.assertNotNil(recommendation,
+      "the dedicated pane shows the pickup and logged objective")
+    Harness.assertStringContains(recommendation.location,
+      "objective for The Traveler's Handbook")
     flightToDo.TaskExplorer.SelectTab("flight")
     Harness.assertTrue(taskExplorerWindow.flightMap.shown,
       "the Flight tab displays the continent map")
@@ -1346,20 +1546,22 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     taskExplorerWindow.questSearch:SetText("hidden search")
     taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
     taskExplorerWindow.scroll.scrollRange = 28
-    taskExplorerWindow.abandonButton.scripts.OnClick()
-    Harness.assertEqual("", taskExplorerWindow.questSearch:GetText())
-    Harness.assertEqual(28, taskExplorerWindow.scroll:GetVerticalScroll(),
-      "the abandon button scrolls to the recommendations within the scroll range")
+    flightToDo.TaskExplorer.SelectTab("skills")
+    abandonWindow = flightToDo.TaskExplorer.OpenAbandons()
+    Harness.assertEqual("hidden search", taskExplorerWindow.questSearch:GetText(),
+      "opening the pane does not discard the quest search")
+    Harness.assertEqual("skills", flightToDo.TaskExplorer.GetActiveSettingsTab(),
+      "opening the popout does not change the Settings tab")
     taskExplorerWindow.scroll.scrollRange = nil
-    local jumpHeader, jumpRecommendation
+    local jumpRecommendation
     for _, created in ipairs(createdFrames) do
-      if created.shown and created.text == "RECOMMENDED ABANDONS" then jumpHeader = true end
-      if created.shown and created.text == "Quest giver: 20 yd from The Traveler's Handbook" then
+      if created.shown and type(created.row) == "table"
+        and created.row.abandonQuestID == 9001 then
         jumpRecommendation = true
       end
     end
-    Harness.assertTrue(jumpHeader and jumpRecommendation,
-      "the jump exposes the recommendation even from another tab and with a search active")
+    Harness.assertTrue(jumpRecommendation,
+      "the shortcut opens the dedicated pane even from another tab")
     game.quests[9001] = { title = "Prepared quest" }
     game.quests[9002] = { title = "Another quest" }
     local selected, target, popupData, abandonCalls
@@ -1410,18 +1612,16 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertStringContains(taskExplorerWindow.status.text, "no longer in the quest log")
     game.quests[9001] = { title = "Prepared quest" }
     game.quests[9002] = nil
-    local withRecommendations = taskExplorerWindow.content.height
+    local withRecommendations = abandonWindow.content.height
     flightToDo.RoutePlannerInputSnapshot.staleReason = "Quest log changed."
     flightToDo.TaskExplorer.UpdateRouteStatus()
-    Harness.assertEqual("Abandons: reload tasks", taskExplorerWindow.abandonButton.text)
-    Harness.assertTrue(taskExplorerWindow.abandonButton.disabled)
-    Harness.assertEqual(withRecommendations - 84, taskExplorerWindow.content.height,
+    Harness.assertStringContains(abandonWindow.status.text, "Quest log changed.")
+    Harness.assertTrue(abandonWindow.content.height < withRecommendations,
       "stale recommendations are removed until tasks are reloaded")
     flightToDo.RoutePlannerInputSnapshot.staleReason = nil
     recommendationSnapshot.planningContext.goalState.questObjectives[9001][1].current = 1
     Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
-    Harness.assertEqual("Abandons: none", taskExplorerWindow.abandonButton.text)
-    taskExplorerWindow.abandonButton.scripts.OnClick()
+    abandonWindow = flightToDo.TaskExplorer.OpenAbandons()
     local noneShown
     for _, created in ipairs(createdFrames) do
       if created.shown and created.text == "No eligible nearby quests found." then noneShown = true end
@@ -1432,8 +1632,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       return nil, nil, "Quest starter locations are unavailable."
     end
     Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
-    Harness.assertEqual("Abandons: unavailable (warning)", taskExplorerWindow.abandonButton.text)
-    taskExplorerWindow.abandonButton.scripts.OnClick()
+    abandonWindow = flightToDo.TaskExplorer.OpenAbandons()
     local errorShown
     for _, created in ipairs(createdFrames) do
       if created.shown and created.text == "Quest starter locations are unavailable." then
@@ -1445,6 +1644,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     taskExplorerWindow.scroll:SetVerticalScroll(0)
     flightToDo.QuestieSources = previousSources
     flightToDo.GoalQuestDiscovery.ProjectAbandons = previousProjectAbandons
+    flightToDo.TaskExplorer.SelectTab("quests")
+    taskExplorerWindow.questSearch:SetText("")
+    taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
     Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(loadedPlannerSnapshot))
     local clickedTask
     local previousMenu = flightToDo.TaskContextMenu
@@ -1452,7 +1654,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       Open = function(owner, task, report)
         clickedTask = task
         Harness.assertEqual("function", type(report),
-          "Target Goals reports blacklist results in its own window")
+          "Settings reports blacklist results in the unified window")
       end,
     }
     local taskRow
@@ -1477,7 +1679,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         "Quest objective location resolved", "Enemy · Raven Hill Graveyard",
         "Conditional · quest #9100",
       }) do
-      Harness.assertTrue(shownValues[expected], "Target Goals displays " .. expected)
+      Harness.assertTrue(shownValues[expected], "Settings displays " .. expected)
     end
     local missingLocationIndex, locatedIndex
     for index, created in ipairs(createdFrames) do
@@ -1523,51 +1725,142 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(filterCheck ~= nil, "quest source filter is available")
     filterCheck:SetChecked(true)
     filterCheck.scripts.OnClick(filterCheck)
-    Harness.assertEqual(1, taskLoadCount,
+    Harness.assertEqual(2, taskLoadCount,
       "changing a source filter marks the loaded tasks dirty instead of reloading")
     Harness.assertStringContains(taskExplorerWindow.status.text, "Reload tasks")
     taskExplorerWindow.refreshButton.scripts.OnClick()
-    Harness.assertEqual(2, taskLoadCount, "Load tasks refreshes the changed options")
+    Harness.assertEqual(3, taskLoadCount, "Load tasks refreshes the changed options")
     completePlannerInputLoad()
     taskExplorerWindow.tabs.quests.scripts.OnClick()
-    Harness.assertEqual(2, taskLoadCount, "tab changes reuse the loaded planner snapshot")
+    Harness.assertEqual(3, taskLoadCount, "tab changes reuse the loaded planner snapshot")
     taskExplorerWindow.questSearch:SetText("prepared")
     taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
-    Harness.assertEqual(2, taskLoadCount, "searching filters the rendered snapshot")
+    Harness.assertEqual(3, taskLoadCount, "searching filters the rendered snapshot")
     taskExplorerWindow.questSearch:SetText("8102")
     taskExplorerWindow.questSearch.scripts.OnTextChanged(taskExplorerWindow.questSearch)
-    local bookPickupWasRendered, bookTurnInWasRendered = false, false
+    local questAcceptWasRendered, questTurnInWasRendered = false, false
     for _, created in ipairs(createdFrames) do
-      if created.text == "Pick up: The Traveler's Handbook" then
-        bookPickupWasRendered = true
+      if created.text == "Accept: The Traveler's Handbook" then
+        questAcceptWasRendered = true
       elseif created.text == "Turn in: The Traveler's Handbook" then
-        bookTurnInWasRendered = true
+        questTurnInWasRendered = true
       end
     end
-    Harness.assertTrue(bookPickupWasRendered and bookTurnInWasRendered,
-      "book quest IDs search pickup and turn-in tasks by OneForAll quest ID")
-    Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertTrue(questAcceptWasRendered and questTurnInWasRendered,
+      "ordinary quest IDs search accept and turn-in tasks")
     Harness.assertEqual("ROUTE OPTIONS", taskExplorerWindow.routingOptionsHeading.text)
-    Harness.assertStringContains(taskExplorerWindow.bestPlannerSummary.text,
-      "offline-tested route search")
     Harness.assertEqual("Quest item sources", taskExplorerWindow.itemSourceHeading.text)
-    Harness.assertEqual("all", taskExplorerWindow.itemSourceDropdown.selectedValue)
-    Harness.assertEqual("All sources (nearest)",
+    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.auctionHouse)
+    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.farming)
+    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.crafting)
+    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.vendor)
+    Harness.assertEqual("All sources",
       taskExplorerWindow.itemSourceDropdown.selectedLabel)
     Harness.assertEqual("Flight", taskExplorerWindow.tabs.flight.text)
     Harness.assertEqual("Quests", taskExplorerWindow.tabs.quests.text)
     Harness.assertEqual("Skills", taskExplorerWindow.tabs.skills.text)
+    Harness.assertEqual("Nav", taskExplorerWindow.tabs.nav.text)
     Harness.assertEqual("Route", taskExplorerWindow.tabs.route.text)
+    Harness.assertEqual("General", taskExplorerWindow.tabs.general.text)
+    Harness.assertEqual("Debug", taskExplorerWindow.tabs.debug.text)
+    Harness.assertEqual("Settings", taskExplorerWindow.title.text)
+    local function assertTargetGoalControlsShown(expectedShown, tabName)
+      for _, control in ipairs({
+          taskExplorerWindow.allTasksRadio,
+          taskExplorerWindow.reachLevelRadio,
+          taskExplorerWindow.targetLevelInput,
+          taskExplorerWindow.targetDescription,
+          taskExplorerWindow.editHint,
+        }) do
+        Harness.assertEqual(expectedShown, control.shown,
+          "Target Goal controls should match the Quests tab on " .. tabName)
+      end
+    end
+    taskExplorerWindow.tabs.general.scripts.OnClick()
+    assertTargetGoalControlsShown(false, "General")
+    Harness.assertTrue(taskExplorerWindow.generalSettingsPanel.shown,
+      "general preferences are available in the unified Settings window")
+    Harness.assertEqual(-84, taskExplorerWindow.generalSettingsPanel.anchors[1][5],
+      "general settings start directly below the tabs")
+    local outerGeneralHeading = false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "GENERAL SETTINGS" then outerGeneralHeading = true end
+    end
+    Harness.assertFalse(outerGeneralHeading,
+      "the General page does not repeat its tab title")
+    Harness.assertFalse(taskExplorerWindow.navSettingsPanel.shown)
+    Harness.assertFalse(taskExplorerWindow.debugSettingsPanel.shown)
+    Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
+      "quest-specific controls are hidden on the General tab")
+    taskExplorerWindow.tabs.nav.scripts.OnClick()
+    assertTargetGoalControlsShown(false, "Nav")
+    Harness.assertTrue(taskExplorerWindow.navSettingsPanel.shown,
+      "navigation settings have their own tab")
+    Harness.assertEqual("TOPLEFT", taskExplorerWindow.navSettingsPanel.anchors[1][1])
+    Harness.assertEqual(taskExplorerWindow,
+      taskExplorerWindow.navSettingsPanel.anchors[1][2])
+    Harness.assertEqual(-84, taskExplorerWindow.navSettingsPanel.anchors[1][5],
+      "the navigation section starts directly below the tabs")
+    local outerNavigationHeading = false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "NAVIGATION" then outerNavigationHeading = true end
+    end
+    Harness.assertFalse(outerNavigationHeading,
+      "the navigation page has no duplicate outer title")
+    Harness.assertFalse(taskExplorerWindow.generalSettingsPanel.shown)
+    taskExplorerWindow.tabs.debug.scripts.OnClick()
+    assertTargetGoalControlsShown(false, "Debug")
+    Harness.assertTrue(taskExplorerWindow.debugSettingsPanel.shown,
+      "debug settings have their own tab")
+    Harness.assertEqual(-84, taskExplorerWindow.debugSettingsPanel.anchors[1][5],
+      "debug settings start directly below the tabs")
+    local outerDebugHeading = false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "DEBUG" then outerDebugHeading = true end
+    end
+    Harness.assertFalse(outerDebugHeading,
+      "the Debug page does not repeat its tab title")
+    Harness.assertFalse(taskExplorerWindow.navSettingsPanel.shown)
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
+    assertTargetGoalControlsShown(true, "Quests")
+    Harness.assertTrue(taskExplorerWindow.questSettingsPanel.shown,
+      "quest task-time settings are shown alongside quest options")
+    local duplicateQuestHeading = false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "QUEST SETTINGS" then duplicateQuestHeading = true end
+    end
+    Harness.assertFalse(duplicateQuestHeading,
+      "quest task-time settings have no duplicate outer heading")
+    Harness.assertEqual(taskExplorerWindow.filterPanel,
+      taskExplorerWindow.questSettingsPanel.anchors[1][2],
+      "task-time settings follow the quest filters in the same column")
+    Harness.assertEqual("BOTTOMLEFT", taskExplorerWindow.refreshButton.anchors[1][1],
+      "the task reload control is in the page footer")
+    Harness.assertEqual(taskExplorerWindow,
+      taskExplorerWindow.refreshButton.anchors[1][2])
+    Harness.assertFalse(taskExplorerWindow.sourceNote.shown,
+      "the Quests tab hides the redundant loaded-source note")
+    Harness.assertFalse(taskExplorerWindow.debugSettingsPanel.shown)
     Harness.assertTrue(taskExplorerWindow.horizonLabel.shown,
       "quest level horizon is shown on the Quests tab")
     Harness.assertTrue(taskExplorerWindow.questXPFilterSlider.shown,
       "minimum quest XP is shown on the Quests tab")
+    Harness.assertTrue(taskExplorerWindow.questLogFilterCheck.shown,
+      "the accepted-quest filter scope is shown below the quest sliders")
+    Harness.assertFalse(taskExplorerWindow.questLogFilterCheck.checked,
+      "accepted quest-log filtering is off by default")
+    Harness.assertEqual("Also apply to current quest log",
+      taskExplorerWindow.questLogFilterCheck.label.text)
     taskExplorerWindow.tabs.flight.scripts.OnClick()
+    assertTargetGoalControlsShown(false, "Flight")
     Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
       "quest level horizon is hidden on the Flight tab")
     Harness.assertFalse(taskExplorerWindow.questXPFilterSlider.shown,
       "minimum quest XP is hidden on the Flight tab")
+    Harness.assertFalse(taskExplorerWindow.questLogFilterCheck.shown,
+      "the accepted-quest scope is hidden on the Flight tab")
     taskExplorerWindow.tabs.skills.scripts.OnClick()
+    assertTargetGoalControlsShown(false, "Skills")
     Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
       "quest level horizon is hidden on the Skills tab")
     taskExplorerWindow.tabs.quests.scripts.OnClick()
@@ -1596,34 +1889,60 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("BOTTOMRIGHT", scrollAnchor[1])
     Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
     taskExplorerWindow.tabs.route.scripts.OnClick()
+    assertTargetGoalControlsShown(false, "Route")
+    Harness.assertNil(taskExplorerWindow.routeButton,
+      "Settings has no duplicate Pause control")
+    Harness.assertTrue(taskExplorerWindow.routeSettingsPanel.shown,
+      "route settings have their own tab")
+    Harness.assertEqual("TOPLEFT", taskExplorerWindow.routeSettingsPanel.anchors[1][1])
+    Harness.assertEqual(taskExplorerWindow,
+      taskExplorerWindow.routeSettingsPanel.anchors[1][2])
+    Harness.assertEqual(470, taskExplorerWindow.routeSettingsPanel.anchors[1][4])
+    Harness.assertEqual(-84, taskExplorerWindow.routeSettingsPanel.anchors[1][5],
+      "the route section starts directly below the tabs")
+    local outerRouteHeading = false
+    for _, created in ipairs(createdFrames) do
+      if created.text == "ROUTE SETTINGS" then outerRouteHeading = true end
+    end
+    Harness.assertFalse(outerRouteHeading,
+      "the route page has no duplicate outer title")
+    Harness.assertFalse(taskExplorerWindow.questSettingsPanel.shown)
     Harness.assertTrue(taskExplorerWindow.routingOptionsPanel.shown,
       "route settings are shown on their own page")
     Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
       "quest level horizon is hidden on the Route tab")
     Harness.assertFalse(taskExplorerWindow.questXPFilterSlider.shown,
       "minimum quest XP is hidden on the Route tab")
+    Harness.assertFalse(taskExplorerWindow.questLogFilterCheck.shown,
+      "the accepted-quest scope is hidden on the Route tab")
     local routePanelAnchor = taskExplorerWindow.routingOptionsPanel.anchors[1]
     local routePanelRightAnchor = taskExplorerWindow.routingOptionsPanel.anchors[2]
     Harness.assertEqual(taskExplorerWindow, routePanelAnchor[2])
     Harness.assertEqual(taskExplorerWindow, routePanelRightAnchor[2])
-    Harness.assertTrue(taskExplorerWindow.buildRouteButton.shown,
-      "the build action is at the bottom of the Route page")
+    Harness.assertEqual(-500, routePanelRightAnchor[4],
+      "route planning controls leave room for Route settings")
+    Harness.assertEqual(470, taskExplorerWindow.routeSettingsPanel.anchors[1][4],
+      "route configuration is placed beside route-planning controls")
+    Harness.assertFalse(taskExplorerWindow.buildRouteButton.shown,
+      "the route control is hidden until a Path build starts")
+    Harness.assertTrue(taskExplorerWindow.improvePathToggle.shown,
+      "Auto-improve is available on the Route page")
+    Harness.assertEqual("Auto-improve", taskExplorerWindow.improvePathToggle.label.text)
+    Harness.assertTrue(taskExplorerWindow.improvePathToggle.label.width > 0)
+    Harness.assertEqual("LEFT", taskExplorerWindow.improvePathToggle.label.justifyH)
+    taskExplorerWindow.improvePathToggle:SetChecked(true)
+    taskExplorerWindow.improvePathToggle.scripts.OnClick(
+      taskExplorerWindow.improvePathToggle)
+    Harness.assertTrue(targetOptions.autoOptimize,
+      "Auto-improve enables ongoing route optimization")
+    taskExplorerWindow.improvePathToggle:SetChecked(false)
+    taskExplorerWindow.improvePathToggle.scripts.OnClick(
+      taskExplorerWindow.improvePathToggle)
+    Harness.assertFalse(targetOptions.autoOptimize,
+      "disabling Auto-improve preserves first-solution pause behavior")
     Harness.assertTrue(taskExplorerWindow.tabs.quests.shown)
     taskExplorerWindow.tabs.quests.scripts.OnClick()
     Harness.assertFalse(taskExplorerWindow.routingOptionsPanel.shown)
-    local routeBuildCount = 0
-    local routeBuildSnapshot
-    local originalBuildRoute = flightToDo.RouteAnalysis.BuildRoute
-    flightToDo.RouteAnalysis.BuildRoute = function(snapshot)
-      routeBuildCount = routeBuildCount + 1
-      routeBuildSnapshot = snapshot
-      return true
-    end
-    taskExplorerWindow.buildRouteButton.scripts.OnClick()
-    Harness.assertEqual(1, routeBuildCount)
-    Harness.assertEqual(loadedPlannerSnapshot, routeBuildSnapshot,
-      "Build route receives the exact Target Goals snapshot")
-    flightToDo.RouteAnalysis.BuildRoute = originalBuildRoute
     local originalGetBuildState = flightToDo.RouteAnalysis.GetBuildState
     local originalPauseBuild = flightToDo.RouteAnalysis.PauseBuild
     local originalResumeBuild = flightToDo.RouteAnalysis.ResumeBuild
@@ -1647,31 +1966,38 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       buildState.paused = false
       return true
     end
+    taskExplorerWindow.tabs.route.scripts.OnClick()
     flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertTrue(taskExplorerWindow.buildRouteButton.shown,
+      "the active Path build can be controlled from Route settings")
     Harness.assertEqual("Pause", taskExplorerWindow.buildRouteButton.text)
     Harness.assertTrue(taskExplorerWindow.refreshButton.disabled,
       "loaded tasks cannot be refreshed during a build")
     Harness.assertFalse(filterCheck.disabled,
-      "Target Goals filters remain editable during a build")
+      "Settings filters remain editable during a build")
     Harness.assertFalse(taskExplorerWindow.allTasksRadio.disabled,
       "Target Goal modes remain editable during a build")
     taskExplorerWindow.buildRouteButton.scripts.OnClick()
     Harness.assertEqual(1, pauseCount)
     flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertTrue(taskExplorerWindow.buildRouteButton.shown,
+      "Resume remains available while the search is paused")
     Harness.assertEqual("Resume", taskExplorerWindow.buildRouteButton.text)
     taskExplorerWindow.buildRouteButton.scripts.OnClick()
     Harness.assertEqual(1, resumeCount)
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
     filterCheck:SetChecked(false)
     filterCheck.scripts.OnClick(filterCheck)
     Harness.assertEqual(1, cancelCount,
       "changing a filter requests cancellation without restarting the build")
+    taskExplorerWindow.tabs.route.scripts.OnClick()
+    flightToDo.TaskExplorer.UpdateRouteStatus()
     Harness.assertEqual("Stopping...", taskExplorerWindow.buildRouteButton.text)
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
     taskExplorerWindow.reachLevelRadio.scripts.OnClick()
     Harness.assertEqual(flightToDo.PlanTarget.REACH_LEVEL,
       targetOptions.planTarget.mode,
       "Target Goal mode remains editable while cancellation is pending")
-    Harness.assertEqual(1, routeBuildCount,
-      "planning edits do not automatically start another route build")
     Harness.assertFalse(taskExplorerWindow.targetLevelInput.disabled,
       "the level target remains editable during a build")
     buildState = { active = true, paused = true }
@@ -1687,7 +2013,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     taskExplorerWindow.refreshButton.scripts.OnClick()
     Harness.assertEqual(cancelsBeforePausedReload + 1, cancelCount,
       "reloading tasks stops the paused build that used the old tasks")
-    Harness.assertEqual(3, taskLoadCount, "the paused reload loads tasks")
+    Harness.assertEqual(4, taskLoadCount, "the paused reload loads tasks")
     completePlannerInputLoad()
     flightToDo.TaskExplorer.MarkPlannerInputsDirty()
     flightToDo.RouteAnalysis.GetBuildState = originalGetBuildState
@@ -1696,13 +2022,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.RouteAnalysis.CancelBuildForSettingsChange = originalCancelBuild
     Harness.assertTrue(flightToDo.RouteStaleness.Clear())
     flightToDo.TaskExplorer.UpdateRouteStatus()
-    Harness.assertEqual("Reload + build", taskExplorerWindow.buildRouteButton.text)
+    Harness.assertFalse(taskExplorerWindow.buildRouteButton.shown,
+      "idle route controls stay hidden")
     Harness.assertStringContains(taskExplorerWindow.status.text, "Reload tasks")
     taskExplorerWindow.refreshButton.scripts.OnClick()
-    Harness.assertEqual(4, taskLoadCount,
-      "the edited Target Goals can be reloaded after the build stops")
+    Harness.assertEqual(5, taskLoadCount,
+      "the edited planning inputs can be reloaded after the build stops")
     completePlannerInputLoad()
-    Harness.assertEqual("Build route", taskExplorerWindow.buildRouteButton.text)
     Harness.assertFalse(taskExplorerWindow.status.text:find(staleReason, 1, true) ~= nil)
     local openedWithExplorer, explorerMapWarning =
       flightToDo.TaskExplorer.ShowPointOnMap(1414, 0.3, 0.7)
@@ -1753,7 +2079,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       Harness.assertNil(topRows[key], "scrolling rebinds rows to later tasks: " .. key)
     end
     -- Route updates while the explorer is hidden defer row building to the
-    -- next show instead of rebuilding rows nobody can see.
+    -- next show instead of rebuilding rows nobody can see. Auxiliary windows
+    -- must be hidden too for this to be a fully hidden explorer.
+    abandonWindow:Hide()
     taskExplorerWindow:Hide()
     local shorterTasks = {}
     for index = 1, 100 do shorterTasks[index] = bulkTasks[index] end
@@ -1764,12 +2092,61 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.TaskExplorer.SelectTab("quests")
     Harness.assertEqual(100 * 42, taskExplorerWindow.content.height,
       "showing the explorer builds the deferred rows")
+    local taskListReloads = 0
+    flightToDo._taskListMode = true
+    flightToDo._taskListPathActive = false
+    flightToDo.LoadTaskList = function()
+      taskListReloads = taskListReloads + 1
+      return true
+    end
+    taskExplorerWindow.questLogFilterCheck:SetChecked(true)
+    taskExplorerWindow.questLogFilterCheck.scripts.OnClick(
+      taskExplorerWindow.questLogFilterCheck)
+    Harness.assertEqual(1, taskListReloads,
+      "changing quest filter scope reloads the current task list automatically")
+    Harness.assertFalse(flightToDo._taskListPathActive,
+      "reloading task-list inputs does not start a Path build")
+    flightToDo.RoutePlannerInputSnapshot.Set(loadedPlannerSnapshot, false)
+    flightToDo.TaskExplorer.UsePlannerInputSnapshot(loadedPlannerSnapshot)
+    Harness.assertNil(taskExplorerWindow.status.text:find(
+      "Existing route needs rebuilding", 1, true),
+      "a stale route does not appear as a task-list reload error")
+    local itemSourceDropdown = taskExplorerWindow.itemSourceDropdown
+    activeDropdownInitialization = itemSourceDropdown
+    dropdownInitializers[itemSourceDropdown](itemSourceDropdown, 1)
+    activeDropdownInitialization = nil
+    local itemSourceOptions = {}
+    for _, info in ipairs(dropdownButtons[itemSourceDropdown] or {}) do
+      itemSourceOptions[info.value] = info
+      Harness.assertTrue(info.isNotRadio and info.keepShownOnClick,
+        "each item source is an independent checkbox")
+    end
+    Harness.assertEqual(4, #dropdownButtons[itemSourceDropdown])
+    for _, sourceID in ipairs({ "auctionHouse", "farming", "crafting", "vendor" }) do
+      Harness.assertTrue(itemSourceOptions[sourceID].checked(),
+        sourceID .. " is enabled by default")
+    end
+    itemSourceOptions.auctionHouse.func()
+    itemSourceOptions.vendor.func()
+    Harness.assertFalse(targetOptions.questObjectiveSources.auctionHouse)
+    Harness.assertTrue(targetOptions.questObjectiveSources.farming)
+    Harness.assertTrue(targetOptions.questObjectiveSources.crafting)
+    Harness.assertFalse(targetOptions.questObjectiveSources.vendor)
+    Harness.assertEqual("Mob, Craft", itemSourceDropdown.selectedLabel)
+    Harness.assertEqual(3, taskListReloads,
+      "source checkbox changes mark task-list inputs dirty")
+    flightToDo.LoadTaskList = oldLoadTaskList
+    flightToDo._taskListMode = oldTaskListMode
+    flightToDo._taskListPathActive = oldTaskListPathActive
     flightToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot =
       oldBeginBuildPlannerInputSnapshot
     flightToDo.RouteAnalysis.GetTargetGoalOptions = oldGetTargetGoalOptions
     flightToDo.RouteAnalysis.SetPlanTarget = oldSetPlanTarget
     flightToDo.RouteAnalysis.SetPlanningHorizonLevels =
       oldSetPlanningHorizonLevels
+    flightToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog =
+      oldSetApplyQuestFiltersToQuestLog
+    flightToDo.RouteAnalysis.SetQuestItemSources = oldSetQuestItemSources
     flightToDo.RouteAnalysis.SetAutoOptimize = oldSetAutoOptimize
     flightToDo.GoalFilters = oldGoalFilters
   end)
@@ -1783,7 +2160,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "RouteBuildLifecycle.lua",
       "RouteRefreshCoordinator.lua",
       "QuestieSources.lua",
-      "BookSources.lua",
     }) do
       loadAddonChunk(fileName, captureToDo)
     end
@@ -1951,7 +2327,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       includeDungeons = true,
       bookQuests = false,
       classSkills = false,
-      flightPathsUndiscovered = false,
     }
     local goalSnapshot, goalError = ToDo.TaskDiscovery.GetAvailableGoals(sources, filters)
     Harness.assertTrue(type(goalSnapshot) == "table", goalError)

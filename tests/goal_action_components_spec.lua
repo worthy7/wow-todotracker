@@ -447,9 +447,9 @@ return function(Harness, ToDo)
 
   Harness.test("task levels do not gate actions but true requirements still do", function()
     local stop = {
-      kind = "bookPickup",
-      routeKey = "book-pickup:500",
-      bookItemID = 500,
+      kind = "availableQuest",
+      questID = 500,
+      routeKey = "quest-accept:500",
       taskLevel = 60,
       requiredPlayerLevel = 60,
       noLocation = true,

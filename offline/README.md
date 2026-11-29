@@ -72,10 +72,60 @@ The in-game `settings.autoOptimize` checkbox is a live build scheduling policy,
 not another search algorithm. Headless builds continue normally regardless of
 that preference; use the plan job's pause/resume endpoints for offline control.
 
+## Resumable Northshire quest route
+
+The separate CLI profile builds an all-quest route for a fresh level-1 Human
+Hunter using the Elwynn position from the `lvl1human` seed. It searches
+Questie-effective quest levels in ascending tiers. Questie `questLevel = -1`
+records scale with the simulated player level, bounded by `requiredLevel`;
+genuinely missing levels are deferred until known tiers are complete. Nearby
+hostile-NPC levels are not substituted as quest levels.
+It treats `nextQuestInChain` as a predecessor gate
+for this all-task route so a successor cannot make its predecessor unavailable.
+It ignores Questie's `requiredMaxLevel` metadata as a hard availability gate;
+minimum player levels, prerequisites, and strict quest-level tiers still apply.
+The active tier is chosen from required tasks currently actionable under the
+simulated quest-availability and prerequisite gates, so an unavailable
+lower-level task does not block an actionable higher-level task.
+It excludes class-skill and flight-path tasks, and
+optimizes travel only (activity-time estimates remain visible but have zero
+search weight). For planning only, every baked taxi hub is treated as usable;
+the character's saved flight-path state is not changed, so the real character
+still needs to unlock those paths. This is an optimistic model, not an
+in-game-ready route without that initial unlock detour.
+
+Run the job from the repository root:
+
+```powershell
+lua offline\quest_route.lua run
+lua offline\quest_route.lua status
+lua offline\quest_route.lua stop
+lua offline\quest_route.lua resume
+lua offline\quest_route.lua reset
+```
+
+`run` (also the default command) loads the saved state and best route when
+present, otherwise it creates the fresh seed. `stop` writes a cooperative
+signal for the running process; issue it from another terminal. `resume`
+restarts search from the saved incumbent rather than serializing the DFS
+frontier. `reset` removes the saved job so the next run starts fresh. Every
+improved route is written to `quest_route_job.json`; while the local web server
+is running, read it at `/quest_route.html` (also linked from the scenario
+explorer). A budget-limited or stopped route is explicitly labeled as best
+found, not proven optimal. Transient Windows file-sharing locks while the
+viewer reads the job are retried briefly; persistent write errors still fail
+explicitly.
+
+The profile uses Hunter for class-specific quest eligibility and disables
+class-skill tasks. Class restrictions are applied when the Questie-backed
+planner data exposes them.
+
 Plan jobs also accept `searchAlgorithm` (`depthFirst`, `aStar`, or `dijkstra`),
 `searchOrder` (`nearest` or `input`), `seedWithGreedy`,
 `readyQuestDelayPenaltyWeight` (0 through 1), and
-`minimumImprovementSeconds`. The ready-quest delay penalty affects candidate
+`minimumImprovementSeconds`. A bounded service-level diagnostic can set
+`maxExpansions` without enabling `captureSearchTree`; capturing the tree is
+optional and can add memory overhead. The ready-quest delay penalty affects candidate
 ranking only; it never changes route-time estimates. A nonzero minimum
 improvement can prune a slightly better route and therefore does not prove
 optimality.
@@ -112,11 +162,11 @@ included separately. Click a marker
 for its quest, source, UI-map coordinates, quest level and minimum player
 level. Hover and selection show how each location was derived: QuestieDB's
 NPC or object, item and its NPC drop, object drop, vendor or container chain,
-event/extra-objective coordinates, or OneForAll book coordinates. These are
+or event/extra-objective coordinates. These are
 catalog sources, not confirmation that the source is currently available.
 The **Pickup sources** checkboxes filter individual pickup locations: NPC quest
 givers, mob-drop items, object quest givers, object-drop items, vendor items,
-library books, and other/unknown sources. Items obtained via containers are
+and other/unknown sources. Items obtained via containers are
 classified by the container's mob, object or vendor source. The main Pickup
 checkbox still hides all pickups; turn-ins and objectives are unaffected.
 NPC quest-giver markers are not checked for friendliness to the character.
@@ -144,6 +194,52 @@ local master catalogs and can take time; broad ranges can produce large
 responses.
 World-map JSON is sent in chunks to avoid holding the entire large response
 in the server's memory at once.
+
+## Quest route boundary analysis
+
+The offline world map's **Outside → inside route steps** panel computes
+outside-to-inside transitions from the selected per-quest itineraries. Switch
+to **Cursor: center** to preview the radius circle under the pointer, then click
+the map to set or reposition its center. The center cursor stays active until
+switched back to **Cursor: map**; Escape also exits it. Dragging still pans.
+Adjust the radius with the slider; zoom in to see small radii clearly at
+world scale. Results show the quest ID and level, the
+immediately preceding outside pickup/objective, and the inside objective or
+hand-in. A quest must start outside the circle; every later outside-to-inside
+stage transition gets a row. This is based on the currently loaded quest-level
+range and selected catalog itinerary, not all possible objective-source
+alternatives or character-specific availability. The map draws an arrowed line
+from each outside step to the adjacent step that enters the circle, when both
+locations are on the currently displayed world map. Arrow colors use five-level
+bins relative to the lowest quest level in the current result set; unknown
+levels use gray.
+
+The same calculation is available from the command line. The center uses the
+world-map normalized coordinates (`x` and `y`, each from 0 to 1) displayed by
+the map panel after choosing a center. The map and CLI list both entries into
+and exits from the circle, with arrows showing the quest-step direction;
+routes that stay inside or outside are omitted:
+
+```powershell
+node offline\route_crossings_cli.js offline\route_data.json Azeroth 0.458000 0.699000 100
+```
+
+Replace the example world, coordinates, radius, and catalog path with the
+desired values. The CLI prints a Markdown table of all boundary crossings.
+Use `-` instead of a catalog path to read catalog JSON from standard input.
+The calculation is shared by the browser and CLI in
+[route_crossings.js](route_crossings.js).
+
+The world map also builds a directed zone-transition graph and a quest list
+from the currently loaded level range. Each adjacent zone change in a mapped
+quest itinerary is an arrow labeled by quest on hover; edge color is a quest
+level gradient. The accompanying list is sorted by quest level and can be
+downloaded as CSV. Elwynn Forest is marked as the Northshire level-1 Human
+start from the `lvl1human` seed used by [quest_route.lua](quest_route.lua).
+This is a catalog relationship view: it does not apply prerequisites, faction
+or character eligibility, and it does not prove a route is playable. Quests
+without mapped itineraries cannot contribute edges; map names use the loaded
+MapWise locale where available.
 
 To export character-independent data for an external route solver, run:
 
@@ -194,12 +290,11 @@ It allows quest levels `N` and `N+1` during rolling level `N`, then advances
 the window after no level-`N` tasks remain. It ignores character state and
 enforces logical-action ordering and exported quest-chain prerequisites.
 Alternative pickup and turn-in source rows become one action with several
-candidate locations; objective rows use stable objective keys, and OneForAll
-book locations are merged into their matching book objective rather than
-treated as quest pickups. Quest-log capacity is exported from the live model
-and enforced for the empty-log template. When capacity is tight, ready turn-ins
-are preferred; if no routeable turn-in can free a slot, the trace records a
-deferred-pickup recommendation and never inserts an automatic abandonment.
+candidate locations; objective rows use stable QuestieDB objective keys.
+Quest-log capacity is exported from the live model and enforced for the
+empty-log template. When capacity is tight, ready turn-ins are preferred; if
+no routeable turn-in can free a slot, the trace records a deferred-pickup
+recommendation and never inserts an automatic abandonment.
 
 The solver considers every candidate location for each logical action and uses
 baked walking ratios and exported flight, ship, and tram edges for network
@@ -281,7 +376,7 @@ walking-network edges; the selected location may differ from the hovered
 spawn. These estimates are not the character-specific planner route.
 
 Hover and selection details group visible markers by NPC, enemy objective,
-object, event or book location. Direct pickup, turn-in and objective quests
+object or event location. Direct pickup, turn-in and objective quests
 appear under the entity; item drops or vendor goods follow, each with its
 associated quests. Known direct NPC drop rates and container chains are shown
 when available. NPC labels describe their role in the quest data, not confirmed
@@ -303,10 +398,10 @@ therefore still include unidentified PvP quests. These map filters do not
 change the planner, whose PvP setting is independent. Faction, class,
 prerequisites, completion and current event restrictions are not evaluated.
 It shows QuestieDB pickup and turn-in sources and mapped objective
-sources (including item drops, vendors and event coordinates), plus library
-book locations from OneForAll when installed. Books without a QuestieDB quest
-level appear only when unknown/dynamic levels are included. Definitions
-without usable locations cannot be drawn. Dungeon interiors and other
+sources (including item drops, vendors and event coordinates). Optional
+OneForAll library-book markers are static map points only; they do not add
+planner tasks or replace QuestieDB quest objectives. Definitions without
+usable locations cannot be drawn. Dungeon interiors and other
 unsupported or absent coordinates can be missing. Flight discoveries, class
 skills and other character-specific activities are not included. The displayed
 missing count counts source groups without mapped points, not individual
@@ -350,12 +445,16 @@ Pickups without a recorded acquisition location are skipped rather than listed
 as mapping failures. Questie's automatic blacklist also excludes new pickups
 independently of the PvP filter. Quests already in the log can still contribute
 their objectives and turn-ins when those can be planned.
-Before optimization, the planner prepares quest locations and stages for
+The minimum quest XP rate applies to available quests; the planning horizon
+also covers their future stages. By default, neither filter applies to quests
+currently in the log; `applyQuestFiltersToQuestLog` extends both filters to
+those quests. Before optimization, the planner prepares quest locations and stages for
 potential unlocks within the planning horizon. Records with both level fields
 set to zero and explicitly empty finisher and objective lists are skipped as
 new pickups, without hiding quests already in the log. Search still checks eligibility
-against each simulated state. Unknown quest levels are excluded and reported
-once with their quest IDs under **Diagnostics**.
+against each simulated state. Questie `questLevel = -1` records use the effective
+simulated player level, bounded by `requiredLevel`; genuinely unknown quest levels
+are excluded and reported once with their quest IDs under **Diagnostics**.
 
 In **Complete all tasks** mode, the task-source checkboxes control goal
 discovery, available actions, action application, and optimization using the

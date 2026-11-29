@@ -2,6 +2,19 @@ return function(Harness, ToDo, loadAddonChunk)
   loadAddonChunk("TaskGoalCatalog.lua", ToDo)
   loadAddonChunk("TaskGoalReconciler.lua", ToDo)
 
+  Harness.test("Questie scaling levels follow the simulated player level", function()
+    local effectiveLevel = ToDo.QuestieData.EffectiveQuestLevel
+    Harness.assertEqual(1,
+      effectiveLevel({ questLevel = -1, requiredLevel = 1 }, 1))
+    Harness.assertEqual(50,
+      effectiveLevel({ questLevel = -1, requiredLevel = 1 }, 50))
+    Harness.assertEqual(40,
+      effectiveLevel({ questLevel = -1, requiredLevel = 40 }, 20))
+    Harness.assertEqual(30,
+      effectiveLevel({ questLevel = 30, requiredLevel = 1 }, 50))
+    Harness.assertNil(effectiveLevel({ questLevel = -1, requiredLevel = 1 }))
+  end)
+
   Harness.test("Quest goal filters run before task reconciliation", function()
     local provider = ToDo.QuestAvailability.New({
       GetQuestIDs = function() return { 601, 602, 603 } end,

@@ -18,13 +18,9 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(1, changes[3].delta)
   end)
 
-  Harness.test("bag and item-push descriptions reflect focused source detection", function()
-    Harness.assertEqual("Bag contents changed; route refresh uses quest and book events",
+  Harness.test("bag descriptions reflect inventory-backed objective progress", function()
+    Harness.assertEqual("Bag contents changed; inventory progress reconciled",
       diagnostics.DescribeAction("BAG_UPDATE_DELAYED"))
-    Harness.assertEqual("A needed library book was added",
-      diagnostics.DescribeAction("ITEM_PUSH", true))
-    Harness.assertEqual("The pushed item is not a needed library book",
-      diagnostics.DescribeAction("ITEM_PUSH", false))
   end)
 
   Harness.test("route build start records its trigger, mode, and refreshed sources", function()
@@ -50,9 +46,6 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(
       "Combat ended; resuming any queued route build",
       diagnostics.DescribeAction("PLAYER_REGEN_ENABLED"))
-    Harness.assertFalse(diagnostics.ShouldTraceEvent("ITEM_PUSH", false))
-    Harness.assertFalse(diagnostics.ShouldTraceEvent("ITEM_PUSH", nil))
-    Harness.assertTrue(diagnostics.ShouldTraceEvent("ITEM_PUSH", false, true))
     Harness.assertTrue(diagnostics.ShouldTraceEvent("BAG_UPDATE_DELAYED", false))
   end)
 
@@ -71,9 +64,11 @@ return function(Harness, loadAddonChunk)
       action = "Inventory delta: gained 1 x item #7001",
       sources = { "questObjectives" },
       route = "changed",
+      taskListRefresh = true,
+      phases = { questState = 2, questReconcile = 3 },
       sourceTimings = {
         questObjectives = { ms = 3.5, refreshed = true },
-        books = { ms = 0.4, refreshed = false },
+        availableQuests = { ms = 0.4, refreshed = false },
       },
       timings = {
         event = 1.2,
@@ -90,9 +85,12 @@ return function(Harness, loadAddonChunk)
     Harness.assertStringContains(line, "Event=BAG_UPDATE_DELAYED")
     Harness.assertStringContains(line, "Refresh=questObjectives")
     Harness.assertStringContains(line, "Route=changed")
+    Harness.assertStringContains(line, "TaskList=refresh scheduled")
     Harness.assertStringContains(line, "questObjectives=3.5ms(refresh)")
-    Harness.assertStringContains(line, "books=0.4ms(cache)")
-    Harness.assertStringContains(line, "event=1.2 wait=10.0")
+    Harness.assertStringContains(line, "availableQuests=0.4ms(cache)")
+    Harness.assertStringContains(line, "handler=1.2 (render=0.0)")
+    Harness.assertStringContains(line, "phases={questReconcile=3.0ms,questState=2.0ms}")
+    Harness.assertStringContains(line, "wait=10.0")
     Harness.assertStringContains(line, "build=10.1 total=21.3")
   end)
 end

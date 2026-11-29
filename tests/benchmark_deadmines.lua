@@ -5,9 +5,10 @@
 --   level: reach level 23. Skipping The Deadmines is fine; the score is the
 --     estimated time of the best route found.
 --   all: every task within a 22-level horizon. The best route must turn in
---     every Deadmines quest; the score is again its estimated time.
+--     every Deadmines quest in one Deadmines visit; the score is again its
+--     estimated time.
 -- Deadmines entries are reported for both goals. Passes when both searches
--- find a route and the all-tasks route completes The Deadmines.
+-- find a route and the all-tasks route completes The Deadmines in one entry.
 local expansionBudget = tonumber(arg[1]) or 2000
 local cpuBudget = tonumber(arg[2]) or 120
 local DEADMINES_QUESTS = { 166, 167, 168, 214, 373, 2040, 92753 }
@@ -92,7 +93,8 @@ for _, goal in ipairs({
     print(string.format("FAIL %s: no route within %d nodes / %.0f CPU seconds",
       goal.name, expansionBudget, cpuBudget))
   else
-    local passed = goal.name ~= "all" or #goal.best.missing == 0
+    local passed = goal.name ~= "all"
+      or (#goal.best.missing == 0 and goal.best.entries == 1)
     ok = ok and passed
     print(string.format("%s %s searched nodes=%s cpu=%.2fs", passed and "PASS" or "FAIL",
       goal.name, tostring(goal.expanded), goal.cpu))

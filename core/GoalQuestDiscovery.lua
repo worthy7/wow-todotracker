@@ -14,6 +14,19 @@ local function lookup(values, id)
   return value
 end
 
+local function questLevelFromRecord(quest, playerLevel)
+  local rawLevel = tonumber(type(quest) == "table"
+    and (quest.questLevel or quest.level))
+  if rawLevel == -1 then
+    local questieData = ToDo.QuestieData
+    local level = type(questieData) == "table"
+      and type(questieData.EffectiveQuestLevel) == "function"
+      and questieData.EffectiveQuestLevel(quest, playerLevel)
+    return tonumber(level), true
+  end
+  return rawLevel, false
+end
+
 -- Child quests a parent requires. Questie-hidden children are never shown in
 -- game and are not treated as requirements of their parent.
 function Discovery.RequiredChildQuestIDs(provider, parent)
@@ -388,15 +401,23 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
   end
   local missingWindowQuestLevels = {}
   local routeQuestLevels = {}
+  local routeQuestLevelDynamic = {}
   local discoveryQuestLevels = {}
+  local discoveryQuestLevelDynamic = {}
   local knownQuestIDs = {}
   for _, stop in ipairs(routeStops or {}) do
     local questID = stop.kind == "availableQuest" and tonumber(stop.questID)
     local questLevel = tonumber(stop.questLevel)
+    local dynamic = stop.questLevelDynamic == true or questLevel == -1
     if questID then knownQuestIDs[questID] = true end
+    if questID and dynamic then
+      local quest = provider:GetQuest(questID)
+      questLevel = questLevelFromRecord(quest, goalState.level)
+    end
     if questID and Number(questLevel) and questLevel == math.floor(questLevel)
       and questLevel >= 0 and questLevel <= 60 then
       routeQuestLevels[questID] = questLevel
+      routeQuestLevelDynamic[questID] = dynamic
     end
   end
   local function compactAvailability(snapshot)
@@ -432,20 +453,31 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
         and (records[questID] or records[tostring(questID)])
         or provider:GetQuest(questID)
       local questLevel = routeQuestLevels[questID]
-        or tonumber(type(quest) == "table" and (quest.questLevel or quest.level))
+      local questLevelDynamic = routeQuestLevelDynamic[questID] == true
+      if questLevel == nil then
+        questLevel, questLevelDynamic = questLevelFromRecord(quest, goalState.level)
+      end
       if requiredChildQuestIDs[questID] and type(quest) == "table" then
         local parentQuestID = tonumber(quest.parentQuest)
         local parent = parentQuestID and provider:GetQuest(parentQuestID)
-        questLevel = routeQuestLevels[parentQuestID]
-          or tonumber(type(parent) == "table" and (parent.questLevel or parent.level))
-          or questLevel
-          or tonumber(type(parent) == "table" and parent.requiredLevel)
+        local parentQuestLevel = routeQuestLevels[parentQuestID]
+        local parentLevelDynamic = routeQuestLevelDynamic[parentQuestID] == true
+        if parentQuestLevel == nil then
+          parentQuestLevel, parentLevelDynamic =
+            questLevelFromRecord(parent, goalState.level)
+        end
+        if parentQuestLevel ~= nil then
+          questLevel, questLevelDynamic = parentQuestLevel, parentLevelDynamic
+        elseif questLevel == nil then
+          questLevel = tonumber(type(parent) == "table" and parent.requiredLevel)
+        end
       end
       local withinWindow = ToDo.RouteConstraints.WithinPlanningWindow(questLevel, planningMaxQuestLevel)
       if withinWindow == nil then
         missingWindowQuestLevels[questID] = true
       elseif withinWindow then
         discoveryQuestLevels[questID] = questLevel
+        discoveryQuestLevelDynamic[questID] = questLevelDynamic
         local requiredLevel = tonumber(type(quest) == "table" and quest.requiredLevel)
         discoveryQuests[#discoveryQuests + 1] = {
           id = questID,
@@ -491,9 +523,11 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
       if stageWarning then warning = warning and (warning .. " " .. stageWarning) or stageWarning end
       for _, stop in ipairs(plannedStops) do
         local questID = tonumber(stop.questID)
-        if questID and requiredChildQuestIDs[questID]
-          and discoveryQuestLevels[questID] ~= nil then
+        if questID and discoveryQuestLevels[questID] ~= nil then
           stop.questLevel = discoveryQuestLevels[questID]
+          if discoveryQuestLevelDynamic[questID] then
+            stop.questLevelDynamic = true
+          end
         end
       end
       local filtered, excluded, filterError =
@@ -505,12 +539,6 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
           missingWindowQuestLevels[questID] = true
         end
       end
-      local dungeonEntries = {}
-      for _, stop in ipairs(filtered) do
-        if stop.kind == "dungeonEntry" and stop.routeKey then
-          dungeonEntries[stop.routeKey] = stop
-        end
-      end
       for _, stop in ipairs(filtered) do
         local questID = tonumber(stop.questID)
         if questID then
@@ -519,14 +547,6 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
           end
           local bucket = preparedStops[questID] or {}
           preparedStops[questID] = bucket
-          -- A shared dungeon entrance must be present even if its owning quest is locked.
-          for _, key in ipairs(stop.requiredStopKeys or {}) do
-            local entrance = dungeonEntries[key]
-            if entrance and tonumber(entrance.questID) ~= questID and not bucket[key] then
-              bucket[key] = true
-              bucket[#bucket + 1] = entrance
-            end
-          end
           bucket[#bucket + 1] = stop
         end
       end

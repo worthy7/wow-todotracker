@@ -114,8 +114,15 @@ At Auberdine, the live snapshot returned 19 Kalimdor taxi nodes. The user
 confirmed Rut'theran Village (node 27) and Thalanaar (node 31) were not
 unlocked; both reported `Unreachable`. The same snapshot contained one
 `Current`, four `Reachable`, and fourteen `Unreachable` rows. The user also
-confirmed long-distance flights can route through undiscovered intermediate
-stops. This matches the documented [Patch 6.1 flight-path improvement](https://warcraft.wiki.gg/wiki/Flight_path#Patch_changes).
+confirmed that a destination on the continent can be selected directly from a
+flight master, without selecting each intermediate route node; long-distance
+flights can pass through undiscovered intermediate stops. This matches the
+documented [Patch 6.1 flight-path improvement](https://warcraft.wiki.gg/wiki/Flight_path#Patch_changes).
+The travel-time model reflects this by treating connected same-continent
+MapWise flight segments as one direct flight between known endpoints. It sums
+the segment ride times and charges one boarding wait; intermediate nodes do
+not need to be discovered. This is an estimate based on MapWise durations, not
+a live direct-flight ETA.
 
 For the tested WoW Forever client/build, classify captured `Current` or
 `Reachable` rows as discovered and `Unreachable` rows as undiscovered.
@@ -182,9 +189,13 @@ metadata enrichment only: it never adds nodes, changes captured positions, or
 uses the map query as flight-path evidence.
 
 This is not yet a complete MapWise removal: the travel-time model still uses
-MapWise flight edges and durations. Native route-segment APIs have been
-captured by FakeWoW tests, but production route capture and integration into
-that model are still needed before flight selection can be fully native.
+MapWise flight edges and durations. Same-continent connected segments are
+aggregated between known endpoints, with their ride times summed and one
+boarding wait; intermediate nodes do not have to be discovered. This remains
+a model estimate, not a native direct-flight ETA. Native route-segment APIs
+have been captured by FakeWoW tests, but production route capture and
+integration into that model are still needed before flight selection can be
+fully native.
 
 ## References
 

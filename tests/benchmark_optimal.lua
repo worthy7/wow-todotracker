@@ -62,7 +62,6 @@ local state = readFile("tests\\benchmark_lvl1human.txt"):match("^%s*(.-)%s*$")
 local settings = {
   planTarget = { mode = "allTasks" },
   constraints = { planningHorizonLevels = 1 },
-  taskGrouping = "off",
   includeDungeons = false,
   goalFilters = {
     quests = true, turnIns = true, availableQuests = true,
@@ -90,7 +89,7 @@ record({
   questieTocChecksum = checksum(readFile("..\\QuestieDB\\QuestieDB_Forever.toc")),
   mapwiseTocChecksum = checksum(readFile("..\\MapWise\\MapWise.toc")),
   settings = settings, searchAlgorithm = "depthFirst", searchOrder = "nearest",
-  taskGrouping = "off", seedWithGreedy = false,
+  seedWithGreedy = false,
   minimumImprovementSeconds = 0, readyQuestDelayPenaltyWeight = 0,
   sampleDepth = sampleDepth,
 })
@@ -114,17 +113,16 @@ addon.GoalPlanner.SearchRoute = function(route, plan, player, origin, travel, op
   options = options or {}
   options.searchAlgorithm = "depthFirst"
   options.searchOrder = "nearest"
-  options.taskGrouping = "off"
   options.firstSolutionOnly = false
   options.seedWithGreedy = false
   options.minimumImprovementSeconds = 0
   options.readyQuestDelayPenaltyWeight = 0
-  if not options.requireAllTasks or (options.taskGrouping or "off") ~= "off"
+  if not options.requireAllTasks
     or options.maxDepth ~= nil or options.maxExpansions ~= nil then
     error(string.format(
-      "The benchmark requires an unbounded, ungrouped all-task search "
-        .. "(requireAllTasks=%s, taskGrouping=%s, maxDepth=%s, maxExpansions=%s).",
-      tostring(options.requireAllTasks), tostring(options.taskGrouping),
+      "The benchmark requires an unbounded all-task search "
+        .. "(requireAllTasks=%s, maxDepth=%s, maxExpansions=%s).",
+      tostring(options.requireAllTasks),
       tostring(options.maxDepth), tostring(options.maxExpansions)), 0)
   end
   if sampleDepth then

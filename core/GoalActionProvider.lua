@@ -3,6 +3,10 @@ ToDo = ToDo or {}
 
 local GoalActionProvider = {}
 ToDo.GoalActionProvider = GoalActionProvider
+local NUMERIC_DONE_BITS = {}
+for index = 1, 32 do
+  NUMERIC_DONE_BITS[index] = 2 ^ (index - 1)
+end
 
 local function addObjectiveCatalogEntry(catalog, stop)
   local questID = tonumber(stop.questID)
@@ -63,6 +67,11 @@ local function actionDefinition(stop, index)
 end
 
 local function actionIsDone(options, index)
+  if type(options.done) == "number" then
+    local bitValue = NUMERIC_DONE_BITS[index]
+    if not bitValue then error("numeric done mask exceeds 32 tasks", 2) end
+    return math.floor(options.done / bitValue) % 2 == 1
+  end
   if type(options.done) == "string" then
     local bitValue = 2 ^ ((index - 1) % 8)
     local byte = string.byte(options.done, math.floor((index - 1) / 8) + 1)
@@ -128,11 +137,6 @@ local function indexQuestLogStop(context, stop, index)
   local released = {}
   if stop.kind == "turnin" then
     released[1] = tonumber(stop.questID)
-  elseif stop.kind == "bookTurnIn" then
-    released[1] = tonumber(stop.bookQuestID)
-    for _, book in ipairs(type(stop.bookTasks) == "table" and stop.bookTasks or {}) do
-      released[#released + 1] = tonumber(book.questID)
-    end
   end
   for _, questID in ipairs(released) do
     context.questLogReleases[questID] = context.questLogReleases[questID] or {}
@@ -151,7 +155,7 @@ end
 -- rest of the route. Refuse it when that would leave every slot held by such
 -- quests while another required pickup still needs one.
 local function questLogSlotTrapped(stop, index, node, context, options)
-  if stop.handInAtStarter or stop.bookHandIn then return false end
+  if stop.handInAtStarter then return false end
   local questID = tonumber(stop.questID)
   local pending = false
   for _, pickupIndex in ipairs(context.requiredPickups) do
@@ -243,7 +247,8 @@ end
 
 function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, context, options)
   options = type(options) == "table" and options or {}
-  if type(options.isDone) ~= "function" and type(options.done) ~= "string" then
+  if type(options.isDone) ~= "function" and type(options.done) ~= "string"
+    and type(options.done) ~= "number" then
     return nil, "Goal action eligibility requires a completed-action snapshot."
   end
   local action = context and context.actions and context.actions[index]

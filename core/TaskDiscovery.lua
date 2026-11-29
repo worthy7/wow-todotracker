@@ -15,7 +15,6 @@ local GOAL_FILTER_IDS = {
   "pvpQuests",
   "includeDungeons",
   "classSkills",
-  "flightPathsUndiscovered",
 }
 
 local function normalizeGoalFilters(overrides)
@@ -147,37 +146,6 @@ local function appendOtherSources(result, sources, filters, warnings, includeAct
           selectable = true,
           details = task.details,
           action = includeActions and task or nil,
-        }
-      end
-    end
-  end
-  if filters.flightPathsUndiscovered then
-    local rows = readOptionalRows(sources.getFlightPaths, warnings,
-      "ToDo Tracker flight-path state is unavailable.",
-      "Could not read flight-path " .. category .. ".")
-    for _, row in ipairs(rows) do
-      local id = tonumber(row.id or row.nodeID)
-      if row.status == "notDiscovered" and id then
-        local resolved = row.taskLevel ~= nil
-        result[#result + 1] = {
-          id = "flight:" .. tostring(id),
-          kind = "flightPath",
-          title = "Discover flight path: " .. tostring(row.name or row.location),
-          status = resolved and "available" or "unmapped",
-          selectable = resolved,
-          details = {
-            name = row.name,
-            location = row.location,
-            locations = row.locations,
-            taskLevel = row.taskLevel,
-            taskLevelError = row.taskLevelError,
-          },
-          action = includeActions and {
-            kind = "flightPath",
-            flightPathID = id,
-            questTitle = row.name or row.location,
-            taskLevel = row.taskLevel,
-          } or nil,
         }
       end
     end
@@ -411,7 +379,7 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
   for _, task in ipairs(tasks) do
     if task.questID then
       task.objectiveID = "quest:" .. tostring(task.questID)
-    elseif task.kind == "classSkill" or task.kind == "flightPath" then
+    elseif task.kind == "classSkill" then
       task.objectiveID = task.id
     end
     if not selectedGoalIDs or not task.objectiveID

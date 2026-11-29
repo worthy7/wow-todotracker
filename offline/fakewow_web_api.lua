@@ -281,6 +281,12 @@ local function execute(path, payload, runtime)
     }
   end
 
+  if path == "/api/world-geometry" then
+    local maps = runtime:get_world_geometry()
+    if type(maps) ~= "table" then error("World geometry is unavailable.", 0) end
+    return { status = "ready", maps = maps }
+  end
+
   if path == "/api/plan/map" then
     local record = job.active or job.latest
     if not record then return { jobID = nil, status = "idle" } end
@@ -551,7 +557,8 @@ end
 function API.Handle(path, payload, runtime)
   local requestRuntime = runtime
   if job.active and path ~= "/api/plan" and path ~= "/api/plan/job"
-    and path ~= "/api/plan/events" and path ~= "/api/plan/map" and path ~= "/api/plan/cancel"
+    and path ~= "/api/plan/events" and path ~= "/api/plan/map"
+    and path ~= "/api/world-geometry" and path ~= "/api/plan/cancel"
     and path ~= "/api/plan/pause" and path ~= "/api/plan/resume" then
     if not job.interactionRuntime then
       job.interactionRuntime = service.NewRuntime()

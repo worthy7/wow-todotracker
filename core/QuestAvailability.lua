@@ -135,6 +135,25 @@ function QuestAvailability.StartsAndEndsAtSameGiver(quest)
   return any
 end
 
+function QuestAvailability.SharedNPCGiverIDs(starterNPCs, finisherNPCs)
+  local finishers = {}
+  for _, rawID in pairs(type(finisherNPCs) == "table" and finisherNPCs or {}) do
+    local id = tonumber(rawID)
+    if id then finishers[id] = true end
+  end
+
+  local shared, seen = {}, {}
+  for _, rawID in pairs(type(starterNPCs) == "table" and starterNPCs or {}) do
+    local id = tonumber(rawID)
+    if id and finishers[id] and not seen[id] then
+      shared[#shared + 1] = id
+      seen[id] = true
+    end
+  end
+  table.sort(shared)
+  return shared
+end
+
 local function repeatable(provider, quest)
   return QuestAvailability.IsRepeatableQuest(quest, provider.options.repeatableFlag)
 end
@@ -202,6 +221,50 @@ local function professionSkill(state, skillID)
   end
 end
 
+local function chainPredecessors(provider)
+  if provider.chainPredecessors then return provider.chainPredecessors end
+  local byQuest, seen = {}, {}
+  for _, rawID in ipairs(provider:GetQuestIDs()) do
+    local questID = tonumber(rawID)
+    if number(questID) and questID > 0 and questID == math.floor(questID)
+      and not seen[questID] then
+      seen[questID] = true
+      local quest = provider:GetQuest(questID)
+      local nextQuestID = tonumber(quest and quest.nextQuestInChain)
+      if number(nextQuestID) and nextQuestID > 0
+        and nextQuestID == math.floor(nextQuestID) then
+        byQuest[nextQuestID] = byQuest[nextQuestID] or {}
+        byQuest[nextQuestID][#byQuest[nextQuestID] + 1] = questID
+      end
+    end
+  end
+  provider.chainPredecessors = byQuest
+  return byQuest
+end
+
+local function chainPredecessorPending(provider, state, questID)
+  local predecessors = chainPredecessors(provider)[questID]
+  if type(predecessors) ~= "table" then return false end
+  for _, predecessorID in ipairs(predecessors) do
+    if completed(state, predecessorID) then return false end
+  end
+  local level = tonumber(state.level)
+  for _, predecessorID in ipairs(predecessors) do
+    local predecessor = provider:GetQuest(predecessorID)
+    local maximumLevel = tonumber(predecessor and predecessor.requiredMaxLevel)
+    if type(predecessor) == "table"
+      and not repeatable(provider, predecessor)
+      and predecessor.hidden ~= true and predecessor.isHidden ~= true
+      and not predecessor.incompletePickup
+      and (provider.options.ignoreRequiredMaxLevel == true
+        or not maximumLevel or maximumLevel <= 0 or not level or level <= maximumLevel) then
+      local identityOK = identityAllowed(provider, state, predecessor, true)
+      if identityOK then return true end
+    end
+  end
+  return false
+end
+
 local function eligible(provider, state, quest, options)
   if type(quest) ~= "table" then return false, "missing_master_record" end
   local questID = tonumber(quest.id)
@@ -212,7 +275,6 @@ local function eligible(provider, state, quest, options)
   if quest.hidden == true or quest.isHidden == true then return false, "hidden" end
   if completed(state, questID) or active(state, questID) then return false, "already_active_or_complete" end
   if quest.incompletePickup then return false, "incomplete_pickup" end
-  if quest.libraryMilestone then return false, "library_milestone" end
 
   local identityOK, identityReason = identityAllowed(provider, state, quest, false)
   if not identityOK then return false, identityReason end
@@ -220,17 +282,25 @@ local function eligible(provider, state, quest, options)
   local level = tonumber(state.level)
   local requiredLevel = tonumber(quest.requiredLevel)
   if requiredLevel and level and level < requiredLevel then return false, "level" end
-  local requiredMaxLevel = tonumber(quest.requiredMaxLevel)
-  if requiredMaxLevel and requiredMaxLevel > 0 and level and level > requiredMaxLevel then
-    return false, "max_level"
+  if provider.options.ignoreRequiredMaxLevel ~= true then
+    local requiredMaxLevel = tonumber(quest.requiredMaxLevel)
+    if requiredMaxLevel and requiredMaxLevel > 0 and level and level > requiredMaxLevel then
+      return false, "max_level"
+    end
   end
 
-  local single = quest.preQuestSingle
-  if type(single) == "table" and next(single) ~= nil then
-    if not anyCompleted(state, single) then return false, "pre_quest_single" end
-  elseif type(quest.preQuestGroup) == "table" and next(quest.preQuestGroup) ~= nil then
-    if not prerequisiteGroupSatisfied(provider, state, quest.preQuestGroup) then
-      return false, "pre_quest_group"
+  if not (type(options) == "table" and options.ignorePrerequisites == true) then
+    local single = quest.preQuestSingle
+    if type(single) == "table" and next(single) ~= nil then
+      if not anyCompleted(state, single) then return false, "pre_quest_single" end
+    elseif type(quest.preQuestGroup) == "table" and next(quest.preQuestGroup) ~= nil then
+      if not prerequisiteGroupSatisfied(provider, state, quest.preQuestGroup) then
+        return false, "pre_quest_group"
+      end
+    end
+    if provider.options.enforceQuestChainOrder == true
+      and chainPredecessorPending(provider, state, questID) then
+      return false, "pre_quest_chain"
     end
   end
 
@@ -342,6 +412,11 @@ function QuestAvailability:StateInputIDs(questID)
     add(quest.availableUntilCompleted)
     add(quest.disabledByQuest)
   end
+  if self.options.enforceQuestChainOrder == true then
+    for _, predecessorID in ipairs(chainPredecessors(self)[questID] or {}) do
+      add(predecessorID)
+    end
+  end
   self.stateInputs[questID] = ids
   return ids
 end
@@ -443,16 +518,6 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
           quest.incompletePickup = type(finishers) == "table" and next(finishers) == nil
             and type(objectives) == "table" and next(objectives) == nil or nil
         end
-      end
-      -- Librarian quests without objectives are reputation milestones that
-      -- complete from handing in other books; they cannot be planned.
-      local catalog = ToDo.TaskGoalCatalog
-      local starters = type(quest.startedBy) == "table" and quest.startedBy
-      if starters and type(catalog) == "table" and type(catalog.IsLibrarianStarted) == "function"
-        and catalog.IsLibrarianStarted(starters[1] or starters.NPC) then
-        local stages = libQuestieDB.Quest.GetAll(id, { "objectives" })
-        local objectives = type(stages) == "table" and stages[1]
-        quest.libraryMilestone = (type(objectives) ~= "table" or next(objectives) == nil) or nil
       end
       if type(questieDB) == "table" and type(questieDB.IsHidden) == "function" then
         quest.hidden = questieDB.IsHidden(id) == true
@@ -566,6 +631,26 @@ function QuestAvailability:EvaluateQuestIDs(state, questIDs, options)
   return evaluate(self, state, questIDs, false, options)
 end
 
+function QuestAvailability:PrerequisiteBlockedQuestIDs(state, availability)
+  if type(state) ~= "table" then error("projected player state must be a table", 2) end
+  if type(availability) ~= "table" or type(availability.excluded) ~= "table" then
+    error("strict quest availability is required", 2)
+  end
+  local questIDs = {}
+  for questID, reason in pairs(availability.excluded) do
+    questID = tonumber(questID)
+    if number(questID) and (reason == "pre_quest_single" or reason == "pre_quest_group"
+        or reason == "pre_quest_chain") then
+      local quest = availability.records and availability.records[questID]
+        or self:GetQuest(questID)
+      local allowed = eligible(self, state, quest, { ignorePrerequisites = true })
+      if allowed then questIDs[#questIDs + 1] = questID end
+    end
+  end
+  table.sort(questIDs)
+  return questIDs
+end
+
 function QuestAvailability:EvaluatePotential(state, options)
   if type(state) ~= "table" then error("projected player state must be a table", 2) end
   local rawIDs = self:GetQuestIDs()
@@ -605,8 +690,6 @@ function QuestAvailability:EvaluatePotential(state, options)
       reason = "hidden"
     elseif quest.incompletePickup then
       reason = "incomplete_pickup"
-    elseif quest.libraryMilestone then
-      reason = "library_milestone"
     else
       allowed, reason = identityAllowed(self, state, quest, true)
     end
