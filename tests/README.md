@@ -65,6 +65,30 @@ The **Options > Re-sort after running** checkbox checks player movement every
 travel model; it does not recollect task data. Checks stop when movement stops,
 and the next threshold is measured from the latest ordering origin.
 
+Route generation is separate from Task List sorting. Build or rebuild the plan
+from the Task Explorer's **Route** tab; selecting **Current route plan** in the
+Task List applies the latest available plan and does not start a search or
+reload task sources.
+That path-based ordering defers travel-model construction; switching from it
+to a travel-time ordering builds the model from the already-loaded planner
+snapshot and applies the new order without recollecting task sources.
+
+The route coroutine regression `goal search keeps the previous route when no
+result is found` exercises the user sequence through the normal Task List
+toggle, Current route plan sort action, and Route-tab rebuild button, then
+drains FakeWoW timer callbacks. FakeWoW already provides a controllable clock
+and timer queue; tests can advance time explicitly when exercising work-slice
+budgets rather than introducing a separate scheduler.
+
+Route search keeps every selected task in the plan and minimizes estimated
+total time. Its near-term focus can optimize the first 15 minutes, 30 minutes,
+1, 2, 4, or 8 estimated route-hours; tasks after that prefix retain the valid
+baseline ordering and are marked provisional. **Whole route** searches the
+complete ordering. Search effort is a separate wall-clock budget (1, 2, 5, or
+10 minutes, or Unlimited), and the quality cutoff is Exact or improvements of
+at least one minute. Changing these search-only options does not require
+recollecting planner task sources.
+
 The separate Task List estimate-refresh operation can still update estimates
 incrementally. Runtime `Task-list estimate refresh` diagnostics include
 long-estimate progress and periodic timings for estimate work, full sorting,
@@ -92,7 +116,13 @@ does not explain time spent in those stages.
 Do not treat mock-frame or browser automation as acceptance for human-visible
 interface behavior. Layout, rendering, labels, click/scroll behavior, and
 other presentation changes require a person to inspect the actual browser or
-WoW UI. Keep automated tests focused on the underlying state, data, and
+WoW UI. Manually confirm the Route tab offers the 15/30-minute, 1/2/4/8-hour,
+and Whole route
+focus choices, the 1/2/5/10-minute and Unlimited search-effort choices, and
+Exact/1-minute quality cutoff; confirm that a focused plan retains its full
+task list and labels the tail provisional. Also confirm selecting **Current
+route plan** in the Task List consumes the latest plan without starting another
+search. Keep automated tests focused on the underlying state, data, and
 planning behavior consumed by the interface.
 
 ## Performance and search diagnostics
@@ -917,12 +947,15 @@ The browser, Lua runtime, and usage instructions live in
   pickups and their future objectives/hand-ins as one chain; current quest-log
   filters do not hide those future stages. Source filters apply to every Task
   List ordering, including Reach Level. Changing planner options marks the snapshot
-  stale; reload tasks before selecting Path. Path consumes that same snapshot
-  instead of recollecting task sources. Status, location, progress, level,
-  requirements, and notes have separate columns. The live Route tab displays
-  the offline-tested planner configuration rather than exposing heuristic
-  controls; configurable variants remain covered by the offline benchmark
-  scripts.
+  stale; build a plan from the Route tab to apply updated inputs. The Current
+  route plan sort consumes the latest plan without starting another search or
+  recollecting task sources. Status, location, progress, level,
+  requirements, and notes have separate columns. The Route tab exposes the
+  search algorithm, candidate order, greedy seed, minimum-improvement
+  threshold, ready-quest delay penalty, and combat difficulty. The optimization
+  target remains to complete selected tasks (or the selected level target) in
+  the shortest estimated route, using branch-and-bound; benchmark workflows
+  remain the place to compare search variants.
   The Location column uses planner-usable route points, and tasks without one
   appear first so missing locations are immediately visible.
 - The master catalog snapshots route-transport data without traversing the

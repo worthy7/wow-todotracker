@@ -1923,8 +1923,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "route planning controls leave room for Route settings")
     Harness.assertEqual(470, taskExplorerWindow.routeSettingsPanel.anchors[1][4],
       "route configuration is placed beside route-planning controls")
-    Harness.assertFalse(taskExplorerWindow.buildRouteButton.shown,
-      "the route control is hidden until a Path build starts")
+    Harness.assertTrue(taskExplorerWindow.buildRouteButton.shown,
+      "the Route tab always provides a plan-generation control")
+    Harness.assertEqual("Build plan", taskExplorerWindow.buildRouteButton.text)
     Harness.assertTrue(taskExplorerWindow.improvePathToggle.shown,
       "Auto-improve is available on the Route page")
     Harness.assertEqual("Auto-improve", taskExplorerWindow.improvePathToggle.label.text)

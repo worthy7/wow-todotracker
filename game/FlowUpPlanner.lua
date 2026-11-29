@@ -88,7 +88,14 @@ local function PlannerSettingsSnapshot(settings)
   snapshot.routeBuildLog = nil
   snapshot.routeDisplays = nil
   snapshot.goalSearchMinutes = nil
+  snapshot.nearTermFocusHours = nil
   snapshot.autoOptimize = nil
+  snapshot.searchAlgorithm = nil
+  snapshot.searchOrder = nil
+  snapshot.seedWithGreedy = nil
+  snapshot.readyQuestDelayPenaltyWeight = nil
+  snapshot.minimumImprovementSeconds = nil
+  snapshot.mobDifficulty = nil
   snapshot.taskListOrdering = nil
   snapshot.taskListResortAfterMovement = nil
   snapshot.window = nil
@@ -634,6 +641,15 @@ end
 SetStatus = function(message)
   message = message or ""
   if windows.frame then
+    if windows.frame.buildingRoute or windows.frame.routeBuildStatusActive then
+      windows.frame.routeBuildProgressStatus = message
+      local progress = ToDo.RouteProgress
+      if type(progress) == "table"
+        and type(progress.SetBuildStatus) == "function" then
+        progress.SetBuildStatus(message)
+      end
+      return
+    end
     if windows.frame.routeBuildProgressStatus and message ~= windows.frame.routeBuildProgressStatus then
       windows.frame.routeBuildProgressStatus = nil
     end
@@ -675,88 +691,25 @@ function ToDo.RouteProgress.FormatGoalSearchStatus(
 end
 
 function ToDo.RouteProgress.Render()
-  local completed, total
-  if ToDo.RouteProgress.orderingActive then
-    completed, total = ToDo.RouteProgress.orderingCompleted,
-      ToDo.RouteProgress.orderingTotal
-  elseif ToDo.RouteProgress.travelModelActive then
-    completed, total = ToDo.RouteProgress.travelModelCompleted,
-      ToDo.RouteProgress.travelModelTotal
+  local explorer = ToDo.TaskExplorer
+  if type(explorer) == "table"
+    and type(explorer.UpdateRouteProgress) == "function" then
+    explorer.UpdateRouteProgress()
   end
-  local function set(progress, value, maximum)
-    if not progress then return end
-    if not Number(maximum) or maximum <= 0 then
-      progress:SetValue(0)
-      progress:Hide()
-      return
-    end
-    value = Number(value) and value or 0
-    progress:SetMinMaxValues(0, maximum)
-    progress:SetValue(math.max(0, math.min(value, maximum)))
-    progress:Show()
-  end
-  local goalSearchActive = ToDo.RouteProgress.goalSearchActive == true
-  if windows.frame then
-    if windows.frame.goalSearchLayoutActive ~= goalSearchActive then
-      windows.frame.goalSearchLayoutActive = goalSearchActive
-      if windows.frame.progress then
-        if goalSearchActive then windows.frame.progress:Hide() else windows.frame.progress:Show() end
-      end
-      if windows.frame.goalBranchLabel then
-        if goalSearchActive then windows.frame.goalBranchLabel:Show()
-        else windows.frame.goalBranchLabel:Hide() end
-      end
-      if windows.frame.refinementProgress then
-        windows.frame.refinementProgress:ClearAllPoints()
-        if goalSearchActive and windows.frame.goalBranchLabel then
-          windows.frame.refinementProgress:SetPoint(
-            "TOPLEFT", windows.frame.goalBranchLabel, "BOTTOMLEFT", 0, -3)
-        elseif windows.frame.progress then
-          windows.frame.refinementProgress:SetPoint(
-            "TOPLEFT", windows.frame.progress, "BOTTOMLEFT", 0, -3)
-        end
-        windows.frame.refinementProgress:SetPoint("RIGHT", windows.frame.progress or windows.frame, "RIGHT", 0, 0)
-      end
-      if windows.frame.goalSearchLabel then
-        if goalSearchActive then windows.frame.goalSearchLabel:Show()
-        else windows.frame.goalSearchLabel:Hide() end
-      end
-      if type(windows.frame.Render) == "function" then windows.frame:Render() end
-    end
-    if goalSearchActive then
-      local depth = ToDo.RouteProgress.goalSearchDepth
-      local maximumDepth = ToDo.RouteProgress.goalSearchMaximumDepth
-      local rootBranchesCompleted =
-        ToDo.RouteProgress.goalSearchRootBranchesCompleted
-      local rootBranchCount = ToDo.RouteProgress.goalSearchRootBranchCount
-      set(windows.frame.refinementProgress, rootBranchesCompleted, rootBranchCount)
-      if windows.frame.goalBranchLabel then
-        local depthLabel = Number(maximumDepth)
-          and string.format("%d/%d actions", Number(depth) and depth or 0, maximumDepth)
-          or string.format("%d actions", Number(depth) and depth or 0)
-        local label = string.format("Root branches: %d/%d | Current depth: %s",
-          Number(rootBranchesCompleted) and rootBranchesCompleted or 0,
-          Number(rootBranchCount) and rootBranchCount or 0,
-          depthLabel)
-        local goalCount = ToDo.RouteProgress.goalSearchGoalCount
-        if Number(goalCount) and goalCount > 0 then
-          label = label .. string.format(" | Goals: %d/%d",
-            Number(ToDo.RouteProgress.goalSearchCompletedGoals)
-              and ToDo.RouteProgress.goalSearchCompletedGoals or 0,
-            goalCount)
-        end
-        windows.frame.goalBranchLabel:SetText(label)
-      end
-      if windows.frame.goalSearchLabel then
-        windows.frame.goalSearchLabel:SetText(string.format(
-          "Search space explored: %d states (total not precomputed)",
-          Number(ToDo.RouteProgress.goalSearchExpandedStates)
-            and ToDo.RouteProgress.goalSearchExpandedStates or 0))
-      end
-    else
-      set(windows.frame.refinementProgress, completed, total)
-    end
-  end
+end
+
+function ToDo.RouteProgress.SetBuildStatus(message)
+  ToDo.RouteProgress.buildStatus = type(message) == "string" and message or ""
+  ToDo.RouteProgress.Render()
+end
+
+function ToDo.RouteProgress.GetBuildStatus()
+  return ToDo.RouteProgress.buildStatus or ""
+end
+
+function ToDo.RouteProgress.ClearBuildStatus()
+  ToDo.RouteProgress.buildStatus = ""
+  ToDo.RouteProgress.Render()
 end
 
 function ToDo.RouteProgress.SetTravelModel(completed, total)
@@ -849,9 +802,7 @@ local BUILD_STAGES = {
 }
 
 local function UpdateBuildStageRows()
-  if windows.frame and type(windows.frame.UpdateBuildStages) == "function" then
-    windows.frame.UpdateBuildStages()
-  end
+  ToDo.RouteProgress.Render()
 end
 
 local function FindBuildStage(id)
@@ -926,6 +877,7 @@ end
 function ToDo.RouteProgress.FinishStages()
   ToDo.RouteProgress.stages = nil
   ToDo.RouteProgress.stagesVisible = false
+  UpdateBuildStageRows()
 end
 
 local function FormatStageSeconds(milliseconds)
@@ -964,12 +916,36 @@ end
 -- task); it renders once when the handler finishes.
 local renderBatch = { depth = 0, pending = false }
 
+local function syncTaskListRoutePlan()
+  if ToDo._taskListMode ~= true
+    or ToDo.RouteSettings.NormalizeTaskListOrdering(
+      db and db.taskListOrdering) ~= "path" then
+    return false
+  end
+  local routeAnalysis = ToDo.RouteAnalysis
+  local plan, planError
+  if type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetCurrentPlan) == "function" then
+    plan, planError = routeAnalysis.GetCurrentPlan()
+  else
+    planError = "No route plan has been generated."
+  end
+  if type(plan) == "table" and type(plan.steps) == "table" then
+    ToDo._taskListPathActive = true
+    ToDo._taskListSteps = plan.steps
+    ToDo._taskListEdges = ToDo.RouteOrdering.TaskEdges or {}
+    return true
+  end
+  ToDo._taskListPathActive = false
+  ToDo._taskListSteps = ToDo._taskListSourceTasks or {}
+  ToDo._taskListEdges = {}
+  activeStepIndex = nil
+  return false, planError
+end
+
 local function RenderOpenWindowsNow()
   renderBatch.pending = false
-  if ToDo._taskListMode == true and ToDo._taskListPathActive == true then
-    ToDo._taskListSteps = routeSteps
-    ToDo._taskListEdges = ToDo.RouteOrdering.TaskEdges or {}
-  end
+  syncTaskListRoutePlan()
   local targeting = ToDo.Targeting
   if windows.frame and windows.frame:IsShown() and windows.frame.Render then
     windows.frame:Render()
@@ -1065,7 +1041,21 @@ local function YieldRouteBuild(message, forceHeadless)
     or windows.frame.goalSearchRestartTrigger) then
     error(ToDo._routeBuildCancelledToken, 0)
   end
+  local frame = windows.frame
+  local yieldTrace
+  if frame then
+    frame.routeBuildYieldMessage = message
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+      yieldTrace = debug.traceback(
+        "Route-build yield site: " .. tostring(message or "progress"), 2)
+      frame.routeBuildYieldTrace = yieldTrace
+    end
+  end
   coroutine.yield()
+  if frame and frame.routeBuildYieldTrace == yieldTrace then
+    frame.routeBuildYieldMessage = nil
+    frame.routeBuildYieldTrace = nil
+  end
   if windows.frame and (windows.frame.routeBuildCancelRequested
     or windows.frame.goalSearchRestartTrigger) then
     error(ToDo._routeBuildCancelledToken, 0)
@@ -4257,6 +4247,65 @@ local function BuildRouteTravelTimeModel(flightPathProfile, forceYield)
     model.hubMatrixMs, model.closestStopPoint, model.travelTimeForState,
     model.closestStopPointForState, model.distanceSpeedCeiling,
     model.fastestCrossContinentTransitSeconds, model.walkTravelBound
+end
+
+ToDo._startTaskListTravelModel = function(snapshot, onStarted, onComplete)
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  local goalState = type(context) == "table" and context.goalState
+  local flightProfile = type(goalState) == "table" and {
+    nodes = goalState.flightPathStatuses,
+    knownFlightPaths = goalState.knownFlightPaths,
+    source = "task-list",
+  } or nil
+  local job = { completed = false, cancelRequested = false }
+  local previousHeadless = ToDo._headlessRouteBuild
+  local previousProgress = ToDo._headlessRouteBuildProgress
+  ToDo._headlessRouteBuild = true
+  local worker = coroutine.create(function()
+    return BuildRouteTravelTimeModel(flightProfile, true)
+  end)
+  local scheduled, resume
+  local function finish(travelTime, modelError, walkingTime, travelPath)
+    if job.completed then return end
+    job.completed = true
+    if ToDo._taskListTravelModelJob == job then
+      ToDo._taskListTravelModelJob = nil
+    end
+    ToDo._headlessRouteBuild = previousHeadless
+    ToDo._headlessRouteBuildProgress = previousProgress
+    onComplete(job, travelTime, modelError, walkingTime, travelPath)
+  end
+  local function schedule(delay)
+    if scheduled or job.completed then return end
+    scheduled = true
+    local function callback()
+      scheduled = false
+      resume()
+    end
+    if ToDo.Ports.After(delay, callback, "task-list travel estimates") == false then
+      scheduled = false
+      finish(nil, "The client timer API is unavailable.", nil, nil)
+    end
+  end
+  resume = function()
+    if job.completed then return end
+    local cancelRequested = job.cancelRequested
+    local success, travelTime, modelError, walkingTime, travelPath =
+      coroutine.resume(worker, cancelRequested)
+    if cancelRequested then job.cancelled = true end
+    job.cancelRequested = false
+    if not success then
+      finish(nil, tostring(travelTime), nil, nil)
+    elseif coroutine.status(worker) == "dead" then
+      finish(travelTime, modelError, walkingTime, travelPath)
+    else
+      schedule(0.01)
+    end
+  end
+  ToDo._taskListTravelModelJob = job
+  if type(onStarted) == "function" then onStarted(job) end
+  schedule(0)
+  return job
 end
 
 -- The third, fifth, and eighth arguments are retired slots kept for positional callers.
@@ -10616,16 +10665,23 @@ ToDo.RouteAnalysis.GetTargetGoalOptions = function()
   if type(db) ~= "table" then
     return nil, "Planner settings are not initialized."
   end
-  local best = ToDo.RouteSettings.GetBestPlannerOptions()
   return {
     planTarget = ToDo.PlanTarget.Normalize(db.planTarget),
     constraints = ToDo.RouteConstraints.Normalize(db.constraints),
-    searchAlgorithm = best.searchAlgorithm,
-    searchOrder = best.searchOrder,
-    seedWithGreedy = best.seedWithGreedy,
-    readyQuestDelayPenaltyWeight = best.readyQuestDelayPenaltyWeight,
-    minimumImprovementSeconds = best.minimumImprovementSeconds,
-    mobDifficulty = best.mobDifficulty,
+    searchAlgorithm = ToDo.RouteSettings.NormalizeSearchAlgorithm(db.searchAlgorithm),
+    searchOrder = ToDo.RouteSettings.NormalizeSearchOrder(db.searchOrder),
+    seedWithGreedy = db.seedWithGreedy == true,
+    readyQuestDelayPenaltyWeight =
+      ToDo.RouteSettings.NormalizeReadyQuestDelayPenaltyWeight(
+        db.readyQuestDelayPenaltyWeight),
+    minimumImprovementSeconds =
+      ToDo.RouteSettings.NormalizeMinimumImprovementSeconds(
+        db.minimumImprovementSeconds),
+    nearTermFocusHours =
+      ToDo.RouteSettings.NormalizeNearTermFocusHours(db.nearTermFocusHours),
+    goalSearchMinutes =
+      ToDo.RouteSettings.NormalizeGoalSearchMinutes(db.goalSearchMinutes),
+    mobDifficulty = ToDo.RouteSettings.NormalizeMobDifficulty(db.mobDifficulty),
     autoOptimize = db.autoOptimize == true,
     questObjectiveSources = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
       db.questObjectiveSources),
@@ -10705,18 +10761,19 @@ ToDo.RouteAnalysis.SetMinimumImprovement = function(value)
   return ToDo.RouteAnalysis.SetPlannerOption("minimumImprovementSeconds", value,
     ToDo.RouteSettings.NormalizeMinimumImprovementSeconds)
 end
+ToDo.RouteAnalysis.SetNearTermFocusHours = function(value)
+  return ToDo.RouteAnalysis.SetPlannerOption("nearTermFocusHours", value,
+    ToDo.RouteSettings.NormalizeNearTermFocusHours)
+end
+ToDo.RouteAnalysis.SetGoalSearchMinutes = function(value)
+  return ToDo.RouteAnalysis.SetPlannerOption("goalSearchMinutes", value,
+    ToDo.RouteSettings.NormalizeGoalSearchMinutes)
+end
 ToDo.RouteAnalysis.SetPlannerDefaults = function()
   if type(db) ~= "table" then
     return nil, "Planner settings are not initialized."
   end
-  db.searchAlgorithm = ToDo.RouteSettings.NormalizeSearchAlgorithm(nil)
-  db.searchOrder = ToDo.RouteSettings.NormalizeSearchOrder(nil)
-  db.seedWithGreedy = false
-  db.readyQuestDelayPenaltyWeight =
-    ToDo.RouteSettings.NormalizeReadyQuestDelayPenaltyWeight(nil)
-  db.minimumImprovementSeconds =
-    ToDo.RouteSettings.NormalizeMinimumImprovementSeconds(nil)
-  db.mobDifficulty = ToDo.RouteSettings.NormalizeMobDifficulty(nil)
+  ToDo.RouteSettings.ApplyBestPlannerSettings(db)
   db.autoOptimize = false
   for _, mode in ipairs(ToDo.RouteSettings.MobDifficultyModes) do
     if mode.id == db.mobDifficulty then
@@ -10982,7 +11039,6 @@ function ToDo.RouteAnalysis.InitializeSavedVariables(settings)
   FlowUpPlannerDB = type(FlowUpPlannerDB) == "table" and FlowUpPlannerDB or {}
   db = FlowUpPlannerDB
   local _, warning = ToDo.RouteSettings.NormalizeInPlace(db)
-  ToDo.RouteSettings.ApplyBestPlannerSettings(db)
   local difficulty
   for _, mode in ipairs(ToDo.RouteSettings.MobDifficultyModes) do
     if mode.id == db.mobDifficulty then difficulty = mode end
@@ -13029,7 +13085,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     -- first goal-complete route and the final route are shown immediately.
     local GOAL_PUBLISH_INTERVAL_MS = 5000
     local goalPublishedAt, goalPublishedPartial, pendingGoalCandidate
-    local function publishGoalCandidate(candidate, searchInfo, final, keepPending)
+    local goalSearchPublicationYieldRequested = false
+    local function publishGoalCandidate(
+        candidate, searchInfo, final, keepPending, deferRouteBuildYield)
       if not keepPending then pendingGoalCandidate = nil end
       if headless or windows.frame.goalSearchSnapshotChanged then return false end
       local liveContext, liveEvaluation
@@ -13129,7 +13187,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
               travelTimeForState = routeTravelTimeForState,
               onWork = function()
                 if ToDo.Ports.NowMilliseconds() - validationSliceAt >= GOAL_SEARCH_SLICE_MS then
-                  YieldRouteBuild("Validating route against current progress...")
+                  if not deferRouteBuildYield then
+                    YieldRouteBuild("Validating route against current progress...")
+                  end
                   validationSliceAt = ToDo.Ports.NowMilliseconds()
                 end
                 if inputs.revision ~= revision or inputs.staleReason
@@ -13337,7 +13397,7 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
           windows.frame.routeBuildPauseRequested = true
         end
       end
-      if not final then YieldRouteBuild(status) end
+      if not final and not deferRouteBuildYield then YieldRouteBuild(status) end
       return true
     end
     if not headless then
@@ -13372,21 +13432,35 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
     end
     local headlessSearchWork = 0
     local goalSearchProgressMessage = "Searching for a goal-complete route..."
-    local function offerGoalCandidate(candidate, searchInfo)
-      if headless then return end
+    local function goalCandidateReadyToPublish(now)
+      local pending = pendingGoalCandidate
+      if not pending then return false end
+      local searchInfo = pending[2]
       local reachesGoal = goalPublishedPartial
         and not (searchInfo and searchInfo.partial == true)
-      if goalPublishedAt and not reachesGoal
-        and ToDo.Ports.NowMilliseconds() - goalPublishedAt
-          < GOAL_PUBLISH_INTERVAL_MS then
-        pendingGoalCandidate = { candidate, searchInfo }
-        return
-      end
-      publishGoalCandidate(candidate, searchInfo, false)
+      return not goalPublishedAt or reachesGoal
+        or now - goalPublishedAt >= GOAL_PUBLISH_INTERVAL_MS
     end
-    local function flushGoalCandidate()
+    local function offerGoalCandidate(candidate, searchInfo)
+      if headless then return false end
+      pendingGoalCandidate = { candidate, searchInfo }
+      if goalCandidateReadyToPublish(ToDo.Ports.NowMilliseconds()) then
+        local published = publishGoalCandidate(
+          candidate, searchInfo, false, false, true)
+        if published then
+          goalSearchPublicationYieldRequested = true
+          return true
+        end
+      end
+      return false
+    end
+    local function flushGoalCandidate(deferRouteBuildYield, force)
       local pending = pendingGoalCandidate
-      if pending then publishGoalCandidate(pending[1], pending[2], false) end
+      if pending and (force or goalCandidateReadyToPublish(
+          ToDo.Ports.NowMilliseconds())) then
+        publishGoalCandidate(
+          pending[1], pending[2], false, false, deferRouteBuildYield)
+      end
     end
     local preferredRouteKeys
     if not headless and allTasksTarget
@@ -13428,7 +13502,6 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         maxMemoizedStates = 50000,
         partialEveryDepth = 5,
         rankingTravelWeight = 1.1,
-        readyQuestDelayPenaltyWeight = 0.1,
         searchAlgorithm = allTasksTarget
           and ToDo.RouteSettings.NormalizeSearchAlgorithm(db.searchAlgorithm)
           or "depthFirst",
@@ -13438,6 +13511,9 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         minimumImprovementSeconds = allTasksTarget
           and ToDo.RouteSettings.NormalizeMinimumImprovementSeconds(
             db.minimumImprovementSeconds) or 0,
+        nearTermFocusHours = allTasksTarget
+          and ToDo.RouteSettings.NormalizeNearTermFocusHours(
+            db.nearTermFocusHours) or 0,
         readyQuestDelayPenaltyWeight =
           ToDo.RouteSettings.NormalizeReadyQuestDelayPenaltyWeight(
             db.readyQuestDelayPenaltyWeight),
@@ -13524,16 +13600,23 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
             return false
           end
           if windows.frame.routeBuildCancelRequested then return true end
+          local routeCandidatePublished = false
           if windows.frame.goalSearchNeedsRouteValidation then
             windows.frame.goalSearchNeedsRouteValidation = false
             if type(routeSteps.goalSearch) == "table" and #routeSteps > 0 then
               local validated, reason = publishGoalCandidate(
-                routeSteps, routeSteps.goalSearch, false, true)
+                routeSteps, routeSteps.goalSearch, false, true, true)
+              routeCandidatePublished = validated == true
               if not validated and reason then
                 RouteBuildLog("Route validation",
                   "The current route is awaiting a usable candidate: " .. tostring(reason))
               end
             end
+          end
+          if windows.frame.routeBuildPauseRequested
+            or goalSearchPublicationYieldRequested then
+            goalSearchPublicationYieldRequested = false
+            return false, true
           end
           local now = ToDo.Ports.NowMilliseconds()
           local budgetMinutes =
@@ -13544,19 +13627,18 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
             goalSearchTimeBudgetReached = true
             goalSearchBudgetMinutes = budgetMinutes
               return true,
-                now - windows.frame.goalSearchTiming.sliceStartedAt
+                routeCandidatePublished
+                  or now - windows.frame.goalSearchTiming.sliceStartedAt
                   >= GOAL_SEARCH_SLICE_MS
           end
-          if pendingGoalCandidate
-            and now - goalPublishedAt >= GOAL_PUBLISH_INTERVAL_MS then
-            flushGoalCandidate()
-          end
-          if now - windows.frame.goalSearchTiming.sliceStartedAt >= GOAL_SEARCH_SLICE_MS then
+          if routeCandidatePublished
+            or now - windows.frame.goalSearchTiming.sliceStartedAt >= GOAL_SEARCH_SLICE_MS then
             return false, true
           end
           return false
         end,
         onSearchYield = function()
+          flushGoalCandidate(true)
           YieldRouteBuild(goalSearchProgressMessage)
         end,
         onSolution = offerGoalCandidate,
@@ -13574,12 +13656,36 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
       if searchInfo and tonumber(searchInfo.expandedStates) then
         timing.expandedStates = searchInfo.expandedStates
       end
-    end
-    if goalSearchTimeBudgetReached and type(searchInfo) == "table" then
-      searchInfo.timeBudgetMinutes = goalSearchBudgetMinutes
+      if goalSearchTimeBudgetReached and type(searchInfo) == "table" then
+        searchInfo.timeBudgetMinutes = goalSearchBudgetMinutes
+      end
+      if type(searchInfo) == "table" then
+        local focusHours = tonumber(searchInfo.focusedPrefixHours)
+        local stopReason = goalSearchTimeBudgetReached and "timeBudget"
+          or searchInfo.focusedPrefixTerminationReason
+          or searchInfo.terminationReason
+          or searchInfo.firstSolutionOnly and "firstSolutionOnly"
+          or searchInfo.exact and "searchSpaceExhausted"
+          or "completedWithoutProof"
+        timing.outcomeSummary = string.format(
+          "; outcome=%s, exact=%s, focus=%s, prefix=%s/%s tasks, "
+            .. "tail=%s (provisional=%s, prefixExact=%s), stop=%s%s",
+          tostring(searchInfo.status or "unknown"),
+          tostring(searchInfo.exact == true),
+          focusHours and ToDo.RouteSettings.GetNearTermFocusLabel(focusHours)
+            or "whole-route",
+          tostring(searchInfo.focusedPrefixTaskCount or "n/a"),
+          tostring(searchInfo.candidateCount or "n/a"),
+          tostring(searchInfo.focusedTailTaskCount or "n/a"),
+          tostring(searchInfo.tailProvisional == true),
+          tostring(searchInfo.focusedPrefixExact == true),
+          tostring(stopReason),
+          searchInfo.timeBudgetMinutes and string.format(
+            " (%d-minute budget)", searchInfo.timeBudgetMinutes) or "")
+      end
     end
     if not (searched and not (searchInfo and searchInfo.cancelled)) then
-      flushGoalCandidate()
+      flushGoalCandidate(false, true)
     end
     if searchInfo and searchInfo.cancelled then
       if headless then error(ToDo._routeBuildCancelledToken, 0) end
@@ -13842,6 +13948,25 @@ local function BuildRouteNow(forceRebuild, buildGeneration, sourceRefreshes, hea
         message = message .. string.format(
           " In-game search stopped at its %d-minute time budget; optimality was not proven.",
           goalSearchBudgetMinutes)
+      end
+      if goalSearchInfo.focusedPrefixHours and goalSearchInfo.tailProvisional then
+        local tailTaskCount = tonumber(goalSearchInfo.focusedTailTaskCount) or 0
+        if goalSearchInfo.focusedPrefixExact then
+          message = message .. string.format(
+            " The first %d estimated route-hours were searched to completion "
+              .. "within the candidate model; %d later tasks remain provisional.",
+            goalSearchInfo.focusedPrefixHours, tailTaskCount)
+        else
+          local prefixStop = goalSearchInfo.timeBudgetMinutes
+            and string.format("%d-minute time budget",
+              goalSearchInfo.timeBudgetMinutes)
+            or tostring(goalSearchInfo.focusedPrefixTerminationReason
+              or "not proven")
+          message = message .. string.format(
+            " The first %d estimated route-hours were not proven optimal "
+              .. "(%s); %d later tasks remain provisional.",
+            goalSearchInfo.focusedPrefixHours, prefixStop, tailTaskCount)
+        end
       end
     end
     if Number(routeSteps.projectedRouteXP) and Number(routeSteps.xpPerEstimatedHour) then
@@ -14228,8 +14353,7 @@ function ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(
   return true, job
 end
 
-BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
-    taskListPath)
+BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs)
   if ToDo._taskListLoadJob then
     ToDo._taskListLoadJob.superseded = true
     if ToDo._taskListLoadJob.snapshotJob then
@@ -14252,17 +14376,6 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
   end
   if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
     ToDo.StopTaskListQuestCompletionEstimate()
-  end
-  if taskListPath == true then
-    ToDo._taskListMode = true
-    ToDo._taskListPathActive = true
-    ToDo._taskListSteps = routeSteps
-    ToDo._taskListEdges = ToDo.RouteOrdering.TaskEdges or {}
-  else
-    ToDo._taskListMode = false
-    ToDo._taskListPathActive = false
-    ToDo._taskListSteps = {}
-    ToDo._taskListEdges = nil
   end
   if forceRebuild == nil then forceRebuild = fromRefresh ~= true end
   trigger = type(trigger) == "string" and trigger ~= "" and trigger
@@ -14297,7 +14410,6 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
     if fromRefresh ~= true then
       windows.frame.routeBuildPendingManual = true
       windows.frame.routeBuildPendingPlannerInputs = preparedPlannerInputs
-      windows.frame.routeBuildPendingTaskListPath = taskListPath == true
     elseif forceRebuild then
       windows.frame.routeBuildPendingForce = true
     end
@@ -14345,6 +14457,10 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
   ToDo.RouteEventTraceState.active = buildTrace
   local buildGeneration = routeBuildLifecycle:BeginBuild(fromRefresh == true)
   local buildStartedAt = ToDo.RouteEventTraceState.NowMilliseconds()
+  db.taskListOrdering = "path"
+  if type(ToDo.SetTaskListOrdering) == "function" then
+    ToDo.SetTaskListOrdering("path", true)
+  end
   local startDetails = ToDo.RouteEventDiagnostics.FormatBuildStart(
     trigger, fromRefresh == true, forceRebuild, sourceRefreshes)
     :gsub("^Started %(", ""):gsub("%)$", "")
@@ -14355,10 +14471,13 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
     InvalidateSourceTaskCounts()
   end
   windows.frame.buildingRoute = true
+  windows.frame.routeBuildStatusActive = true
   local planTarget = ToDo.PlanTarget.Normalize(db and db.planTarget)
   ToDo.RouteProgress.BeginStages(forceRebuild == true
     or type(routeSteps) ~= "table" or #routeSteps == 0, true)
   windows.frame.routeBuildLastVisibleRouteState = nil
+  windows.frame.routeBuildYieldMessage = nil
+  windows.frame.routeBuildYieldTrace = nil
   windows.frame.routeBuildDraftKeys = nil
   windows.frame.routeBuildStateUpdatedDuringBuild = false
   windows.frame.goalRouteBuild = nil
@@ -14390,6 +14509,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
   windows.frame.goalSearchRestartTrigger = nil
   windows.frame.routeBuildInvalidatedBySettings = false
   windows.frame.routeBuildInvalidationStatus = nil
+  ToDo.RouteProgress.ClearBuildStatus()
   RenderOpenWindows()
   SetStatus("Refreshing task sources and comparing route state...")
 
@@ -14404,8 +14524,9 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
     if buildFinished then return end
     buildFinished = true
     resumeGeneration = resumeGeneration + 1
-    local finalStatus = windows.frame.status and type(windows.frame.status.GetText) == "function"
-      and windows.frame.status:GetText() or nil
+    local finalStatus = windows.frame.routeBuildProgressStatus
+      or windows.frame.status and type(windows.frame.status.GetText) == "function"
+        and windows.frame.status:GetText() or nil
     local restartTrigger = windows.frame.goalSearchRestartTrigger
     local goalSearchUserCancelled = windows.frame.goalSearchUserCancelled == true
     local settingsChangedDuringBuild =
@@ -14520,6 +14641,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
       success and result ~= "failed" and result ~= "cleared"
         and result ~= "cancelled" and result ~= "stale")
     windows.frame.buildingRoute = false
+    ToDo.RouteProgress.ClearBuildStatus()
     windows.frame.routeBuildResume = nil
     windows.frame.routeBuildPausedForCombat = nil
     windows.frame.routeBuildPauseRequested = false
@@ -14589,6 +14711,14 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
       local message = errorText
       if type(debug) == "table" and type(debug.traceback) == "function" then
         message = debug.traceback(worker, message)
+      end
+      local yieldTrace = windows.frame.routeBuildYieldTrace
+      local yieldMessage = windows.frame.routeBuildYieldMessage
+      if type(yieldTrace) == "string" then
+        message = message .. "\n" .. yieldTrace
+        if type(yieldMessage) == "string" and yieldMessage ~= "" then
+          message = message .. "\nYield progress: " .. yieldMessage
+        end
       end
       ToDo.LogDiagnostic("Route build error", message
         .. (displayWarning and displayWarning ~= "" and "\n" .. displayWarning or ""))
@@ -14678,6 +14808,7 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
         SetStatus("Route evaluation finished. " .. tostring(finalStatus or ""))
       end
     end
+    windows.frame.routeBuildStatusActive = false
     local buildFinishedAt = ToDo.RouteEventTraceState.NowMilliseconds()
     RouteBuildLog("Route evaluation", string.format(
       "Finished in %.0f ms (trigger=%s, result=%s).",
@@ -14836,11 +14967,11 @@ BuildRoute = function(fromRefresh, forceRebuild, trigger, preparedPlannerInputs,
       end
       if finished or resumedUntil - timing.lastReportAt >= 10000 then
         RouteBuildLog("Goal search timing", string.format(
-          "%s: states=%d; active=%.0f ms (search/other=%.0f ms, publication=%.0f ms in %d); wait=%.0f ms; yields=%d; max slice=%.0f ms.",
+          "%s: states=%d; active=%.0f ms (search/other=%.0f ms, publication=%.0f ms in %d); wait=%.0f ms; yields=%d; max slice=%.0f ms%s.",
           finished and "Final" or "Progress", timing.expandedStates,
           timing.activeMs, math.max(0, timing.activeMs - timing.publishMs),
           timing.publishMs, timing.publications, timing.waitMs, timing.yields,
-          timing.maxSliceMs))
+          timing.maxSliceMs, finished and (timing.outcomeSummary or "") or ""))
         timing.lastReportAt = resumedUntil
       end
       if finished then windows.frame.goalSearchTiming = nil end
@@ -15046,7 +15177,7 @@ local function currentPlannerFilters()
   return filters
 end
 
-ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs, taskListPath)
+ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs)
   if type(BuildRoute) ~= "function" then
     return false, "Route building is unavailable."
   end
@@ -15091,17 +15222,41 @@ ToDo.RouteAnalysis.BuildRoute = function(preparedPlannerInputs, taskListPath)
     RouteBuildLog("Planner input mismatch", "Changed fields: " .. detail .. ".")
     return false, "Planner settings changed after Target Goals was loaded. Reload Target Goals."
   end
-  taskListPath = taskListPath == true
-  if taskListPath then
-    local buildState = ToDo.RouteAnalysis.GetBuildState()
-    if buildState.active then
-      return false, "A route build is already active."
-    end
-    db.taskListOrdering = "path"
-  end
-  BuildRoute(false, nil, taskListPath and "Task List Path" or "Task Explorer",
-    preparedPlannerInputs, taskListPath)
+  BuildRoute(false, nil, "Task Explorer", preparedPlannerInputs)
   return true
+end
+
+ToDo.RouteAnalysis.GetCurrentPlan = function()
+  if type(routeSteps) ~= "table" or #routeSteps == 0 then
+    return nil, "No route plan has been generated."
+  end
+  if routeSteps.routeBuildGoalUnverified == true
+    or routeSteps.goalSearchSnapshotChanged == true
+    or type(routeSteps.goalSearch) == "table"
+      and routeSteps.goalSearch.status == "stale" then
+    return nil, "The latest route plan is still being validated."
+  end
+  local staleReason = ToDo.RouteStaleness.GetReason()
+  if type(staleReason) == "string" and staleReason ~= "" then
+    return nil, staleReason
+  end
+  local service = ToDo.RoutePlannerInputSnapshot
+  if type(service) == "table" and type(service.staleReason) == "string"
+    and service.staleReason ~= "" then
+    return nil, service.staleReason
+  end
+  local search = type(routeSteps.goalSearch) == "table"
+    and routeSteps.goalSearch or {}
+  return {
+    steps = routeSteps,
+    partial = search.partial == true or search.goalReached == false,
+    provisional = routeSteps.routeBuildProvisional == true,
+    status = search.status,
+  }
+end
+
+ToDo.RouteAnalysis.GetTaskListOrdering = function()
+  return db and db.taskListOrdering
 end
 
 ToDo.QuestObjectiveProgress.ApplyClusterRadius = function(edit)
@@ -16116,8 +16271,10 @@ ToDo.LoadTaskList = function(refreshSources)
     RenderOpenWindows()
   end
   local function publishPath(snapshot)
+    local taskListSeed = type(snapshot.taskListSeedTasks) == "table"
+      and snapshot.taskListSeedTasks or snapshot.tasks
     local pathTasks = {}
-    for index, task in ipairs(snapshot.tasks or {}) do
+    for index, task in ipairs(type(taskListSeed) == "table" and taskListSeed or {}) do
       pathTasks[index] = type(task) == "table"
         and ToDo.RouteSourceCache.CopyFields(task) or task
     end
@@ -16137,14 +16294,12 @@ ToDo.LoadTaskList = function(refreshSources)
       end
     end
     ToDo._taskListLoadJob = nil
-    local built, buildError = ToDo.RouteAnalysis.BuildRoute(snapshot, true)
-    if built ~= true then
-      local detail = tostring(buildError or "The path planner did not start.")
-      local logged = type(ToDo.LogDiagnostic) == "function"
-        and ToDo.LogDiagnostic("Task list path error", detail) ~= false
-      SetStatus(logged and "Could not build the path. See /todotracker log."
-        or "Could not build the path; diagnostic logging is unavailable.")
-    end
+    ToDo._taskListTravelTime = nil
+    ToDo._taskListWalkingTime = nil
+    ToDo.RouteOrdering.TravelPath = nil
+    ToDo.RouteOrdering.TravelLegCache = nil
+    ToDo.RouteOrdering.TaskEdges = nil
+    ToDo.SetTaskListOrdering("path", false, { initialLoad = true })
   end
   local function publish(snapshot, origin, travelTime, modelError,
       walkingTime, travelPath)
@@ -16204,28 +16359,10 @@ ToDo.LoadTaskList = function(refreshSources)
   local function startTravelModel(snapshot, origin)
     loadRequest.stage = "travel"
     loadRequest.snapshot = snapshot
-    local context = snapshot.planningContext
-    local goalState = type(context) == "table" and context.goalState
-    local flightProfile = type(goalState) == "table" and {
-      nodes = goalState.flightPathStatuses,
-      knownFlightPaths = goalState.knownFlightPaths,
-      source = "task-list",
-    } or nil
-    local job = { completed = false, cancelRequested = false }
-    local previousHeadless = ToDo._headlessRouteBuild
-    local previousProgress = ToDo._headlessRouteBuildProgress
-    ToDo._headlessRouteBuild = true
-    local worker = coroutine.create(function()
-      return BuildRouteTravelTimeModel(flightProfile, true)
-    end)
-    local scheduled, resume
-    local function finish(travelTime, modelError, walkingTime, travelPath)
-      if job.completed then return end
-      job.completed = true
-      if ToDo._taskListTravelModelJob == job then ToDo._taskListTravelModelJob = nil end
+    ToDo._startTaskListTravelModel(snapshot, function(job)
+      loadRequest.travelJob = job
+    end, function(job, travelTime, modelError, walkingTime, travelPath)
       if loadRequest.travelJob == job then loadRequest.travelJob = nil end
-      ToDo._headlessRouteBuild = previousHeadless
-      ToDo._headlessRouteBuildProgress = previousProgress
       if ToDo._taskListLoadJob ~= loadRequest then return end
       if loadRequest.reloadRequested then
         ToDo.RestartTaskListLoad(loadRequest)
@@ -16252,37 +16389,7 @@ ToDo.LoadTaskList = function(refreshSources)
         travelTime = ToDo.DungeonTravel.Wrap(travelTime)
       end
       publish(snapshot, origin, travelTime, modelError, walkingTime, travelPath)
-    end
-    local function schedule(delay)
-      if scheduled or job.completed then return end
-      scheduled = true
-      local function callback()
-        scheduled = false
-        resume()
-      end
-      if ToDo.Ports.After(delay, callback, "task-list travel estimates") == false then
-        scheduled = false
-        finish(nil, "The client timer API is unavailable.", nil, nil)
-      end
-    end
-    resume = function()
-      if job.completed then return end
-      local cancelRequested = job.cancelRequested
-      local success, travelTime, modelError, walkingTime, travelPath = coroutine.resume(
-        worker, cancelRequested)
-      if cancelRequested then job.cancelled = true end
-      job.cancelRequested = false
-      if not success then
-        finish(nil, tostring(travelTime), nil, nil)
-      elseif coroutine.status(worker) == "dead" then
-        finish(travelTime, modelError, walkingTime, travelPath)
-      else
-        schedule(0.01)
-      end
-    end
-    ToDo._taskListTravelModelJob = job
-    loadRequest.travelJob = job
-    schedule(0)
+    end)
   end
 
   local started, reason = ToDo.RouteAnalysis.BeginBuildPlannerInputSnapshot(
@@ -16549,13 +16656,6 @@ ToDo.SetTaskListOrdering = function(value, quiet, initialLoad, refreshTrace)
   local requestedOrdering = ToDo.RouteSettings.NormalizeTaskListOrdering(value)
   initialLoad = type(initialLoad) == "table" and initialLoad or nil
   if ToDo._taskListMode and ToDo._taskListLoadJob then
-    local routeAnalysis = ToDo.RouteAnalysis
-    local buildState = type(routeAnalysis) == "table"
-      and type(routeAnalysis.GetBuildState) == "function"
-      and routeAnalysis.GetBuildState() or {}
-    if requestedOrdering == "path" and buildState.active then
-      return false, "Wait for the current route build to finish before changing ordering."
-    end
     db.taskListOrdering = requestedOrdering
     ToDo._taskListLoadJob.pathRequested = requestedOrdering == "path"
     local travelJob = ToDo._taskListLoadJob.travelJob
@@ -16566,37 +16666,22 @@ ToDo.SetTaskListOrdering = function(value, quiet, initialLoad, refreshTrace)
     end
     return true
   end
+  local pendingTravelModelJob = ToDo._taskListTravelModelJob
+  if type(pendingTravelModelJob) == "table"
+    and pendingTravelModelJob.forTaskListOrdering == true then
+    pendingTravelModelJob.requestedOrdering = requestedOrdering
+    pendingTravelModelJob.quiet = quiet
+    if requestedOrdering ~= "path" then
+      db.taskListOrdering = requestedOrdering
+      return true
+    end
+  end
   if not ToDo._taskListMode or type(ToDo._taskListSourceTasks) ~= "table" then
     return false, "The task list is not ready."
   end
-  local routeAnalysis = ToDo.RouteAnalysis
-  local buildState = type(routeAnalysis) == "table"
-    and type(routeAnalysis.GetBuildState) == "function"
-    and routeAnalysis.GetBuildState() or {}
   if requestedOrdering == "path" then
-    if buildState.active then
-      return false, "Wait for the current route build to finish before changing ordering."
-    end
     if type(ToDo.StopNearestTaskListEstimateRefresh) == "function" then
       ToDo.StopNearestTaskListEstimateRefresh()
-    end
-    local service = ToDo.RoutePlannerInputSnapshot
-    local snapshot = type(service) == "table" and service.Get()
-    local needsReload = type(service) ~= "table"
-      or type(snapshot) ~= "table"
-      or service.staleReason
-      or type(service.MatchesSettings) ~= "function"
-      or not service.MatchesSettings(snapshot.planningContext, db)
-      or not plannerValuesEqual(snapshot.filters, currentPlannerFilters())
-    if needsReload then
-      local previousOrdering = db.taskListOrdering
-      db.taskListOrdering = "path"
-      local loaded, loadError = ToDo.LoadTaskList()
-      if loaded == false then
-        db.taskListOrdering = previousOrdering
-        return false, tostring(loadError or "Reload tasks before building the path.")
-      end
-      return true
     end
     if ToDo._taskListOrderingJob then
       ToDo._taskListOrderingJob.cancelRequested = true
@@ -16606,13 +16691,18 @@ ToDo.SetTaskListOrdering = function(value, quiet, initialLoad, refreshTrace)
     if type(ToDo.StopTaskListQuestCompletionEstimate) == "function" then
       ToDo.StopTaskListQuestCompletionEstimate()
     end
-    local previousOrdering = db.taskListOrdering
     db.taskListOrdering = "path"
-    local started, reason = routeAnalysis.BuildRoute(snapshot, true)
-    if started ~= true then
-      db.taskListOrdering = previousOrdering
-      return false, reason
+    ToDo._taskListOrderTravelTime = nil
+    local hasPlan, planError = syncTaskListRoutePlan()
+    if not quiet then
+      if hasPlan then
+        SetStatus("Task List is using the current route plan.")
+      else
+        SetStatus(tostring(planError or "No route plan is available.")
+          .. " Build one from the Route tab.")
+      end
     end
+    if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
     return true
   end
   local service = ToDo.RoutePlannerInputSnapshot
@@ -16631,11 +16721,6 @@ ToDo.SetTaskListOrdering = function(value, quiet, initialLoad, refreshTrace)
     end
     return true
   end
-  if ToDo._taskListPathActive == true then
-    if buildState.active then
-      return false, "Wait for the current route build to finish before changing ordering."
-    end
-  end
   local isCompletionOrdering = requestedOrdering == "time"
     or requestedOrdering == "chain"
   local playerOK, playerPoint = pcall(ToDo.WorldContext.Player)
@@ -16647,7 +16732,59 @@ ToDo.SetTaskListOrdering = function(value, quiet, initialLoad, refreshTrace)
       return false, "The current player position is unavailable."
     end
     if not initialLoad and type(travelTime) ~= "function" then
-      return false, "The task-list travel model is unavailable."
+      if type(snapshot) ~= "table" or type(snapshot.planningContext) ~= "table"
+        or service.staleReason then
+        return false, "The loaded planner snapshot is unavailable or stale."
+      end
+      local sourceTasks = ToDo._taskListSourceTasks
+      db.taskListOrdering = requestedOrdering
+      local function finishTravelModel(job, builtTravelTime, modelError,
+          walkingTime, travelPath)
+        if job.cancelled then return end
+        if not ToDo._taskListMode
+          or ToDo._taskListSourceTasks ~= sourceTasks
+          or service.Get() ~= snapshot or service.staleReason then
+          SetStatus("Task List inputs changed while calculating travel estimates; choose the order again.")
+          return
+        end
+        if type(builtTravelTime) ~= "function" then
+          local detail = tostring(modelError or "The travel network could not be calculated.")
+          local logged = type(ToDo.LogDiagnostic) == "function"
+            and ToDo.LogDiagnostic("Task list travel estimate error", detail) ~= false
+          SetStatus(logged
+            and "Could not calculate Task List travel estimates. See /todotracker log."
+            or "Could not calculate Task List travel estimates; diagnostic logging is unavailable.")
+          return
+        end
+        if type(ToDo.DungeonTravel) == "table"
+          and type(ToDo.DungeonTravel.Wrap) == "function" then
+          builtTravelTime = ToDo.DungeonTravel.Wrap(builtTravelTime)
+        end
+        ToDo._taskListTravelTime = builtTravelTime
+        ToDo._taskListWalkingTime = walkingTime
+        ToDo.RouteOrdering.TravelPath =
+          type(travelPath) == "function" and travelPath or nil
+        ToDo.RouteOrdering.TravelLegCache = nil
+        ToDo.RouteOrdering.TaskEdges = nil
+        local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+          db and db.taskListOrdering)
+        if ordering ~= "path" then
+          local started, orderError = ToDo.SetTaskListOrdering(ordering, job.quiet)
+          if started ~= true then
+            SetStatus(tostring(orderError or "Could not reorder the loaded tasks."))
+          end
+        end
+      end
+      ToDo._startTaskListTravelModel(snapshot, function(job)
+        job.forTaskListOrdering = true
+        job.requestedOrdering = requestedOrdering
+        job.quiet = quiet
+        job.sourceTasks = sourceTasks
+        job.snapshot = snapshot
+      end, finishTravelModel)
+      if not quiet then SetStatus("Calculating travel estimates for the loaded tasks...") end
+      if type(RenderOpenWindows) == "function" then RenderOpenWindows() end
+      return true
     end
   end
   if not initialLoad and #ToDo._taskListSourceTasks > 0 then
@@ -19697,7 +19834,6 @@ ToDo.HandleAddonEventNow = function(event, ...)
               if frame.routeBuildPendingForCombat then
                 local forceRebuild = frame.routeBuildPendingForce == true
                 local trigger = frame.routeBuildPendingTrigger
-                local taskListPath = frame.routeBuildPendingTaskListPath == true
                 frame.routeBuildPendingForCombat = nil
                 frame.routeBuildPendingForce = nil
                 frame.routeBuildPendingTrigger = nil
@@ -19705,14 +19841,11 @@ ToDo.HandleAddonEventNow = function(event, ...)
                   frame.routeBuildPendingManual = nil
                   local inputs = frame.routeBuildPendingPlannerInputs
                   frame.routeBuildPendingPlannerInputs = nil
-                  frame.routeBuildPendingTaskListPath = nil
                   if inputs then
-                    local started, reason =
-                      ToDo.RouteAnalysis.BuildRoute(inputs, taskListPath)
+                    local started, reason = ToDo.RouteAnalysis.BuildRoute(inputs)
                     if not started then SetStatus(tostring(reason)) end
                   else
-                    BuildRoute(false, nil, trigger or "Manual build", nil,
-                      taskListPath)
+                    BuildRoute(false, nil, trigger or "Manual build")
                   end
                 elseif ToDo.RouteAutoRebuild.CanRun() then
                   BuildRoute(true, forceRebuild, trigger)

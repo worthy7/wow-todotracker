@@ -52,6 +52,23 @@ local SEARCH_ORDER_MODES = {
   { id = "nearest", label = "Nearest first" },
   { id = "input", label = "Input order" },
 }
+local SEARCH_EFFORT_MODES = {
+  { minutes = 1, label = "1 minute" },
+  { minutes = 2, label = "2 minutes" },
+  { minutes = 5, label = "5 minutes" },
+  { minutes = 10, label = "10 minutes" },
+  { minutes = 0, label = "Unlimited" },
+}
+local DEFAULT_NEAR_TERM_FOCUS_HOURS = 2
+local NEAR_TERM_FOCUS_MODES = {
+  { id = 0.25, hours = 0.25, label = "Next 15 minutes" },
+  { id = 0.5, hours = 0.5, label = "Next 30 minutes" },
+  { id = 1, hours = 1, label = "Next 1 hour" },
+  { id = 2, hours = 2, label = "Next 2 hours" },
+  { id = 4, hours = 4, label = "Next 4 hours" },
+  { id = 8, hours = 8, label = "Next 8 hours" },
+  { id = 0, hours = 0, label = "Whole route" },
+}
 local TASK_LIST_ORDERING_MODES = {
   {
     id = "nearest",
@@ -68,9 +85,9 @@ local TASK_LIST_ORDERING_MODES = {
   },
   {
     id = "path",
-    label = "Path",
-    description = "Builds a full planner route from the enabled task sources. The first usable route is "
-      .. "shown in the Task List; enable Auto-improve to keep searching for faster routes.",
+    label = "Current route plan",
+    description = "Orders by the latest route plan generated from the Route tab. Selecting this sort "
+      .. "never starts a search or reloads tasks; build or rebuild the plan separately.",
   },
   {
     id = "time",
@@ -98,7 +115,7 @@ local READY_QUEST_DELAY_PENALTY_MODES = {
 }
 local IMPROVEMENT_MODES = {
   { seconds = 0, label = "Exact" },
-  { seconds = 60, label = "1-minute improvement" },
+  { seconds = 60, label = "Ignore under 1 minute" },
 }
 local MOB_DIFFICULTY_MODES = {
   { id = "normal", label = "Normal", doublingInterval = 1, minimumMultiplier = 0.25 },
@@ -160,6 +177,8 @@ Settings.TaskListAvailableFilterModes = taskListAvailableFilterModes
 Settings.QuestObjectiveSourceModes = QUEST_OBJECTIVE_SOURCE_MODES
 Settings.SearchAlgorithmModes = SEARCH_ALGORITHM_MODES
 Settings.SearchOrderModes = SEARCH_ORDER_MODES
+Settings.SearchEffortModes = SEARCH_EFFORT_MODES
+Settings.NearTermFocusModes = NEAR_TERM_FOCUS_MODES
 Settings.TaskListOrderingModes = TASK_LIST_ORDERING_MODES
 Settings.TaskListGroupModes = TASK_LIST_GROUP_MODES
 Settings.ReadyQuestDelayPenaltyModes = READY_QUEST_DELAY_PENALTY_MODES
@@ -203,6 +222,22 @@ function Settings.NormalizeSearchOrder(value)
     if option.id == value then return value end
   end
   return SEARCH_ORDER_MODES[1].id
+end
+
+function Settings.NormalizeNearTermFocusHours(value)
+  value = tonumber(value)
+  for _, mode in ipairs(NEAR_TERM_FOCUS_MODES) do
+    if value == mode.hours then return mode.hours end
+  end
+  return DEFAULT_NEAR_TERM_FOCUS_HOURS
+end
+
+function Settings.GetNearTermFocusLabel(value)
+  value = Settings.NormalizeNearTermFocusHours(value)
+  for _, mode in ipairs(NEAR_TERM_FOCUS_MODES) do
+    if mode.hours == value then return mode.label end
+  end
+  return NEAR_TERM_FOCUS_MODES[1].label
 end
 
 function Settings.NormalizeTaskListOrdering(value)
@@ -267,7 +302,8 @@ function Settings.NormalizeMinimumImprovementSeconds(value)
   for _, mode in ipairs(IMPROVEMENT_MODES) do
     if value == mode.seconds then return mode.seconds end
   end
-  return IMPROVEMENT_MODES[1].seconds
+  return value and value > 0 and IMPROVEMENT_MODES[2].seconds
+    or IMPROVEMENT_MODES[1].seconds
 end
 
 function Settings.NormalizeMobDifficulty(value)
@@ -319,7 +355,6 @@ function Settings.NormalizeTaskListOrderingTimerDelayMS(value)
 end
 
 Settings.DEFAULT_GOAL_SEARCH_MINUTES = 10
-Settings.MAX_GOAL_SEARCH_MINUTES = 999
 Settings.DEFAULT_DANGER_RADIUS_YARDS = 110
 Settings.MAX_DANGER_RADIUS_YARDS = 1000
 
@@ -338,7 +373,17 @@ function Settings.NormalizeGoalSearchMinutes(value)
   if not value or value ~= value or value < 0 then
     return Settings.DEFAULT_GOAL_SEARCH_MINUTES
   end
-  return math.min(Settings.MAX_GOAL_SEARCH_MINUTES, math.floor(value))
+  value = math.floor(value)
+  local nearest, nearestDistance
+  for _, mode in ipairs(SEARCH_EFFORT_MODES) do
+    if value == mode.minutes then return mode.minutes end
+    local distance = math.abs(value - mode.minutes)
+    if not nearestDistance or distance < nearestDistance
+      or distance == nearestDistance and mode.minutes > nearest then
+      nearest, nearestDistance = mode.minutes, distance
+    end
+  end
+  return nearest or Settings.DEFAULT_GOAL_SEARCH_MINUTES
 end
 
 function Settings.EffectiveGoalFilters(planTarget, filters, includeDungeons)
@@ -528,6 +573,8 @@ function Settings.NormalizeInPlace(db)
     Settings.NormalizeReadyQuestDelayPenaltyWeight(db.readyQuestDelayPenaltyWeight)
   db.minimumImprovementSeconds =
     Settings.NormalizeMinimumImprovementSeconds(db.minimumImprovementSeconds)
+  db.nearTermFocusHours =
+    Settings.NormalizeNearTermFocusHours(db.nearTermFocusHours)
   db.mobDifficulty = Settings.NormalizeMobDifficulty(db.mobDifficulty)
   db.nearbyTaskRadiusYards = Settings.NormalizeNearbyTaskRadiusYards(
     db.nearbyTaskRadiusYards or db.areaSweepYards)

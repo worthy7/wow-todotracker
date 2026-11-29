@@ -2442,6 +2442,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       <= NUMERIC_DONE_MASK_LIMIT
       and (not discoverStops or type(potentialStops) == "table") and 0
     or ""
+  for index, stop in ipairs(route) do
+    if GoalActionProvider.IsStopSatisfied(stop, initialState, actionContext) then
+      startDone = markDone(startDone, index)
+    end
+  end
   local startKey = searchStateKey(startDone,
     availabilityKey(initialAvailability), initialState, xpState, getPointKey(origin),
     false, inventoryKey(initialState.bagItems), objectivesKey(initialState.questObjectives),
@@ -3028,6 +3033,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   local shouldCancel = type(options.shouldCancel) == "function"
     and options.shouldCancel or nil
   local workSinceYield = 0
+  local searchCheckpoint
   local function markInterrupted(reason, node, message, phase, cursor)
     if interruption.reason then return end
     interruption.reason = reason
@@ -3063,7 +3069,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     reportCallbacks.partialCost = node.cost
     reportCallbacks.partialDepth = node.depth
     if reportCallbacks.onPartialSolution then
-      reportCallbacks.onPartialSolution(result, info)
+      local yieldRequested =
+        reportCallbacks.onPartialSolution(result, info) == true
+      if yieldRequested and searchCheckpoint then
+        searchCheckpoint(true, node, node.searchCursor)
+      end
     end
   end
   function reportCallbacks.atDepthLimit(node)
@@ -3095,7 +3105,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       reportPartial(node, "progress")
     end
   end
-  local function searchCheckpoint(force, node, cursor)
+  searchCheckpoint = function(force, node, cursor)
     if shouldCancel and shouldCancel() then
       stopSearch("cancelled", node, nil,
         force and "beforeExpansion" or "candidateScan", cursor)
@@ -3325,7 +3335,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
             node.cost, result, info, node.hearthstoneUsed
           if treeNode then treeNode.status = "incumbent" end
           if reportCallbacks.onSolution then
-            reportCallbacks.onSolution(result, info)
+            local yieldRequested =
+              reportCallbacks.onSolution(result, info) == true
+            if yieldRequested then
+              searchCheckpoint(true, node, node.searchCursor)
+            end
           end
           if reportCallbacks.firstSolutionOnly then
             reportCallbacks.firstSolutionStopped = true
@@ -4147,6 +4161,273 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   return nil, searchInfo("unreachable", unestimatedCandidateCount == 0), message
 end
 
+local function copySearchOptions(options)
+  local copied = {}
+  for key, value in pairs(options or {}) do copied[key] = value end
+  return copied
+end
+
+local function copyRouteInfo(info)
+  local copied = {}
+  for key, value in pairs(type(info) == "table" and info or {}) do
+    copied[key] = value
+  end
+  return copied
+end
+
+local function incumbentChoices(route)
+  local choices = {}
+  for _, stop in ipairs(route or {}) do
+    choices[#choices + 1] = {
+      routeKey = stop.routeKey,
+      hearthstone = stop.hearthstoneBefore == true,
+      estimatedTravelSeconds = stop.estimatedTravelSeconds,
+      estimatedTaskSeconds = stop.estimatedTaskSeconds,
+    }
+  end
+  return choices
+end
+
+local function focusedPrefixTerminationReason(info)
+  if type(info) ~= "table" then return "unknown" end
+  if type(info.terminationReason) == "string" then return info.terminationReason end
+  if info.firstSolutionOnly then return "firstSolutionOnly" end
+  if info.depthLimitReached then return "maxDepth" end
+  if info.regionGateMode then return "regionGate" end
+  if info.exact then return "searchSpaceExhausted" end
+  if (tonumber(info.minimumImprovementSeconds) or 0) > 0 then
+    return "minimumImprovementCutoff"
+  end
+  if (tonumber(info.unestimatedCandidateCount) or 0) > 0 then
+    return "unestimatedCandidateCosts"
+  end
+  return "completedWithoutProof"
+end
+
+local supportedNearTermFocusHours = {
+  [0.25] = true,
+  [0.5] = true,
+  [1] = true,
+  [2] = true,
+  [4] = true,
+  [8] = true,
+}
+
+local function combineFocusedRoute(prefix, baselinePrefix, tail)
+  local result, seen = {}, {}
+  for key, value in pairs(prefix or {}) do
+    if type(key) ~= "number" then result[key] = value end
+  end
+  local function append(stop)
+    if type(stop) ~= "table" then return end
+    local key = type(stop.routeKey) == "string" and stop.routeKey or nil
+    if not key or not seen[key] then
+      local copy = {}
+      for field, value in pairs(stop) do copy[field] = value end
+      result[#result + 1] = copy
+      if key then seen[key] = true end
+    end
+  end
+  for _, stop in ipairs(prefix or {}) do append(stop) end
+  for _, stop in ipairs(baselinePrefix or {}) do append(stop) end
+  for _, stop in ipairs(tail or {}) do append(stop) end
+  return result
+end
+
+-- Searches a route prefix while preserving a validated full-route baseline as
+-- the provisional tail. The returned route always includes every baseline task.
+function GoalPlanner.SearchRouteFocused(route, plan, state, origin, travelTime, options)
+  options = options or {}
+  local focusHours = tonumber(options.nearTermFocusHours) or 0
+  if options.requireAllTasks ~= true or options.candidatePreview == true
+    or focusHours == 0 then
+    return GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
+  end
+  if not supportedNearTermFocusHours[focusHours] then
+    return nil, { status = "invalidInput" },
+      "Near-term route focus must be 15 minutes, 30 minutes, 1, 2, 4, or 8 hours, or zero for the whole route."
+  end
+
+  local baselineOptions = copySearchOptions(options)
+  baselineOptions.nearTermFocusHours = nil
+  baselineOptions.firstSolutionOnly = true
+  baselineOptions.initialIncumbent = options.initialIncumbent
+  local baseline, baselineInfo, baselineError = GoalPlanner.SearchRoute(
+    route, plan, state, origin, travelTime, baselineOptions)
+  if type(baseline) ~= "table" or baselineInfo
+    and (baselineInfo.partial or baselineInfo.cancelled) then
+    return baseline, baselineInfo, baselineError
+  end
+
+  local horizonSeconds = focusHours * 3600
+  local elapsedSeconds, prefixCount = 0, 0
+  for index, stop in ipairs(baseline) do
+    prefixCount = index
+    elapsedSeconds = elapsedSeconds
+      + math.max(0, tonumber(stop.estimatedTravelSeconds) or 0)
+      + math.max(0, tonumber(stop.estimatedTaskSeconds) or 0)
+    if elapsedSeconds >= horizonSeconds then break end
+  end
+  if prefixCount == 0 then
+    local info = copyRouteInfo(baselineInfo)
+    info.focusedPrefixHours = focusHours
+    info.focusedPrefixExact = false
+    info.focusedPrefixTerminationReason = "noPrefixTasks"
+    info.tailProvisional = false
+    baseline.goalSearch = info
+    return baseline, info, baselineError
+  end
+
+  local baselinePrefix, tail, prefixRoute = {}, {}, {}
+  for index, stop in ipairs(baseline) do
+    if index <= prefixCount then
+      baselinePrefix[#baselinePrefix + 1] = stop
+      prefixRoute[#prefixRoute + 1] = stop
+    else
+      tail[#tail + 1] = stop
+    end
+  end
+  if #tail == 0 then
+    local fullOptions = copySearchOptions(options)
+    fullOptions.nearTermFocusHours = nil
+    local fullRoute, fullInfo, fullError = GoalPlanner.SearchRoute(
+      route, plan, state, origin, travelTime, fullOptions)
+    if fullRoute and type(fullRoute.goalSearch) == "table" then
+      fullRoute.goalSearch.focusedPrefixHours = focusHours
+      fullRoute.goalSearch.tailProvisional = false
+      fullRoute.goalSearch.focusedPrefixExact =
+        fullRoute.goalSearch.exact == true
+      fullRoute.goalSearch.focusedPrefixTerminationReason =
+        focusedPrefixTerminationReason(fullRoute.goalSearch)
+    end
+    if type(fullInfo) == "table" then
+      fullInfo.focusedPrefixHours = focusHours
+      fullInfo.tailProvisional = false
+      fullInfo.focusedPrefixExact = fullInfo.exact == true
+      fullInfo.focusedPrefixTerminationReason =
+        focusedPrefixTerminationReason(fullInfo)
+    end
+    return fullRoute, fullInfo, fullError
+  end
+
+  local baselineCost = tonumber(baseline.estimatedTotalSeconds)
+    or tonumber(baselineInfo and baselineInfo.bestEstimatedSeconds)
+    or math.huge
+  local bestRoute, bestRouteCost = baseline, baselineCost
+  local focusValidationError
+  local improvementThreshold = math.max(0,
+    tonumber(options.minimumImprovementSeconds) or 0)
+  local function validateFocusedCandidate(prefixCandidate, searchInfo)
+    if type(prefixCandidate) ~= "table" then return nil end
+    local combined = combineFocusedRoute(prefixCandidate, baselinePrefix, tail)
+    local validationOptions = copySearchOptions(options)
+    validationOptions.tasks = route
+    validationOptions.conditionalTasks = options.potentialStops
+    validationOptions.requireAllTasks = true
+    validationOptions.partial = false
+    validationOptions.initialIncumbent = nil
+    validationOptions.nearTermFocusHours = nil
+    local validated, validationError = GoalPlanner.ValidateRoute(
+      combined, plan, state, origin, travelTime, validationOptions)
+    if not validated then
+      focusValidationError = validationError
+      return nil, validationError
+    end
+    local totalSeconds = tonumber(validated.estimatedTotalSeconds)
+      or tonumber(validated.estimatedSeconds)
+    if not number(totalSeconds) or totalSeconds >= bestRouteCost - improvementThreshold then
+      return nil
+    end
+    local info = copyRouteInfo(searchInfo)
+    info.status = "bestFound"
+    info.exact = false
+    info.partial = nil
+    info.bestEstimatedSeconds = totalSeconds
+    info.estimatedSeconds = totalSeconds
+    info.focusedPrefixHours = focusHours
+    info.focusedPrefixTaskCount = #baselinePrefix
+    info.focusedTailTaskCount = #tail
+    info.focusBoundaryRouteKey = baselinePrefix[#baselinePrefix].routeKey
+    info.tailProvisional = true
+    validated.goalSearch = info
+    bestRoute, bestRouteCost = validated, totalSeconds
+    return validated, info
+  end
+
+  local prefixOptions = copySearchOptions(options)
+  prefixOptions.nearTermFocusHours = nil
+  prefixOptions.initialIncumbent = incumbentChoices(baselinePrefix)
+  prefixOptions.partialEveryDepth = nil
+  local totalExpansionLimit = tonumber(options.maxExpansions)
+  if totalExpansionLimit then
+    local used = tonumber(baselineInfo and baselineInfo.expandedStates) or 0
+    local remaining = totalExpansionLimit - used
+    if remaining < 1 then
+      local info = copyRouteInfo(baselineInfo)
+      info.status = "bestFound"
+      info.exact = false
+      info.bestEstimatedSeconds = bestRouteCost
+      info.estimatedSeconds = bestRouteCost
+      info.focusedPrefixHours = focusHours
+      info.focusedPrefixTaskCount = #baselinePrefix
+      info.focusedTailTaskCount = #tail
+      info.focusBoundaryRouteKey = baselinePrefix[#baselinePrefix].routeKey
+      info.focusedPrefixExact = false
+      info.focusedPrefixTerminationReason = "expansionBudgetExhaustedBeforePrefixSearch"
+      info.tailProvisional = true
+      baseline.goalSearch = info
+      return baseline, info, baselineError
+    end
+    prefixOptions.maxExpansions = remaining
+  end
+  local originalOnSolution = options.onSolution
+  prefixOptions.onSolution = function(candidate, info)
+    local complete, completeInfo = validateFocusedCandidate(candidate, info)
+    if complete and type(originalOnSolution) == "function" then
+      originalOnSolution(complete, completeInfo)
+    end
+  end
+  local originalOnPartialSolution = options.onPartialSolution
+  prefixOptions.onPartialSolution = function(candidate, info)
+    local complete, completeInfo = validateFocusedCandidate(candidate, info)
+    if complete and type(originalOnPartialSolution) == "function" then
+      originalOnPartialSolution(complete, completeInfo)
+    end
+  end
+  local originalOnProgress = options.onProgress
+  prefixOptions.onProgress = function(expanded, metrics)
+    if type(originalOnProgress) ~= "function" then return end
+    local focusedMetrics = copyRouteInfo(metrics)
+    focusedMetrics.prefixBestEstimatedSeconds =
+      tonumber(metrics and metrics.bestEstimatedSeconds)
+    focusedMetrics.bestEstimatedSeconds = bestRouteCost < math.huge
+      and bestRouteCost or nil
+    focusedMetrics.focusedPrefixHours = focusHours
+    originalOnProgress(expanded, focusedMetrics)
+  end
+
+  local prefixResult, prefixInfo, prefixError = GoalPlanner.SearchRoute(
+    prefixRoute, plan, state, origin, travelTime, prefixOptions)
+  if prefixResult then validateFocusedCandidate(prefixResult, prefixInfo) end
+  local info = copyRouteInfo(prefixInfo)
+  info.status = "bestFound"
+  info.exact = false
+  info.partial = nil
+  info.bestEstimatedSeconds = bestRouteCost
+  info.estimatedSeconds = bestRouteCost
+  info.focusedPrefixHours = focusHours
+  info.focusedPrefixTaskCount = #baselinePrefix
+  info.focusedTailTaskCount = #tail
+  info.focusBoundaryRouteKey = baselinePrefix[#baselinePrefix].routeKey
+  info.focusedPrefixExact = prefixInfo and prefixInfo.exact == true or false
+  info.focusedPrefixTerminationReason =
+    focusedPrefixTerminationReason(prefixInfo)
+  info.tailProvisional = true
+  info.focusValidationError = focusValidationError
+  bestRoute.goalSearch = info
+  return bestRoute, info, prefixError or baselineError
+end
+
 -- Runs SearchRoute over the stops left by options.removeExcluded(stops). When
 -- options.exclusionRevision() changes mid-search (a task was blacklisted), the
 -- run is abandoned, including its incumbent and cost bound, and the search
@@ -4158,7 +4439,7 @@ function GoalPlanner.SearchRouteWithExclusions(
   local removeExcluded = options.removeExcluded
   local exclusionRevision = options.exclusionRevision
   if type(removeExcluded) ~= "function" or type(exclusionRevision) ~= "function" then
-    return GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
+    return GoalPlanner.SearchRouteFocused(route, plan, state, origin, travelTime, options)
   end
   local restarts = 0
   while true do
@@ -4185,7 +4466,7 @@ function GoalPlanner.SearchRouteWithExclusions(
       end
       return type(options.shouldCancel) == "function" and options.shouldCancel() == true
     end
-    local result, info, failure = GoalPlanner.SearchRoute(
+    local result, info, failure = GoalPlanner.SearchRouteFocused(
       removeExcluded(route), plan, state, origin, travelTime, runOptions)
     if exclusionRevision() ~= revision then excludedMidSearch = true end
     if not excludedMidSearch then

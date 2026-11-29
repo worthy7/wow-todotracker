@@ -55,7 +55,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local rows = {}
   local routeGapRows = {}
   local routeStartGapRow
-  local buildStageRows = {}
   local routeTravelRows = {}
   local routeObjectiveRows = {}
   local routeZoneRows = {}
@@ -397,58 +396,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     button:SetScript("OnLeave", function() GameTooltip:Hide() end)
     return button, panel, Refresh
-  end
-
-  local BUILD_STAGE_ROW_HEIGHT = 20
-  local STAGE_DONE_COLOR = { 0.45, 0.85, 0.45 }
-
-  local function NewBuildStageRow(parent)
-    local row = CreateFrame("Frame", nil, parent)
-    row:SetHeight(BUILD_STAGE_ROW_HEIGHT)
-    row.check = row:CreateTexture(nil, "ARTWORK")
-    row.check:SetSize(14, 14)
-    row.check:SetPoint("LEFT", row, "LEFT", 22, 0)
-    row.check:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
-    row.status = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.status:SetPoint("LEFT", row, "LEFT", 4, 0)
-    row.status:SetWidth(50)
-    row.status:SetJustifyH("CENTER")
-    row.time = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.time:SetPoint("RIGHT", row, "RIGHT", -8, 0)
-    row.time:SetJustifyH("RIGHT")
-    SetColor(row.time, MUTED)
-    row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.label:SetPoint("LEFT", row, "LEFT", 60, 0)
-    row.label:SetPoint("RIGHT", row.time, "LEFT", -8, 0)
-    row.label:SetJustifyH("LEFT")
-    row.label:SetWordWrap(false)
-    return row
-  end
-
-  local function BindBuildStageRow(row, stage)
-    if stage.done and stage.status == "done" then
-      row.check:Show()
-      row.status:SetText("")
-    else
-      row.check:Hide()
-      row.status:SetText(stage.status == "waiting" and "-" or stage.status)
-      SetColor(row.status, stage.done and MUTED or ACCENT)
-    end
-    row.label:SetText(stage.detail and (stage.label .. " · " .. stage.detail) or stage.label)
-    SetColor(row.label, stage.done and STAGE_DONE_COLOR or stage.status == "waiting" and MUTED or TEXT)
-    row.time:SetText(stage.time or "")
-  end
-
-  -- Progress updates only rebind the stage texts; Render owns their layout.
-  local function UpdateBuildStages()
-    if not windows.frame or not windows.frame:IsShown() then return end
-    local stages = ToDo.RouteProgress.StageRows()
-    if not stages then return end
-    for index, stage in ipairs(stages) do
-      local row = buildStageRows[index]
-      if not row or not row:IsShown() then return end
-      BindBuildStageRow(row, stage)
-    end
   end
 
   local function AppendVisibleTaskDetails(lines, details)
@@ -1473,10 +1420,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.autoOpenToggle:Enable()
     windows.settingsFrame.autoRebuildToggle:Enable()
     windows.settingsFrame.autoLoadCatalogsToggle:Enable()
-    if not windows.settingsFrame.searchMinutesInput:HasFocus() then
-      windows.settingsFrame.searchMinutesInput:SetText(tostring(
-        ToDo.RouteSettings.NormalizeGoalSearchMinutes(db and db.goalSearchMinutes)))
-    end
+    windows.settingsFrame.searchMinutesDropdown:SetSelection(
+      ToDo.RouteSettings.NormalizeGoalSearchMinutes(db and db.goalSearchMinutes))
     if not windows.settingsFrame.questAbandonSuggestionRadiusInput:HasFocus() then
       windows.settingsFrame.questAbandonSuggestionRadiusInput:SetText(tostring(
         db and db.nearbyTaskRadiusYards
@@ -1502,8 +1447,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     showOnTab(windows.settingsFrame.dangerRadiusInput, "quests")
     showOnTab(windows.settingsFrame.dangerRadiusSuffix, "quests")
     showOnTab(windows.settingsFrame.searchMinutesLabel, "route")
-    showOnTab(windows.settingsFrame.searchMinutesInput, "route")
-    showOnTab(windows.settingsFrame.searchMinutesSuffix, "route")
+    showOnTab(windows.settingsFrame.searchMinutesDropdown, "route")
     showOnTab(windows.settingsFrame.questAbandonSuggestionRadiusLabel, "quests")
     showOnTab(windows.settingsFrame.questAbandonSuggestionRadiusInput, "quests")
     showOnTab(windows.settingsFrame.questAbandonSuggestionRadiusSuffix, "quests")
@@ -2668,54 +2612,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if not windows.frame then return end
     local questXPByID = taskListMode and TaskListQuestXPByID(routeSteps) or nil
     local currentQuestMembership = {}
-    local outcome = windows.frame.routeOutcome
-    local hasIncumbent
-    if windows.frame.goalRouteBuild then
-      hasIncumbent = windows.frame.goalSearchHasIncumbent == true
-    end
-    local outcomeInfo = ToDo.RouteOrdering.SearchOutcome(
-      sourceRouteSteps, windows.frame.buildingRoute, hasIncumbent,
-      windows.frame.routeBuildPaused)
-    outcome.info = outcomeInfo
-    if outcomeInfo then
-      outcome.text:SetText(outcomeInfo.label)
-      SetColor(outcome.text, OUTCOME_COLORS[outcomeInfo.tone] or MUTED)
-      outcome:SetWidth(math.max(1, (tonumber((outcome.text:GetStringWidth())) or 0) + 2))
-      outcome:Show()
-    else
-      outcome:Hide()
-    end
-    if windows.frame.pauseBuildButton then
-      windows.frame.progress:ClearAllPoints()
-      windows.frame.progress:SetPoint("TOPLEFT", windows.frame.header, "BOTTOMLEFT", 10, -6)
-      outcome:ClearAllPoints()
-      if windows.frame.buildingRoute then
-        windows.frame.pauseBuildButton:ClearAllPoints()
-        windows.frame.pauseBuildButton:SetPoint(
-          "TOPRIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -4)
-        windows.frame.pauseBuildButton:SetText(windows.frame.routeBuildCancelRequested
-          and "Stopping..." or windows.frame.routeBuildPauseRequested
-            and "Pausing..." or windows.frame.routeBuildPaused and "Resume" or "Pause")
-        if windows.frame.routeBuildPauseRequested
-          or windows.frame.routeBuildCancelRequested then
-          windows.frame.pauseBuildButton:Disable()
-        else
-          windows.frame.pauseBuildButton:Enable()
-        end
-        windows.frame.pauseBuildButton:Show()
-        outcome:SetPoint("TOPRIGHT", windows.frame.pauseBuildButton, "TOPLEFT", -8, -2)
-      else
-        windows.frame.pauseBuildButton:Hide()
-        outcome:SetPoint("TOPRIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
-      end
-      if outcomeInfo then
-        windows.frame.progress:SetPoint("RIGHT", outcome, "LEFT", -8, 0)
-      elseif windows.frame.buildingRoute then
-        windows.frame.progress:SetPoint("RIGHT", windows.frame.pauseBuildButton, "LEFT", -8, -6)
-      else
-        windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
-      end
-    end
     UpdateHeader()
     StartSourceTaskCountRefresh()
     local routeTravelLegsByStep = {}
@@ -2761,8 +2657,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         ToDo.RouteOrdering.FormatRouteHeader(routeSteps, displayTaskCount)
     end
     windows.frame.routeEstimate:ClearAllPoints()
-    local routeHeaderOffset = ToDo.RouteProgress.goalSearchActive and -104 or -78
-    local routeListOffset = ToDo.RouteProgress.goalSearchActive and -150 or -124
+    local routeHeaderOffset = -78
+    local routeListOffset = -124
     local taskListControlsInTitle = taskListMode and windows.frame:GetWidth() >= 600
     windows.frame.routeEstimate:SetPoint("TOPRIGHT", windows.frame, "TOPRIGHT", -12, routeHeaderOffset)
     windows.frame.routeEstimate:SetText(routeEstimateText or "")
@@ -2856,32 +2752,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     local y = 0
-    local buildStages = windows.frame.buildingRoute and ToDo.RouteProgress.StageRows() or nil
-    for index, stage in ipairs(buildStages or {}) do
-      local row = buildStageRows[index]
-      if not row then
-        row = NewBuildStageRow(windows.frame.content)
-        buildStageRows[index] = row
-      end
-      row:ClearAllPoints()
-      row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 0, -y)
-      row:SetSize(width, BUILD_STAGE_ROW_HEIGHT)
-      BindBuildStageRow(row, stage)
-      row:Show()
-      y = y + BUILD_STAGE_ROW_HEIGHT + 2
-    end
-    for index = #(buildStages or {}) + 1, #buildStageRows do buildStageRows[index]:Hide() end
-    if buildStages then y = y + 8 end
-    local showEmptyTasks = not buildStages and visibleRouteTaskCount == 0 and unmappedCount == 0
+    local showEmptyTasks = visibleRouteTaskCount == 0 and unmappedCount == 0
     windows.frame.emptyTasks:ClearAllPoints()
     windows.frame.emptyTasks:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", 8, -10)
     windows.frame.emptyTasks:SetPoint("RIGHT", windows.frame.content, "RIGHT", -8, 0)
     windows.frame.emptyTasks:SetHeight(36)
     windows.frame.emptyTasks:SetShown(showEmptyTasks)
     if showEmptyTasks then
-      windows.frame.emptyTasks:SetText(windows.frame.buildingRoute
-        and "Building the route. Progress appears below."
-        or taskListMode and #routeSteps > 0
+      windows.frame.emptyTasks:SetText(taskListMode and #routeSteps > 0
           and "No tasks to show. Check the Tasks and Available filters."
         or taskListMode and "No tasks match the enabled task sources."
         or (#routeSteps > 0 and "All route tasks are complete."
@@ -3349,79 +3227,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       GameTooltip:Show()
     end)
     windows.frame.routeMapButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.frame.pauseBuildButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
-    windows.frame.pauseBuildButton:SetSize(72, 22)
-    windows.frame.pauseBuildButton:SetText("Pause")
-    windows.frame.pauseBuildButton:SetScript("OnClick", function(self)
-      if not windows.frame.buildingRoute then return end
-      local routeAnalysis = ToDo.RouteAnalysis
-      local buildState = type(routeAnalysis) == "table"
-        and type(routeAnalysis.GetBuildState) == "function"
-        and routeAnalysis.GetBuildState() or {}
-      local action = type(routeAnalysis) == "table"
-        and (buildState.paused and routeAnalysis.ResumeBuild or routeAnalysis.PauseBuild)
-      if type(action) == "function" then
-        local changed, changeError = action()
-        if changed == false then
-          SetStatus(tostring(changeError or "Could not change route build state."))
-        end
-      end
-    end)
-    windows.frame.pauseBuildButton:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-      GameTooltip:AddLine("Pause route build", 1, 1, 1)
-      GameTooltip:AddLine(
-        "Suspends the current search. Resume to continue from the same search state.",
-        0.75, 0.8, 0.82, true)
-      GameTooltip:Show()
-    end)
-    windows.frame.pauseBuildButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.frame.pauseBuildButton:Hide()
     windows.frame.progress = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.progress:SetPoint("TOPLEFT", windows.frame.header, "BOTTOMLEFT", 10, -6)
     windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
     windows.frame.progress:SetJustifyH("LEFT")
     SetColor(windows.frame.progress, MUTED)
-    windows.frame.routeOutcome = CreateFrame("Frame", nil, windows.frame)
-    windows.frame.routeOutcome:SetSize(1, 14)
-    windows.frame.routeOutcome:EnableMouse(true)
-    windows.frame.routeOutcome.text = windows.frame.routeOutcome:CreateFontString(
-      nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.frame.routeOutcome.text:SetPoint("RIGHT", windows.frame.routeOutcome, "RIGHT", 0, 0)
-    windows.frame.routeOutcome.text:SetJustifyH("RIGHT")
-    windows.frame.routeOutcome:SetScript("OnEnter", function(self)
-      if not self.info then return end
-      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-      GameTooltip:AddLine(self.info.label, 1, 1, 1, true)
-      GameTooltip:AddLine(self.info.detail, 0.75, 0.8, 0.82, true)
-      GameTooltip:Show()
-    end)
-    windows.frame.routeOutcome:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.frame.routeOutcome:Hide()
-    windows.frame.goalBranchLabel = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.frame.goalBranchLabel:SetPoint("TOPLEFT", windows.frame.progress, "TOPLEFT", 0, 0)
-    windows.frame.goalBranchLabel:SetPoint("RIGHT", windows.frame.progress, "RIGHT", 0, 0)
-    windows.frame.goalBranchLabel:SetJustifyH("LEFT")
-    SetColor(windows.frame.goalBranchLabel, MUTED)
-    windows.frame.goalBranchLabel:Hide()
-    windows.frame.refinementProgress = CreateFrame("StatusBar", nil, windows.frame)
-    windows.frame.refinementProgress:SetPoint("TOPLEFT", windows.frame.progress, "BOTTOMLEFT", 0, -3)
-    windows.frame.refinementProgress:SetPoint("RIGHT", windows.frame.progress, "RIGHT", 0, 0)
-    windows.frame.refinementProgress:SetHeight(4)
-    windows.frame.refinementProgress:SetStatusBarTexture("Interface\\Buttons\\WHITE8X8")
-    windows.frame.refinementProgress:SetStatusBarColor(ACCENT[1], ACCENT[2], ACCENT[3], 0.9)
-    windows.frame.refinementProgress:SetMinMaxValues(0, 1)
-    windows.frame.refinementProgress:SetValue(0)
-    windows.frame.refinementProgress.bg = windows.frame.refinementProgress:CreateTexture(nil, "BACKGROUND")
-    windows.frame.refinementProgress.bg:SetAllPoints()
-    windows.frame.refinementProgress.bg:SetColorTexture(0.07, 0.09, 0.12, 0.9)
-    windows.frame.refinementProgress:Hide()
-    windows.frame.goalSearchLabel = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.frame.goalSearchLabel:SetPoint("TOPLEFT", windows.frame.refinementProgress, "BOTTOMLEFT", 0, -3)
-    windows.frame.goalSearchLabel:SetPoint("RIGHT", windows.frame.progress, "RIGHT", 0, 0)
-    windows.frame.goalSearchLabel:SetJustifyH("LEFT")
-    SetColor(windows.frame.goalSearchLabel, MUTED)
-    windows.frame.goalSearchLabel:Hide()
     windows.frame.routeHeading = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     windows.frame.routeHeading:SetText("ROUTE TASKS")
     SetColor(windows.frame.routeHeading, ACCENT)
@@ -3561,7 +3371,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     windows.frame.Render = Render
     windows.frame.UpdateItemProgress = UpdateItemProgress
-    windows.frame.UpdateBuildStages = UpdateBuildStages
     windows.frame:SetScript("OnSizeChanged", Render)
     windows.frame:SetScript("OnUpdate", function(self, elapsed)
       local routeSteps = read.Route()
@@ -3749,7 +3558,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
       SetStatus(ToDo.RouteAutoRebuild.IsEnabled()
         and "Automatic route rebuilds are enabled."
-        or "Automatic route rebuilds are off. Select Path in the Task List ordering menu to refresh the route.")
+        or "Automatic route rebuilds are off. Use Build plan on the Route tab to refresh the route.")
     end)
     windows.settingsFrame.autoRebuildToggle:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -3814,49 +3623,66 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.autoLoadCatalogsToggle:SetScript(
       "OnLeave", function() GameTooltip:Hide() end)
 
-    local function applySearchMinutes(edit)
-      local db = read.Settings()
-      db.goalSearchMinutes = ToDo.RouteSettings.NormalizeGoalSearchMinutes(
-        tonumber(edit:GetText()) or db.goalSearchMinutes)
-      edit:SetText(tostring(db.goalSearchMinutes))
-      edit:ClearFocus()
-    end
     windows.settingsFrame.searchMinutesLabel =
       windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.settingsFrame.searchMinutesLabel:SetPoint(
       "TOPLEFT", windows.settingsFrame, "TOPLEFT", 16, -164)
-    windows.settingsFrame.searchMinutesLabel:SetText("Route search time limit")
+    windows.settingsFrame.searchMinutesLabel:SetText("Search effort")
     SetColor(windows.settingsFrame.searchMinutesLabel, TEXT)
-    windows.settingsFrame.searchMinutesInput = CreateFrame("EditBox", nil,
-      windows.settingsFrame, "InputBoxTemplate")
-    windows.settingsFrame.searchMinutesInput:SetSize(36, 18)
-    windows.settingsFrame.searchMinutesInput:SetPoint(
+    windows.settingsFrame.searchMinutesDropdown = CreateFrame("Frame", nil,
+      windows.settingsFrame, "UIDropDownMenuTemplate")
+    local searchEffortDropdown = windows.settingsFrame.searchMinutesDropdown
+    if type(UIDropDownMenu_SetWidth) == "function" then
+      UIDropDownMenu_SetWidth(searchEffortDropdown, 100)
+    end
+    searchEffortDropdown:SetPoint(
       "LEFT", windows.settingsFrame.searchMinutesLabel, "RIGHT", 10, 0)
-    windows.settingsFrame.searchMinutesInput:SetAutoFocus(false)
-    windows.settingsFrame.searchMinutesInput:SetNumeric(true)
-    windows.settingsFrame.searchMinutesInput:SetMaxLetters(3)
-    windows.settingsFrame.searchMinutesInput:SetScript("OnEnterPressed", applySearchMinutes)
-    windows.settingsFrame.searchMinutesInput:SetScript("OnEditFocusLost", applySearchMinutes)
-    windows.settingsFrame.searchMinutesInput:SetScript("OnEscapePressed", function(edit)
-      edit:SetText(tostring(read.Settings().goalSearchMinutes))
-      edit:ClearFocus()
-    end)
-    windows.settingsFrame.searchMinutesInput:SetScript("OnEnter", function(self)
+    function searchEffortDropdown:SetSelection(value)
+      value = ToDo.RouteSettings.NormalizeGoalSearchMinutes(value)
+      self.selectedValue = value
+      local label = "Unlimited"
+      for _, mode in ipairs(ToDo.RouteSettings.SearchEffortModes) do
+        if mode.minutes == value then label = mode.label; break end
+      end
+      if type(UIDropDownMenu_SetSelectedValue) == "function" then
+        UIDropDownMenu_SetSelectedValue(self, value)
+      end
+      if type(UIDropDownMenu_SetText) == "function" then
+        UIDropDownMenu_SetText(self, label)
+      end
+    end
+    if type(UIDropDownMenu_Initialize) == "function" then
+      UIDropDownMenu_Initialize(searchEffortDropdown, function()
+        for _, mode in ipairs(ToDo.RouteSettings.SearchEffortModes) do
+          local value = mode.minutes
+          local info = UIDropDownMenu_CreateInfo()
+          info.text = mode.label
+          info.value = value
+          info.checked = searchEffortDropdown.selectedValue == value
+          info.func = function()
+            local changed, reason = ToDo.RouteAnalysis.SetGoalSearchMinutes(value)
+            if changed == nil then
+              SetStatus(tostring(reason or "Could not update search effort."))
+              return
+            end
+            searchEffortDropdown:SetSelection(value)
+          end
+          UIDropDownMenu_AddButton(info)
+        end
+      end)
+    end
+    searchEffortDropdown:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine("Route search time limit", 1, 1, 1)
-      GameTooltip:AddLine(string.format(
-        "Minutes the in-game goal search keeps improving the route before it stops with the best route found. 0 means no limit. Changes apply to a running search. Default: %d.",
-        ToDo.RouteSettings.DEFAULT_GOAL_SEARCH_MINUTES), 0.75, 0.8, 0.82, true)
+      GameTooltip:AddLine("Search effort", 1, 1, 1)
+      GameTooltip:AddLine(
+        "Limits how long route search spends improving the plan. Unlimited keeps searching until paused or the search completes. This is separate from the route-hours focus.",
+        0.75, 0.8, 0.82, true)
       GameTooltip:Show()
     end)
-    windows.settingsFrame.searchMinutesInput:SetScript(
+    searchEffortDropdown:SetScript(
       "OnLeave", function() GameTooltip:Hide() end)
-    windows.settingsFrame.searchMinutesSuffix =
-      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.settingsFrame.searchMinutesSuffix:SetPoint(
-      "LEFT", windows.settingsFrame.searchMinutesInput, "RIGHT", 6, 0)
-    windows.settingsFrame.searchMinutesSuffix:SetText("minutes (0 = no limit)")
-    SetColor(windows.settingsFrame.searchMinutesSuffix, MUTED)
+    searchEffortDropdown:SetSelection(
+      ToDo.RouteSettings.NormalizeGoalSearchMinutes(read.Settings().goalSearchMinutes))
 
     local function questAbandonSuggestionRadiusText()
       return tostring(read.Settings().nearbyTaskRadiusYards
@@ -4094,10 +3920,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       local settings = read.Settings()
       local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
         settings and settings.taskListOrdering)
-      if ordering == "path" then
-        SetStatus("Re-sort is unavailable while Path ordering is selected.")
-        return
-      end
       if type(SetTaskListOrdering) ~= "function" then
         SetStatus("Task List re-sorting is unavailable.")
         return

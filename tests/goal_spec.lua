@@ -760,6 +760,68 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertNil(final.bagItems[9001])
   end)
 
+  Harness.test("focused all-task route improves its prefix and preserves the baseline tail", function()
+    local origin = { c = 0, x = 0, y = 0 }
+    local state = ToDo.ActionState.Create({
+      level = 10, simulationReady = true,
+      activeQuests = { [1] = true, [2] = true, [3] = true },
+      questReadyToTurnIn = { [1] = true, [2] = true, [3] = true },
+    })
+    local route = {
+      { kind = "turnin", routeKey = "turnin:1", questID = 1,
+        handInOnly = true, objectiveFree = true, point = { c = 0, x = 100, y = 0 },
+        estimatedTaskSeconds = 600 },
+      { kind = "turnin", routeKey = "turnin:2", questID = 2,
+        handInOnly = true, objectiveFree = true, point = { c = 0, x = 10, y = 0 },
+        estimatedTaskSeconds = 600 },
+      { kind = "turnin", routeKey = "turnin:3", questID = 3,
+        handInOnly = true, objectiveFree = true, point = { c = 0, x = 11, y = 0 },
+        estimatedTaskSeconds = 600 },
+    }
+    local function travel(from, to) return math.abs(to.x - from.x) end
+    local focused, info, searchError = Planner.SearchRouteWithExclusions(
+      route, Goals.NormalizePlan(), state, origin, travel, {
+        requireAllTasks = true,
+        searchOrder = "input",
+        nearTermFocusHours = 0.25,
+        removeExcluded = function(stops) return stops end,
+        exclusionRevision = function() return 1 end,
+      })
+
+    Harness.assertNotNil(focused, searchError)
+    Harness.assertEqual(3, #focused, "focus must not remove tail tasks")
+    Harness.assertEqual("turnin:2", focused[1].routeKey)
+    Harness.assertEqual("turnin:1", focused[2].routeKey)
+    Harness.assertEqual("turnin:3", focused[3].routeKey,
+      "the tail keeps the baseline ordering")
+    Harness.assertEqual(2, info.focusedPrefixTaskCount)
+    Harness.assertEqual(1, info.focusedTailTaskCount)
+    Harness.assertTrue(info.tailProvisional)
+    Harness.assertFalse(info.exact)
+    Harness.assertTrue(info.focusedPrefixExact)
+    Harness.assertEqual("searchSpaceExhausted",
+      info.focusedPrefixTerminationReason)
+    Harness.assertEqual(1989, focused.estimatedTotalSeconds)
+
+    local baselineFound = false
+    local interrupted, interruptedInfo, interruptedError =
+      Planner.SearchRouteWithExclusions(route, Goals.NormalizePlan(), state,
+        origin, travel, {
+          requireAllTasks = true,
+          searchOrder = "input",
+          nearTermFocusHours = 0.25,
+          removeExcluded = function(stops) return stops end,
+          exclusionRevision = function() return 1 end,
+          onSolution = function() baselineFound = true end,
+          onSearchWork = function() return baselineFound end,
+        })
+    Harness.assertNotNil(interrupted, interruptedError)
+    Harness.assertFalse(interruptedInfo.focusedPrefixExact)
+    Harness.assertEqual("searchWorkStopped",
+      interruptedInfo.focusedPrefixTerminationReason)
+    Harness.assertTrue(interruptedInfo.tailProvisional)
+  end)
+
   Harness.test("planner dead-ends when completed quests share insufficient items", function()
     local point = { c = 0, x = 0, y = 0 }
     local state = ToDo.ActionState.Create({
@@ -3353,6 +3415,47 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertNil(partial)
     Harness.assertEqual("deadEnd", partialInfo.status)
     Harness.assertStringContains(partialError, "[hand-in]: simulation failed")
+  end)
+
+  Harness.test("goal search skips completed objective stops before quest hand-in", function()
+    local snapshot = {
+      level = 20, faction = "Alliance",
+      mapPosition = { mapID = 1, x = 0.1, y = 0.2 },
+      worldPosition = { c = 0, x = 0, y = 0 },
+      quests = { [49] = { active = true } }, completedQuests = {},
+      questObjectives = {
+        [49] = {
+          { index = 1, numFulfilled = 1, numRequired = 1, finished = true },
+          { index = 2, numFulfilled = 0, numRequired = 1, finished = false },
+          { index = 3, numFulfilled = 1, numRequired = 1, finished = true },
+        },
+      },
+      questReadyToTurnIn = {}, bags = {}, bank = {},
+      knownFlightPaths = {}, flightPathStatuses = {},
+    }
+    local state = PlayerState.FromSnapshot(snapshot, { level = 20, completedQuests = {} })
+    local route = {
+      { kind = "objective", questID = 49, questObjectiveIndex = 1,
+        objectiveCurrent = 1, objectiveRequired = 1, objectiveSatisfied = true,
+        routeKey = "completed-one", noLocation = true },
+      { kind = "objective", questID = 49, questObjectiveIndex = 2,
+        objectiveCurrent = 0, objectiveRequired = 1,
+        routeKey = "remaining", point = { c = 0, x = 1, y = 0 } },
+      { kind = "objective", questID = 49, questObjectiveIndex = 3,
+        objectiveCurrent = 1, objectiveRequired = 1, objectiveSatisfied = true,
+        routeKey = "completed-three", noLocation = true },
+      { kind = "turnin", questID = 49, routeKey = "hand-in",
+        requiredStopKeys = { "completed-one", "remaining", "completed-three" },
+        point = { c = 0, x = 2, y = 0 } },
+    }
+    local result, _, searchError = Planner.SearchRoute(route, { goals = {} },
+      state, { c = 0, x = 0, y = 0 },
+      function(from, to) return math.abs(from.x - to.x) end,
+      { requireAllTasks = true })
+    Harness.assertNotNil(result, searchError)
+    Harness.assertEqual(2, #result)
+    Harness.assertEqual("remaining", result[1].routeKey)
+    Harness.assertEqual("hand-in", result[2].routeKey)
   end)
 
   Harness.test("first route picks up a quest that also needs the dungeon before entering", function()

@@ -1648,7 +1648,7 @@ local plannerSnapshotLoadProgress
 local plannerSnapshotLoadGeneration = 0
 local lastFlightError, lastFlightErrorLogged
 local questSearchText = ""
-local render, loadPlannerTasks, createWindow
+local render, loadPlannerTasks, createWindow, startRoutePlan
 
 local function logLoadError(source, detail)
   if type(ToDo.LogDiagnostic) ~= "function" then return false end
@@ -1772,6 +1772,50 @@ local function currentTargetGoalOptions()
   }
 end
 
+local function updateRouteBuildProgress()
+  if not window or not window.routeBuildProgressHeading then return end
+  local routeAnalysis = ToDo.RouteAnalysis
+  local buildState = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetBuildState) == "function"
+    and routeAnalysis.GetBuildState() or {}
+  local progress = ToDo.RouteProgress
+  local stages = type(progress) == "table"
+    and type(progress.StageRows) == "function" and progress.StageRows() or nil
+  local status = type(progress) == "table"
+    and type(progress.GetBuildStatus) == "function"
+    and progress.GetBuildStatus() or ""
+  local rows = stages or {}
+  local visible = isRouteTab()
+    and (buildState.active == true or #rows > 0 or status ~= "")
+  window.routeBuildProgressHeading:SetShown(visible)
+  window.routeBuildProgressStatus:SetShown(visible)
+  if visible then
+    local heading = buildState.paused and "ROUTE BUILD PAUSED"
+      or buildState.active and "ROUTE BUILD PROGRESS" or "ROUTE BUILD STATUS"
+    window.routeBuildProgressHeading:SetText(heading)
+    window.routeBuildProgressStatus:SetText(
+      status ~= "" and status or "Preparing the route build...")
+  end
+  for index, rowText in ipairs(window.routeBuildStageRows) do
+    local stage = rows[index]
+    if visible and stage then
+      local text = stage.label
+      if stage.detail and stage.detail ~= "" then
+        text = text .. " · " .. stage.detail
+      end
+      text = text .. " · " .. tostring(stage.status)
+      if stage.time then text = text .. " · " .. stage.time end
+      rowText:SetText(text)
+      colorText(rowText, stage.done and { 0.55, 0.78, 0.63 }
+        or stage.status == "waiting" and { 0.7, 0.75, 0.8 }
+        or { 0.45, 0.9, 0.8 })
+      rowText:Show()
+    else
+      rowText:Hide()
+    end
+  end
+end
+
 local function reloadActiveTaskList()
   if ToDo._taskListMode ~= true or type(ToDo.LoadTaskList) ~= "function" then
     return
@@ -1796,7 +1840,7 @@ local function markTargetGoalOptionsChanged(reason)
   end
   if changed then
     Explorer.MarkPlannerInputsDirty(
-      "Planning options changed. Reload tasks before selecting Path.")
+      "Planning options changed. Build a plan from the Route tab to apply them.")
     reloadActiveTaskList()
   end
   render()
@@ -2080,10 +2124,11 @@ local function updateGoalFilters()
   local buildState = type(routeAnalysis) == "table"
     and type(routeAnalysis.GetBuildState) == "function"
     and routeAnalysis.GetBuildState() or {}
-  window.buildRouteButton:SetShown(isRouteTab() and buildState.active)
-  window.buildRouteButton:SetText(buildState.paused and "Resume" or "Pause")
-  window.buildRouteButton:SetEnabled(
-    not buildState.cancelRequested and not buildState.pauseRequested)
+  window.buildRouteButton:SetShown(isRouteTab())
+  window.buildRouteButton:SetText(buildState.active
+    and (buildState.paused and "Resume" or "Pause") or "Build plan")
+  window.buildRouteButton:SetEnabled(not buildState.cancelRequested
+    and not buildState.pauseRequested and not plannerSnapshotLoading)
   window.improvePathToggle:SetShown(isRouteTab())
   window.improvePathToggle:SetChecked(
     currentTargetGoalOptions().autoOptimize == true)
@@ -2101,8 +2146,8 @@ local function updateGoalFilters()
     window.routePageNote:Hide()
   else
     window.routePageNote:SetText(
-      "Select Path in the Task List ordering menu to start the route search. "
-        .. "Control it here while it runs.")
+      "Building a plan selects Current route plan in the Task List. The list follows each "
+        .. "new best route; changing the sort never starts a search.")
     window.routePageNote:ClearAllPoints()
     window.routePageNote:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -84)
     window.routePageNote:SetPoint("RIGHT", window, "RIGHT", -500, 0)
@@ -2393,7 +2438,10 @@ local function updatePlanStatus()
   if type(snapshotReason) == "string" and snapshotReason ~= "" then
     reason = snapshotReason
   end
-  if ToDo._taskListMode == true and ToDo._taskListPathActive ~= true then
+  local taskListOrdering = type(ToDo.RouteAnalysis) == "table"
+    and type(ToDo.RouteAnalysis.GetTaskListOrdering) == "function"
+    and ToDo.RouteAnalysis.GetTaskListOrdering()
+  if ToDo._taskListMode == true and taskListOrdering ~= "path" then
     reason = nil
   end
   local buildState = type(ToDo.RouteAnalysis) == "table"
@@ -2414,7 +2462,7 @@ local function updatePlanStatus()
     else window.refreshButton:Enable() end
   end
   if window.buildRouteButton then
-    window.buildRouteButton:SetShown(isRouteTab() and buildState.active)
+    window.buildRouteButton:SetShown(isRouteTab())
     if buildState.active then
       window.buildRouteButton:SetText(buildState.cancelRequested
         and "Stopping..." or buildState.pauseRequested
@@ -2425,18 +2473,77 @@ local function updatePlanStatus()
         window.buildRouteButton:Enable()
       end
     else
-      window.buildRouteButton:SetText("Pause")
-      window.buildRouteButton:Disable()
+      local routeAnalysis = ToDo.RouteAnalysis
+      local currentPlan = type(routeAnalysis) == "table"
+        and type(routeAnalysis.GetCurrentPlan) == "function"
+        and routeAnalysis.GetCurrentPlan()
+      window.buildRouteButton:SetText(currentPlan and "Rebuild plan" or "Build plan")
+      if plannerSnapshotLoading then window.buildRouteButton:Disable()
+      else window.buildRouteButton:Enable() end
+    end
+  end
+  if window.routeObjectiveSummary then
+    local target = ToDo.PlanTarget.Normalize(currentTargetGoalOptions().planTarget)
+    local targetText = target.mode == ToDo.PlanTarget.REACH_LEVEL
+      and ("Reach level " .. tostring(target.level))
+      or "Complete all selected tasks"
+    local focusText = ToDo.RouteSettings.GetNearTermFocusLabel(
+      currentTargetGoalOptions().nearTermFocusHours)
+    window.routeObjectiveSummary:SetText(
+      "Objective: " .. targetText
+        .. "; minimize estimated total time. Focus first on " .. focusText
+        .. "; keep the complete baseline tail provisional.")
+  end
+  local options = currentTargetGoalOptions()
+  for _, control in ipairs({
+      window.nearTermFocusDropdown,
+      window.searchAlgorithmDropdown,
+      window.searchOrderDropdown,
+      window.minimumImprovementDropdown,
+      window.readyQuestDelayDropdown,
+      window.mobDifficultyDropdown,
+    }) do
+    if control and type(control.SetSelectionEnabled) == "function" then
+      control:SetSelectionEnabled(not buildState.cancelRequested
+        and not buildState.pauseRequested)
+    end
+  end
+  if window.nearTermFocusDropdown then
+    window.nearTermFocusDropdown:SetSelection(options.nearTermFocusHours)
+  end
+  if window.searchAlgorithmDropdown then
+    window.searchAlgorithmDropdown:SetSelection(options.searchAlgorithm)
+  end
+  if window.searchOrderDropdown then
+    window.searchOrderDropdown:SetSelection(options.searchOrder)
+  end
+  if window.minimumImprovementDropdown then
+    window.minimumImprovementDropdown:SetSelection(options.minimumImprovementSeconds)
+  end
+  if window.readyQuestDelayDropdown then
+    window.readyQuestDelayDropdown:SetSelection(options.readyQuestDelayPenaltyWeight)
+  end
+  if window.mobDifficultyDropdown then
+    window.mobDifficultyDropdown:SetSelection(options.mobDifficulty)
+  end
+  if window.greedySeedToggle then
+    window.greedySeedToggle:SetChecked(options.seedWithGreedy == true)
+    if buildState.cancelRequested or buildState.pauseRequested then
+      window.greedySeedToggle:Disable()
+    else
+      window.greedySeedToggle:Enable()
     end
   end
   if window.status then
     local statusText = plannerSnapshotLoading
       and (plannerSnapshotLoadProgress or "Loading tasks...")
       or lastError and window.entryStatusText
+      or snapshotDirty and isRouteTab()
+      and "Plan inputs changed. Build a plan to reload inputs and search."
       or snapshotDirty
       and "Changes saved. Reload tasks to apply the selected sources and settings."
       or reason and ("Existing route needs rebuilding: " .. reason
-        .. " Select Path in the Task List to build a new route.")
+        .. " Use Build plan on the Route tab.")
       or activeTab ~= "quests" and window.entryStatusText or ""
     window.status:SetText(statusText)
   end
@@ -3598,6 +3705,7 @@ render = function()
   end
   if isRouteTab() then
     updatePlanStatus()
+    updateRouteBuildProgress()
     return
   end
   if activeTab == "general" or activeTab == "nav" or activeTab == "debug" then
@@ -3782,7 +3890,7 @@ function Explorer.MarkPlannerInputsDirty(reason)
   if buildState.active
     and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
     routeAnalysis.CancelBuildForSettingsChange(
-      "Planning settings changed. Reload tasks, then select Path to rebuild the route.")
+      "Planning settings changed. Build a plan from the Route tab when inputs are ready.")
   end
   local staleness = ToDo.RouteStaleness
   if type(staleness) == "table" and type(staleness.Mark) == "function" then
@@ -3797,6 +3905,41 @@ function Explorer.MarkPlannerInputsDirty(reason)
     end
   end
   if renderAuxiliaryWindows then renderAuxiliaryWindows() end
+end
+
+local function markRouteSearchOptionChanged(settingName, setterName, value)
+  local routeAnalysis = ToDo.RouteAnalysis
+  local options = currentTargetGoalOptions()
+  if options[settingName] == value then return false end
+  local setter = type(routeAnalysis) == "table" and routeAnalysis[setterName]
+  if type(setter) ~= "function" then
+    window.status:SetText("Route search settings are unavailable.")
+    return false
+  end
+  local changed, changeError = setter(value)
+  if changed == nil then
+    window.status:SetText(tostring(changeError or "Could not update route search settings."))
+    return false
+  end
+  if changed then
+    local reason = "Route search settings changed. Build a plan to use the new settings."
+    local buildState = type(routeAnalysis.GetBuildState) == "function"
+      and routeAnalysis.GetBuildState() or {}
+    if buildState.active
+      and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
+      routeAnalysis.CancelBuildForSettingsChange(reason)
+    end
+    local staleness = ToDo.RouteStaleness
+    if type(staleness) == "table"
+      and type(staleness.MarkForCurrentRoute) == "function" then
+      staleness.MarkForCurrentRoute(reason, "Route search settings changed", false)
+    elseif type(staleness) == "table" and type(staleness.Mark) == "function" then
+      staleness.Mark(reason, false)
+    end
+    window.status:SetText(reason)
+  end
+  render()
+  return true
 end
 
 loadPlannerTasks = function(buildAfterLoad)
@@ -3819,7 +3962,7 @@ loadPlannerTasks = function(buildAfterLoad)
     if buildState.paused and not buildState.pauseRequested
       and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
       routeAnalysis.CancelBuildForSettingsChange(
-        "Reloading tasks. Select Path to build a route when loading is complete.")
+      "Reloading tasks. Build a plan from the Route tab when loading is complete.")
       buildState = routeAnalysis.GetBuildState()
     end
     if buildState.active then
@@ -3863,7 +4006,7 @@ loadPlannerTasks = function(buildAfterLoad)
       if buildAfterLoad and not plannerSnapshotDirty then
         local built, buildError = routeAnalysis.BuildRoute(snapshot)
         if built == false and window and window.status then
-          local detail = tostring(buildError or "Could not start the Path build.")
+          local detail = tostring(buildError or "Could not start the route plan build.")
           local logged = logLoadError("Task Explorer route build error", detail)
           window.status:SetText(logged
             and "Could not build the route. See /todotracker log."
@@ -3871,8 +4014,9 @@ loadPlannerTasks = function(buildAfterLoad)
         end
       elseif buildAfterLoad and window and window.status then
         window.status:SetText(
-          "Planner inputs changed while loading. Reload tasks before selecting Path.")
+          "Planner inputs changed while loading. Build the plan again when ready.")
       end
+
       if renderAuxiliaryWindows then renderAuxiliaryWindows() end
     end)
   if started == false then
@@ -3882,6 +4026,36 @@ loadPlannerTasks = function(buildAfterLoad)
     lastErrorLogged = logLoadError("Task Explorer load error", lastError)
     render()
     if renderAuxiliaryWindows then renderAuxiliaryWindows() end
+  end
+end
+
+startRoutePlan = function()
+  if not window then return end
+  if plannerSnapshotLoading then
+    window.status:SetText("Wait for task loading to finish before building a plan.")
+    return
+  end
+  local routeAnalysis = ToDo.RouteAnalysis
+  if type(routeAnalysis) ~= "table"
+    or type(routeAnalysis.BuildRoute) ~= "function" then
+    window.status:SetText("Route planning is unavailable.")
+    return
+  end
+  local service = ToDo.RoutePlannerInputSnapshot
+  local snapshot = type(service) == "table"
+    and type(service.Get) == "function" and service.Get()
+  if plannerSnapshotDirty or type(snapshot) ~= "table"
+    or service.staleReason then
+    loadPlannerTasks(true)
+    return
+  end
+  local started, buildError = routeAnalysis.BuildRoute(snapshot)
+  if started ~= true then
+    local detail = tostring(buildError or "Could not start the route plan.")
+    local logged = logLoadError("Task Explorer route build error", detail)
+    window.status:SetText(logged
+      and "Could not build the route. See /todotracker log."
+      or "Could not build the route; diagnostic logging is unavailable.")
   end
 end
 
@@ -4665,7 +4839,8 @@ createWindow = function()
   window.editHint:SetJustifyH("LEFT")
   window.editHint:SetWordWrap(true)
   window.editHint:SetText(
-    "Planning options remain editable during a build. Changes stop the current build; reload tasks before selecting Path again.")
+    "Planning options remain editable during a build. Changes stop the current build; "
+      .. "use Build plan on the Route tab to apply updated inputs.")
   colorText(window.editHint, { 0.45, 0.9, 0.8 })
   window.routeOptionsPanel = CreateFrame("Frame", nil, window)
   window.routeOptionsPanel:SetPoint(
@@ -4717,8 +4892,7 @@ createWindow = function()
       end
       return
     end
-    window.status:SetText(
-      "Select Path in the Task List ordering menu to build the route.")
+    startRoutePlan()
   end)
   window.buildRouteButton:SetScript("OnEnter", function(self)
     local routeAnalysis = ToDo.RouteAnalysis
@@ -4726,10 +4900,18 @@ createWindow = function()
       and type(routeAnalysis.GetBuildState) == "function"
       and routeAnalysis.GetBuildState() or {}
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine(buildState.paused and "Resume search" or "Pause search", 1, 1, 1)
-    GameTooltip:AddLine(
-      "Pause or resume the active route search without reloading tasks.",
-      0.75, 0.8, 0.82, true)
+    if buildState.active then
+      GameTooltip:AddLine(buildState.paused and "Resume search" or "Pause search", 1, 1, 1)
+      GameTooltip:AddLine(
+        "Pause or resume the active route search without reloading tasks.",
+        0.75, 0.8, 0.82, true)
+    else
+      GameTooltip:AddLine("Build route plan", 1, 1, 1)
+      GameTooltip:AddLine(
+        "Load planner inputs only when needed, then search in the background. "
+          .. "The Task List can consume the latest plan without starting another search.",
+        0.75, 0.8, 0.82, true)
+    end
     GameTooltip:Show()
   end)
   window.buildRouteButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -4785,6 +4967,118 @@ createWindow = function()
     GameTooltip:Show()
   end)
   window.improvePathToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.routeObjectiveSummary = window.routingOptionsPanel:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.routeObjectiveSummary:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -48)
+  window.routeObjectiveSummary:SetWidth(420)
+  window.routeObjectiveSummary:SetHeight(32)
+  window.routeObjectiveSummary:SetJustifyH("LEFT")
+  window.routeObjectiveSummary:SetWordWrap(true)
+  colorText(window.routeObjectiveSummary, { 0.75, 0.8, 0.82 })
+
+  window.searchStrategyHeading =
+    window.routingOptionsPanel:CreateFontString(
+      nil, "OVERLAY", "GameFontNormalSmall")
+  window.searchStrategyHeading:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -118)
+  window.searchStrategyHeading:SetText("ADVANCED SEARCH OPTIONS")
+  colorText(window.searchStrategyHeading, { 0.45, 0.9, 0.8 })
+
+  local function createRouteSearchDropdown(field, labelText, modes,
+      setterName, x, labelY, dropdownY)
+    local label = window.routingOptionsPanel:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("TOPLEFT", window.routingOptionsPanel, "TOPLEFT", x, labelY)
+    label:SetText(labelText)
+    colorText(label, { 0.75, 0.8, 0.82 })
+    local dropdown = createSelectionDropdown(
+      window.routingOptionsPanel, modes, 155, function(value)
+        markRouteSearchOptionChanged(field, setterName, value)
+      end)
+    dropdown:SetPoint(
+      "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", x - 16, dropdownY)
+    dropdown:SetSelection(currentTargetGoalOptions()[field])
+    return dropdown
+  end
+
+  window.nearTermFocusLabel = window.routingOptionsPanel:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.nearTermFocusLabel:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -78)
+  window.nearTermFocusLabel:SetText("Focus first")
+  colorText(window.nearTermFocusLabel, { 0.75, 0.8, 0.82 })
+  window.nearTermFocusDropdown = createSelectionDropdown(
+    window.routingOptionsPanel, ToDo.RouteSettings.NearTermFocusModes, 155,
+    function(value)
+      markRouteSearchOptionChanged(
+        "nearTermFocusHours", "SetNearTermFocusHours", value)
+    end)
+  window.nearTermFocusDropdown:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", -4, -88)
+  window.nearTermFocusDropdown:SetSelection(
+    currentTargetGoalOptions().nearTermFocusHours)
+  window.nearTermFocusDropdown:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Near-term focus", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Search reorders the first selected route-hours, then keeps every later task in the baseline order. The full route is retained; the tail is provisional.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.nearTermFocusDropdown:SetScript(
+    "OnLeave", function() GameTooltip:Hide() end)
+  window.searchAlgorithmDropdown = createRouteSearchDropdown(
+    "searchAlgorithm", "Algorithm", ToDo.RouteSettings.SearchAlgorithmModes,
+    "SetSearchAlgorithm", 12, -138, -150)
+  window.searchOrderDropdown = createRouteSearchDropdown(
+    "searchOrder", "Candidate order", ToDo.RouteSettings.SearchOrderModes,
+    "SetSearchOrder", 222, -138, -150)
+  window.minimumImprovementDropdown = createRouteSearchDropdown(
+    "minimumImprovementSeconds", "Minimum improvement", ToDo.RouteSettings.ImprovementModes,
+    "SetMinimumImprovement", 12, -196, -208)
+  window.minimumImprovementDropdown:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Quality cutoff", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Ignore under 1 minute prunes branches that cannot improve the current route enough. It is not a guarantee of how close the result is to optimal. Exact is the default.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.minimumImprovementDropdown:SetScript(
+    "OnLeave", function() GameTooltip:Hide() end)
+  window.readyQuestDelayDropdown = createRouteSearchDropdown(
+    "readyQuestDelayPenaltyWeight", "Ready-quest delay penalty",
+    ToDo.RouteSettings.ReadyQuestDelayPenaltyModes,
+    "SetReadyQuestDelayPenalty", 222, -196, -208)
+  window.greedySeedToggle = CreateFrame(
+    "CheckButton", nil, window.routingOptionsPanel, "UICheckButtonTemplate")
+  window.greedySeedToggle:SetSize(22, 22)
+  window.greedySeedToggle:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -260)
+  window.greedySeedToggle.label =
+    window.greedySeedToggle:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+  window.greedySeedToggle.label:SetPoint(
+    "LEFT", window.greedySeedToggle, "RIGHT", 1, 0)
+  window.greedySeedToggle.label:SetWidth(165)
+  window.greedySeedToggle.label:SetText("Seed search with greedy route")
+  window.greedySeedToggle:SetScript("OnClick", function(self)
+    markRouteSearchOptionChanged(
+      "seedWithGreedy", "SetSeedWithGreedy", self:GetChecked() == true)
+  end)
+  window.greedySeedToggle:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Greedy seed", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Find a quick complete route first and use it as the initial branch-and-bound limit.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.greedySeedToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.mobDifficultyDropdown = createRouteSearchDropdown(
+    "mobDifficulty", "Combat difficulty", ToDo.RouteSettings.MobDifficultyModes,
+    "SetMobDifficulty", 222, -252, -264)
   window.viewBlacklistButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.viewBlacklistButton:SetSize(108, 24)
   window.viewBlacklistButton:SetPoint("TOPRIGHT", window, "TOPRIGHT", -38, -52)
@@ -4860,6 +5154,34 @@ createWindow = function()
   window.routePageNote:SetJustifyH("LEFT")
   window.routePageNote:SetWordWrap(true)
   colorText(window.routePageNote, { 0.7, 0.75, 0.8 })
+  window.routeBuildProgressHeading = window:CreateFontString(
+    nil, "OVERLAY", "GameFontNormalSmall")
+  window.routeBuildProgressHeading:SetPoint(
+    "TOPLEFT", window, "TOPLEFT", 16, -151)
+  colorText(window.routeBuildProgressHeading, { 0.45, 0.9, 0.8 })
+  window.routeBuildProgressHeading:Hide()
+  window.routeBuildProgressStatus = window:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.routeBuildProgressStatus:SetPoint(
+    "TOPLEFT", window.routeBuildProgressHeading, "BOTTOMLEFT", 0, -5)
+  window.routeBuildProgressStatus:SetWidth(430)
+  window.routeBuildProgressStatus:SetHeight(38)
+  window.routeBuildProgressStatus:SetJustifyH("LEFT")
+  window.routeBuildProgressStatus:SetWordWrap(true)
+  colorText(window.routeBuildProgressStatus, { 0.82, 0.85, 0.88 })
+  window.routeBuildProgressStatus:Hide()
+  window.routeBuildStageRows = {}
+  for index = 1, 4 do
+    local row = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row:SetPoint("TOPLEFT", window.routeBuildProgressStatus, "BOTTOMLEFT",
+      0, -4 - ((index - 1) * 18))
+    row:SetWidth(430)
+    row:SetHeight(16)
+    row:SetJustifyH("LEFT")
+    row:SetWordWrap(false)
+    row:Hide()
+    window.routeBuildStageRows[index] = row
+  end
 
   window.questSearch = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
   window.questSearch:SetSize(190, 22)
@@ -5000,6 +5322,12 @@ end
 function Explorer.UpdateRouteStatus()
   if window and window:IsShown() then render() else updatePlanStatus() end
   if renderAuxiliaryWindows then renderAuxiliaryWindows() end
+end
+
+function Explorer.UpdateRouteProgress()
+  if window and window:IsShown() and isRouteTab() then
+    updateRouteBuildProgress()
+  end
 end
 
 function Explorer.SelectTab(tabID)
