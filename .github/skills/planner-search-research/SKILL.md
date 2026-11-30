@@ -20,6 +20,8 @@ route correctness and best-within-budget quality.
   one-level planning window and a 200,000-expansion budget. Do not compare it
   as if it were the separate 112-task, 22-level diagnostic prefix or a
   wider-level planner run.
+- The fixed benchmark measures one all-task search over the complete loaded
+  pool. The former near-term-focus option has been removed.
 - Keep task sources, cost model, search algorithm/order, greedy seed,
   frame-reuse setting, and expansion budget identical between timing samples.
 - For a code change, record both the baseline and changed revision. Prefer

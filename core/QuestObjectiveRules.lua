@@ -193,7 +193,8 @@ function Rules.HasItemSourceOptions(stop)
     return false
   end
   local first
-  for _, point in ipairs(stop.routeCandidates or {}) do
+  local candidates = stop.itemSourceDisplayCandidates or stop.routeCandidates or {}
+  for _, point in ipairs(candidates) do
     local category = sourceOptionCategory(point)
     if category then
       if first and category ~= first then return true end
@@ -222,7 +223,8 @@ function Rules.ItemSourceOptions(stop, origin, travelTime, includeSingleCategory
     best[plannedCategory] = { category = plannedCategory, point = stop.point,
       seconds = seconds(stop.point), planned = true }
   end
-  for _, point in ipairs(stop.routeCandidates) do
+  local candidates = stop.itemSourceDisplayCandidates or stop.routeCandidates or {}
+  for _, point in ipairs(candidates) do
     local category = sourceOptionCategory(point)
     if category and category ~= plannedCategory then
       local value = seconds(point)

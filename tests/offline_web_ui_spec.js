@@ -493,6 +493,7 @@ async function sourceFilterRegression() {
   assert.equal(run("currentFilters.includeDungeons"), false);
   assert.equal(run("currentFilters.classSkills"), false);
   assert.equal(run("currentFilters.flightPathsUndiscovered"), false);
+  assert.equal(elements.get("planning-horizon-levels").value, 4);
   run(`
     renderCandidates({ candidates: [sourceNPC, sourceDrop] });
     const mobDropCheckbox = $("goal-filters").children[
@@ -548,6 +549,8 @@ async function sourceFilterRegression() {
     $("ready-quest-delay-penalty").value = "0.25";
     $("minimum-improvement").value = "0";
   `);
+  assert.equal(elements.get("build-plan").disabled, false,
+    "changing route-search options does not require reloading target tasks");
   await run("buildPlan()");
   const planRequest = requests.find(({ endpoint }) => endpoint === "/api/plan");
   assert.equal(planRequest.body.captureSearchEvents, true);

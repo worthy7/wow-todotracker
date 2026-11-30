@@ -367,6 +367,7 @@ loadChunk(ADDON_DIR .. "\\WoW\\CharacterSnapshot.lua", "ToDoTracker", ToDo,
 loadChunk(ADDON_DIR .. "\\core\\RouteSettings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerWindows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\QuestItemKeep.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\TaskListEstimates.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerBindings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
@@ -724,7 +725,7 @@ Harness.test("Real quest data: quest-only drops are not bought or precollected",
   end
 end)
 
-Harness.test("Real quest data: item source checkboxes keep only enabled sources", function()
+Harness.test("Real quest data: legacy item sources migrate to routing and display preferences", function()
   local previousSettings = ToDo.RouteAnalysis.InitializeSavedVariables()
   local ok, testError = pcall(function()
     local legacySelections = {
@@ -741,9 +742,12 @@ Harness.test("Real quest data: item source checkboxes keep only enabled sources"
       })
       Harness.assertNotNil(settings, settingsError)
       Harness.assertNil(settings.questObjectiveFallback)
+      Harness.assertNil(settings.questObjectiveSources)
       for source, enabled in pairs(expected) do
-        Harness.assertEqual(enabled, settings.questObjectiveSources[source],
-          "legacy preference " .. preference .. " migrates " .. source)
+        Harness.assertEqual(enabled, settings.routeQuestItemSources[source],
+          "legacy preference " .. preference .. " migrates route source " .. source)
+        Harness.assertEqual(enabled, settings.taskListItemSourceFilters[source],
+          "legacy preference " .. preference .. " migrates display source " .. source)
       end
     end
 

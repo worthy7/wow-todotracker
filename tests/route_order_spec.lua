@@ -2163,6 +2163,7 @@ return function(Harness, fixtures, loadAddonChunk)
           game.clock = game.clock + 10
           callback()
         end)
+
       end
       return originalAfter(delay, callback)
     end
@@ -2213,7 +2214,8 @@ return function(Harness, fixtures, loadAddonChunk)
       if outcome == "budgetYield" then
         yieldingSearch = true
         game.clock = game.clock + 60.1
-        Harness.assertTrue(pollSearchWork(), "an expired budget stops the search")
+        Harness.assertFalse(pollSearchWork(),
+          "elapsed wall time must not stop unlimited route optimization")
         yieldingSearch = false
       end
       if outcome == "deadEnd" then
@@ -2243,6 +2245,32 @@ return function(Harness, fixtures, loadAddonChunk)
         yieldingSearch = false
         captured.windows.frame.goalSearchUserCancelled = true
         return nil, { status = "partial", partial = true, cancelled = true }
+      end
+      if outcome == "renderTravelYield" then
+        local route = { { kind = "objective", questID = 22, routeKey = "new",
+          point = { c = 0, x = 3, y = 0 } } }
+        local info = { status = "bestFound", exact = false,
+          bestEstimatedSeconds = 8 }
+        local previousRender = captured.windows.frame.Render
+        local renderCheckpointCalled = false
+        searchResumeDelay = nil
+        yieldingSearch = true
+        captured.windows.frame.Render = function(frame, ...)
+          if not renderCheckpointCalled then
+            renderCheckpointCalled = true
+            game.clock = game.clock + 0.051
+            travelCheckpoint()
+          end
+          return previousRender(frame, ...)
+        end
+        options.onSolution(route, info)
+        captured.windows.frame.Render = previousRender
+        yieldingSearch = false
+        Harness.assertTrue(renderCheckpointCalled,
+          "published routes render while the planner worker is active")
+        Harness.assertNil(searchResumeDelay,
+          "travel progress must not yield from inside window rendering")
+        return route, info
       end
       if outcome == "worseCandidate" or outcome == "betterCandidate" then
         local route = { { kind = "objective", questID = 22, routeKey = "new",
@@ -2440,6 +2468,31 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual("new", searchOptions.preferredRouteKeys[1],
       "template route order is passed as a search hint")
 
+    planner.BestRouteData = {
+      schemaVersion = 1,
+      best = {
+        costSeconds = 12,
+        routeKeys = { "new" },
+        steps = { { routeKey = "new" } },
+      },
+    }
+    outcome = "worseCandidate"
+    runBuild()
+    Harness.assertEqual(3, captured.read.Route()[1].point.x,
+      "a template without selected points must not remain the route incumbent")
+    Harness.assertStringContains(table.concat(settings.routeBuildLog, "\n"),
+      "incumbent was not published")
+
+    planner.BestRouteData = {
+      schemaVersion = 1,
+      best = {
+        costSeconds = 12,
+        routeKeys = { "new" },
+        steps = {
+          { routeKey = "new", point = { c = 0, x = 2, y = 0 } },
+        },
+      },
+    }
     outcome = "betterCandidate"
     runBuild()
     Harness.assertEqual(3, captured.read.Route()[1].point.x,
@@ -2455,17 +2508,64 @@ return function(Harness, fixtures, loadAddonChunk)
       "the candidate is rendered after leaving the protected planner callback")
     settings.autoOptimize = autoOptimize
 
+    outcome = "renderTravelYield"
+    runBuild()
+
+    local previousHeadlessRouteBuild = planner._headlessRouteBuild
+    planner._headlessRouteBuild = true
     outcome = "unsafeYield"
     runBuild()
+    planner._headlessRouteBuild = previousHeadlessRouteBuild
     local routeBuildError = Harness.assertNotNil(routeBuildDiagnostics[#routeBuildDiagnostics])
     Harness.assertStringContains(routeBuildError, "attempt to yield across")
+    Harness.assertStringContains(routeBuildError, "[route-build yield: Searching for a goal-complete route...]")
     Harness.assertStringContains(routeBuildError, "Route-build yield site:")
     Harness.assertStringContains(routeBuildError, "Searching for a goal-complete route")
+    Harness.assertStringContains(routeBuildError, "Route-build yield worker matched: true")
   end)
 
-  Harness.test("automatic optimization pauses once and resumes the retained goal search", function()
+  Harness.test("clearing the current route removes runtime plan state and keeps settings", function()
+    local game = fixtures.FakeWoWClient.new()
+    local captured
+    local namespace = setmetatable({}, {
+      __newindex = function(target, key, value)
+        if key == "AttachPlannerWindows" then
+          local attach = value
+          value = function(windows, read, actions)
+            captured = { read = read, actions = actions }
+            return attach(windows, read, actions)
+          end
+        end
+        rawset(target, key, value)
+      end,
+    })
+    local planner = loadPlanner(game, namespace)
+    local settings = planner.RouteAnalysis.InitializeSavedVariables({})
+    settings.taskListOrdering = "time"
+    local route = captured.read.Route()
+    route[1] = { kind = "objective", routeKey = "clear-spec-route" }
+    planner.RouteOrdering.TravelPath = function() return {} end
+    planner.RouteOrdering.TravelLegCache = { cached = true }
+    planner.RouteOrdering.TaskEdges = { cached = true }
+
+    local cleared, message = planner.RouteAnalysis.ClearCurrentPlan()
+
+    Harness.assertTrue(cleared, message)
+    Harness.assertStringContains(message, "cleared")
+    Harness.assertEqual(0, #captured.read.Route())
+    Harness.assertNil(planner.RouteAnalysis.GetCurrentPlan())
+    Harness.assertNil(planner.RouteOrdering.TravelPath)
+    Harness.assertNil(planner.RouteOrdering.TravelLegCache)
+    Harness.assertNil(planner.RouteOrdering.TaskEdges)
+    Harness.assertEqual("time", settings.taskListOrdering,
+      "clearing the plan preserves saved route preferences")
+  end)
+
+  Harness.test("route optimization continues until stopped and retains its best route", function()
     local function runCase(mode)
-      local game = fixtures.FakeWoWClient.new()
+      local game = fixtures.FakeWoWClient.new({
+        worldPosition = { c = 0, x = 0, y = 0 },
+      })
       installFakeUI(game)
       local captured
       local namespace = setmetatable({}, {
@@ -2482,16 +2582,29 @@ return function(Harness, fixtures, loadAddonChunk)
       })
       local planner = loadPlanner(game, namespace)
       loadAddonChunk("RouteActionConfirmation.lua", planner)
+      local mapWise = {
+        RoutePlanner = {
+          Data = function()
+            return { nodes = {}, flights = {}, ships = {} }
+          end,
+        },
+        Provider = { kinds = { npc = {} }, Entity = function() return {} end },
+      }
+      planner.Ports.Set("mapwise", mapWise)
+      local catalogLoaded, catalogError = planner.MasterDataCatalog.Initialize()
+      Harness.assertTrue(catalogLoaded, tostring(catalogError))
       local settings = planner.RouteAnalysis.InitializeSavedVariables({
         planTarget = { mode = "allTasks" }, taskGrouping = "off",
         areaSweepYards = 225, goalSearchMinutes = 1, autoOptimize = false,
       })
+      if mode == "automatic" then
+        settings.taskListOrderingTimerDelayMS = 125
+      end
       Harness.assertNil(settings.taskGrouping)
       Harness.assertEqual(225, settings.nearbyTaskRadiusYards)
       Harness.assertNil(settings.areaSweepYards)
-      if mode ~= "manual" then
-        Harness.assertTrue(planner.RouteAnalysis.SetAutoOptimize(true))
-      end
+      Harness.assertEqual(0, settings.goalSearchMinutes)
+      Harness.assertTrue(settings.autoOptimize)
       loadAddonChunk("TaskActionSimulator.lua", planner)
       local buildError
       planner.LogDiagnostic = function(topic, message)
@@ -2504,38 +2617,49 @@ return function(Harness, fixtures, loadAddonChunk)
           taskExplorerStatusUpdates = taskExplorerStatusUpdates + 1
         end,
       }
-      planner.WorldContext.CaptureTravel = function() return {} end
-      planner.WorldContext.Player = function() return { c = 0, x = 0, y = 0 } end
-      planner.HearthstoneAvailability.IsReady = function() return false end
-      local function travel(from, to)
-        return math.sqrt((to.x - from.x) ^ 2 + (to.y - from.y) ^ 2)
-      end
-      planner.TravelTimeModel.Build = function()
-        return { travelTime = travel, travelPath = function() return {} end,
-          closestStopPointForState = function(stop) return stop.points[1] end }
-      end
       local sourceCalls = 0
       planner.RouteSourceCache.Get = function()
         sourceCalls = sourceCalls + 1
         error("resuming must not recollect sources")
       end
       local searchCalls, solutions, partials = 0, 0, 0
+      local stopRequested, stopPolls = false, 0
+      local forcedTimingSlice = false
+      local returnedSearchInfo, returnedSearchRouteInfo
       local firstCost, firstStates
       local search = planner.GoalPlanner.SearchRouteWithExclusions
       planner.GoalPlanner.SearchRouteWithExclusions = function(tasks, plan, state, origin, model, options)
         searchCalls = searchCalls + 1
         local onSolution, onPartial = options.onSolution, options.onPartialSolution
+        local onSearchWork = options.onSearchWork
+        options.onSearchWork = function(...)
+          game.clock = game.clock + 0.005
+          if mode == "automatic" and solutions > 0 and not forcedTimingSlice then
+            forcedTimingSlice = true
+            game.clock = game.clock + 0.1
+          end
+          local stopped, yieldRequested = onSearchWork(...)
+          if stopped then stopPolls = stopPolls + 1 end
+          return stopped, yieldRequested
+        end
         options.onSolution = function(route, info)
           solutions = solutions + 1
           firstCost = firstCost or info.estimatedSeconds
           firstStates = firstStates or info.expandedStates
-          return onSolution(route, info)
+          local accepted = onSolution(route, info)
+          if mode == "stop" and not stopRequested then
+            stopRequested = assert(planner.RouteAnalysis.StopBuild())
+          end
+          return accepted
         end
         options.onPartialSolution = function(...)
           partials = partials + 1
           return onPartial(...)
         end
-        return search(tasks, plan, state, origin, model, options)
+        local result, info, searchError = search(tasks, plan, state, origin, model, options)
+        returnedSearchInfo = info
+        returnedSearchRouteInfo = result and result.goalSearch
+        return result, info, searchError
       end
       local tasks = {}
       for index, point in ipairs({
@@ -2561,57 +2685,82 @@ return function(Harness, fixtures, loadAddonChunk)
         error("route build did not reach its next checkpoint")
       end
       captured.actions.BuildRoute(false, true, "Manual build", prepared)
-      advance(mode == "toggle")
-      if mode == "toggle" then
-        Harness.assertFalse(planner.RouteAnalysis.GetBuildState().paused)
-        Harness.assertTrue(planner.RouteAnalysis.SetAutoOptimize(false))
-        advance()
-      end
-      if mode ~= "automatic" then
+      advance(mode == "stop" or mode == "combat" or mode == "automatic")
+      if mode == "automatic" then
         local state = planner.RouteAnalysis.GetBuildState()
-        Harness.assertTrue(state.active, buildError or captured.windows.frame.status:GetText())
-        Harness.assertTrue(state.paused)
-        Harness.assertEqual(1, solutions, "pause only after the first complete solution")
-        Harness.assertTrue(captured.read.Route().goalReached)
-        Harness.assertEqual(3, #captured.read.Route())
-        Harness.assertFalse(captured.read.Route().goalSearch.exact)
-        Harness.assertStringContains(table.concat(settings.routeBuildLog or {}, "\n"),
-          "verified goal route for 3 required tasks")
-        local visible = captured.read.Route()
-        game:AdvanceTime(120)
-        Harness.assertEqual(1, solutions, "paused timers cannot explore another branch")
-        Harness.assertEqual(visible, captured.read.Route(), "the usable route stays installed")
-        if mode == "toggle" then
-          Harness.assertTrue(planner.RouteAnalysis.SetAutoOptimize(true))
-        else
-          local statusUpdatesBeforeResume = taskExplorerStatusUpdates
-          Harness.assertTrue(planner.RouteAnalysis.ResumeBuild())
-          Harness.assertTrue(taskExplorerStatusUpdates > statusUpdatesBeforeResume,
-            "Resume immediately refreshes the Task Planner control")
-          Harness.assertFalse(settings.autoOptimize, "manual Resume does not change the saved default")
-        end
+        Harness.assertTrue(state.active,
+          buildError or "the search should remain active after its first route")
+        local pendingTimers = #game.timerQueue
+        local clock = game.clock
+        Harness.assertTrue(planner.RouteAnalysis.SetIncrementalWorkTimerDelayMS(0))
+        Harness.assertEqual(pendingTimers + 1, #game.timerQueue,
+          "changing the shared delay reschedules the active route build")
+        Harness.assertTrue(game:RunNextTimer(),
+          "the active route build resumes using the updated delay")
+        Harness.assertTrue(game.clock < clock + 0.125,
+          "the updated zero delay applies without waiting for the old timer")
         advance()
       end
+      if mode == "combat" then
+        game:SetCombat(true)
+        Harness.assertTrue(game:RunNextTimer(), "the suspended search resumes to check combat")
+        Harness.assertTrue(captured.windows.frame.routeBuildPausedForCombat)
+        game:SetCombat(false)
+        planner.HandleAddonEvent("PLAYER_REGEN_ENABLED")
+        advance()
+        Harness.assertFalse(captured.windows.frame.buildingRoute,
+          "the search did not resume after combat")
+        Harness.assertEqual(1, searchCalls, "the paused production search should resume in place")
+        Harness.assertTrue(partials > 0, "the resumed search should publish partial routes")
+        Harness.assertEqual(0, sourceCalls)
+
+        captured.actions.BuildRoute(false, true, "Manual build after combat", prepared)
+        advance()
+        Harness.assertFalse(captured.windows.frame.buildingRoute,
+          "the manual rebuild after combat did not finish")
+        Harness.assertEqual(2, searchCalls, "the manual rebuild should start a fresh production search")
+        Harness.assertEqual(0, sourceCalls)
+        Harness.assertNil(buildError, tostring(buildError))
+        return
+      end
+      if mode == "stop" then advance() end
       Harness.assertFalse(planner.RouteAnalysis.GetBuildState().active,
         captured.windows.frame.status:GetText())
-      Harness.assertEqual(1, searchCalls, "Resume continues the same search invocation")
+      Harness.assertEqual(1, searchCalls, "the route is built in one search invocation")
       Harness.assertEqual(0, sourceCalls)
       local route = captured.read.Route()
       Harness.assertTrue(route.goalReached)
-      Harness.assertTrue(route.goalSearch.exact,
-        "paused time must not exhaust the one-minute optimization budget")
-      Harness.assertTrue(route.goalSearch.estimatedSeconds < firstCost,
-        "the retained search must find a better route, not merely keep the first")
-      Harness.assertTrue(route.goalSearch.expandedStates > firstStates)
-      Harness.assertTrue(partials > 0, "partial routes are published without auto-pausing")
+      if mode == "stop" then
+        Harness.assertTrue(stopRequested)
+        Harness.assertTrue(stopPolls > 0, "the running search did not poll the stop request")
+        Harness.assertFalse(route.goalSearch.exact)
+        Harness.assertEqual("searchWorkStopped", route.goalSearch.terminationReason,
+          "stop reason: " .. tostring(route.goalSearch.terminationReason) .. "/"
+            .. " status=" .. tostring(route.goalSearch.status)
+            .. " exact=" .. tostring(route.goalSearch.exact)
+            .. " partial=" .. tostring(route.goalSearch.partial)
+            .. " total=" .. tostring(route.goalSearch.totalExpandedStates)
+            .. " core=" .. tostring(returnedSearchInfo and returnedSearchInfo.terminationReason)
+            .. " route=" .. tostring(returnedSearchRouteInfo
+              and returnedSearchRouteInfo.terminationReason))
+        Harness.assertStringContains(captured.windows.frame.status:GetText(),
+          "Search stopped; kept")
+      else
+        Harness.assertTrue(route.goalSearch.exact,
+          "the search remains unlimited until completion")
+        Harness.assertTrue(route.goalSearch.estimatedSeconds < firstCost,
+          "the search should improve the first complete solution")
+        Harness.assertTrue(route.goalSearch.expandedStates > firstStates)
+      end
+      Harness.assertTrue(partials > 0, "partial routes are published during optimization")
       local replayed, _, _, replayError = planner.GoalPlanner.ReplayRoutePrefix(
         route, prepared.planningContext.goalState, nil, #route)
       Harness.assertNotNil(replayed, replayError)
       for index = 1, 3 do Harness.assertTrue(replayed.knownSpells[5000 + index]) end
     end
-    runCase("manual")
+    runCase("stop")
     runCase("automatic")
-    runCase("toggle")
+    runCase("combat")
   end)
 
   Harness.test("accepting a loaded quest reconciles the running search without recollecting", function()
@@ -2668,9 +2817,11 @@ return function(Harness, fixtures, loadAddonChunk)
         error("prepared search must not recollect sources")
       end
       local calls, restartedTasks, restartedState = 0
+      local searchedPlans = {}
       local search = planner.GoalPlanner.SearchRouteWithExclusions
       planner.GoalPlanner.SearchRouteWithExclusions = function(tasks, plan, state, origin, travel, options)
         calls = calls + 1
+        searchedPlans[calls] = plan
         if calls == 1 then
           coroutine.yield("Searching")
           if options.shouldCancel() then return nil, { cancelled = true } end
@@ -2762,15 +2913,29 @@ return function(Harness, fixtures, loadAddonChunk)
         return
       end
       if interrupt == "settings" then
-        settings.planTarget = { mode = "reachLevel", level = 2 }
+        local targetLevel = game.actionState.level + 1
+        settings.planTarget = { mode = "reachLevel", level = targetLevel }
+        planner.RouteAnalysis.CancelBuildForSettingsChange("Route goal changed.")
         for _ = 1, 200 do
-          if captured.windows.frame.status:GetText():find("Planner settings changed", 1, true) then break end
+          if not captured.windows.frame.buildingRoute then break end
           if not game:RunNextTimer() then break end
         end
-        Harness.assertEqual(1, calls, "changed settings must not restart with old inputs")
-        Harness.assertStringContains(captured.windows.frame.status:GetText(), "Planner settings changed")
-        Harness.assertStringContains(table.concat(settings.routeBuildLog or {}, "\n"),
-          "settings.planTarget")
+        Harness.assertEqual(1, calls, "changing a goal does not reload or recollect tasks")
+        Harness.assertNil(planner.RoutePlannerInputSnapshot.staleReason)
+        Harness.assertEqual(0, sourceCalls)
+        local currentSnapshot = planner.RoutePlannerInputSnapshot.Get()
+        local started, startError = planner.RouteAnalysis.BuildRoute(currentSnapshot)
+        Harness.assertTrue(started, tostring(startError))
+        for _ = 1, 200 do
+          if not captured.windows.frame.buildingRoute then break end
+          if not game:RunNextTimer() then break end
+        end
+        Harness.assertEqual(2, calls,
+          "the new goal is searched against the same loaded task snapshot")
+        Harness.assertEqual(ToDo.GoalModel.TYPE_LEVEL, searchedPlans[2].goals[1].type)
+        Harness.assertEqual(targetLevel, searchedPlans[2].goals[1].target)
+        Harness.assertEqual(0, sourceCalls,
+          "changing route goals must not recollect task sources")
         return
       end
       if interrupt == "combat" then
@@ -2847,6 +3012,7 @@ return function(Harness, fixtures, loadAddonChunk)
       settings.autoOptimize = true
       if kind == "levelUp" then settings.autoRebuildOnEvents = false end
       local xp = (kind == "xpLoss" or kind == "levelUp") and 10 or 0
+      local setupXPChanged = false
       local learnedSpell = false
       local movementChanged = false
       local taxiState = 2
@@ -2919,6 +3085,18 @@ return function(Harness, fixtures, loadAddonChunk)
         end
         return { travelTime = function() return 1 end, travelPath = function() return {} end,
           closestStopPointForState = function(stop) return stop.points[1] end }
+      end
+      if kind == "xpDuringSetup" then
+        local trackSearchSpellInputs = planner.RouteActionIntegration.TrackSearchSpellInputs
+        planner.RouteActionIntegration.TrackSearchSpellInputs = function(frame, inputs)
+          trackSearchSpellInputs(frame, inputs)
+          if not setupXPChanged and frame.routeBuildPlannerInputs
+            and not frame.goalSearchRevalidationReady then
+            setupXPChanged = true
+            xp = 20
+            planner.HandleAddonEvent("PLAYER_XP_UPDATE", "player")
+          end
+        end
       end
       planner.HearthstoneAvailability.IsReady = function() return false end
       local sourceCalls = 0
@@ -3070,18 +3248,9 @@ return function(Harness, fixtures, loadAddonChunk)
       })
       captured.windows.CreateWindow()
       captured.actions.BuildRoute(false, true, "Task Explorer", snapshot)
-      local setupXPChanged = false
       for _ = 1, 200 do
         if calls == 1 then break end
         if not game:RunNextTimer() then break end
-        if kind == "xpDuringSetup" and not setupXPChanged
-          and captured.windows.frame.goalRouteBuild
-          and captured.windows.frame.routeBuildPlannerInputs
-          and not captured.windows.frame.goalSearchRevalidationReady then
-          setupXPChanged = true
-          xp = 20
-          planner.HandleAddonEvent("PLAYER_XP_UPDATE", "player")
-        end
       end
       if kind == "xpDuringSetup" then
         Harness.assertTrue(setupXPChanged, "XP must change before search initialization")
@@ -3331,6 +3500,7 @@ return function(Harness, fixtures, loadAddonChunk)
           local inputs = planner.RoutePlannerInputSnapshot
           local updated = planner.RouteSourceCache.CloneRoute(inputs.Get())
           updated.tasks[1].points = { { c = 0, x = 10, y = 0 } }
+          updated.tasks[1].point = updated.tasks[1].points[1]
           captured.windows.frame.goalSearchLiveInputs = inputs.Set(updated, true)
         end
         if kind == "cancelAfterXP" then
@@ -3427,10 +3597,6 @@ return function(Harness, fixtures, loadAddonChunk)
             .. tostring(route.goalSearch.searchStatus) .. ", exact="
             .. tostring(route.goalSearch.exact) .. "\n"
             .. table.concat(settings.routeBuildLog or {}, "\n"))
-        if kind ~= "complete" then
-          Harness.assertStringContains(
-            planner.RouteOrdering.SearchOutcome(route, false, false).label, "approximate")
-        end
         if kind == "objective" or kind == "objectiveOngoing" or kind == "xpThenObjective" then
           local found
           for _, task in ipairs(route) do
@@ -4281,6 +4447,37 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(32, route.estimatedTravelSeconds)
   end)
 
+  Harness.test("craft-only objectives select a forge near the quest hand-in", function()
+    local library = {}
+    loadAddonChunk("ActionState.lua", library)
+    loadAddonChunk("TravelTimeModel.lua", library)
+    loadAddonChunk("RouteOptimizer.lua", library)
+    local nearPlayer = { c = 0, x = -2, y = 0, targetName = "Forge" }
+    local nearHandIn = { c = 0, x = 8, y = 0, targetName = "Forge" }
+    local handIn = { c = 0, x = 10, y = 0, targetName = "Quest giver" }
+    local objective = {
+      kind = "objective",
+      routeKey = "crafted-objective",
+      heldItemCompletes = true,
+      requiresHeldItem = true,
+      points = { nearPlayer, nearHandIn },
+    }
+    local turnIn = {
+      kind = "turnin",
+      requiredStopKeys = { "crafted-objective" },
+      points = { handIn },
+    }
+    local route, _, _, reason = library.RouteOptimizer.OrderStops(
+      { objective, turnIn }, { c = 0, x = 0, y = 0 }, {
+        travelTime = function(from, to) return math.abs(from.x - to.x) end,
+      })
+
+    Harness.assertNotNil(route, reason)
+    Harness.assertEqual(objective, route[1])
+    Harness.assertEqual(turnIn, route[2])
+    Harness.assertEqual(nearHandIn, route[1].point)
+  end)
+
   Harness.test("route ordering reports its progress only after the travel model is built", function()
     local library = {}
     loadAddonChunk("ActionState.lua", library)
@@ -4543,6 +4740,20 @@ return function(Harness, fixtures, loadAddonChunk)
       "Future: Collect 6 bundles of supplies · 2/6 · Object · Northshire Abbey",
       subtitle)
 
+    local previousBankItemCount = ToDo.BankItemCount
+    ToDo.BankItemCount = function() return 13, {} end
+    local ok, objectiveTitle, objectiveDetails = pcall(
+      ToDo.RouteOrdering.TaskObjectiveLabels, {
+        kind = "objective",
+        objectiveText = "Ornate Mithril Helm",
+        objectiveItemID = 7937,
+        progressText = "14/15",
+      }, "Object · Anvil")
+    ToDo.BankItemCount = previousBankItemCount
+    Harness.assertTrue(ok, tostring(objectiveTitle))
+    Harness.assertEqual("Ornate Mithril Helm", objectiveTitle)
+    Harness.assertEqual("14/15 [13 in bank] · Object · Anvil", objectiveDetails)
+
     title, subtitle = ToDo.RouteOrdering.TaskLabels({
       kind = "availableQuest",
       questID = 7043,
@@ -4694,6 +4905,103 @@ return function(Harness, fixtures, loadAddonChunk)
       "available type filters do not hide active quest objectives")
   end)
 
+  Harness.test("route item-source choices retain display candidates and fall back to AH", function()
+    local migrated = ToDo.RouteSettings.NormalizeInPlace({
+      questObjectiveFallback = "farming",
+    })
+    Harness.assertTrue(migrated.routeQuestItemSources.farming)
+    Harness.assertTrue(migrated.taskListItemSourceFilters.farming)
+    Harness.assertFalse(migrated.routeQuestItemSources.auctionHouse)
+    Harness.assertFalse(migrated.taskListItemSourceFilters.auctionHouse)
+    Harness.assertNil(migrated.questObjectiveFallback)
+    Harness.assertNil(migrated.questObjectiveSources)
+
+    local migratedSelections = ToDo.RouteSettings.NormalizeInPlace({
+      questObjectiveSources = {
+        auctionHouse = true, farming = false, crafting = true, vendor = false,
+      },
+    })
+    Harness.assertTrue(migratedSelections.routeQuestItemSources.auctionHouse)
+    Harness.assertTrue(migratedSelections.routeQuestItemSources.crafting)
+    Harness.assertFalse(migratedSelections.routeQuestItemSources.farming)
+    Harness.assertTrue(migratedSelections.taskListItemSourceFilters.auctionHouse)
+    Harness.assertTrue(migratedSelections.taskListItemSourceFilters.crafting)
+
+    local separateSelections = ToDo.RouteSettings.NormalizeInPlace({
+      routeQuestItemSources = { farming = true },
+      taskListItemSourceFilters = { vendor = true },
+    })
+    Harness.assertTrue(separateSelections.routeQuestItemSources.farming)
+    Harness.assertFalse(separateSelections.routeQuestItemSources.vendor)
+    Harness.assertTrue(separateSelections.taskListItemSourceFilters.vendor)
+    Harness.assertFalse(separateSelections.taskListItemSourceFilters.farming)
+
+    local auction = { c = 0, x = 1, y = 0, itemSourceCategory = "auctionHouse" }
+    local mob = { c = 0, x = 2, y = 0, itemSourceCategory = "farming" }
+    local vendor = { c = 0, x = 3, y = 0, itemSourceCategory = "vendor" }
+    local tasks = {
+      {
+        kind = "objective", routeKey = "objective", itemSourceItemID = 1,
+        routeCandidates = { auction, mob, vendor },
+        points = { auction, mob, vendor },
+      },
+    }
+
+    local filtered = ToDo.RouteSettings.ApplyQuestObjectiveSourceSelection(tasks, {
+      auctionHouse = false, farming = true, crafting = false, vendor = false,
+    })
+    Harness.assertEqual(1, #filtered[1].routeCandidates)
+    Harness.assertEqual("farming", filtered[1].routeCandidates[1].itemSourceCategory)
+    Harness.assertEqual(3, #filtered[1].itemSourceDisplayCandidates,
+      "source display candidates remain complete after planning filters")
+
+    filtered = ToDo.RouteSettings.ApplyQuestObjectiveSourceSelection({
+      {
+        kind = "objective", routeKey = "objective", itemSourceItemID = 1,
+        routeCandidates = { auction, vendor }, points = { auction, vendor },
+      },
+    }, {
+      auctionHouse = false, farming = true, crafting = false, vendor = false,
+    })
+    Harness.assertEqual("auctionHouse", filtered[1].routeCandidates[1].itemSourceCategory,
+      "Auction House is included when selected categories have no candidate")
+
+    filtered = ToDo.RouteSettings.ApplyQuestObjectiveSourceSelection({
+      {
+        kind = "objective", routeKey = "objective", itemSourceItemID = 1,
+        routeCandidates = { auction }, points = { auction },
+      },
+      {
+        kind = "craft", routeKey = "craft:objective",
+        craftObjectiveKey = "objective",
+      },
+    }, {
+      auctionHouse = false, farming = false, crafting = true, vendor = false,
+    })
+    Harness.assertEqual(0, #filtered[1].routeCandidates,
+      "a selected craft chain suppresses direct AH fallback")
+    Harness.assertTrue(filtered[1].requiresHeldItem)
+    Harness.assertTrue(filtered[1].noLocation)
+    Harness.assertEqual(2, #filtered)
+
+    filtered = ToDo.RouteSettings.ApplyQuestObjectiveSourceSelection({
+      {
+        kind = "objective", routeKey = "objective", itemSourceItemID = 1,
+        routeCandidates = { auction }, points = { auction },
+      },
+      {
+        kind = "craft", routeKey = "craft:objective",
+        craftObjectiveKey = "objective",
+      },
+    }, {
+      auctionHouse = false, farming = false, crafting = false, vendor = false,
+    })
+    Harness.assertEqual(1, #filtered,
+      "unselected crafting steps are not route candidates")
+    Harness.assertEqual("auctionHouse", filtered[1].routeCandidates[1].itemSourceCategory,
+      "AH remains the final known-location fallback")
+  end)
+
   Harness.test("legacy level filters are discarded while the planning horizon migrates", function()
     local library = {}
     for _, file in ipairs({
@@ -4734,6 +5042,20 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(blank.nearestHideFuture)
     Harness.assertTrue(blank.nearestHideOtherOptions)
     Harness.assertFalse(blank.constraints.applyQuestFiltersToQuestLog)
+    Harness.assertTrue(blank.questPickupLevelGates)
+    Harness.assertEqual(2, blank.questPickupWindowLevels)
+    Harness.assertFalse(library.RouteSettings.NormalizeInPlace({
+      questPickupLevelGates = false,
+    }).questPickupLevelGates)
+    Harness.assertEqual(4, library.RouteSettings.NormalizeInPlace({
+      questPickupWindowLevels = 4,
+    }).questPickupWindowLevels)
+    Harness.assertNil(library.RouteSettings.NormalizeInPlace({
+      nearTermFocusHours = 4,
+    }).nearTermFocusHours, "legacy near-term focus settings are discarded")
+    Harness.assertEqual(2, library.RouteSettings.NormalizeInPlace({
+      questPickupWindowLevels = 99,
+    }).questPickupWindowLevels)
     local visibleNearest = library.RouteSettings.NormalizeInPlace({
       nearestHideCompleted = false,
       nearestHideFuture = false,
@@ -4743,10 +5065,9 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertFalse(visibleNearest.nearestHideFuture)
     Harness.assertFalse(visibleNearest.nearestHideOtherOptions)
     Harness.assertTrue(blank.taskListEstimateActivityTime)
-    Harness.assertEqual(2, blank.nearTermFocusHours)
-    Harness.assertEqual(10,
+    Harness.assertEqual(0,
       library.RouteSettings.NormalizeGoalSearchMinutes(10))
-    Harness.assertEqual(2,
+    Harness.assertEqual(0,
       library.RouteSettings.NormalizeGoalSearchMinutes(3))
     Harness.assertEqual(0,
       library.RouteSettings.NormalizeGoalSearchMinutes(0))
@@ -4764,52 +5085,73 @@ return function(Harness, fixtures, loadAddonChunk)
   Harness.test("route search settings persist and remain independent of task inputs", function()
     local previous = player.FlowUpPlannerDB
     local saved = ToDo.RouteAnalysis.InitializeSavedVariables({})
-    Harness.assertFalse(ToDo.RouteAnalysis.GetTargetGoalOptions().autoOptimize)
+    Harness.assertTrue(ToDo.RouteAnalysis.GetTargetGoalOptions().autoOptimize)
     Harness.assertFalse(
       ToDo.RouteAnalysis.GetTargetGoalOptions().constraints.applyQuestFiltersToQuestLog)
     Harness.assertEqual("depthFirst",
       ToDo.RouteAnalysis.GetTargetGoalOptions().searchAlgorithm)
     Harness.assertEqual("nearest",
       ToDo.RouteAnalysis.GetTargetGoalOptions().searchOrder)
+    Harness.assertTrue(
+      ToDo.RouteAnalysis.GetTargetGoalOptions().questPickupLevelGates)
+    Harness.assertEqual(2,
+      ToDo.RouteAnalysis.GetTargetGoalOptions().questPickupWindowLevels)
     Harness.assertFalse(ToDo.RouteAnalysis.GetTargetGoalOptions().seedWithGreedy)
     Harness.assertEqual(0,
       ToDo.RouteAnalysis.GetTargetGoalOptions().readyQuestDelayPenaltyWeight)
-    Harness.assertEqual(2,
-      ToDo.RouteAnalysis.GetTargetGoalOptions().nearTermFocusHours)
-    Harness.assertFalse(ToDo.RouteAnalysis.SetAutoOptimize(false))
-    Harness.assertFalse(saved.autoOptimize)
+    local autoOptimize, autoOptimizeError = ToDo.RouteAnalysis.SetAutoOptimize(false)
+    Harness.assertNil(autoOptimize)
+    Harness.assertStringContains(autoOptimizeError, "always optimize until stopped")
+    Harness.assertTrue(saved.autoOptimize)
     Harness.assertTrue(ToDo.RouteAnalysis.SetSearchAlgorithm("dijkstra"))
     Harness.assertTrue(ToDo.RouteAnalysis.SetSearchOrder("input"))
+    Harness.assertTrue(ToDo.RouteAnalysis.SetQuestPickupLevelGates(false))
+    Harness.assertFalse(saved.questPickupLevelGates)
+    Harness.assertTrue(ToDo.RouteAnalysis.SetQuestPickupLevelGates(true))
+    Harness.assertTrue(saved.questPickupLevelGates)
+    Harness.assertTrue(ToDo.RouteAnalysis.SetQuestPickupWindowLevels(3))
+    Harness.assertEqual(3, saved.questPickupWindowLevels)
+    local invalidWindow, invalidWindowError =
+      ToDo.RouteAnalysis.SetQuestPickupWindowLevels(0)
+    Harness.assertNil(invalidWindow)
+    Harness.assertStringContains(invalidWindowError, "whole number from 1 to 10")
     Harness.assertTrue(ToDo.RouteAnalysis.SetSeedWithGreedy(true))
     Harness.assertTrue(ToDo.RouteAnalysis.SetReadyQuestDelayPenalty(0.25))
     Harness.assertTrue(ToDo.RouteAnalysis.SetMinimumImprovement(60))
-    for _, focusHours in ipairs({ 0.25, 0.5, 1 }) do
-      Harness.assertTrue(ToDo.RouteAnalysis.SetNearTermFocusHours(focusHours))
-      Harness.assertEqual(focusHours, saved.nearTermFocusHours)
-    end
-    Harness.assertTrue(ToDo.RouteAnalysis.SetNearTermFocusHours(8))
     Harness.assertTrue(ToDo.RouteAnalysis.SetGoalSearchMinutes(5))
     Harness.assertEqual("dijkstra", saved.searchAlgorithm)
     Harness.assertEqual("input", saved.searchOrder)
     Harness.assertTrue(saved.seedWithGreedy)
     Harness.assertEqual(0.25, saved.readyQuestDelayPenaltyWeight)
     Harness.assertEqual(60, saved.minimumImprovementSeconds)
-    Harness.assertEqual(8, saved.nearTermFocusHours)
-    Harness.assertEqual(5, saved.goalSearchMinutes)
+    Harness.assertEqual(0, saved.goalSearchMinutes)
     local comparableSettings =
       ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot(saved)
+    saved.taskListOrderingWorkBudgetMS = 8
+    saved.taskListOrderingTimerDelayMS = 125
+    Harness.assertTrue(ToDo.RoutePlannerInputSnapshot.MatchesSettings(
+      { settings = comparableSettings }, saved),
+      "work-slice budget and delay do not invalidate prepared planner inputs")
+    saved.planTarget = { mode = "reachLevel", level = 50 }
+    Harness.assertTrue(ToDo.RoutePlannerInputSnapshot.MatchesSettings(
+      { settings = comparableSettings }, saved),
+      "changing the route goal does not invalidate loaded task inputs")
+    Harness.assertNil(comparableSettings.planTarget)
     saved.searchAlgorithm = "aStar"
     saved.searchOrder = "nearest"
+    saved.questPickupLevelGates = false
+    saved.questPickupWindowLevels = 4
     saved.seedWithGreedy = false
     saved.readyQuestDelayPenaltyWeight = 0
     saved.minimumImprovementSeconds = 60
-    saved.nearTermFocusHours = 4
     local comparableAfterSearchChange =
       ToDo.RoutePlannerInputSnapshot.ComparableSettingsSnapshot(saved)
     for _, field in ipairs({
         "searchAlgorithm", "searchOrder", "seedWithGreedy",
+        "questPickupLevelGates",
+        "questPickupWindowLevels",
         "readyQuestDelayPenaltyWeight", "minimumImprovementSeconds",
-        "nearTermFocusHours", "goalSearchMinutes", "mobDifficulty",
+        "goalSearchMinutes", "mobDifficulty",
       }) do
       Harness.assertNil(comparableSettings[field])
       Harness.assertNil(comparableAfterSearchChange[field],
@@ -4818,28 +5160,30 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(ToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog(true))
     Harness.assertTrue(saved.constraints.applyQuestFiltersToQuestLog)
     ToDo.RouteAnalysis.InitializeSavedVariables(saved)
-    Harness.assertFalse(ToDo.RouteAnalysis.GetTargetGoalOptions().autoOptimize)
+    Harness.assertTrue(ToDo.RouteAnalysis.GetTargetGoalOptions().autoOptimize)
     Harness.assertTrue(
       ToDo.RouteAnalysis.GetTargetGoalOptions().constraints.applyQuestFiltersToQuestLog)
     Harness.assertEqual("aStar",
       ToDo.RouteAnalysis.GetTargetGoalOptions().searchAlgorithm)
     Harness.assertEqual("nearest",
       ToDo.RouteAnalysis.GetTargetGoalOptions().searchOrder)
+    Harness.assertFalse(
+      ToDo.RouteAnalysis.GetTargetGoalOptions().questPickupLevelGates)
+    Harness.assertEqual(4,
+      ToDo.RouteAnalysis.GetTargetGoalOptions().questPickupWindowLevels)
     Harness.assertFalse(ToDo.RouteAnalysis.GetTargetGoalOptions().seedWithGreedy)
     Harness.assertEqual(0,
       ToDo.RouteAnalysis.GetTargetGoalOptions().readyQuestDelayPenaltyWeight)
     Harness.assertEqual(60,
       ToDo.RouteAnalysis.GetTargetGoalOptions().minimumImprovementSeconds)
-    Harness.assertEqual(4,
-      ToDo.RouteAnalysis.GetTargetGoalOptions().nearTermFocusHours)
-    Harness.assertEqual(5,
+    Harness.assertEqual(0,
       ToDo.RouteAnalysis.GetTargetGoalOptions().goalSearchMinutes)
     Harness.assertTrue(ToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog(false))
     Harness.assertFalse(saved.constraints.applyQuestFiltersToQuestLog)
-    Harness.assertTrue(ToDo.RouteAnalysis.SetAutoOptimize(true))
+    Harness.assertFalse(ToDo.RouteAnalysis.SetAutoOptimize(true))
     Harness.assertTrue(saved.autoOptimize)
     local migrated = ToDo.RouteSettings.NormalizeInPlace({ searchAlgorithm = "greedy" })
-    Harness.assertFalse(migrated.autoOptimize)
+    Harness.assertTrue(migrated.autoOptimize)
     Harness.assertEqual("depthFirst", migrated.searchAlgorithm)
     ToDo.RouteAnalysis.InitializeSavedVariables(previous or {})
   end)
@@ -5827,6 +6171,31 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(otherTask.routeKey, planner._taskListSteps[1].routeKey)
   end)
 
+  Harness.test("bagging an unknown-source item resolves its warned route step", function()
+    local game = fixtures.FakeWoWClient.new()
+    game:SetBagCount(9001, 2)
+    local planner = loadPlanner(game)
+    loadAddonChunk("RouteActionConfirmation.lua", planner)
+    planner.RouteAnalysis.InitializeSavedVariables({})
+    local task = {
+      kind = "unknownSource", routeKey = "unknown-source:item:9001",
+      questID = 271, inventoryTracked = true,
+      objectiveItemID = 9001, objectiveCurrent = 0, objectiveRequired = 2,
+      objectiveCurrentKnown = true, noLocation = true,
+    }
+    planner._taskListMode = true
+    planner._taskListPathActive = false
+    planner._taskListSourceTasks = { task }
+    planner._taskListSteps = { task }
+
+    local handled, thresholdChanged =
+      planner.RouteActionIntegration.ReconcileBagItemObjectives("BAG_UPDATE_DELAYED")
+    Harness.assertTrue(handled)
+    Harness.assertTrue(thresholdChanged)
+    Harness.assertTrue(task.objectiveSatisfied)
+    Harness.assertEqual("2/2", task.progressText)
+  end)
+
   Harness.test("bag reconciliation reads only changed indexed item counts", function()
     local game = fixtures.FakeWoWClient.new()
     game.worldPosition = { c = 0, x = 0, y = 0 }
@@ -6264,13 +6633,92 @@ return function(Harness, fixtures, loadAddonChunk)
         Harness.assertTrue(game:RunNextTimer())
         Harness.assertNil(planner._taskListQuestCompletionJob)
       end
-      Harness.assertEqual(10,
-        planner._taskListSteps[1].estimatedQuestCompletionSeconds)
-      Harness.assertEqual(10, canonicalTask.estimatedQuestCompletionSeconds)
+      Harness.assertEqual(10, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedQuestCompletionSeconds"))
+      Harness.assertNil(canonicalTask.estimatedQuestCompletionSeconds,
+        "estimates must not be written onto source task records")
+      Harness.assertEqual(10, planner.TaskListEstimates.Get(
+        canonicalTask, "estimatedQuestCompletionSeconds"))
       Harness.assertNotNil(planner._taskListQuestCompletionCache)
       Harness.assertEqual("nearest", settings.taskListOrdering)
     end)
     Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("auto-target follows only changed nearest task-list tops", function()
+    local game = fixtures.FakeWoWClient.new({
+      worldPosition = { c = 0, x = 0, y = 0 },
+    })
+    local planner = loadPlanner(game)
+    Harness.assertFalse(
+      planner.RouteAnalysis.InitializeSavedVariables({}).autoTarget,
+      "auto-target should be disabled by default")
+    local settings = planner.RouteAnalysis.InitializeSavedVariables({
+      autoTarget = true,
+      taskListOrdering = "nearest",
+      taskListEstimateActivityTime = false,
+    })
+    local goals = {}
+    planner.Ports.Set("mapwise", { RouteUI = {
+      RouteTo = function(self, point)
+        goals[#goals + 1] = point
+        self.goal = point
+        return true
+      end,
+      ShowRoute = function(self, index, userSelected)
+        self.selectedIndex, self.userSelected = index, userSelected
+      end,
+    } })
+    settings.routeDisplays.mapWiseRoute = true
+    local nearTask = {
+      kind = "objective",
+      questID = 1,
+      routeKey = "near-task",
+      points = { { c = 0, x = 10, y = 0 } },
+    }
+    local farTask = {
+      kind = "objective",
+      questID = 2,
+      routeKey = "far-task",
+      points = { { c = 0, x = 100, y = 0 } },
+    }
+    planner._taskListMode = true
+    planner._taskListSourceTasks = { farTask, nearTask }
+    planner._taskListSteps = { farTask, nearTask }
+    planner._taskListTravelTime = function(from, to)
+      return math.abs(from.x - to.x)
+    end
+
+    local started, reason = planner.SetTaskListOrdering("nearest")
+    Harness.assertTrue(started, tostring(reason))
+    while game:RunNextTimer() do end
+    Harness.assertEqual(1, #goals,
+      "a changed top task should activate navigation once")
+    Harness.assertEqual(10, goals[1].x,
+      "navigation should target the task promoted to the top")
+
+    started, reason = planner.SetTaskListOrdering("nearest")
+    Harness.assertTrue(started, tostring(reason))
+    while game:RunNextTimer() do end
+    Harness.assertEqual(1, #goals,
+      "reordering with the same stable top task must not retarget")
+
+    planner._taskListSteps = { farTask, nearTask }
+    started, reason = planner.SetTaskListOrdering("time")
+    Harness.assertTrue(started, tostring(reason))
+    while game:RunNextTimer() do end
+    Harness.assertEqual("near-task", planner._taskListSteps[1].routeKey)
+    Harness.assertEqual(1, #goals,
+      "a top-task change in another ordering mode must not auto-target")
+
+    planner._taskListSteps = { farTask, nearTask }
+    settings.autoTarget = false
+    started, reason = planner.SetTaskListOrdering("nearest")
+    Harness.assertTrue(started, tostring(reason))
+    while game:RunNextTimer() do end
+    Harness.assertEqual("near-task", planner._taskListSteps[1].routeKey)
+    Harness.assertEqual(1, #goals,
+      "nearest ordering must not auto-target when the setting is disabled")
   end)
 
   Harness.test("task-list progress events update the canonical row shown by its order", function()
@@ -6389,7 +6837,8 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       Harness.assertNil(planner._taskListOrderingJob)
       Harness.assertEqual("far-fast", planner._taskListSteps[1].routeKey)
-      Harness.assertEqual(51, planner._taskListSteps[1].estimatedTotalSeconds)
+      Harness.assertEqual(51, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTotalSeconds"))
       local logText = table.concat(orderingLogs, "\n")
       Harness.assertStringContains(logText, "Started mode=time")
       Harness.assertStringContains(logText, "estimating quest completion times")
@@ -6536,7 +6985,8 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       Harness.assertNil(planner._taskListOrderingJob)
       Harness.assertEqual(1, #planner._taskListSteps)
-      Harness.assertEqual(selectedPoint, planner._taskListSteps[1].point)
+      Harness.assertEqual(selectedPoint, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "point"))
       Harness.assertStringContains(table.concat(orderingLogs, "\n"),
         "1 entries, 1 point checks, 1 reused locations")
     end)
@@ -6578,8 +7028,99 @@ return function(Harness, fixtures, loadAddonChunk)
         "reaching the threshold starts the selected ordering")
       planner.HandleAddonEvent("PLAYER_STOPPED_MOVING")
       while game:RunNextTimer() do end
-      Harness.assertEqual(10, planner._taskListSteps[1].estimatedTravelSeconds)
+      Harness.assertEqual(10, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTravelSeconds"))
     end)
+    Harness.assertTrue(ok, tostring(failure))
+  end)
+
+  Harness.test("current route movement refreshes estimates without changing its order", function()
+    local game = fixtures.FakeWoWClient.new({
+      worldPosition = { c = 0, x = 0, y = 0 },
+    })
+    local planner = loadPlanner(game)
+    local settings = planner.RouteAnalysis.InitializeSavedVariables({
+      taskListOrdering = "path",
+      taskListResortAfterMovement = true,
+    })
+    local routeSteps = {
+      { routeKey = "route-first", kind = "objective",
+        point = { c = 0, x = 30, y = 0 } },
+      { routeKey = "route-second", kind = "turnin",
+        point = { c = 0, x = 80, y = 0 } },
+    }
+    local snapshot = { planningContext = {} }
+    local oldPlan = planner.RouteAnalysis.GetCurrentPlan
+    local oldSnapshot = planner.RoutePlannerInputSnapshot
+    local oldStartTravelModel = planner._startTaskListTravelModel
+    local oldSetOrdering = planner.SetTaskListOrdering
+    local modelBuilds, orderingCalls = 0, 0
+    planner.RouteAnalysis.GetCurrentPlan = function()
+      return { steps = routeSteps }
+    end
+    planner.RoutePlannerInputSnapshot = {
+      Get = function() return snapshot end,
+    }
+    planner._startTaskListTravelModel = function(_, onStarted, onComplete)
+      modelBuilds = modelBuilds + 1
+      local job = {}
+      planner._taskListTravelModelJob = job
+      if type(onStarted) == "function" then onStarted(job) end
+      planner._taskListTravelModelJob = nil
+      onComplete(job, function(from, to)
+        return math.abs(from.x - to.x)
+      end, nil, nil, nil)
+      return job
+    end
+    planner.SetTaskListOrdering = function(...)
+      orderingCalls = orderingCalls + 1
+      return oldSetOrdering(...)
+    end
+    planner._taskListMode = true
+    planner._taskListPathActive = true
+    planner._taskListSourceTasks = routeSteps
+    planner._taskListSteps = routeSteps
+    planner._taskListTravelTime = nil
+    planner.EnsureTaskListMovementEvents()
+
+    local ok, failure = pcall(function()
+      Harness.assertNil(planner.TaskListEstimates.GetCurrent(
+        routeSteps[1], "estimatedTravelSeconds"),
+        "the plan's original route-leg estimate is not a player-distance estimate")
+      planner.HandleAddonEvent("PLAYER_STARTED_MOVING")
+      game.worldPosition = { c = 0, x = 25, y = 0 }
+      Harness.assertTrue(game:RunNextTimer(),
+        "crossing the movement threshold starts a path estimate")
+      Harness.assertEqual(1, modelBuilds,
+        "path distance estimates build the travel model on demand")
+      planner.HandleAddonEvent("PLAYER_STOPPED_MOVING")
+      while game:PendingTimerCount() > 0 do
+        Harness.assertTrue(game:RunNextTimer(),
+          "the estimate worker should finish its queued slices")
+      end
+
+      Harness.assertEqual(routeSteps, planner._taskListSteps,
+        "the selected plan remains the task-list order")
+      Harness.assertEqual("route-first,route-second", table.concat({
+        planner._taskListSteps[1].routeKey,
+        planner._taskListSteps[2].routeKey,
+      }, ","))
+      Harness.assertEqual(0, orderingCalls,
+        "movement estimates must not invoke a Task List reorder")
+      Harness.assertEqual(5, planner.TaskListEstimates.GetCurrent(
+        routeSteps[1], "estimatedTravelSeconds"))
+      Harness.assertEqual(55, planner.TaskListEstimates.GetCurrent(
+        routeSteps[2], "estimatedTravelSeconds"))
+      Harness.assertEqual(30, planner.TaskListEstimates.GetCurrent(
+        routeSteps[1], "point").x,
+        "distance refreshes do not replace the planned task location")
+      Harness.assertTrue(settings.taskListResortAfterMovement)
+    end)
+
+    planner.RouteAnalysis.GetCurrentPlan = oldPlan
+    planner.RoutePlannerInputSnapshot = oldSnapshot
+    planner._startTaskListTravelModel = oldStartTravelModel
+    planner.SetTaskListOrdering = oldSetOrdering
     Harness.assertTrue(ok, tostring(failure))
   end)
 
@@ -6713,7 +7254,8 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual(20, currentJob.origin.x)
       planner.HandleAddonEvent("PLAYER_STOPPED_MOVING")
       while game:RunNextTimer() do end
-      Harness.assertEqual(10, planner._taskListSteps[1].estimatedTravelSeconds)
+      Harness.assertEqual(10, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTravelSeconds"))
     end)
     Harness.assertTrue(ok, tostring(failure))
   end)
@@ -6759,7 +7301,8 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertTrue(game:RunNextTimer())
       Harness.assertEqual("near", planner._taskListSteps[1].routeKey)
       Harness.assertEqual("far", planner._taskListSteps[2].routeKey)
-      Harness.assertEqual(8, planner._taskListSteps[1].estimatedTravelSeconds)
+      Harness.assertEqual(8, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTravelSeconds"))
       Harness.assertEqual(2, travelCalls,
         "the first refresh estimates only the current leading row")
       Harness.assertEqual(0, callsByPoint[20] or 0,
@@ -6773,7 +7316,8 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       Harness.assertEqual("near", planner._taskListSteps[1].routeKey,
         "a new movement restarts estimation from the current list leader")
-      Harness.assertEqual(9, planner._taskListSteps[1].estimatedTravelSeconds)
+      Harness.assertEqual(9, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTravelSeconds"))
       Harness.assertEqual(4, travelCalls)
       Harness.assertEqual(0, callsByPoint[20] or 0)
       for _ = 1, 8 do
@@ -6785,8 +7329,10 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual(6, travelCalls,
         "the following refresh estimates one additional displayed task")
       Harness.assertEqual(2, callsByPoint[20])
-      Harness.assertEqual(1, planner._taskListSteps[1].estimatedTravelSeconds)
-      Harness.assertEqual(9, planner._taskListSteps[2].estimatedTravelSeconds)
+      Harness.assertEqual(1, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTravelSeconds"))
+      Harness.assertEqual(9, planner.TaskListEstimates.Get(
+        planner._taskListSteps[2], "estimatedTravelSeconds"))
       Harness.assertTrue(planner._nearestTaskListState.moving)
       Harness.assertNil(planner._taskListOrderingJob)
       planner.StopNearestTaskListEstimateRefresh()
@@ -6976,8 +7522,10 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertTrue(game:RunNextTimer())
       Harness.assertEqual("far", planner._taskListSteps[1].routeKey)
       Harness.assertEqual("near", planner._taskListSteps[2].routeKey)
-      Harness.assertEqual(20, planner._taskListSteps[1].estimatedTravelSeconds)
-      Harness.assertEqual(10, planner._taskListSteps[2].estimatedTravelSeconds)
+      Harness.assertEqual(20, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTravelSeconds"))
+      Harness.assertEqual(10, planner.TaskListEstimates.Get(
+        planner._taskListSteps[2], "estimatedTravelSeconds"))
       Harness.assertEqual(0, game:PendingTimerCount(),
         "a manual estimate refresh must not schedule another pass")
       Harness.assertNil(planner._nearestTaskListState.estimateRefreshJob)
@@ -7037,10 +7585,10 @@ return function(Harness, fixtures, loadAddonChunk)
       planner._nearestTaskListState.moving = true
       Harness.assertTrue(planner.StartNearestTaskListEstimateRefresh())
       Harness.assertTrue(game:RunNextTimer())
-      Harness.assertEqual(25,
-        planner._taskListSteps[1].estimatedQuestCompletionSeconds)
-      Harness.assertEqual(25,
-        planner._taskListSteps[1].estimatedTotalSeconds)
+      Harness.assertEqual(25, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedQuestCompletionSeconds"))
+      Harness.assertEqual(25, planner.TaskListEstimates.Get(
+        planner._taskListSteps[1], "estimatedTotalSeconds"))
       Harness.assertEqual(3, travelCalls,
         "movement refresh updates one cached route start and the two displayed rows")
       Harness.assertEqual("objective", planner._taskListSteps[1].routeKey)
@@ -7103,7 +7651,8 @@ return function(Harness, fixtures, loadAddonChunk)
         if step.questID == questID then return step end
       end
     end
-    local initialChainEstimate = taskForQuest(101).estimatedQuestChainCompletionSeconds
+    local initialChainEstimate = planner.TaskListEstimates.Get(
+      taskForQuest(101), "estimatedQuestChainCompletionSeconds")
     local ok, failure = pcall(function()
       game.worldPosition = { c = 0, x = 15, y = 0 }
       game.timerQueue = {}
@@ -7122,15 +7671,18 @@ return function(Harness, fixtures, loadAddonChunk)
       local expectedCompletion = math.abs(
         game.worldPosition.x - parentRoute.firstPoint.x) + parentRoute.remainingSeconds
       Harness.assertEqual(expectedCompletion,
-        taskForQuest(101).estimatedQuestCompletionSeconds)
+        planner.TaskListEstimates.Get(
+          taskForQuest(101), "estimatedQuestCompletionSeconds"))
       Harness.assertEqual(originalChainLink,
         refreshedCache.completionRoutes["101"].nextQuestTravelSecondsByQuest["102"])
       local expectedChain = planner.RouteOrdering.BuildQuestChainCompletionEstimates(
         planner._taskListSourceTasks, planner._taskListTravelTime,
         refreshedCache.completionByQuest, refreshedCache.completionRoutes)
       Harness.assertEqual(expectedChain["101"],
-        taskForQuest(101).estimatedQuestChainCompletionSeconds)
-      Harness.assertTrue(taskForQuest(101).estimatedQuestChainCompletionSeconds
+        planner.TaskListEstimates.Get(
+          taskForQuest(101), "estimatedQuestChainCompletionSeconds"))
+      Harness.assertTrue(planner.TaskListEstimates.Get(
+          taskForQuest(101), "estimatedQuestChainCompletionSeconds")
         < initialChainEstimate, "movement should reduce the displayed chain estimate")
       planner.StopNearestTaskListEstimateRefresh()
       planner._nearestTaskListState.moving = false
@@ -7545,6 +8097,8 @@ return function(Harness, fixtures, loadAddonChunk)
     ToDo.SaveTaskListQuestCompletionCache(
       tasks, origin, travel, completionByQuest, completionRoutes)
     local completionCache = ToDo.GetTaskListQuestCompletionCache(tasks, travel)
+    Harness.assertNotNil(completionCache)
+    Harness.assertTrue(ToDo.SameTaskListOrigin(completionCache.origin, origin))
 
     travelCalls = 0
     local moved, _, movedCompletion, movedRoutes =
@@ -8175,6 +8729,14 @@ return function(Harness, fixtures, loadAddonChunk)
         "the next callback should use the configured 125ms timer delay")
       Harness.assertNotNil(planner._taskListOrderingJob,
         "ordering should yield to WoW after the callback budget is used")
+      Harness.assertTrue(planner.RouteAnalysis.SetIncrementalWorkBudgetMS(12))
+      Harness.assertTrue(planner.RouteAnalysis.SetIncrementalWorkTimerDelayMS(0))
+      Harness.assertTrue(game:RunNextTimer(),
+        "the active ordering should resume with updated timing settings")
+      Harness.assertEqual(5, yields,
+        "the updated 12ms work budget applies to the next active slice")
+      Harness.assertEqual(0, afterDelays[4],
+        "the updated zero delay reschedules the active ordering immediately")
       while game:RunNextTimer() do end
       Harness.assertEqual(5, yields)
       Harness.assertNil(planner._taskListOrderingJob)
@@ -8593,6 +9155,77 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertNotNil(completedBuild, completedError)
     Harness.assertFalse(requiresChildTurnin(completedRouteStops[1]),
       "completed child quests must not block parent objectives")
+  end)
+
+  Harness.test("active repeatable child quests are not planned as a second pickup", function()
+    local library = {}
+    for _, file in ipairs({ "GoalModel.lua", "GoalPlanner.lua", "GoalQuestDiscovery.lua" }) do
+      loadAddonChunk(file, library)
+    end
+    local records = {
+      [20] = { id = 20, questLevel = 10, childQuests = { 21 } },
+      [21] = { id = 21, questLevel = 10, repeatable = true, parentQuest = 20 },
+    }
+    local provider = {
+      GetQuestIDs = function() return { 20, 21 } end,
+      GetQuest = function(_, questID) return records[questID] end,
+      EvaluatePotential = function(_, state, options)
+        Harness.assertTrue(options.allowRepeatableQuestIDs[21])
+        return { questIDs = state.activeQuests[21] and { 21 } or {} }
+      end,
+      EvaluateQuestIDs = function(_, state, questIDs)
+        local available = {}
+        local result = {}
+        for _, questID in ipairs(questIDs) do
+          available[questID] = not state.activeQuests[questID]
+            and not state.completedQuests[questID]
+          if available[questID] then result[#result + 1] = questID end
+        end
+        return { questIDs = result, available = available, records = records }
+      end,
+      StateInputIDs = function(_, questID) return { questID } end,
+    }
+    local activeState = {
+      level = 10,
+      activeQuests = { [21] = true },
+      completedQuests = {},
+    }
+    local routeStops = {
+      { kind = "objective", questID = 20, routeKey = "quest-objective:20:1" },
+      { kind = "objective", questID = 21, routeKey = "quest-objective:21:1" },
+      { kind = "turnin", questID = 21, routeKey = "quest-turnin:21" },
+    }
+    local starterQuestIDs
+    local build, buildError = library.GoalQuestDiscovery.ForBuild(
+      routeStops, activeState,
+      { goals = { { id = 1, type = library.GoalModel.TYPE_QUEST, target = 20 } } },
+      provider, { questIDs = {}, records = records }, 10, false, {
+        collectStarters = function(_, questIDs)
+          starterQuestIDs = questIDs
+          return {}, nil
+        end,
+        attachFutureStages = function(stops) return stops end,
+      })
+
+    Harness.assertNotNil(build, buildError)
+    for _, questID in ipairs(starterQuestIDs or {}) do
+      Harness.assertFalse(21 == questID,
+        "an active repeatable quest must not acquire a second pickup")
+    end
+    for _, stop in ipairs(build.conditionalStops) do
+      Harness.assertFalse(stop.kind == "availableQuest" and stop.questID == 21)
+    end
+
+    local afterTurnIn = {
+      level = 10,
+      activeQuests = {},
+      completedQuests = { [21] = true },
+    }
+    local discovered, _, discoveryError =
+      build.discoverStops(afterTurnIn, build.initialAvailability)
+    Harness.assertNotNil(discovered, discoveryError)
+    Harness.assertEqual(0, #discovered,
+      "the handed-in repeatable quest is not rediscovered as available")
   end)
 
   Harness.test("projected quest discovery keeps a fixed planning window and fresh build state", function()
@@ -10945,6 +11578,84 @@ return function(Harness, fixtures, loadAddonChunk)
     end
     Harness.assertEqual("1:Elwynn Forest,3:Westfall,4:Dungeon: The Deadmines,5:Westfall",
       table.concat(headers, ","))
+  end)
+
+  Harness.test("route list resolves named zones and clears stale headers", function()
+    local planner = loadPlanner(fixtures.FakeWoWClient.new())
+    local stops = {
+      { kind = "objective", point = { c = 0, x = 0, y = 0, zone = "Northshire" } },
+      {
+        kind = "objective",
+        dungeonRegionKey = "dungeon:test",
+        dungeonName = "Test Dungeon",
+        point = { c = 0, x = 1, y = 0 },
+      },
+      { kind = "objective" },
+      { kind = "objective", point = { c = 0, x = 2, y = 0, zone = "Westfall" } },
+      { kind = "objective", zoneName = 1429 },
+    }
+    local headers = {}
+    for _, displayStep in ipairs(planner.RouteOrdering.BuildDisplaySteps(stops, {})) do
+      if displayStep.type == "zone" then
+        headers[#headers + 1] = displayStep.stepIndex .. ":" .. displayStep.name
+      end
+    end
+    Harness.assertEqual(
+      "1:Northshire,2:Dungeon: Test Dungeon,4:Westfall,5:Map 1429",
+      table.concat(headers, ","))
+  end)
+
+  Harness.test("travel diagnostic distinguishes absent tasks from unlocated tasks", function()
+    local planner = loadPlanner(fixtures.FakeWoWClient.new())
+    local previousMode = planner._taskListMode
+    local previousSteps = planner._taskListSteps
+    local previousEstimates = planner.TaskListEstimates
+    local previousPathActive = planner._taskListPathActive
+    local previousPlayer = planner.WorldContext.Player
+    local previousPrint = _G.print
+    local output = {}
+    planner._taskListMode = true
+    planner._taskListPathActive = true
+    planner._taskListSteps = {
+      {
+        questID = 3661,
+        kind = "objective",
+        routeKey = "quest-objective:3661:goal:1:1",
+        points = { { c = 1, x = 0.3, y = 0.4, zoneName = "Northshire" } },
+        routeCandidates = { { c = 1, x = 0.3, y = 0.4, zoneName = "Northshire" } },
+      },
+    }
+    planner._taskListSteps.goalSearch = {
+      status = "bestFound",
+      publishedBestRoutePreserved = true,
+    }
+    planner._taskListSteps.routeBuildProvisional = true
+    planner.TaskListEstimates = {
+      GetCurrent = function(step, field) return step and step[field] end,
+    }
+    planner.WorldContext.Player = function() return { c = 0, x = 0, y = 0 } end
+    _G.print = function(message) output[#output + 1] = message end
+    local ok, failure = pcall(function()
+      Harness.assertFalse(planner.RouteOrdering.PrintTravelBreakdown(3661))
+      Harness.assertStringContains(output[1], "is present, but its route step has no valid world point")
+      output = {}
+      Harness.assertTrue(planner.RouteOrdering.PrintTravelStatus(3661))
+      local statusOutput = table.concat(output, "\n")
+      Harness.assertStringContains(statusOutput, "pathActive=true")
+      Harness.assertStringContains(statusOutput, "templatePreserved=true")
+      Harness.assertStringContains(statusOutput, "candidatePoint=valid")
+      Harness.assertStringContains(statusOutput, "candidateZone=Northshire")
+      output = {}
+      Harness.assertFalse(planner.RouteOrdering.PrintTravelBreakdown(999))
+      Harness.assertStringContains(output[1], "is not present in the current task list or route")
+    end)
+    planner._taskListMode = previousMode
+    planner._taskListSteps = previousSteps
+    planner.TaskListEstimates = previousEstimates
+    planner._taskListPathActive = previousPathActive
+    planner.WorldContext.Player = previousPlayer
+    _G.print = previousPrint
+    Harness.assertTrue(ok, tostring(failure))
   end)
 
   Harness.test("item task source plans compare activity costs by category", function()

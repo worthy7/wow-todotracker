@@ -422,6 +422,7 @@
           <option value="0">Exact (prove optimal)</option>
           <option value="60">1 minute (may skip better routes)</option>
         </select>
+        <p class="muted">For “Complete all tasks,” collect a greedy route through the selected duration, then optimize those actions. Rebuild for later tasks. “Whole route” searches the complete ordering.</p>
         <p class="muted">Hand-in delay and candidate-order controls affect search order, not route-time estimates. A nonzero minimum improvement is approximate.</p>
         <label class="search-tree-toggle muted">
           <input id="capture-search-tree" type="checkbox">
@@ -937,6 +938,7 @@
       $("seed-with-greedy").disabled = !canEdit || levelMode;
       $("ready-quest-delay-penalty").disabled = !canEdit || levelMode;
       $("minimum-improvement").disabled = !canEdit || levelMode;
+      $("near-term-focus-hours").disabled = !canEdit || levelMode;
       $("mob-difficulty").disabled = !canEdit || levelMode;
       $("search-expansion-limit").disabled = !canEdit
         || !$("capture-search-tree").checked;
@@ -2740,9 +2742,9 @@
       planCancelRequestPending = true;
       updatePathConstraintStatus();
       try {
-        const result = await postJSON("/api/plan/cancel", {});
+        const result = await postJSON("/api/plan/finish", {});
         activePlanJobStatus = result.job?.status || "running";
-        $("plan-status").textContent = "Stopping the search; the visualizer will retain its trace.";
+        $("plan-status").textContent = "Stopping optimization and preparing the best route found...";
         $("plan-status").className = "status";
       } catch (error) {
         planCancelRequestPending = false;
@@ -2810,7 +2812,7 @@
             $("plan-status").textContent = planCancelRequestPending
               ? planInvalidated
                 ? "Stopping the current route build. Your changes will be used in a new build."
-                : "Stopping the search; the visualizer will retain its trace."
+                : "Stopping optimization and preparing the best route found."
               : planInvalidated
                 ? "Your changes mean this route build can't continue. Try again before starting a new build."
               : job.status === "paused"
@@ -2908,6 +2910,7 @@
     rememberInput("seed-with-greedy", updatePathConstraintStatus, true);
     rememberInput("ready-quest-delay-penalty", updatePathConstraintStatus);
     rememberInput("minimum-improvement", updatePathConstraintStatus);
+    rememberInput("near-term-focus-hours", updatePathConstraintStatus);
     rememberInput("mob-difficulty", updatePathConstraintStatus);
     rememberInput("search-expansion-limit", updatePathConstraintStatus);
     $("get-goals").addEventListener("click", getGoals);

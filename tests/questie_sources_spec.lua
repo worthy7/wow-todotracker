@@ -673,6 +673,40 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
   }
 
   specs[#specs + 1] = {
+    name = "mob XP objective targets require confirmed hostile creatures",
+    callback = function()
+      local context = makeContext()
+      local getAll = context.questieDB.Npc.GetAll
+      context.questieDB.Npc.GetAll = function(id, fields)
+        if fields[1] == "minLevel" and (id == 306 or id == 307) then
+          return { 60, 60, 0 }
+        end
+        if id == 306 then return { "Credit", "", nil, 0, {} } end
+        if id == 307 then return { "Friendly Guard", "", "A", 0, {} } end
+        return getAll(id, fields)
+      end
+
+      local targets, warning =
+        context.sources.MobExperienceInfo({ 303, 304, 306, 307 })
+      Harness.assertEqual(2, #targets)
+      Harness.assertEqual(303, targets[1].npcID,
+        "an explicitly hostile NPC is retained for an Alliance character")
+      Harness.assertEqual(304, targets[2].npcID,
+        "QuestieDB nil friendliness means hostile to both factions")
+      Harness.assertStringContains(warning, "Excluded 2")
+
+      local excluded, exclusionReason = context.sources.MobExperienceInfo({ 306, 307 })
+      Harness.assertEqual(0, #excluded)
+      Harness.assertStringContains(exclusionReason, "no confirmed hostile creature")
+
+      context.player.UnitFactionGroup = function() return nil end
+      local unavailable, reason = context.sources.MobExperienceInfo({ 303 })
+      Harness.assertNil(unavailable)
+      Harness.assertStringContains(reason, "player's faction is unavailable")
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "OneForAll farming points retain their mob IDs",
     callback = function()
       local context = makeContext()

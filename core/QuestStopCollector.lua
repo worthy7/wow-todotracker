@@ -287,6 +287,27 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
   local function cluster(points)
     return QuestObjectiveRules.ClusterPoints(points, sources.clusterRadius)
   end
+  local function craftStationPoints(crafts)
+    local points, seen = {}, {}
+    for _, craft in ipairs(crafts) do
+      for _, point in ipairs(type(craft.stationPoints) == "table"
+        and craft.stationPoints or {}) do
+        if type(point) == "table" and Number(tonumber(point.c))
+          and Number(tonumber(point.x)) and Number(tonumber(point.y)) then
+          local key = table.concat({
+            tostring(tonumber(point.c)),
+            tostring(tonumber(point.x)),
+            tostring(tonumber(point.y)),
+          }, ":")
+          if not seen[key] then
+            seen[key] = true
+            points[#points + 1] = point
+          end
+        end
+      end
+    end
+    return points
+  end
   local function applyTaskMetadata(stop, goal, objectiveData, objective, goals, matches, index)
     QuestObjectiveRules.ApplyTaskMetadata(stop, goal, objectiveData,
       objective, goals, matches, index, itemProgress)
@@ -1038,6 +1059,8 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               .. "; travel via the dungeon entrance."
           end
           local craftOnly = #points == 0 and #crafts > 0
+          local stations = craftOnly and craftStationPoints(crafts) or nil
+          local hasCraftStation = stations and #stations > 0
           local childPageTasks, childPageUnmapped, childPageHandled = {}, {}, false
           if #points == 0 and not craftOnly and goal.kind == "item"
             and Number(tonumber(goal.id)) then
@@ -1121,10 +1144,10 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               itemSourceItemID = itemSourceDetailsByCategory and tonumber(goal.id) or nil,
               dungeonRegion = objectiveDungeonRegion,
               routeCandidates = points,
-              points = cluster(points),
+              points = craftOnly and stations or cluster(points),
               objectiveRouteIdentity = "goal:" .. tostring(goalIndex),
               assumedQuestHandIn = assumedQuestHandIn,
-              noLocation = (craftOnly or heldOnly) or nil,
+              noLocation = ((craftOnly and not hasCraftStation) or heldOnly) or nil,
             }
             ApplyDungeonRegion(objectiveStop, objectiveDungeonRegion)
             applyTaskMetadata(objectiveStop, goal,

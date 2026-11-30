@@ -405,6 +405,13 @@ function Discovery.ForBuild(routeStops, goalState, goalPlan, provider, initialAv
   local discoveryQuestLevels = {}
   local discoveryQuestLevelDynamic = {}
   local knownQuestIDs = {}
+  for rawQuestID, active in pairs(
+      type(goalState.activeQuests) == "table" and goalState.activeQuests or {}) do
+    local questID = tonumber(rawQuestID)
+    local isActive = active == true or active == 1
+      or type(active) == "table" and active.active ~= false
+    if questID and isActive then knownQuestIDs[questID] = true end
+  end
   for _, stop in ipairs(routeStops or {}) do
     local questID = stop.kind == "availableQuest" and tonumber(stop.questID)
     local questLevel = tonumber(stop.questLevel)

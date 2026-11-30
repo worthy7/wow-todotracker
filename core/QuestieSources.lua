@@ -21,6 +21,8 @@ local mapYardScaleCache = {}
 local professionDefinitionsCache
 local questieDBSource
 local itemDropCache, itemDropWorld = {}, nil
+local NO_CONFIRMED_HOSTILE_TARGETS =
+  "QuestieDB has no confirmed hostile creature records for this objective."
 -- Failed reads or map conversions must not publish incomplete definitions.
 local definitionFailures = 0
 
@@ -417,6 +419,15 @@ end
 
 local function isHostileToFaction(info, enemyFaction)
   return type(info) == "table" and info.friendly == enemyFaction
+end
+
+local function isHostileObjectiveTarget(info, enemyFaction)
+  if type(info) ~= "table" or type(info.name) ~= "string"
+    or not info.name:match("%S") or info.name:lower():match("^%s*credit%s*$") then
+    return false
+  end
+  -- QuestieDB uses nil for NPCs hostile to both factions.
+  return info.friendly == nil or info.friendly == enemyFaction
 end
 
 local function loadNPCLevels(lib, id, info)
@@ -905,6 +916,20 @@ Q.MobExperienceInfo = function(npcIDs, itemID)
   end
 
   itemID = tonumber(itemID)
+  local enemyFaction
+  if not itemID then
+    local game = wow()
+    if type(game.UnitFactionGroup) == "function" then
+      local factionOK, playerFaction = pcall(game.UnitFactionGroup, "player")
+      if factionOK then
+        enemyFaction = playerFaction == "Alliance" and "H"
+          or playerFaction == "Horde" and "A"
+      end
+    end
+    if not enemyFaction then
+      return nil, "The player's faction is unavailable; mob XP requires a confirmed hostile target."
+    end
+  end
   local getDropRate
   if itemID then
     local database = ToDo.QuestieData.Database()
@@ -912,45 +937,55 @@ Q.MobExperienceInfo = function(npcIDs, itemID)
   end
 
   local targets, seen = {}, {}
-  local missingLevels, missingRates = 0, 0
+  local missingLevels, missingRates, excludedTargets = 0, 0, 0
   for _, rawID in pairs(npcIDs) do
     local id = tonumber(rawID)
     if number(id) and id > 0 and id == math.floor(id) and not seen[id] then
       seen[id] = true
       local info = npcInfo(lib, id)
-      if not info then
+      if itemID and not info then
         info = { id = id }
         npcCache[id] = info
       end
-      loadNPCLevels(lib, id, info)
-      local target = {
-        npcID = id,
-        minLevel = info.minLevel,
-        maxLevel = info.maxLevel,
-      }
-      if not number(target.minLevel) or target.minLevel <= 0
-        or not number(target.maxLevel) or target.maxLevel <= 0 then
-        missingLevels = missingLevels + 1
-      end
-      if itemID then
-        if type(getDropRate) == "function" then
-          local dropOK, dropData = pcall(getDropRate, itemID, id)
-          if dropOK and type(dropData) == "table" then
-            target.dropRatePercent = tonumber(dropData[1])
-            target.dropRateSource = dropData[2]
-          elseif not dropOK then
-            target.dropRateReason = "Questie drop-rate lookup failed."
+      -- "Credit" NPC rows are quest-location markers, not creatures to fight.
+      if not itemID and not isHostileObjectiveTarget(info, enemyFaction) then
+        excludedTargets = excludedTargets + 1
+      else
+        loadNPCLevels(lib, id, info)
+        local target = {
+          npcID = id,
+          minLevel = info.minLevel,
+          maxLevel = info.maxLevel,
+        }
+        if not number(target.minLevel) or target.minLevel <= 0
+          or not number(target.maxLevel) or target.maxLevel <= 0 then
+          missingLevels = missingLevels + 1
+        end
+        if itemID then
+          if type(getDropRate) == "function" then
+            local dropOK, dropData = pcall(getDropRate, itemID, id)
+            if dropOK and type(dropData) == "table" then
+              target.dropRatePercent = tonumber(dropData[1])
+              target.dropRateSource = dropData[2]
+            elseif not dropOK then
+              target.dropRateReason = "Questie drop-rate lookup failed."
+            end
+          end
+          if not number(target.dropRatePercent) or target.dropRatePercent <= 0
+            or target.dropRatePercent > 100 then
+            missingRates = missingRates + 1
           end
         end
-        if not number(target.dropRatePercent) or target.dropRatePercent <= 0
-          or target.dropRatePercent > 100 then
-          missingRates = missingRates + 1
-        end
+        targets[#targets + 1] = target
       end
-      targets[#targets + 1] = target
     end
   end
-  if #targets == 0 then return nil, "QuestieDB has no valid mob records for this objective." end
+  if #targets == 0 then
+    if not itemID and excludedTargets > 0 then
+      return {}, NO_CONFIRMED_HOSTILE_TARGETS
+    end
+    return nil, "QuestieDB has no valid mob records for this objective."
+  end
   table.sort(targets, function(first, second)
     return first.npcID < second.npcID
   end)
@@ -965,6 +1000,11 @@ Q.MobExperienceInfo = function(npcIDs, itemID)
     warnings[#warnings + 1] = string.format(
       "Questie has no usable drop rate for %d possible mob/item pair%s; XP uses only known rates.",
       missingRates, missingRates == 1 and "" or "s")
+  end
+  if excludedTargets > 0 then
+    warnings[#warnings + 1] = string.format(
+      "Excluded %d non-hostile or placeholder target%s from the combat XP estimate.",
+      excludedTargets, excludedTargets == 1 and "" or "s")
   end
   return targets, #warnings > 0 and table.concat(warnings, " ") or nil
 end

@@ -1832,7 +1832,7 @@ local function reloadActiveTaskList()
   end
 end
 
-local function markTargetGoalOptionsChanged(reason)
+local function markTaskInputOptionsChanged(reason)
   local changed, changeError = reason()
   if changed == nil then
     window.status:SetText(tostring(changeError or "Could not update planning options."))
@@ -1892,28 +1892,11 @@ local function updateTargetOptions()
   local xpLabel =
     xpPercent == 0 and "Minimum quest XP rate: All"
       or "Minimum quest XP rate: " .. tostring(xpPercent) .. "%"
-  if levelMode then
-    setSliderTitle(window.horizonSlider, window.horizonLabel,
-      "Quest data window: automatic through level " .. tostring(target.level))
-    window.horizonSlider:Hide()
-    setSliderTitle(window.questXPFilterSlider, window.questXPFilterLabel, xpLabel)
-    window.questXPFilterLabel:Hide()
-    window.questXPFilterSlider:Hide()
-    window.questLogFilterCheck:Hide()
-    window.targetDescription:SetText(
-      "All task sources are considered; eligible tasks are optional, and planning stops at the target level.")
-  else
-    setSliderTitle(window.horizonSlider, window.horizonLabel,
-      "Levels above player: " .. tostring(constraints.planningHorizonLevels))
-    setSliderTitle(window.questXPFilterSlider, window.questXPFilterLabel, xpLabel)
-    window.horizonLabel:Show()
-    window.questXPFilterLabel:Show()
-    window.horizonSlider:Show()
-    window.questXPFilterSlider:Show()
-    window.questLogFilterCheck:Show()
-    window.targetDescription:SetText(
-      "Every task from the selected sources is required. The route minimizes estimated total time.")
-  end
+  setSliderTitle(window.horizonSlider, window.horizonLabel,
+    "Levels above player: " .. tostring(constraints.planningHorizonLevels))
+  setSliderTitle(window.questXPFilterSlider, window.questXPFilterLabel, xpLabel)
+  window.targetDescription:SetText(
+    "This goal uses loaded tasks. Quest sources and eligibility filters on Quests control that pool.")
   setSliderEndLabel(window.horizonSlider, "Low", "-5")
   setSliderEndLabel(window.horizonSlider, "High", "+5")
   setSliderEndLabel(window.questXPFilterSlider, "Low", "All")
@@ -1927,7 +1910,7 @@ local function updateTargetOptions()
   end
   if levelMode and not plannerSnapshotLoading then window.targetLevelInput:Enable()
   else window.targetLevelInput:Disable() end
-  if levelMode or plannerSnapshotLoading then
+  if plannerSnapshotLoading then
     window.horizonSlider:Disable()
     window.questXPFilterSlider:Disable()
     window.questLogFilterCheck:Disable()
@@ -1937,24 +1920,26 @@ local function updateTargetOptions()
     window.questLogFilterCheck:Enable()
   end
   local itemSources = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
-    options.questObjectiveSources)
+    options.routeQuestItemSources)
   window.itemSourceDropdown:SetSelections(itemSources)
-  window.itemSourceDropdown:SetSelectionEnabled(not plannerSnapshotLoading)
+  window.itemSourceDropdown:SetSelectionEnabled(true)
   for _, control in ipairs({
       window.allTasksRadio, window.reachLevelRadio, window.targetLevelInput,
-      window.targetDescription, window.editHint,
+      window.targetDescription,
     }) do
-    control:SetShown(questPage)
+    control:SetShown(isRouteTab())
   end
+  window.editHint:SetShown(questPage)
   window.routeOptionsPanel:SetShown(
     taskPage and activeTab ~= "zonePrep" and activeTab ~= "abandon")
   local questSettingsVisible = activeTab == "quests"
   window.targetDescription:ClearAllPoints()
-  window.targetDescription:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -178)
-  window.targetDescription:SetPoint("RIGHT", window, "RIGHT",
-    questSettingsVisible and -500 or -18, 0)
+  window.targetDescription:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -124)
+  window.targetDescription:SetPoint(
+    "RIGHT", window.routingOptionsPanel, "RIGHT", -12, 0)
   window.editHint:ClearAllPoints()
-  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -202)
+  window.editHint:SetPoint("TOPLEFT", window, "TOPLEFT", 16, -178)
   window.editHint:SetPoint("RIGHT", window, "RIGHT",
     questSettingsVisible and -500 or -18, 0)
   window.routeOptionsPanel:ClearAllPoints()
@@ -1963,10 +1948,10 @@ local function updateTargetOptions()
   window.routeOptionsPanel:SetPoint("TOPRIGHT", window, "TOPRIGHT",
     questSettingsVisible and -500 or -16, 0)
   window.horizonLabel:SetShown(taskPage and questPage)
-  window.horizonSlider:SetShown(taskPage and questPage and not levelMode)
-  window.questXPFilterLabel:SetShown(taskPage and questPage and not levelMode)
-  window.questXPFilterSlider:SetShown(taskPage and questPage and not levelMode)
-  window.questLogFilterCheck:SetShown(taskPage and questPage and not levelMode)
+  window.horizonSlider:SetShown(taskPage and questPage)
+  window.questXPFilterLabel:SetShown(taskPage and questPage)
+  window.questXPFilterSlider:SetShown(taskPage and questPage)
+  window.questLogFilterCheck:SetShown(taskPage and questPage)
   local function positionGroup(parent, radios, modes, x, y)
     local offset = x
     for _, mode in ipairs(modes) do
@@ -1976,9 +1961,10 @@ local function updateTargetOptions()
       offset = offset + 22 + radio.labelWidth + 10
     end
   end
-  window.itemSourceHeading:SetShown(taskPage and activeTab == "quests")
-  window.itemSourceDropdown:SetShown(taskPage and activeTab == "quests")
-  window.routeOptionsPanel:SetHeight(52)
+  window.itemSourceHeading:SetShown(isRouteTab())
+  window.itemSourceDropdown:SetShown(isRouteTab())
+  window.routeItemSourceNote:SetShown(isRouteTab())
+  window.routeOptionsPanel:SetHeight(8)
   return levelMode
 end
 
@@ -2129,9 +2115,13 @@ local function updateGoalFilters()
     and (buildState.paused and "Resume" or "Pause") or "Build plan")
   window.buildRouteButton:SetEnabled(not buildState.cancelRequested
     and not buildState.pauseRequested and not plannerSnapshotLoading)
-  window.improvePathToggle:SetShown(isRouteTab())
-  window.improvePathToggle:SetChecked(
-    currentTargetGoalOptions().autoOptimize == true)
+  window.stopRouteButton:SetShown(
+    isRouteTab() and buildState.active and buildState.searching)
+  window.stopRouteButton:SetEnabled(not buildState.stopRequested
+    and not buildState.cancelRequested and not plannerSnapshotLoading)
+  window.clearRouteButton:SetShown(isRouteTab())
+  window.clearRouteButton:SetEnabled(not buildState.active and not plannerSnapshotLoading)
+  window.optimizationNote:SetShown(isRouteTab())
   window.routePageNote:SetShown(isRouteTab())
   window.routingOptionsPanel:SetShown(isRouteTab())
   window.flightMap:SetShown(flightPage)
@@ -2482,21 +2472,25 @@ local function updatePlanStatus()
       else window.buildRouteButton:Enable() end
     end
   end
+  if window.clearRouteButton then
+    window.clearRouteButton:SetShown(isRouteTab())
+    if buildState.active or plannerSnapshotLoading then
+      window.clearRouteButton:Disable()
+    else
+      window.clearRouteButton:Enable()
+    end
+  end
   if window.routeObjectiveSummary then
     local target = ToDo.PlanTarget.Normalize(currentTargetGoalOptions().planTarget)
     local targetText = target.mode == ToDo.PlanTarget.REACH_LEVEL
       and ("Reach level " .. tostring(target.level))
       or "Complete all selected tasks"
-    local focusText = ToDo.RouteSettings.GetNearTermFocusLabel(
-      currentTargetGoalOptions().nearTermFocusHours)
     window.routeObjectiveSummary:SetText(
-      "Objective: " .. targetText
-        .. "; minimize estimated total time. Focus first on " .. focusText
-        .. "; keep the complete baseline tail provisional.")
+      "Goal: " .. targetText
+        .. ". Uses the loaded task pool; Quests settings control which tasks are included.")
   end
   local options = currentTargetGoalOptions()
   for _, control in ipairs({
-      window.nearTermFocusDropdown,
       window.searchAlgorithmDropdown,
       window.searchOrderDropdown,
       window.minimumImprovementDropdown,
@@ -2507,9 +2501,6 @@ local function updatePlanStatus()
       control:SetSelectionEnabled(not buildState.cancelRequested
         and not buildState.pauseRequested)
     end
-  end
-  if window.nearTermFocusDropdown then
-    window.nearTermFocusDropdown:SetSelection(options.nearTermFocusHours)
   end
   if window.searchAlgorithmDropdown then
     window.searchAlgorithmDropdown:SetSelection(options.searchAlgorithm)
@@ -2533,6 +2524,22 @@ local function updatePlanStatus()
     else
       window.greedySeedToggle:Enable()
     end
+  end
+  if window.questPickupLevelGatesToggle then
+    window.questPickupLevelGatesToggle:SetChecked(
+      options.questPickupLevelGates ~= false)
+    if buildState.cancelRequested or buildState.pauseRequested then
+      window.questPickupLevelGatesToggle:Disable()
+    else
+      window.questPickupLevelGatesToggle:Enable()
+    end
+  end
+  if window.questPickupWindowDropdown then
+    window.questPickupWindowDropdown:SetSelection(
+      options.questPickupWindowLevels)
+    window.questPickupWindowDropdown:SetSelectionEnabled(
+      not buildState.cancelRequested and not buildState.pauseRequested
+        and options.questPickupLevelGates ~= false)
   end
   if window.status then
     local statusText = plannerSnapshotLoading
@@ -3910,7 +3917,20 @@ end
 local function markRouteSearchOptionChanged(settingName, setterName, value)
   local routeAnalysis = ToDo.RouteAnalysis
   local options = currentTargetGoalOptions()
-  if options[settingName] == value then return false end
+  local current = options[settingName]
+  local same = current == value
+  if type(current) == "table" and type(value) == "table" then
+    same = true
+    for key, selected in pairs(current) do
+      if value[key] ~= selected then same = false; break end
+    end
+    if same then
+      for key, selected in pairs(value) do
+        if current[key] ~= selected then same = false; break end
+      end
+    end
+  end
+  if same then return false end
   local setter = type(routeAnalysis) == "table" and routeAnalysis[setterName]
   if type(setter) ~= "function" then
     window.status:SetText("Route search settings are unavailable.")
@@ -3933,6 +3953,44 @@ local function markRouteSearchOptionChanged(settingName, setterName, value)
     if type(staleness) == "table"
       and type(staleness.MarkForCurrentRoute) == "function" then
       staleness.MarkForCurrentRoute(reason, "Route search settings changed", false)
+    elseif type(staleness) == "table" and type(staleness.Mark) == "function" then
+      staleness.Mark(reason, false)
+    end
+    window.status:SetText(reason)
+  end
+  render()
+  return true
+end
+
+local function markRouteGoalChanged(mode, level)
+  local routeAnalysis = ToDo.RouteAnalysis
+  local target = ToDo.PlanTarget.Normalize(currentTargetGoalOptions().planTarget)
+  if target.mode == mode
+    and (mode ~= ToDo.PlanTarget.REACH_LEVEL or target.level == tonumber(level)) then
+    return false
+  end
+  local setter = type(routeAnalysis) == "table" and routeAnalysis.SetPlanTarget
+  if type(setter) ~= "function" then
+    window.status:SetText("Route goal settings are unavailable.")
+    return false
+  end
+  local changed, changeError = setter(mode, level)
+  if changed == nil then
+    window.status:SetText(tostring(changeError or "Could not update the route goal."))
+    return false
+  end
+  if changed then
+    local reason = "Route goal changed. Build a plan to use the new goal."
+    local buildState = type(routeAnalysis.GetBuildState) == "function"
+      and routeAnalysis.GetBuildState() or {}
+    if buildState.active
+      and type(routeAnalysis.CancelBuildForSettingsChange) == "function" then
+      routeAnalysis.CancelBuildForSettingsChange(reason)
+    end
+    local staleness = ToDo.RouteStaleness
+    if type(staleness) == "table"
+      and type(staleness.MarkForCurrentRoute) == "function" then
+      staleness.MarkForCurrentRoute(reason, "Route goal changed", false)
     elseif type(staleness) == "table" and type(staleness.Mark) == "function" then
       staleness.Mark(reason, false)
     end
@@ -4656,7 +4714,7 @@ createWindow = function()
     local function commit(edit)
       local routeAnalysis = ToDo.RouteAnalysis
       local get = type(routeAnalysis) == "table"
-        and routeAnalysis.GetTaskListOrderingTimingSettings
+        and routeAnalysis.GetIncrementalWorkTimingSettings
       if type(routeAnalysis) ~= "table" or type(setter) ~= "function"
         or type(get) ~= "function" then
         window.status:SetText("Task List ordering timing settings are unavailable.")
@@ -4701,12 +4759,12 @@ createWindow = function()
     "Work budget per callback (ms)",
     0,
     "workBudgetMS",
-    ToDo.RouteAnalysis and ToDo.RouteAnalysis.SetTaskListOrderingWorkBudgetMS)
+    ToDo.RouteAnalysis and ToDo.RouteAnalysis.SetIncrementalWorkBudgetMS)
   window.taskListOrderingTimerDelayInput = createTimingInput(
     "Delay between callbacks (ms)",
     484,
     "timerDelayMS",
-    ToDo.RouteAnalysis and ToDo.RouteAnalysis.SetTaskListOrderingTimerDelayMS)
+    ToDo.RouteAnalysis and ToDo.RouteAnalysis.SetIncrementalWorkTimerDelayMS)
   window.taskListOrderingTimingNote =
     window.debugSettingsPanel:CreateFontString(
       nil, "OVERLAY", "GameFontHighlightSmall")
@@ -4717,8 +4775,9 @@ createWindow = function()
   window.taskListOrderingTimingNote:SetJustifyH("LEFT")
   window.taskListOrderingTimingNote:SetWordWrap(true)
   window.taskListOrderingTimingNote:SetText(
-    "Ordering yields after its work budget, then waits for the configured delay. "
-      .. "Work budget: 1-100 ms (default 30). Delay: 0-1000 ms (default 0).")
+    "Task List ordering and route builds yield after the work budget, then wait "
+      .. "for the configured delay; changes apply to active jobs. "
+      .. "Budget: 1-100 ms (default 30). Delay: 0-1000 ms (default 0).")
   colorText(window.taskListOrderingTimingNote, { 0.7, 0.75, 0.8 })
   window.allTasksRadio = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
   window.allTasksRadio:SetSize(22, 22)
@@ -4728,9 +4787,7 @@ createWindow = function()
   window.allTasksRadio.label:SetPoint("LEFT", window.allTasksRadio, "RIGHT", 1, 0)
   window.allTasksRadio.label:SetText("Complete all tasks")
   window.allTasksRadio:SetScript("OnClick", function()
-    markTargetGoalOptionsChanged(function()
-      return ToDo.RouteAnalysis.SetPlanTarget(ToDo.PlanTarget.ALL_TASKS)
-    end)
+    markRouteGoalChanged(ToDo.PlanTarget.ALL_TASKS)
   end)
   window.reachLevelRadio = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
   window.reachLevelRadio:SetSize(22, 22)
@@ -4740,12 +4797,9 @@ createWindow = function()
   window.reachLevelRadio.label:SetPoint("LEFT", window.reachLevelRadio, "RIGHT", 1, 0)
   window.reachLevelRadio.label:SetText("Reach level")
   window.reachLevelRadio:SetScript("OnClick", function()
-    markTargetGoalOptionsChanged(function()
-      local options = currentTargetGoalOptions()
-      local target = ToDo.PlanTarget.Normalize(options.planTarget)
-      return ToDo.RouteAnalysis.SetPlanTarget(
-        ToDo.PlanTarget.REACH_LEVEL, target.level)
-    end)
+    local target = ToDo.PlanTarget.Normalize(
+      currentTargetGoalOptions().planTarget)
+    markRouteGoalChanged(ToDo.PlanTarget.REACH_LEVEL, target.level)
   end)
   window.targetLevelInput = CreateFrame("EditBox", nil, window, "InputBoxTemplate")
   window.targetLevelInput:SetAutoFocus(false)
@@ -4754,10 +4808,7 @@ createWindow = function()
   window.targetLevelInput:SetSize(42, 22)
   window.targetLevelInput:SetPoint("LEFT", window.reachLevelRadio, "LEFT", 135, 0)
   window.targetLevelInput:SetScript("OnEnterPressed", function(edit)
-    markTargetGoalOptionsChanged(function()
-      return ToDo.RouteAnalysis.SetPlanTarget(
-        ToDo.PlanTarget.REACH_LEVEL, edit:GetText())
-    end)
+    markRouteGoalChanged(ToDo.PlanTarget.REACH_LEVEL, edit:GetText())
     edit:ClearFocus()
   end)
   window.targetLevelInput:SetScript("OnEditFocusLost", function(edit)
@@ -4785,7 +4836,7 @@ createWindow = function()
   window.horizonSlider:SetValueStep(1)
   window.horizonSlider:SetObeyStepOnDrag(true)
   window.horizonSlider:SetScript("OnValueChanged", function(slider, value)
-    markTargetGoalOptionsChanged(function()
+    markTaskInputOptionsChanged(function()
       return ToDo.RouteAnalysis.SetPlanningHorizonLevels(math.floor(value + 0.5))
     end)
   end)
@@ -4803,7 +4854,7 @@ createWindow = function()
     local index = math.floor(value + 0.5)
     local percent = ToDo.RouteConstraints.MinimumQuestXPPercentages[index]
     if percent == nil then return end
-    markTargetGoalOptionsChanged(function()
+    markTaskInputOptionsChanged(function()
       return ToDo.RouteAnalysis.SetMinimumQuestXPPercent(percent)
     end)
   end)
@@ -4818,7 +4869,7 @@ createWindow = function()
   window.questLogFilterCheck.label:SetJustifyH("LEFT")
   window.questLogFilterCheck.label:SetText("Also apply to current quest log")
   window.questLogFilterCheck:SetScript("OnClick", function(check)
-    markTargetGoalOptionsChanged(function()
+    markTaskInputOptionsChanged(function()
       return ToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog(
         check:GetChecked() == true)
     end)
@@ -4847,20 +4898,6 @@ createWindow = function()
     "TOPLEFT", window.editHint, "BOTTOMLEFT", 0, -8)
   window.routeOptionsPanel:SetPoint("RIGHT", window, "RIGHT", -16, 0)
   window.routeOptionsPanel:SetHeight(96)
-  window.itemSourceHeading =
-    window.routeOptionsPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-  window.itemSourceHeading:SetPoint(
-    "TOPLEFT", window.routeOptionsPanel, "TOPLEFT", 16, -2)
-  window.itemSourceHeading:SetText("Quest item sources")
-  colorText(window.itemSourceHeading, { 0.45, 0.9, 0.8 })
-  window.itemSourceDropdown = createMultiSelectionDropdown(
-    window.routeOptionsPanel, ToDo.RouteSettings.QuestObjectiveSourceModes, 240, function(value)
-      markTargetGoalOptionsChanged(function()
-        return ToDo.RouteAnalysis.SetQuestItemSources(value)
-      end)
-    end)
-  window.itemSourceDropdown:SetPoint(
-    "TOPLEFT", window.routeOptionsPanel, "TOPLEFT", 0, -22)
   window.filterPanel = CreateFrame("Frame", nil, window)
   window.filterPanel:SetPoint(
     "TOPLEFT", window.routeOptionsPanel, "BOTTOMLEFT", 0, -10)
@@ -4894,6 +4931,54 @@ createWindow = function()
     end
     startRoutePlan()
   end)
+  window.stopRouteButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.stopRouteButton:SetSize(92, 24)
+  window.stopRouteButton:SetPoint("RIGHT", window.buildRouteButton, "LEFT", -6, 0)
+  window.stopRouteButton:SetText("Stop search")
+  window.stopRouteButton:SetScript("OnClick", function()
+    local routeAnalysis = ToDo.RouteAnalysis
+    if type(routeAnalysis) ~= "table" or type(routeAnalysis.StopBuild) ~= "function" then
+      window.status:SetText("Stopping route optimization is unavailable.")
+      return
+    end
+    local stopped, stopError = routeAnalysis.StopBuild()
+    if not stopped then
+      window.status:SetText(tostring(stopError or "Could not stop route optimization."))
+    end
+  end)
+  window.stopRouteButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Stop search", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Stop optimizing and keep the best verified route found so far.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.stopRouteButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.clearRouteButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.clearRouteButton:SetSize(100, 24)
+  window.clearRouteButton:SetPoint("RIGHT", window.stopRouteButton, "LEFT", -6, 0)
+  window.clearRouteButton:SetText("Clear route")
+  window.clearRouteButton:SetScript("OnClick", function()
+    local routeAnalysis = ToDo.RouteAnalysis
+    if type(routeAnalysis) ~= "table"
+      or type(routeAnalysis.ClearCurrentPlan) ~= "function" then
+      window.status:SetText("Clearing the current route is unavailable.")
+      return
+    end
+    local cleared, message = routeAnalysis.ClearCurrentPlan()
+    window.status:SetText(tostring(message or (cleared
+      and "Current route plan cleared." or "Could not clear the current route.")))
+  end)
+  window.clearRouteButton:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Clear route", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Remove the current plan and its navigation markers. Route settings are kept.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.clearRouteButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.buildRouteButton:SetScript("OnEnter", function(self)
     local routeAnalysis = ToDo.RouteAnalysis
     local buildState = type(routeAnalysis) == "table"
@@ -4927,46 +5012,36 @@ createWindow = function()
     "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 16, -2)
   window.routingOptionsHeading:SetText("ROUTE OPTIONS")
   colorText(window.routingOptionsHeading, { 0.45, 0.9, 0.8 })
-  window.improvePathToggle = CreateFrame(
-    "CheckButton", nil, window.routingOptionsPanel, "UICheckButtonTemplate")
-  window.improvePathToggle:SetSize(22, 22)
-  window.improvePathToggle:SetPoint(
-    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -20)
-  window.improvePathToggle.label =
-    window.improvePathToggle:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  window.improvePathToggle.label:SetPoint(
-    "LEFT", window.improvePathToggle, "RIGHT", 1, 0)
-  window.improvePathToggle.label:SetJustifyH("LEFT")
-  window.improvePathToggle.label:SetWidth(160)
-  window.improvePathToggle.label:SetText("Auto-improve")
-  window.improvePathToggle:SetScript("OnClick", function(self)
-    local routeAnalysis = ToDo.RouteAnalysis
-    if type(routeAnalysis) ~= "table"
-      or type(routeAnalysis.SetAutoOptimize) ~= "function" then
-      self:SetChecked(currentTargetGoalOptions().autoOptimize == true)
-      window.status:SetText("Auto-improve controls are unavailable.")
-      return
-    end
-    local changed, changeError =
-      routeAnalysis.SetAutoOptimize(self:GetChecked() == true)
-    if changed == nil then
-      self:SetChecked(currentTargetGoalOptions().autoOptimize == true)
-      window.status:SetText(tostring(changeError or "Could not update Auto-improve."))
-      return
-    end
-    render()
-  end)
-  window.improvePathToggle:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Auto-improve", 1, 1, 1)
-    GameTooltip:AddLine(
-      "On: keep searching for faster routes after the first goal-complete route. "
-        .. "Off: pause at the first solution. Use Pause/Resume in the Task Planner "
-          .. "to continue or pause the search at any time.",
-      0.75, 0.8, 0.82, true)
-    GameTooltip:Show()
-  end)
-  window.improvePathToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  window.itemSourceHeading =
+    window.routingOptionsPanel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  window.itemSourceHeading:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -414)
+  window.itemSourceHeading:SetText("Quest item sources for routing")
+  colorText(window.itemSourceHeading, { 0.45, 0.9, 0.8 })
+  window.itemSourceDropdown = createMultiSelectionDropdown(
+    window.routingOptionsPanel, ToDo.RouteSettings.QuestObjectiveSourceModes, 240, function(value)
+      return markRouteSearchOptionChanged(
+        "routeQuestItemSources", "SetRouteQuestItemSources", value)
+    end)
+  window.itemSourceDropdown:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", -4, -432)
+  window.routeItemSourceNote = window.routingOptionsPanel:CreateFontString(
+    nil, "OVERLAY", "GameFontHighlightSmall")
+  window.routeItemSourceNote:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 238, -430)
+  window.routeItemSourceNote:SetWidth(570)
+  window.routeItemSourceNote:SetHeight(42)
+  window.routeItemSourceNote:SetJustifyH("LEFT")
+  window.routeItemSourceNote:SetWordWrap(true)
+  window.routeItemSourceNote:SetText(
+    "AH is used when selected sources have no candidate. Unknown source is only "
+      .. "used if route search reaches a dead end.")
+  colorText(window.routeItemSourceNote, { 0.75, 0.8, 0.82 })
+  window.optimizationNote =
+    window.routingOptionsPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  window.optimizationNote:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 16, -24)
+  window.optimizationNote:SetText("Optimizes until stopped")
   window.routeObjectiveSummary = window.routingOptionsPanel:CreateFontString(
     nil, "OVERLAY", "GameFontHighlightSmall")
   window.routeObjectiveSummary:SetPoint(
@@ -4976,12 +5051,20 @@ createWindow = function()
   window.routeObjectiveSummary:SetJustifyH("LEFT")
   window.routeObjectiveSummary:SetWordWrap(true)
   colorText(window.routeObjectiveSummary, { 0.75, 0.8, 0.82 })
+  window.allTasksRadio:ClearAllPoints()
+  window.allTasksRadio:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -84)
+  window.reachLevelRadio:ClearAllPoints()
+  window.reachLevelRadio:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 190, -84)
+  window.targetLevelInput:ClearAllPoints()
+  window.targetLevelInput:SetPoint("LEFT", window.reachLevelRadio, "LEFT", 135, 0)
 
   window.searchStrategyHeading =
     window.routingOptionsPanel:CreateFontString(
       nil, "OVERLAY", "GameFontNormalSmall")
   window.searchStrategyHeading:SetPoint(
-    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -118)
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -158)
   window.searchStrategyHeading:SetText("ADVANCED SEARCH OPTIONS")
   colorText(window.searchStrategyHeading, { 0.45, 0.9, 0.8 })
 
@@ -5002,41 +5085,15 @@ createWindow = function()
     return dropdown
   end
 
-  window.nearTermFocusLabel = window.routingOptionsPanel:CreateFontString(
-    nil, "OVERLAY", "GameFontHighlightSmall")
-  window.nearTermFocusLabel:SetPoint(
-    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -78)
-  window.nearTermFocusLabel:SetText("Focus first")
-  colorText(window.nearTermFocusLabel, { 0.75, 0.8, 0.82 })
-  window.nearTermFocusDropdown = createSelectionDropdown(
-    window.routingOptionsPanel, ToDo.RouteSettings.NearTermFocusModes, 155,
-    function(value)
-      markRouteSearchOptionChanged(
-        "nearTermFocusHours", "SetNearTermFocusHours", value)
-    end)
-  window.nearTermFocusDropdown:SetPoint(
-    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", -4, -88)
-  window.nearTermFocusDropdown:SetSelection(
-    currentTargetGoalOptions().nearTermFocusHours)
-  window.nearTermFocusDropdown:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:AddLine("Near-term focus", 1, 1, 1)
-    GameTooltip:AddLine(
-      "Search reorders the first selected route-hours, then keeps every later task in the baseline order. The full route is retained; the tail is provisional.",
-      0.75, 0.8, 0.82, true)
-    GameTooltip:Show()
-  end)
-  window.nearTermFocusDropdown:SetScript(
-    "OnLeave", function() GameTooltip:Hide() end)
   window.searchAlgorithmDropdown = createRouteSearchDropdown(
     "searchAlgorithm", "Algorithm", ToDo.RouteSettings.SearchAlgorithmModes,
-    "SetSearchAlgorithm", 12, -138, -150)
+    "SetSearchAlgorithm", 12, -178, -190)
   window.searchOrderDropdown = createRouteSearchDropdown(
     "searchOrder", "Candidate order", ToDo.RouteSettings.SearchOrderModes,
-    "SetSearchOrder", 222, -138, -150)
+    "SetSearchOrder", 222, -178, -190)
   window.minimumImprovementDropdown = createRouteSearchDropdown(
     "minimumImprovementSeconds", "Minimum improvement", ToDo.RouteSettings.ImprovementModes,
-    "SetMinimumImprovement", 12, -196, -208)
+    "SetMinimumImprovement", 12, -236, -248)
   window.minimumImprovementDropdown:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:AddLine("Quality cutoff", 1, 1, 1)
@@ -5050,12 +5107,12 @@ createWindow = function()
   window.readyQuestDelayDropdown = createRouteSearchDropdown(
     "readyQuestDelayPenaltyWeight", "Ready-quest delay penalty",
     ToDo.RouteSettings.ReadyQuestDelayPenaltyModes,
-    "SetReadyQuestDelayPenalty", 222, -196, -208)
+    "SetReadyQuestDelayPenalty", 222, -236, -248)
   window.greedySeedToggle = CreateFrame(
     "CheckButton", nil, window.routingOptionsPanel, "UICheckButtonTemplate")
   window.greedySeedToggle:SetSize(22, 22)
   window.greedySeedToggle:SetPoint(
-    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -260)
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -300)
   window.greedySeedToggle.label =
     window.greedySeedToggle:CreateFontString(
       nil, "OVERLAY", "GameFontHighlightSmall")
@@ -5078,7 +5135,70 @@ createWindow = function()
   window.greedySeedToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
   window.mobDifficultyDropdown = createRouteSearchDropdown(
     "mobDifficulty", "Combat difficulty", ToDo.RouteSettings.MobDifficultyModes,
-    "SetMobDifficulty", 222, -252, -264)
+    "SetMobDifficulty", 222, -292, -304)
+  window.questPickupLevelGatesToggle = CreateFrame(
+    "CheckButton", nil, window.routingOptionsPanel, "UICheckButtonTemplate")
+  window.questPickupLevelGatesToggle:SetSize(22, 22)
+  window.questPickupLevelGatesToggle:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -340)
+  window.questPickupLevelGatesToggle.label =
+    window.questPickupLevelGatesToggle:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+  window.questPickupLevelGatesToggle.label:SetPoint(
+    "LEFT", window.questPickupLevelGatesToggle, "RIGHT", 1, 0)
+  window.questPickupLevelGatesToggle.label:SetWidth(210)
+  window.questPickupLevelGatesToggle.label:SetText("Stage pickups by quest level")
+  window.questPickupLevelGatesToggle:SetScript("OnClick", function(self)
+    markRouteSearchOptionChanged(
+      "questPickupLevelGates", "SetQuestPickupLevelGates",
+      self:GetChecked() == true)
+  end)
+  window.questPickupLevelGatesToggle:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Quest-pickup level window", 1, 1, 1)
+    GameTooltip:AddLine(
+      "For all-task plans, new quest pickups above the active level window "
+        .. "wait until available or active quests at its lowest level are "
+        .. "completed. Locked lower-level quests do not hold the window closed. "
+        .. "Objectives and turn-ins remain available.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.questPickupLevelGatesToggle:SetScript(
+    "OnLeave", function() GameTooltip:Hide() end)
+  window.questPickupWindowLabel =
+    window.routingOptionsPanel:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+  window.questPickupWindowLabel:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", 12, -368)
+  window.questPickupWindowLabel:SetText("Pickup window (quest levels)")
+  colorText(window.questPickupWindowLabel, { 0.75, 0.8, 0.82 })
+  window.questPickupWindowDropdown = createSelectionDropdown(
+    window.routingOptionsPanel, ToDo.RouteSettings.QuestPickupWindowModes, 90,
+    function(value)
+      markRouteSearchOptionChanged(
+        "questPickupWindowLevels", "SetQuestPickupWindowLevels", value)
+    end)
+  window.questPickupWindowDropdown:SetPoint(
+    "TOPLEFT", window.routingOptionsPanel, "TOPLEFT", -4, -378)
+  window.questPickupWindowDropdown:SetSelection(
+    currentTargetGoalOptions().questPickupWindowLevels)
+  window.questPickupWindowDropdown:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddLine("Pickup window", 1, 1, 1)
+    GameTooltip:AddLine(
+      "Controls how many quest levels ahead of the lowest available or "
+        .. "active unfinished quest can be picked up. Locked lower-level "
+        .. "quests do not block the window; if one becomes available later, "
+        .. "it can become the frontier.",
+      0.75, 0.8, 0.82, true)
+    GameTooltip:Show()
+  end)
+  window.questPickupWindowDropdown:SetScript(
+    "OnLeave", function() GameTooltip:Hide() end)
+  window.itemSourceHeading:SetShown(false)
+  window.itemSourceDropdown:SetShown(false)
+  window.routeItemSourceNote:SetShown(false)
   window.viewBlacklistButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
   window.viewBlacklistButton:SetSize(108, 24)
   window.viewBlacklistButton:SetPoint("TOPRIGHT", window, "TOPRIGHT", -38, -52)

@@ -5,6 +5,10 @@ current state, enabled task sources, goals, and constraints. The FakeWoW
 simulators and offline tests run the production planner with local QuestieDB
 and MapWise data.
 
+See [REQUIREMENTS.md](REQUIREMENTS.md) for the living, reviewable behavior
+contract. It distinguishes user-confirmed requirements from behavior that is
+only represented by current tests.
+
 ## Domain language
 
 Use these terms consistently when discussing the simulator and route planner:
@@ -120,8 +124,11 @@ When those headers are enabled, each quest appears once under the header path
 of its next pending row; its other rows stay with it even when their individual
 zones or statuses differ. Quest rows use their Questie quest level;
 flight-path tasks use the nearest hostile NPC level already resolved for that
-task. Use the Up/Down controls to choose header nesting order. Path mode ignores
-these display groups and continues to show the planner's route order.
+task. Zone groups follow the selected task order when using Nearest or Fastest
+Objective Completion, based on the first pending task in each zone; other
+grouping modes remain alphabetically/numerically ordered. Use the Up/Down
+controls to choose header nesting order. Path mode ignores these display groups
+and continues to show the planner's route order.
 Status groups classify available or future work as Available, unfinished
 accepted objectives as In progress, and satisfied objectives or ready hand-ins
 as Complete.
@@ -149,11 +156,16 @@ such as the Duskwood Chest are kept. An item whose only sources are such
 chests (Truesilver Bar for 2762) is unmapped unless another source, such as
 the Auction House or a learned crafting recipe, is enabled.
 
-The Settings window's Quests tab has a **Quest item sources** dropdown with
-independent checkboxes for AH, mob, craft, and vendor sources. Any checked
-combination may be used to satisfy an item objective; unchecking all sources
-disables item-source fallbacks. Its task-source filters are shared by every
-Task List ordering, including Reach Level.
+The Route tab has independent **Quest item sources for routing** checkboxes
+for AH, mob, craft, and vendor sources. The Task List's **Options > Filter**
+menu has separate item-source checkboxes that only hide or show source-option
+cards; they do not change route planning. Route search tries the selected
+sources first and automatically includes Auction House candidates when those
+sources have no candidate. If the goal search returns a dead-end result because
+an item with no known location is required, it retries with an explicit
+zero-travel **Unknown source** step. This step is red and warns that item
+acquisition is assumed, not verified; budget-limited or partial searches do
+not activate it.
 
 Crafting uses recipes the character has learned. Recipes are captured live
 from the client each time a profession window (including Mining's smelting
@@ -334,9 +346,13 @@ origin, task destination, walking segments, transport legs, and model total
 for a mapped task. This is a read-only travel diagnostic; it uses the same
 movement, flight-path, walking-network, and transport snapshots as the task
 estimate.
-Use `/todotravel status` or `/todotravel status <questID>` to compare the
-cached Nearest row estimate with a fresh travel calculation and inspect the
-movement-resort and ordering-job state.
+If the quest is absent or has no usable route point, the command reports which.
+Use `/todotravel status <questID>` to inspect the row's route key, point state,
+zone metadata, candidate counts, and first candidate coordinates. It also
+reports whether the current route preserved its saved-template incumbent. In
+Current route plan mode it notes that the travel model is not built for the
+ordering; use another ordering if a fresh travel comparison is needed.
+`/todotravel status` without an ID reports the first matching task row.
 
 Hover a Task List quest row for the approximate remaining time through
 unfinished objectives and hand-in, including pickup when needed. When Questie
@@ -355,7 +371,8 @@ configuration. Its **General**, **Flight**, **Quests**, **Skills**, **Nav**,
 former separate settings and Target Goals windows. General contains startup
 and catalog-loading preferences. Nav
 contains route-navigation displays and automatic route rebuilds; Route contains
-the route search time limit. Quests contains task-time estimation controls,
+near-term planning and route-ordering controls. Goal-route searches optimize
+until stopped. Quests contains task-time estimation controls,
 including activity time and danger radius, plus the Quest abandon suggestion
 radius used by Task Explorer. Debug contains
 the FakeWoW state export. The Flight tab shows Kalimdor
@@ -366,10 +383,13 @@ classified. The panel IDs are resolved from live client map names, so WoW
 Forever map-ID variants appear on the correct continent. The Quests tab
 contains the Available Quests loading switch, quest-specific **Levels above
 player** and **Minimum quest XP rate** sliders, and the **Quest item sources**
-multi-select dropdown; **Also apply to current quest log** extends both sliders
-to accepted quests. By default, the XP filter applies to available quests and the level
-window also covers their future stages; neither filters quests already in the
-log. Quest objectives and turn-ins load together. An available quest's pickup,
+multi-select dropdown. **Also apply to current quest log** controls whether
+those filters hide active quest-log rows in the Task List; route planning still
+loads and includes every active quest objective and turn-in regardless of that
+setting, source filters, or planning level. The Task List's source filters still
+control which rows are shown. By default, the XP filter applies to available
+quests and the level window also covers their future stages. Quest objectives
+and turn-ins load together. An available quest's pickup,
 future objectives, and hand-in follow the Available Quests source switch as
 one chain; current quest-log filters do not hide those future stages. When the
 Task List is active, changing loading or planning settings reloads it using
@@ -464,14 +484,16 @@ shown. The overlay displays planned task locations, not the actual travel
 paths between them, and requires MapWise.
 
 The search has no fixed action-depth cap. While looking for a goal-complete
-route, it can show progressively deeper simulated partial routes at
-50-decision intervals. Each decision may group
-several nearby tasks. Partial routes do not reach the goal and are not proven
-optimal. Search continues until it finishes or reaches the **Route search time
-limit** in Settings (default 10 minutes; 0 means no limit; a change applies to a
-running search). If the limit is reached before any result is found, the
-previous route remains visible, if there is one. After the search stops,
-complete the steps of a partial route and rebuild to plan the remaining work.
+route, it shows the first simulated partial route immediately, then coalesces
+deeper candidates and publishes them at most once every five seconds. The
+planner checks for partial candidates at the first search depth and then every
+five depths. Each decision may group several nearby tasks. Partial routes do
+not reach the goal and are not proven optimal. Search continues until it
+finishes or reaches the **Route search time limit** in Settings (default 10
+minutes; 0 means no limit; a change applies to a running search). If the limit
+is reached before any result is found, the previous route remains visible, if
+there is one. After the search stops, complete the steps of a partial route and
+rebuild to plan the remaining work.
 
 Same-level XP gains and confirmed partial
 objective progress normally do not restart an active search.
@@ -499,9 +521,9 @@ use the unweighted travel and activity times; this is a search heuristic, not
 a guarantee that nearby quests are completed together.
 
 The live planner continues searching for shorter valid routes after the first
-complete route. Manual **Pause/Resume** remains available from the build
-control, but the automatic optimization policy is fixed to the
-offline-tested behavior.
+complete route. Manual **Pause/Resume** suspends and resumes the search;
+**Stop search** keeps the best verified route found so far. Goal-route search
+has no wall-clock time limit.
 
 The search always enforces the same prerequisites, inventory, quest-log capacity,
 level/XP simulation, travel model, source-point clustering and mandatory
@@ -510,8 +532,8 @@ While a build is paused, **Reload tasks** (in game) or **Load tasks** (web)
 stops the paused build and reloads task data; build a new route afterwards.
 The **Quest data window** accepts -60 to 60: 0 limits quests to the player's
 level and negative values filter out quests above `player level + value`.
-Time spent paused does not consume the goal-search time budget. Existing
-cancellation and search limits still apply.
+Pausing preserves the current search; stopping it returns the best verified
+route, without claiming that the search proved it optimal.
 
 The planner searches nearby task stops individually; it does not combine
 spatially close pickups, objectives or hand-ins into one search action.
@@ -738,8 +760,8 @@ separate observation that can be run on any scenario state.
 The route window shows that metadata at the right of the "Quest log:" line:
 what the displayed list is (optimal route, best found, partial route,
 unverified preview, outdated, or still searching) and why the search stopped
-(time limit, depth limit, search/queue limit, stopped by you, or task
-clustering preventing a proof). A search that reaches a dead end is labeled
+(depth/state/queue limit, stopped by you, or task clustering preventing a
+proof). A search that reaches a dead end is labeled
 "Search error · dead end". Hover it for candidate and
 state counts.
 
@@ -856,8 +878,10 @@ through explicit readers. The planner passes that capture into
 `core/PlayerStateProvider.lua` for normalization; `core/FakeWoWState.lua` only
 encodes and decodes exports. Character reads include quest-log snapshots through
 `C_QuestLog`, inventory through `C_Container` (bank containers are scanned only
-while the bank is open and saved per character as the last seen bank contents;
-bag items needed by loaded Task List, optional, and conditional quest tasks get
+while the bank is open and saved per character as the last seen bank contents.
+Item-objective progress shows saved bank stock separately; it is not counted as
+carried inventory until withdrawn. Bag items needed by loaded Task List,
+optional, and conditional quest tasks get
 a "Do not sell" tooltip section and a chat warning if sold to a merchant,
 regardless of Task List display filters (see `game/QuestItemKeep.lua`),
 level/class/XP and known-spell

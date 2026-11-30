@@ -562,6 +562,45 @@ local function routeStopPoints(stop)
   return hasRoutePoint(stop.point) and { stop.point } or {}
 end
 
+local function mapRegionFor(stop, preferredPoint)
+  if type(preferredPoint) == "table" and preferredPoint.zone ~= nil then
+    return tostring(preferredPoint.zone)
+  end
+  if type(stop.point) == "table" and stop.point.zone ~= nil then
+    return tostring(stop.point.zone)
+  end
+  for _, point in ipairs(routeStopPoints(stop)) do
+    if type(point) == "table" and point.zone ~= nil then
+      return tostring(point.zone)
+    end
+  end
+end
+
+-- Benchmark hierarchy over source-map IDs; these are not canonical zones.
+local function mapBatchSummary(route, potentialStops)
+  local summary = { work = {}, maxWork = 0, regionCount = 0 }
+  local seenStops = {}
+  local function add(stops)
+    for _, stop in ipairs(stops or {}) do
+      local workKey = type(stop.routeKey) == "string" and stop.routeKey or stop
+      if not seenStops[workKey] then
+        seenStops[workKey] = true
+        local region = mapRegionFor(stop)
+        if region then
+          summary.work[region] = (summary.work[region] or 0) + 1
+        end
+      end
+    end
+  end
+  add(route)
+  add(potentialStops)
+  for _, work in pairs(summary.work) do
+    summary.regionCount = summary.regionCount + 1
+    summary.maxWork = math.max(summary.maxWork, work)
+  end
+  return summary
+end
+
 local function stopWithPoint(stop, point)
   if not hasRoutePoint(point) or stop.point == point then return stop end
   local resolved = {}
@@ -789,13 +828,30 @@ local function explainDeadEnd(node, route, plan, context, eligibility,
       end
       reason = reason or "notApplicable"
       reasonCounts[reason] = (reasonCounts[reason] or 0) + 1
-      blocked[#blocked + 1] = {
+      local blockedTask = {
         index = index, routeKey = stop.routeKey, kind = stop.kind,
         questID = stop.questID, questLevel = questLevel,
         reason = reason, detail = detail,
         task = stop.questTitle or stop.objectiveText or stop.name
           or stop.routeKey or stop.kind,
       }
+      if reason == "itemsMissing" and stop.noLocation == true
+        and stop.requiresHeldItem == true
+        and (stop.kind == "objective" and stop.hasSelectedCraftSource ~= true
+          or stop.kind == "craftReagent") then
+        local itemID = tonumber(stop.objectiveItemID)
+        local required = tonumber(stop.objectiveRequired)
+        local target = itemID and ToDo.TaskActionSimulator.ItemInventoryTarget(
+          node.state, stop, context.catalog) or nil
+        required = math.max(required or 0, target or 0)
+        if itemID and itemID > 0 and itemID == math.floor(itemID)
+          and required > 0 and required == math.floor(required) then
+          blockedTask.unknownSourceFallback = true
+          blockedTask.fallbackItemID = itemID
+          blockedTask.fallbackItemCount = required
+        end
+      end
+      blocked[#blocked + 1] = blockedTask
     end
   end
   table.sort(blocked, function(left, right)
@@ -863,13 +919,200 @@ local function resolvedQuestLevel(stop, resolver, node)
     if dynamic then return nil end
   end
   if not number(level) or level < 0 then return nil end
-  return level
+  return level, questID
+end
+
+local function questPickupLevel(stop, resolver, node)
+  if type(stop) ~= "table" then return nil end
+  local level = tonumber(stop.questLevel)
+  local dynamic = stop.questLevelDynamic == true or level == -1
+  if dynamic or level == nil then
+    local resolved = type(resolver) == "function"
+      and tonumber(resolver(stop, node)) or nil
+    if number(resolved) and resolved >= 0 and resolved <= 60 then
+      return resolved
+    end
+  end
+  if number(level) and level >= 0 and level <= 60 then return level end
+  local requiredLevel = tonumber(
+    stop.questRequiredLevel or stop.requiredPlayerLevel or stop.requiredLevel)
+  if number(requiredLevel) and requiredLevel >= 0 and requiredLevel <= 60 then
+    return requiredLevel
+  end
+end
+
+local DEFAULT_QUEST_PICKUP_WINDOW_LEVELS = 2
+local MAX_QUEST_PICKUP_WINDOW_LEVELS = 10
+
+local function validQuestPickupWindowLevels(value)
+  return number(value) and value == math.floor(value)
+    and value >= 1 and value <= MAX_QUEST_PICKUP_WINDOW_LEVELS
+end
+
+local function createQuestPickupLevelGate(route, potentialStops, resolver,
+    windowLevels, initialPlayerLevel)
+  if windowLevels == nil then
+    windowLevels = DEFAULT_QUEST_PICKUP_WINDOW_LEVELS
+  end
+  local roster, rosterByID = {}, {}
+  local sourceStops, turnInQuestIDs = {}, {}
+  local function addSource(stop)
+    if type(stop) ~= "table" then return end
+    sourceStops[#sourceStops + 1] = stop
+    if stop.kind == "turnin" then
+      local questID = tonumber(stop.plannedForAvailableQuestID
+        or stop.goalAvailabilityQuestID or stop.questID)
+      if number(questID) and questID > 0 and questID == math.floor(questID) then
+        turnInQuestIDs[questID] = true
+      end
+    end
+  end
+  for _, stop in ipairs(route or {}) do addSource(stop) end
+  for _, stop in ipairs(potentialStops or {}) do addSource(stop) end
+
+  local function add(stop)
+    local questID = tonumber(stop.plannedForAvailableQuestID
+      or stop.goalAvailabilityQuestID or stop.questID)
+    if not number(questID) or questID <= 0 or questID ~= math.floor(questID)
+      or not turnInQuestIDs[questID] then
+      return
+    end
+    local existing = rosterByID[questID]
+    local level = tonumber(stop.questLevel)
+    local requiredLevel = tonumber(
+      stop.questRequiredLevel or stop.requiredPlayerLevel or stop.requiredLevel)
+    local quality = number(level) and level >= 0 and level <= 60 and 3
+      or level == -1 and 2
+      or number(requiredLevel) and requiredLevel >= 0 and requiredLevel <= 60 and 1
+      or 0
+    if existing and existing.quality >= quality then return end
+    local entry = {
+      questID = questID,
+      questLevel = level,
+      questLevelDynamic = stop.questLevelDynamic == true or level == -1,
+      questRequiredLevel = requiredLevel,
+      requiredPlayerLevel = stop.requiredPlayerLevel,
+      requiredLevel = stop.requiredLevel,
+      quality = quality,
+    }
+    if existing then
+      for index, value in ipairs(roster) do
+        if value == existing then
+          roster[index] = entry
+          break
+        end
+      end
+    else
+      roster[#roster + 1] = entry
+    end
+    rosterByID[questID] = entry
+  end
+  for _, stop in ipairs(sourceStops) do add(stop) end
+
+  local byPlayerLevel, frontierCache = {}, setmetatable({}, { __mode = "k" })
+  local pickupLevelCache = setmetatable({}, { __mode = "k" })
+  local function levelFor(stop, node)
+    local stateLevel = tonumber(type(node) == "table"
+      and type(node.state) == "table" and node.state.level)
+    local key = number(stateLevel) and stateLevel or -1
+    local byLevel = pickupLevelCache[stop]
+    if not byLevel then
+      byLevel = {}
+      pickupLevelCache[stop] = byLevel
+    end
+    local cached = byLevel[key]
+    if cached ~= nil then return cached ~= false and cached or nil end
+    local level = questPickupLevel(stop, resolver, node)
+    byLevel[key] = level or false
+    return level
+  end
+  local function blockersByLevel(node)
+    local stateLevel = tonumber(type(node) == "table"
+      and type(node.state) == "table" and node.state.level)
+    local key = number(stateLevel) and stateLevel or -1
+    local levels = byPlayerLevel[key]
+    if levels then return levels end
+    levels = {}
+    for _, stop in ipairs(roster) do
+      local level = levelFor(stop, node)
+      if number(level) and level == math.floor(level) then
+        local blockers = levels[level]
+        if not blockers then
+          blockers = {}
+          levels[level] = blockers
+        end
+        blockers[stop.questID] = true
+      end
+    end
+    byPlayerLevel[key] = levels
+    return levels
+  end
+  local function nextUnfinishedLevel(node)
+    local state = type(node) == "table" and node.state
+    local availability = type(node) == "table" and node.availability
+    local cacheByAvailability = type(state) == "table"
+      and frontierCache[state] or nil
+    if not cacheByAvailability and type(state) == "table" then
+      cacheByAvailability = {}
+      frontierCache[state] = cacheByAvailability
+    end
+    local availabilityKey = type(availability) == "table" and availability or false
+    local cached = cacheByAvailability and cacheByAvailability[availabilityKey]
+    if cached then return cached.level, cached.questID end
+
+    local levels = blockersByLevel(node)
+    local completed = type(state) == "table" and state.completedQuests
+    local active = type(state) == "table" and state.activeQuests
+    local available = type(availability) == "table"
+      and type(availability.available) == "table" and availability.available
+    local firstLevel = number(initialPlayerLevel)
+      and math.max(1, math.floor(initialPlayerLevel)) or 1
+    for level = firstLevel, 60 do
+      local blockers = levels[level]
+      for questID in pairs(blockers or {}) do
+        local status = type(completed) == "table"
+          and (completed[questID] or completed[tostring(questID)])
+        if status ~= true and status ~= 1 and type(status) ~= "table" then
+          local isActive = type(active) == "table"
+            and (active[questID] == true or active[tostring(questID)] == true)
+          local isAvailable = type(available) == "table"
+            and (available[questID] == true
+              or available[tostring(questID)] == true)
+          if type(available) ~= "table" or isActive or isAvailable then
+            local result = { level = level, questID = questID }
+            if cacheByAvailability then
+              cacheByAvailability[availabilityKey] = result
+            end
+            return result.level, result.questID
+          end
+        end
+      end
+    end
+    if cacheByAvailability then
+      cacheByAvailability[availabilityKey] = { level = false }
+    end
+  end
+  return function(stop, node)
+    if type(stop) ~= "table" or stop.kind ~= "availableQuest" then return false end
+    local level = levelFor(stop, node)
+    if not number(level) or level ~= math.floor(level) then return false end
+    local startLevel, blockerQuestID = nextUnfinishedLevel(node)
+    if not startLevel then return false end
+    return level > math.min(60, startLevel + windowLevels - 1),
+      blockerQuestID
+  end
 end
 
 function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
   plan = ToDo.GoalModel.NormalizePlan(plan)
   options = type(options) == "table" and options or {}
   local requireAllTasks = options.requireAllTasks == true
+  if requireAllTasks and options.questPickupLevelGates == true
+    and options.questPickupWindowLevels ~= nil
+    and not validQuestPickupWindowLevels(options.questPickupWindowLevels) then
+    return nil, { status = "invalidInput" },
+      "The quest-pickup window must be a whole number from 1 to 10."
+  end
   local taskTimeWeight = options.taskTimeWeight
   if taskTimeWeight == nil then taskTimeWeight = 1 end
   local strictQuestLevelTiers = options.strictQuestLevelTiers == true
@@ -973,6 +1216,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return nil, { status = "invalidInput" },
       "DFS node-frame reuse must be a boolean."
   end
+  if options.reuseSolvedStateSuffixes ~= nil
+    and type(options.reuseSolvedStateSuffixes) ~= "boolean" then
+    return nil, { status = "invalidInput" },
+      "Solved-state suffix reuse must be a boolean."
+  end
   if options.reuseDFSNodeFrames == true and searchAlgorithm ~= "depthFirst" then
     return nil, { status = "invalidInput" },
       "DFS node-frame reuse is only available to depth-first search."
@@ -994,9 +1242,24 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     and options.candidateOrder ~= "nearest"
     and options.candidateOrder ~= "questCompletion"
     and options.candidateOrder ~= "lookahead"
-    and options.candidateOrder ~= "hotspot" then
+    and options.candidateOrder ~= "hotspot"
+    and options.candidateOrder ~= "sameMapFirst"
+    and options.candidateOrder ~= "mapBatchFirst" then
     return nil, { status = "invalidInput" },
-      "Goal candidate order must be nearest, questCompletion, lookahead, or hotspot."
+      "Goal candidate order must be nearest, questCompletion, lookahead, hotspot, sameMapFirst, or mapBatchFirst."
+  end
+  -- Benchmark-only bias: point.zone is a source map ID, not a zone hierarchy.
+  if options.candidateOrder == "sameMapFirst"
+    and (not requireAllTasks or not number(options.sameMapPreferenceSeconds)
+      or options.sameMapPreferenceSeconds <= 0) then
+    return nil, { status = "invalidInput" },
+      "Same-map-first ordering requires an all-task search and a positive preference."
+  end
+  if options.candidateOrder == "mapBatchFirst"
+    and (not requireAllTasks or not number(options.mapBatchPreferenceSeconds)
+      or options.mapBatchPreferenceSeconds <= 0) then
+    return nil, { status = "invalidInput" },
+      "Map-batch ordering requires an all-task search and a positive preference."
   end
   if not number(readyQuestDelayPenaltyWeight)
     or readyQuestDelayPenaltyWeight < 0 or readyQuestDelayPenaltyWeight > 1 then
@@ -1023,6 +1286,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   local expansionBudget = maxExpansions
   local seedMaxExpansions = tonumber(options.seedMaxExpansions)
   local maxDepth = options.maxDepth ~= nil and tonumber(options.maxDepth) or nil
+  if options.reuseSolvedStateSuffixes == true
+    and (bestFirstSearch or not requireAllTasks or maxDepth
+      or candidatePreview) then
+    return nil, { status = "invalidInput" },
+      "Solved-state suffix reuse requires an unbounded depth-first all-task search."
+  end
   local partialEveryDepth = options.partialEveryDepth ~= nil
     and tonumber(options.partialEveryDepth) or nil
   local rankingTravelWeight = options.rankingTravelWeight == nil and 1
@@ -1122,6 +1391,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   origin = ToDo.DungeonTravel.Origin(origin, regions, route)
   travelTime = ToDo.DungeonTravel.Wrap(travelTime)
   route = copyRouteMetadata(route, #route)
+  if options.candidateOrder == "mapBatchFirst" then
+    regionGate.mapBatch = mapBatchSummary(route, potentialStops)
+  end
   local requiredTaskCount = #route
   if not number(origin.c) or not number(origin.x) or not number(origin.y) then
     return nil, { status = "invalidInput", candidateCount = #route },
@@ -1191,6 +1463,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     -- Only an all-task route must still find a slot for every pickup.
     reserveQuestLogSlot = requireAllTasks,
   }
+  if requireAllTasks and options.questPickupLevelGates == true then
+    actionEligibilityOptions.questPickupGate =
+      createQuestPickupLevelGate(route, potentialStops, questLevelForStop,
+        options.questPickupWindowLevels, initialState.level)
+  end
   searchProfile.nextRequiredQuestLevel = function(node, candidateMemo)
     local minimum
     actionEligibilityOptions.done = node.done
@@ -2295,10 +2572,32 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         local hotspotSeconds = lookahead.hotspotCount(rankedDone, index)
           * (tonumber(options.hotspotPenaltySeconds) or 30)
         local bulkSeconds = entry.bulk
+        local mapPreferenceSeconds = 0
+        if options.candidateOrder == "sameMapFirst"
+          and type(node.point) == "table" and node.point.zone ~= nil then
+          local selectedPoint = entry.resolvedPoint
+          if type(selectedPoint) ~= "table" or selectedPoint.zone == nil then
+            selectedPoint = type(stop.point) == "table" and stop.point or nil
+          end
+          if selectedPoint and selectedPoint.zone ~= nil
+            and tostring(selectedPoint.zone) ~= tostring(node.point.zone) then
+            mapPreferenceSeconds = options.sameMapPreferenceSeconds
+          end
+        end
+        local mapBatchPenaltySeconds = 0
+        if regionGate.mapBatch and regionGate.mapBatch.maxWork > 0 then
+          local region = mapRegionFor(stop, entry.resolvedPoint)
+          local regionWork = region and regionGate.mapBatch.work[region] or nil
+          if regionWork then
+            mapBatchPenaltySeconds = options.mapBatchPreferenceSeconds
+              * math.log((regionGate.mapBatch.maxWork + 1) / (regionWork + 1))
+          end
+        end
         priority = GoalSearchOrder.Priority(route, rankingPlan, index,
           (bulkSeconds or (travelSeconds * rankingTravelWeight
             + entry.estimate.taskSeconds * taskTimeWeight))
-            + entry.tail + delayPenalty + lookaheadSeconds + hotspotSeconds,
+            + entry.tail + delayPenalty + lookaheadSeconds + hotspotSeconds
+            + mapPreferenceSeconds + mapBatchPenaltySeconds,
           preferredRouteRank)
       end
       if priority then
@@ -2516,6 +2815,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           initialAvailability = initialAvailability,
           allowSavedIncumbentCosts = true,
           strictQuestLevelTiers = strictQuestLevelTiers,
+          questPickupLevelGates = options.questPickupLevelGates == true,
+          questPickupWindowLevels = options.questPickupWindowLevels,
           questLevelForStop = questLevelForStop,
           discoverStops = discoverStops,
           hearthstoneAvailable = hearthstoneAvailable,
@@ -2599,6 +2900,20 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     lowerBoundGapSamples = 0,
     lowerBoundGapSeconds = 0,
     maximumLowerBoundGapSeconds = 0,
+  }
+  interruption.suffixCache = {
+    enabled = options.reuseSolvedStateSuffixes == true,
+    known = {},
+    solved = {},
+    knownCount = 0,
+    solvedCount = 0,
+    hits = 0,
+    avoidedExpansions = 0,
+    knownHits = 0,
+    knownImprovements = 0,
+    resets = 0,
+    routeVersion = 0,
+    rootIncomplete = false,
   }
   interruption.searchProfile = searchProfile
   if requireAllTasks then
@@ -2770,6 +3085,15 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       memoizedStates = memoizedStateCount,
       memoizationResets = memoizationResets,
       memoizedStatePrunes = interruption.memoizedStatePrunes or 0,
+      solvedStateSuffixCacheEnabled = interruption.suffixCache.enabled,
+      solvedStateSuffixCacheHits = interruption.suffixCache.hits,
+      solvedStateSuffixCacheAvoidedExpansions =
+        interruption.suffixCache.avoidedExpansions,
+      knownStateSuffixCandidates = interruption.suffixCache.knownHits,
+      knownStateSuffixCandidateImprovements =
+        interruption.suffixCache.knownImprovements,
+      solvedStateSuffixCacheStates = interruption.suffixCache.solvedCount,
+      solvedStateSuffixCacheResets = interruption.suffixCache.resets,
       lowerBoundPrunes = interruption.lowerBoundPrunes or 0,
       incumbentBranchPrunes = interruption.incumbentBranchPrunes or 0,
       unestimatedCandidateCount = unestimatedCandidateCount,
@@ -2799,6 +3123,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     if regionGateMode then
       metrics.regionGateMode = regionGateMode
       metrics.regionGateSkippedCandidates = regionGate.skippedCandidates
+    end
+    if regionGate.mapBatch then
+      metrics.mapBatchRegionCount = regionGate.mapBatch.regionCount
+      metrics.mapBatchMaxWork = regionGate.mapBatch.maxWork
+      metrics.mapBatchPreferenceSeconds = options.mapBatchPreferenceSeconds
     end
     if type(node) == "table" then
       local completedGoals = 0
@@ -2897,6 +3226,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     return metrics
   end
   local function limitError()
+    if interruption.reason == "searchWorkStopped" then return nil end
     if interruption.reason == "maxQueuedStates"
       or interruption.reason == "maxDepth" then
       return interruption.message
@@ -3072,7 +3402,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       local yieldRequested =
         reportCallbacks.onPartialSolution(result, info) == true
       if yieldRequested and searchCheckpoint then
-        searchCheckpoint(true, node, node.searchCursor)
+        searchCheckpoint(true, node, node.searchCursor, true)
       end
     end
   end
@@ -3105,7 +3435,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       reportPartial(node, "progress")
     end
   end
-  searchCheckpoint = function(force, node, cursor)
+  searchCheckpoint = function(force, node, cursor, deferYield)
     if shouldCancel and shouldCancel() then
       stopSearch("cancelled", node, nil,
         force and "beforeExpansion" or "candidateScan", cursor)
@@ -3121,7 +3451,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         return true
       end
     end
-    if searchWork.yieldRequested then
+    if searchWork.yieldRequested and not deferYield then
       searchWork.yieldRequested = false
       if searchWork.yield then searchWork.yield() end
       if shouldCancel and shouldCancel() then
@@ -3137,17 +3467,242 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     return false
   end
+  interruption.suffixCache.clear = function()
+    if not interruption.suffixCache.enabled then return end
+    interruption.suffixCache.known = {}
+    interruption.suffixCache.solved = {}
+    interruption.suffixCache.knownCount = 0
+    interruption.suffixCache.solvedCount = 0
+    interruption.suffixCache.resets = interruption.suffixCache.resets + 1
+  end
+  interruption.suffixCache.markIncomplete = function(path)
+    if not interruption.suffixCache.enabled then return end
+    while path do
+      path.suffixSearchIncomplete = true
+      path = path.previous
+    end
+    interruption.suffixCache.rootIncomplete = true
+  end
+  interruption.suffixCache.rememberKnown = function(key, prefixPath, prefixCost,
+      prefixDepth, goalNode)
+    if not key then return end
+    local suffixCost = goalNode.cost - prefixCost
+    if suffixCost < 0 and suffixCost > -0.000001 then suffixCost = 0 end
+    if suffixCost < 0 then return end
+    local previous = interruption.suffixCache.known[key]
+    if previous and previous.suffixCost <= suffixCost then return end
+    if not previous then
+      if interruption.suffixCache.knownCount >= maxMemoizedStates then
+        interruption.suffixCache.clear()
+      end
+      interruption.suffixCache.knownCount =
+        interruption.suffixCache.knownCount + 1
+    end
+    interruption.suffixCache.known[key] = {
+      goalPath = goalNode.path,
+      prefixPath = prefixPath,
+      goalNode = goalNode,
+      suffixCost = suffixCost,
+      suffixDepth = goalNode.depth - prefixDepth,
+    }
+  end
+  interruption.suffixCache.rememberGoal = function(node)
+    if not interruption.suffixCache.enabled then return end
+    local goalNode = {}
+    for key, value in pairs(node) do goalNode[key] = value end
+    local path = node.path
+    if node.availabilityDirty ~= true
+      and ((path and path.suffixStateCacheable
+          and path.suffixRouteVersion == interruption.suffixCache.routeVersion)
+        or (not path and interruption.suffixCache.routeVersion == 0)) then
+      interruption.suffixCache.rememberKnown(
+        node.key, path, node.cost, node.depth, goalNode)
+    end
+    while path do
+      path = path.previous
+      if path then
+        if path.suffixStateCacheable
+          and path.suffixRouteVersion == interruption.suffixCache.routeVersion then
+          interruption.suffixCache.rememberKnown(path.suffixStateKey, path,
+            path.suffixStateCost, path.suffixStateDepth, goalNode)
+        end
+      elseif interruption.suffixCache.routeVersion == 0 then
+        interruption.suffixCache.rememberKnown(startNode.key, nil,
+          startNode.cost, startNode.depth, goalNode)
+      end
+    end
+  end
+  interruption.suffixCache.finalize = function(node)
+    if not interruption.suffixCache.enabled
+      or discoverStops and node.availabilityDirty then return end
+    if node.path and (node.path.suffixSearchIncomplete
+      or not node.path.suffixStateCacheable
+      or node.path.suffixRouteVersion ~= interruption.suffixCache.routeVersion) then
+      return
+    end
+    if not node.path and (interruption.suffixCache.rootIncomplete
+      or interruption.suffixCache.routeVersion ~= 0) then return end
+    if interruption.suffixCache.solved[node.key] then return end
+    local suffix = interruption.suffixCache.known[node.key]
+    if interruption.suffixCache.solvedCount >= maxMemoizedStates then
+      interruption.suffixCache.clear()
+      if suffix then
+        interruption.suffixCache.known[node.key] = suffix
+        interruption.suffixCache.knownCount = 1
+      end
+    end
+    interruption.suffixCache.solved[node.key] = suffix or { deadEnd = true }
+    interruption.suffixCache.solvedCount =
+      interruption.suffixCache.solvedCount + 1
+  end
+  interruption.suffixCache.buildGoal = function(node, suffix)
+    if suffix.deadEnd then return nil end
+    local pathSteps = {}
+    local path = suffix.goalPath
+    while path ~= suffix.prefixPath do
+      if not path then return nil end
+      pathSteps[#pathSteps + 1] = path
+      path = path.previous
+    end
+    local combinedPath = node.path
+    for index = #pathSteps, 1, -1 do
+      local oldStep = pathSteps[index]
+      local step = {}
+      for key, value in pairs(oldStep) do
+        if key ~= "previous" then step[key] = value end
+      end
+      step.previous = combinedPath
+      combinedPath = step
+    end
+    local goalNode = {}
+    for key, value in pairs(suffix.goalNode) do goalNode[key] = value end
+    goalNode.path = combinedPath
+    goalNode.cost = node.cost + suffix.suffixCost
+    goalNode.depth = node.depth + suffix.suffixDepth
+    goalNode.searchCursor = node.searchCursor
+    return goalNode
+  end
+  interruption.suffixCache.publish = function(node, treeNode)
+    local info = searchInfo("bestFound", false)
+    info.bestEstimatedSeconds = node.cost
+    local result, materializeError = materialize(node, info)
+    if not result then
+      searchFailure = {
+        status = "materializeFailed",
+        message = materializeError,
+      }
+      if not interruption.reason then
+        interruption.reason = "materializeFailed"
+        interruption.message = materializeError
+        interruption.node = node
+        interruption.phase = "nodeProcessing"
+      end
+      return
+    end
+    bestCost, bestRoute, bestInfo, bestHearthstoneUsed =
+      node.cost, result, info, node.hearthstoneUsed
+    if treeNode then treeNode.status = "incumbent" end
+    if reportCallbacks.onSolution then
+      local yieldRequested =
+        reportCallbacks.onSolution(result, info) == true
+      if yieldRequested then
+        searchCheckpoint(true, node, node.searchCursor)
+      end
+    end
+    if reportCallbacks.firstSolutionOnly then
+      reportCallbacks.firstSolutionStopped = true
+      limitReached = true
+    end
+    if reportProgress then
+      reportProgress(expanded, {
+        searchEventType = "incumbent",
+        expandedStates = expanded,
+        bestEstimatedSeconds = bestCost,
+        path = previewPath(nil, true, result),
+      })
+    end
+  end
+  interruption.suffixCache.reuse = function(node, treeNode)
+    if not interruption.suffixCache.enabled
+      or discoverStops and node.availabilityDirty then
+      return false
+    end
+    local suffix = interruption.suffixCache.solved[node.key]
+    if not suffix then return false end
+    local previousCost = bestCosts[node.key]
+    interruption.suffixCache.hits = interruption.suffixCache.hits + 1
+    if previousCost ~= nil and previousCost <= node.cost then
+      if treeNode then treeNode.status = "solvedSuffixCacheHit" end
+      return true
+    end
+    interruption.suffixCache.avoidedExpansions =
+      interruption.suffixCache.avoidedExpansions + 1
+    if previousCost == nil then
+      if memoizedStateCount >= maxMemoizedStates then
+        bestCosts = {}
+        memoizedStateCount = 0
+        memoizationResets = memoizationResets + 1
+        interruption.suffixCache.clear()
+      end
+      memoizedStateCount = memoizedStateCount + 1
+      visitedStates = visitedStates + 1
+    end
+    bestCosts[node.key] = node.cost
+
+    if suffix.deadEnd then
+      if treeNode then treeNode.status = "solvedSuffixCacheHit" end
+      return true
+    end
+    local goalNode = interruption.suffixCache.buildGoal(node, suffix)
+    if not goalNode
+      or not allTasksDone(goalNode.done, route, requiredTaskCount) then
+      interruption.suffixCache.solved[node.key] = nil
+      interruption.suffixCache.markIncomplete(node.path)
+      return false
+    end
+    if goalNode.cost < bestCost - interruption.minimumImprovementSeconds then
+      interruption.suffixCache.publish(goalNode, treeNode)
+    elseif treeNode then
+      treeNode.status = "solvedSuffixCacheHit"
+    end
+    return true
+  end
+  interruption.suffixCache.tryKnownCandidate = function(node, treeNode)
+    if not interruption.suffixCache.enabled
+      or discoverStops and node.availabilityDirty then
+      return false
+    end
+    local suffix = interruption.suffixCache.known[node.key]
+    if not suffix then return false end
+    local goalNode = interruption.suffixCache.buildGoal(node, suffix)
+    if not goalNode
+      or not allTasksDone(goalNode.done, route, requiredTaskCount) then
+      interruption.suffixCache.known[node.key] = nil
+      return false
+    end
+    interruption.suffixCache.knownHits =
+      interruption.suffixCache.knownHits + 1
+    if goalNode.cost >= bestCost - interruption.minimumImprovementSeconds then
+      return false
+    end
+    interruption.suffixCache.knownImprovements =
+      interruption.suffixCache.knownImprovements + 1
+    interruption.suffixCache.publish(goalNode, treeNode)
+    return true
+  end
   local function rememberState(node, nodeLowerBound)
     local previousCost = bestCosts[node.key]
     if previousCost ~= nil and previousCost <= node.cost then
       interruption.memoizedStatePrunes =
         interruption.memoizedStatePrunes + 1
+      interruption.suffixCache.markIncomplete(node.path)
       return false, "memoized", nodeLowerBound
     end
     if bestCost < math.huge then
       nodeLowerBound = nodeLowerBound or lowerBoundSeconds(node)
       if nodeLowerBound >= bestCost - interruption.minimumImprovementSeconds then
         interruption.lowerBoundPrunes = interruption.lowerBoundPrunes + 1
+        interruption.suffixCache.markIncomplete(node.path)
         return false, "lowerBound", nodeLowerBound
       end
     end
@@ -3156,6 +3711,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         bestCosts = {}
         memoizedStateCount = 0
         memoizationResets = memoizationResets + 1
+        interruption.suffixCache.clear()
       end
       memoizedStateCount = memoizedStateCount + 1
       visitedStates = visitedStates + 1
@@ -3257,8 +3813,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   local scheduleNode
   local function explore(node, scheduleChild)
     if limitReached or searchFailure then return end
-    if searchCheckpoint(true, node, node.searchCursor) then return end
+    if searchCheckpoint(true, node, node.searchCursor) then
+      interruption.suffixCache.markIncomplete(node.path)
+      return
+    end
     if maxExpansions and expanded >= maxExpansions then
+      interruption.suffixCache.markIncomplete(node.path)
       if not interruption.reason then
         interruption.reason = "maxExpansions"
         interruption.message = limitError()
@@ -3300,6 +3860,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
 
     if nodeComplete(node, nodeEvaluation) then
+      if interruption.suffixCache.enabled then
+        interruption.suffixCache.rememberGoal(node)
+      end
       if candidatePreview and node.depth == #candidatePreviewPrefix then
         candidatePreviewResult = {
           complete = true,
@@ -3316,54 +3879,26 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         return
       end
       if node.cost < bestCost - interruption.minimumImprovementSeconds then
-        local info = searchInfo("bestFound", false)
-        info.bestEstimatedSeconds = node.cost
-        local result, materializeError = materialize(node, info)
-        if not result then
-          searchFailure = {
-            status = "materializeFailed",
-            message = materializeError,
-          }
-          if not interruption.reason then
-            interruption.reason = "materializeFailed"
-            interruption.message = materializeError
-            interruption.node = node
-            interruption.phase = "nodeProcessing"
-          end
-        else
-          bestCost, bestRoute, bestInfo, bestHearthstoneUsed =
-            node.cost, result, info, node.hearthstoneUsed
-          if treeNode then treeNode.status = "incumbent" end
-          if reportCallbacks.onSolution then
-            local yieldRequested =
-              reportCallbacks.onSolution(result, info) == true
-            if yieldRequested then
-              searchCheckpoint(true, node, node.searchCursor)
-            end
-          end
-          if reportCallbacks.firstSolutionOnly then
-            reportCallbacks.firstSolutionStopped = true
-            limitReached = true
-          end
-          if reportProgress then
-            reportProgress(expanded, {
-              searchEventType = "incumbent",
-              expandedStates = expanded,
-              bestEstimatedSeconds = bestCost,
-              path = previewPath(nil, true, result),
-            })
-          end
-        end
+        interruption.suffixCache.publish(node, treeNode)
       end
       if treeNode and treeNode.status == "exploring" then
         treeNode.status = "goal"
+      end
+      if interruption.suffixCache.enabled then
+        interruption.suffixCache.finalize(node)
       end
       activeStates = activeStates - 1
       return
     end
 
     if reportCallbacks.atDepthLimit(node) then
+      interruption.suffixCache.markIncomplete(node.path)
       if treeNode then treeNode.status = "depthLimit" end
+      activeStates = activeStates - 1
+      return
+    end
+    if interruption.suffixCache.enabled
+      and interruption.suffixCache.reuse(node, treeNode) then
       activeStates = activeStates - 1
       return
     end
@@ -3376,11 +3911,35 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     reportCallbacks.atProgress(node)
     if searchFailure then
+      interruption.suffixCache.markIncomplete(node.path)
       activeStates = activeStates - 1
       return
     end
+    if limitReached or searchFailure then
+      interruption.suffixCache.markIncomplete(node.path)
+      activeStates = activeStates - 1
+      return
+    end
+    if interruption.suffixCache.enabled
+      and interruption.suffixCache.tryKnownCandidate(node, treeNode) then
+      if limitReached or searchFailure then
+        interruption.suffixCache.markIncomplete(node.path)
+        activeStates = activeStates - 1
+        return
+      end
+      local updatedLowerBound = nodeLowerBound or lowerBoundSeconds(node)
+      if updatedLowerBound >= bestCost
+        - interruption.minimumImprovementSeconds then
+        interruption.lowerBoundPrunes = interruption.lowerBoundPrunes + 1
+        interruption.suffixCache.markIncomplete(node.path)
+        if treeNode then treeNode.status = "prunedLowerBound" end
+        activeStates = activeStates - 1
+        return
+      end
+    end
 
     if node.availabilityDirty and discoverStops then
+      interruption.suffixCache.markIncomplete(node.path)
       local newStops, availability, discoveryError, discoveryWarning =
         discoverStops(node.state, node.availability, node.lastStop)
       if discoveryError then
@@ -3395,6 +3954,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           interruption.phase = "nodeProcessing"
         end
         if treeNode then treeNode.status = "discoveryFailed" end
+        interruption.suffixCache.markIncomplete(node.path)
         activeStates = activeStates - 1
         return
       end
@@ -3410,6 +3970,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           interruption.phase = "nodeProcessing"
         end
         if treeNode then treeNode.status = "discoveryFailed" end
+        interruption.suffixCache.markIncomplete(node.path)
         activeStates = activeStates - 1
         return
       end
@@ -3425,8 +3986,14 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           interruption.phase = "nodeProcessing"
         end
         if treeNode then treeNode.status = "discoveryFailed" end
+        interruption.suffixCache.markIncomplete(node.path)
         activeStates = activeStates - 1
         return
+      end
+      if appended > 0 then
+        interruption.suffixCache.routeVersion =
+          interruption.suffixCache.routeVersion + 1
+        interruption.suffixCache.clear()
       end
       node.availability = availability
       node.availabilityDirty = false
@@ -3487,6 +4054,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
           >= bestCost - interruption.minimumImprovementSeconds then
           interruption.lowerBoundPrunes =
             interruption.lowerBoundPrunes + 1
+          interruption.suffixCache.markIncomplete(node.path)
           if node.depth == 0 and not node.bestFirstSearch then
             if reportProgress then
               for count = rootBranchesCompleted + 1, rootBranchCount do
@@ -3508,7 +4076,10 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         candidateOrder = nodeCandidateOrder,
         currentRouteKey = stop.routeKey,
       } or nil
-      if searchCheckpoint(false, node, cursor) then break end
+      if searchCheckpoint(false, node, cursor) then
+        interruption.suffixCache.markIncomplete(node.path)
+        break
+      end
       local selectedCandidate = not candidatePreview or captureCandidates
         or forcedChoice and stop.routeKey == forcedChoice.routeKey
       local candidatePending = not candidateDone(node.done, route, index)
@@ -3967,6 +4538,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         reportProgress(expanded, searchMetrics(node, nodeEvaluation))
       end
     end
+    if incumbentPruneCount > 0 or limitReached or searchFailure then
+      interruption.suffixCache.markIncomplete(node.path)
+    end
     if generatedBranchCount == 0 and incumbentPruneCount == 0
       and not limitReached and not searchFailure then
       reportCallbacks.atDeadEnd(
@@ -3989,6 +4563,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
         treeNode.interruptionReason = interruption.reason
       end
     end
+    if interruption.suffixCache.enabled then
+      interruption.suffixCache.finalize(node)
+    end
     activeStates = activeStates - 1
   end
 
@@ -4002,6 +4579,14 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     end
     if maxDepth or candidatePreview then
       node.key = node.key .. ":" .. tostring(node.depth)
+    end
+    if interruption.suffixCache.enabled and node.path then
+      node.path.suffixStateKey = node.key
+      node.path.suffixStateCost = node.cost
+      node.path.suffixStateDepth = node.depth
+      node.path.suffixStateCacheable =
+        not (discoverStops and node.availabilityDirty == true)
+      node.path.suffixRouteVersion = interruption.suffixCache.routeVersion
     end
     if not bestFirstSearch then
       if interruption.dfsNodeFrames then
@@ -4154,278 +4739,12 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
   end
   if limitReached then
     return nil, searchInfo("limit", false), limitError()
+      or "Goal search stopped before a route was found."
   end
 
   local message = "No feasible sequence of currently collected tasks reaches the selected goals."
   if firstTransitionError then message = message .. " " .. tostring(firstTransitionError) end
   return nil, searchInfo("unreachable", unestimatedCandidateCount == 0), message
-end
-
-local function copySearchOptions(options)
-  local copied = {}
-  for key, value in pairs(options or {}) do copied[key] = value end
-  return copied
-end
-
-local function copyRouteInfo(info)
-  local copied = {}
-  for key, value in pairs(type(info) == "table" and info or {}) do
-    copied[key] = value
-  end
-  return copied
-end
-
-local function incumbentChoices(route)
-  local choices = {}
-  for _, stop in ipairs(route or {}) do
-    choices[#choices + 1] = {
-      routeKey = stop.routeKey,
-      hearthstone = stop.hearthstoneBefore == true,
-      estimatedTravelSeconds = stop.estimatedTravelSeconds,
-      estimatedTaskSeconds = stop.estimatedTaskSeconds,
-    }
-  end
-  return choices
-end
-
-local function focusedPrefixTerminationReason(info)
-  if type(info) ~= "table" then return "unknown" end
-  if type(info.terminationReason) == "string" then return info.terminationReason end
-  if info.firstSolutionOnly then return "firstSolutionOnly" end
-  if info.depthLimitReached then return "maxDepth" end
-  if info.regionGateMode then return "regionGate" end
-  if info.exact then return "searchSpaceExhausted" end
-  if (tonumber(info.minimumImprovementSeconds) or 0) > 0 then
-    return "minimumImprovementCutoff"
-  end
-  if (tonumber(info.unestimatedCandidateCount) or 0) > 0 then
-    return "unestimatedCandidateCosts"
-  end
-  return "completedWithoutProof"
-end
-
-local supportedNearTermFocusHours = {
-  [0.25] = true,
-  [0.5] = true,
-  [1] = true,
-  [2] = true,
-  [4] = true,
-  [8] = true,
-}
-
-local function combineFocusedRoute(prefix, baselinePrefix, tail)
-  local result, seen = {}, {}
-  for key, value in pairs(prefix or {}) do
-    if type(key) ~= "number" then result[key] = value end
-  end
-  local function append(stop)
-    if type(stop) ~= "table" then return end
-    local key = type(stop.routeKey) == "string" and stop.routeKey or nil
-    if not key or not seen[key] then
-      local copy = {}
-      for field, value in pairs(stop) do copy[field] = value end
-      result[#result + 1] = copy
-      if key then seen[key] = true end
-    end
-  end
-  for _, stop in ipairs(prefix or {}) do append(stop) end
-  for _, stop in ipairs(baselinePrefix or {}) do append(stop) end
-  for _, stop in ipairs(tail or {}) do append(stop) end
-  return result
-end
-
--- Searches a route prefix while preserving a validated full-route baseline as
--- the provisional tail. The returned route always includes every baseline task.
-function GoalPlanner.SearchRouteFocused(route, plan, state, origin, travelTime, options)
-  options = options or {}
-  local focusHours = tonumber(options.nearTermFocusHours) or 0
-  if options.requireAllTasks ~= true or options.candidatePreview == true
-    or focusHours == 0 then
-    return GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
-  end
-  if not supportedNearTermFocusHours[focusHours] then
-    return nil, { status = "invalidInput" },
-      "Near-term route focus must be 15 minutes, 30 minutes, 1, 2, 4, or 8 hours, or zero for the whole route."
-  end
-
-  local baselineOptions = copySearchOptions(options)
-  baselineOptions.nearTermFocusHours = nil
-  baselineOptions.firstSolutionOnly = true
-  baselineOptions.initialIncumbent = options.initialIncumbent
-  local baseline, baselineInfo, baselineError = GoalPlanner.SearchRoute(
-    route, plan, state, origin, travelTime, baselineOptions)
-  if type(baseline) ~= "table" or baselineInfo
-    and (baselineInfo.partial or baselineInfo.cancelled) then
-    return baseline, baselineInfo, baselineError
-  end
-
-  local horizonSeconds = focusHours * 3600
-  local elapsedSeconds, prefixCount = 0, 0
-  for index, stop in ipairs(baseline) do
-    prefixCount = index
-    elapsedSeconds = elapsedSeconds
-      + math.max(0, tonumber(stop.estimatedTravelSeconds) or 0)
-      + math.max(0, tonumber(stop.estimatedTaskSeconds) or 0)
-    if elapsedSeconds >= horizonSeconds then break end
-  end
-  if prefixCount == 0 then
-    local info = copyRouteInfo(baselineInfo)
-    info.focusedPrefixHours = focusHours
-    info.focusedPrefixExact = false
-    info.focusedPrefixTerminationReason = "noPrefixTasks"
-    info.tailProvisional = false
-    baseline.goalSearch = info
-    return baseline, info, baselineError
-  end
-
-  local baselinePrefix, tail, prefixRoute = {}, {}, {}
-  for index, stop in ipairs(baseline) do
-    if index <= prefixCount then
-      baselinePrefix[#baselinePrefix + 1] = stop
-      prefixRoute[#prefixRoute + 1] = stop
-    else
-      tail[#tail + 1] = stop
-    end
-  end
-  if #tail == 0 then
-    local fullOptions = copySearchOptions(options)
-    fullOptions.nearTermFocusHours = nil
-    local fullRoute, fullInfo, fullError = GoalPlanner.SearchRoute(
-      route, plan, state, origin, travelTime, fullOptions)
-    if fullRoute and type(fullRoute.goalSearch) == "table" then
-      fullRoute.goalSearch.focusedPrefixHours = focusHours
-      fullRoute.goalSearch.tailProvisional = false
-      fullRoute.goalSearch.focusedPrefixExact =
-        fullRoute.goalSearch.exact == true
-      fullRoute.goalSearch.focusedPrefixTerminationReason =
-        focusedPrefixTerminationReason(fullRoute.goalSearch)
-    end
-    if type(fullInfo) == "table" then
-      fullInfo.focusedPrefixHours = focusHours
-      fullInfo.tailProvisional = false
-      fullInfo.focusedPrefixExact = fullInfo.exact == true
-      fullInfo.focusedPrefixTerminationReason =
-        focusedPrefixTerminationReason(fullInfo)
-    end
-    return fullRoute, fullInfo, fullError
-  end
-
-  local baselineCost = tonumber(baseline.estimatedTotalSeconds)
-    or tonumber(baselineInfo and baselineInfo.bestEstimatedSeconds)
-    or math.huge
-  local bestRoute, bestRouteCost = baseline, baselineCost
-  local focusValidationError
-  local improvementThreshold = math.max(0,
-    tonumber(options.minimumImprovementSeconds) or 0)
-  local function validateFocusedCandidate(prefixCandidate, searchInfo)
-    if type(prefixCandidate) ~= "table" then return nil end
-    local combined = combineFocusedRoute(prefixCandidate, baselinePrefix, tail)
-    local validationOptions = copySearchOptions(options)
-    validationOptions.tasks = route
-    validationOptions.conditionalTasks = options.potentialStops
-    validationOptions.requireAllTasks = true
-    validationOptions.partial = false
-    validationOptions.initialIncumbent = nil
-    validationOptions.nearTermFocusHours = nil
-    local validated, validationError = GoalPlanner.ValidateRoute(
-      combined, plan, state, origin, travelTime, validationOptions)
-    if not validated then
-      focusValidationError = validationError
-      return nil, validationError
-    end
-    local totalSeconds = tonumber(validated.estimatedTotalSeconds)
-      or tonumber(validated.estimatedSeconds)
-    if not number(totalSeconds) or totalSeconds >= bestRouteCost - improvementThreshold then
-      return nil
-    end
-    local info = copyRouteInfo(searchInfo)
-    info.status = "bestFound"
-    info.exact = false
-    info.partial = nil
-    info.bestEstimatedSeconds = totalSeconds
-    info.estimatedSeconds = totalSeconds
-    info.focusedPrefixHours = focusHours
-    info.focusedPrefixTaskCount = #baselinePrefix
-    info.focusedTailTaskCount = #tail
-    info.focusBoundaryRouteKey = baselinePrefix[#baselinePrefix].routeKey
-    info.tailProvisional = true
-    validated.goalSearch = info
-    bestRoute, bestRouteCost = validated, totalSeconds
-    return validated, info
-  end
-
-  local prefixOptions = copySearchOptions(options)
-  prefixOptions.nearTermFocusHours = nil
-  prefixOptions.initialIncumbent = incumbentChoices(baselinePrefix)
-  prefixOptions.partialEveryDepth = nil
-  local totalExpansionLimit = tonumber(options.maxExpansions)
-  if totalExpansionLimit then
-    local used = tonumber(baselineInfo and baselineInfo.expandedStates) or 0
-    local remaining = totalExpansionLimit - used
-    if remaining < 1 then
-      local info = copyRouteInfo(baselineInfo)
-      info.status = "bestFound"
-      info.exact = false
-      info.bestEstimatedSeconds = bestRouteCost
-      info.estimatedSeconds = bestRouteCost
-      info.focusedPrefixHours = focusHours
-      info.focusedPrefixTaskCount = #baselinePrefix
-      info.focusedTailTaskCount = #tail
-      info.focusBoundaryRouteKey = baselinePrefix[#baselinePrefix].routeKey
-      info.focusedPrefixExact = false
-      info.focusedPrefixTerminationReason = "expansionBudgetExhaustedBeforePrefixSearch"
-      info.tailProvisional = true
-      baseline.goalSearch = info
-      return baseline, info, baselineError
-    end
-    prefixOptions.maxExpansions = remaining
-  end
-  local originalOnSolution = options.onSolution
-  prefixOptions.onSolution = function(candidate, info)
-    local complete, completeInfo = validateFocusedCandidate(candidate, info)
-    if complete and type(originalOnSolution) == "function" then
-      originalOnSolution(complete, completeInfo)
-    end
-  end
-  local originalOnPartialSolution = options.onPartialSolution
-  prefixOptions.onPartialSolution = function(candidate, info)
-    local complete, completeInfo = validateFocusedCandidate(candidate, info)
-    if complete and type(originalOnPartialSolution) == "function" then
-      originalOnPartialSolution(complete, completeInfo)
-    end
-  end
-  local originalOnProgress = options.onProgress
-  prefixOptions.onProgress = function(expanded, metrics)
-    if type(originalOnProgress) ~= "function" then return end
-    local focusedMetrics = copyRouteInfo(metrics)
-    focusedMetrics.prefixBestEstimatedSeconds =
-      tonumber(metrics and metrics.bestEstimatedSeconds)
-    focusedMetrics.bestEstimatedSeconds = bestRouteCost < math.huge
-      and bestRouteCost or nil
-    focusedMetrics.focusedPrefixHours = focusHours
-    originalOnProgress(expanded, focusedMetrics)
-  end
-
-  local prefixResult, prefixInfo, prefixError = GoalPlanner.SearchRoute(
-    prefixRoute, plan, state, origin, travelTime, prefixOptions)
-  if prefixResult then validateFocusedCandidate(prefixResult, prefixInfo) end
-  local info = copyRouteInfo(prefixInfo)
-  info.status = "bestFound"
-  info.exact = false
-  info.partial = nil
-  info.bestEstimatedSeconds = bestRouteCost
-  info.estimatedSeconds = bestRouteCost
-  info.focusedPrefixHours = focusHours
-  info.focusedPrefixTaskCount = #baselinePrefix
-  info.focusedTailTaskCount = #tail
-  info.focusBoundaryRouteKey = baselinePrefix[#baselinePrefix].routeKey
-  info.focusedPrefixExact = prefixInfo and prefixInfo.exact == true or false
-  info.focusedPrefixTerminationReason =
-    focusedPrefixTerminationReason(prefixInfo)
-  info.tailProvisional = true
-  info.focusValidationError = focusValidationError
-  bestRoute.goalSearch = info
-  return bestRoute, info, prefixError or baselineError
 end
 
 -- Runs SearchRoute over the stops left by options.removeExcluded(stops). When
@@ -4439,9 +4758,70 @@ function GoalPlanner.SearchRouteWithExclusions(
   local removeExcluded = options.removeExcluded
   local exclusionRevision = options.exclusionRevision
   if type(removeExcluded) ~= "function" or type(exclusionRevision) ~= "function" then
-    return GoalPlanner.SearchRouteFocused(route, plan, state, origin, travelTime, options)
+    if options.allowUnknownSourceFallback ~= true then
+      return GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
+    end
+    removeExcluded = function(stops) return stops end
+    exclusionRevision = function() return 0 end
   end
   local restarts = 0
+  local routeWithFallbacks = route
+  local fallbackStops, fallbackKeys = {}, {}
+  local fallbackAttempts = 0
+  local fallbackDeadEnd
+  local fallbackExpandedStates = 0
+  local function addUnknownSourceFallbacks(deadEnd)
+    local additions = {}
+    for _, blocked in ipairs(type(deadEnd) == "table"
+        and type(deadEnd.blockedTasks) == "table" and deadEnd.blockedTasks or {}) do
+      local itemID = tonumber(blocked.fallbackItemID)
+      local count = tonumber(blocked.fallbackItemCount)
+      local key = type(blocked.routeKey) == "string"
+        and blocked.routeKey .. ":" .. tostring(itemID) or nil
+      if blocked.unknownSourceFallback == true and key and not fallbackKeys[key]
+        and itemID and itemID > 0 and itemID == math.floor(itemID)
+        and count and count > 0 and count == math.floor(count) then
+        fallbackKeys[key] = true
+        additions[#additions + 1] = {
+          kind = "unknownSource",
+          routeKey = "unknown-source:" .. blocked.routeKey,
+          questID = tonumber(blocked.questID),
+          name = "Unknown source",
+          title = string.format("Unknown source: item #%d x%d", itemID, count),
+          objectiveText = string.format(
+            "Assume item #%d x%d acquired; no known source or location",
+            itemID, count),
+          objectiveItemID = itemID,
+          objectiveRequired = count,
+          objectiveCurrent = 0,
+          objectiveCurrentKnown = true,
+          inventoryTracked = true,
+          unknownSourceFallback = true,
+          noLocation = true,
+          estimatedTravelSeconds = 0,
+          estimatedTaskSeconds = 0,
+          details = {
+            "WARNING: item acquisition is assumed because no selected source or Auction House location was available.",
+          },
+        }
+      end
+    end
+    if #additions == 0 then return false end
+    if routeWithFallbacks == route then
+      routeWithFallbacks = {}
+      for key, value in pairs(route or {}) do routeWithFallbacks[key] = value end
+    end
+    for _, stop in ipairs(additions) do
+      fallbackStops[#fallbackStops + 1] = stop
+      routeWithFallbacks[#routeWithFallbacks + 1] = stop
+    end
+    fallbackAttempts = fallbackAttempts + 1
+    fallbackDeadEnd = fallbackDeadEnd or deadEnd
+    if type(options.onUnknownSourceFallback) == "function" then
+      options.onUnknownSourceFallback(additions, fallbackAttempts)
+    end
+    return true
+  end
   while true do
     local revision = exclusionRevision()
     local runOptions = {}
@@ -4466,16 +4846,40 @@ function GoalPlanner.SearchRouteWithExclusions(
       end
       return type(options.shouldCancel) == "function" and options.shouldCancel() == true
     end
-    local result, info, failure = GoalPlanner.SearchRouteFocused(
-      removeExcluded(route), plan, state, origin, travelTime, runOptions)
+    local result, info, failure = GoalPlanner.SearchRoute(
+      removeExcluded(routeWithFallbacks), plan, state, origin, travelTime, runOptions)
     if exclusionRevision() ~= revision then excludedMidSearch = true end
     if not excludedMidSearch then
-      if type(info) == "table" and restarts > 0 then info.exclusionRestarts = restarts end
-      return result, info, failure
-    end
-    restarts = restarts + 1
-    if type(options.onExclusionRestart) == "function" then
-      options.onExclusionRestart(restarts)
+      local retryWithFallback = not result and type(info) == "table"
+        and info.status == "deadEnd"
+        and options.allowUnknownSourceFallback == true
+        and addUnknownSourceFallbacks(info.deadEnd)
+      if not retryWithFallback then
+        if #fallbackStops > 0 and type(info) == "table" then
+          info.exact = false
+          info.approximate = true
+          info.totalExpandedStates = fallbackExpandedStates
+            + (tonumber(info.expandedStates) or 0)
+          info.unknownSourceFallback = true
+          info.unknownSourceFallbackAttempts = fallbackAttempts
+          info.unknownSourceFallbackStops = fallbackStops
+          info.fallbackDeadEnd = fallbackDeadEnd
+          if type(result) == "table" and type(result.goalSearch) == "table" then
+            result.goalSearch = info
+          end
+        end
+        if type(info) == "table" and restarts > 0 then
+          info.exclusionRestarts = restarts
+        end
+        return result, info, failure
+      end
+      fallbackExpandedStates = fallbackExpandedStates
+        + (type(info) == "table" and tonumber(info.expandedStates) or 0)
+    else
+      restarts = restarts + 1
+      if type(options.onExclusionRestart) == "function" then
+        options.onExclusionRestart(restarts)
+      end
     end
   end
 end
@@ -4493,6 +4897,11 @@ function GoalPlanner.ValidateRoute(route, plan, state, origin, travelTime, optio
   end
   if options.requireAllTasks and type(options.tasks) ~= "table" then
     return nil, "The selected tasks are required to validate an all-task route."
+  end
+  if options.requireAllTasks == true and options.questPickupLevelGates == true
+    and options.questPickupWindowLevels ~= nil
+    and not validQuestPickupWindowLevels(options.questPickupWindowLevels) then
+    return nil, "The quest-pickup window must be a whole number from 1 to 10."
   end
   local tasks, preparationError, regions = ToDo.DungeonTravel.Prepare(options.tasks or route)
   if not tasks then return nil, preparationError end
@@ -4573,6 +4982,11 @@ function GoalPlanner.ValidateRoute(route, plan, state, origin, travelTime, optio
     isDone = function(index) return done[index] == true end,
     xpProjectionCache = {},
   }
+  if options.requireAllTasks == true and options.questPickupLevelGates == true then
+    eligibility.questPickupGate = createQuestPickupLevelGate(
+      actionStops, conditionalTasks, options.questLevelForStop,
+      options.questPickupWindowLevels, current.level)
+  end
   local duration = createTaskDurationEstimator(actionStops)
   local availability = options.initialAvailability
   local discover = options.discoverStops
@@ -4648,6 +5062,9 @@ function GoalPlanner.ValidateRoute(route, plan, state, origin, travelTime, optio
     if not estimate or not estimate.travelChoices[1] then
       return nil, "Route step " .. tostring(index) .. " has no usable cost: "
         .. tostring(estimateError)
+    end
+    if stop.noLocation ~= true and hasRoutePoint(estimate.point) then
+      stop = stopWithPoint(stop, estimate.point)
     end
     stop.estimatedTravelSeconds = estimate.travelChoices[1].seconds
       + (stop.hearthstoneBefore and 10 or 0)
@@ -4730,7 +5147,8 @@ function GoalPlanner.ReplayRoutePrefix(
     if not xpState then return nil, nil, nil, copyError end
   end
 
-  local catalog = GoalActionProvider.CreateContext(route).catalog
+  local catalog = route.replayObjectiveCatalog
+    or GoalActionProvider.CreateContext(route).catalog
   local xpProjectionCache = {}
   local point
   local stateEntries

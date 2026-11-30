@@ -17,6 +17,7 @@ function Selection.Select(rows, options)
   options = type(options) == "table" and options or {}
   rows = type(rows) == "table" and rows or {}
   local goalFilters = type(options.goalFilters) == "table" and options.goalFilters or {}
+  local includeQuestLogRegardless = options.includeQuestLogRegardless == true
   local objectives, turnIns = {}, {}
   local seenQuestIDs = {}
   local stats = {
@@ -35,9 +36,9 @@ function Selection.Select(rows, options)
     elseif type(quest) == "table" and type(quest.id) == "number"
       and (quest.complete == false or quest.complete == true)
       and not seenQuestIDs[quest.id]
-      and not (type(options.questBlacklist) == "table"
+      and (includeQuestLogRegardless or not (type(options.questBlacklist) == "table"
         and (options.questBlacklist[quest.id] ~= nil
-          or options.questBlacklist[tostring(quest.id)] ~= nil)) then
+          or options.questBlacklist[tostring(quest.id)] ~= nil))) then
       seenQuestIDs[quest.id] = true
       local isPvP
       if type(options.pvpStatus) == "function" then
@@ -46,7 +47,7 @@ function Selection.Select(rows, options)
       local regularFilterID = quest.complete == false and "quests" or "turnIns"
       local includeDisabled = options.includeDisabledSources == true
       -- A missing tag only matters when PvP classification changes inclusion.
-      if isPvP == nil and options.pvpOnly ~= true
+      if not includeQuestLogRegardless and isPvP == nil and options.pvpOnly ~= true
         and (options.pvpOnly == false
           or filterEnabled(goalFilters, "pvpQuests", includeDisabled)
             ~= filterEnabled(goalFilters, regularFilterID, includeDisabled)) then
@@ -58,7 +59,7 @@ function Selection.Select(rows, options)
         or options.pvpOnly == false and isPvP ~= true
       local filterID = isPvP == true and "pvpQuests" or regularFilterID
       local bookQuestAllowed = true
-      if options.bookQuests == false then
+      if not includeQuestLogRegardless and options.bookQuests == false then
         local isBookQuest
         if type(options.bookQuestStatus) == "function" then
           isBookQuest = options.bookQuestStatus(quest.id)
@@ -70,10 +71,11 @@ function Selection.Select(rows, options)
           stats.unclassifiedBookQuests = stats.unclassifiedBookQuests + 1
         end
       end
-      if groupMatches and bookQuestAllowed and filterEnabled(goalFilters, filterID,
-          options.includeDisabledSources == true) then
+      if groupMatches and bookQuestAllowed and (includeQuestLogRegardless
+          or filterEnabled(goalFilters, filterID, options.includeDisabledSources == true)) then
         local isDungeon, classified = false, true
-        if options.includeDungeons == false and type(options.dungeonStatus) == "function" then
+        if not includeQuestLogRegardless and options.includeDungeons == false
+          and type(options.dungeonStatus) == "function" then
           isDungeon, classified = options.dungeonStatus(quest.id)
           isDungeon = isDungeon == true
           classified = classified == true

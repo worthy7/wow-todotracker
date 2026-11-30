@@ -58,6 +58,7 @@ function TaskActionSimulator.ItemInventoryTarget(state, task, catalog)
   local itemID, required = tonumber(task.objectiveItemID), tonumber(task.objectiveRequired)
   if task.inventoryTracked ~= true or not number(itemID) or not number(required)
     or required <= 0 then return nil end
+  if task.kind == "unknownSource" then return required end
   local reservations, total = {}, required
   local questID = tonumber(task.questID)
   for reservedQuestID, items in pairs(state.plannedItemReservations or {}) do
@@ -400,6 +401,14 @@ function TaskActionSimulator.Apply(state, task, catalog, options, actionTrace)
       local ok, reason = apply({ type = "lootItem", itemID = itemID, count = missing })
       if not ok then return nil, nil, reason end
     end
+  elseif task.kind == "unknownSource" then
+    local itemID, count = tonumber(task.objectiveItemID), tonumber(task.objectiveRequired)
+    if not number(itemID) or itemID <= 0 or itemID ~= math.floor(itemID)
+      or not number(count) or count <= 0 or count ~= math.floor(count) then
+      return nil, nil, "Unknown-source task is missing a valid item ID or count."
+    end
+    local ok, reason = apply({ type = "lootItem", itemID = itemID, count = count })
+    if not ok then return nil, nil, reason end
   elseif task.kind == "craft" then
     local outputItemID = tonumber(task.craftOutputItemID)
     local outputCount = tonumber(task.craftOutputCount)

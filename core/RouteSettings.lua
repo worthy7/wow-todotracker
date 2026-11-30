@@ -52,22 +52,17 @@ local SEARCH_ORDER_MODES = {
   { id = "nearest", label = "Nearest first" },
   { id = "input", label = "Input order" },
 }
+local DEFAULT_QUEST_PICKUP_WINDOW_LEVELS = 2
+local MAX_QUEST_PICKUP_WINDOW_LEVELS = 10
+local QUEST_PICKUP_WINDOW_MODES = {}
+for level = 1, MAX_QUEST_PICKUP_WINDOW_LEVELS do
+  QUEST_PICKUP_WINDOW_MODES[#QUEST_PICKUP_WINDOW_MODES + 1] = {
+    id = level,
+    label = tostring(level),
+  }
+end
 local SEARCH_EFFORT_MODES = {
-  { minutes = 1, label = "1 minute" },
-  { minutes = 2, label = "2 minutes" },
-  { minutes = 5, label = "5 minutes" },
-  { minutes = 10, label = "10 minutes" },
   { minutes = 0, label = "Unlimited" },
-}
-local DEFAULT_NEAR_TERM_FOCUS_HOURS = 2
-local NEAR_TERM_FOCUS_MODES = {
-  { id = 0.25, hours = 0.25, label = "Next 15 minutes" },
-  { id = 0.5, hours = 0.5, label = "Next 30 minutes" },
-  { id = 1, hours = 1, label = "Next 1 hour" },
-  { id = 2, hours = 2, label = "Next 2 hours" },
-  { id = 4, hours = 4, label = "Next 4 hours" },
-  { id = 8, hours = 8, label = "Next 8 hours" },
-  { id = 0, hours = 0, label = "Whole route" },
 }
 local TASK_LIST_ORDERING_MODES = {
   {
@@ -171,14 +166,94 @@ function Settings.QuestObjectiveSourceCategories(value)
   return categories
 end
 
+local function itemSourceCategory(point)
+  local category = type(point) == "table" and point.itemSourceCategory
+  if category == "questData" then return "farming" end
+  return category
+end
+
+local function selectItemSourceCandidates(candidates, selected, allowAuctionFallback)
+  local selectedPoints, selectedNonAuction, auctionPoints = {}, 0, {}
+  for _, point in ipairs(type(candidates) == "table" and candidates or {}) do
+    local category = itemSourceCategory(point)
+    if category == "auctionHouse" then
+      auctionPoints[#auctionPoints + 1] = point
+      if selected.auctionHouse then selectedPoints[#selectedPoints + 1] = point end
+    elseif not category or selected[category] then
+      selectedPoints[#selectedPoints + 1] = point
+      selectedNonAuction = selectedNonAuction + 1
+    end
+  end
+  if allowAuctionFallback and selectedNonAuction == 0
+    and not selected.auctionHouse then
+    for _, point in ipairs(auctionPoints) do
+      selectedPoints[#selectedPoints + 1] = point
+    end
+  end
+  return selectedPoints
+end
+
+function Settings.ApplyQuestObjectiveSourceSelection(stops, value)
+  if type(stops) ~= "table" then
+    return nil, "Quest objective tasks are unavailable."
+  end
+  local selected = Settings.NormalizeQuestObjectiveSources(value)
+  local craftObjectives, retained = {}, {}
+  for _, stop in ipairs(stops) do
+    if type(stop) == "table" then
+      if stop.kind == "craft" or stop.kind == "craftReagent" then
+        if selected.crafting then
+          retained[#retained + 1] = stop
+          if type(stop.craftObjectiveKey) == "string" then
+            craftObjectives[stop.craftObjectiveKey] = true
+          end
+        end
+      else
+        retained[#retained + 1] = stop
+      end
+    end
+  end
+
+  for _, stop in ipairs(retained) do
+    local candidates
+    local allowAuctionFallback = true
+    stop.hasSelectedCraftSource = nil
+    if stop.kind == "objective" and tonumber(stop.itemSourceItemID) then
+      candidates = type(stop.itemSourceDisplayCandidates) == "table"
+        and stop.itemSourceDisplayCandidates or stop.routeCandidates or {}
+      stop.itemSourceDisplayCandidates = candidates
+      allowAuctionFallback = not craftObjectives[stop.routeKey]
+      stop.hasSelectedCraftSource = craftObjectives[stop.routeKey] == true or nil
+    elseif stop.kind == "craftReagent" then
+      candidates = type(stop.itemSourceDisplayCandidates) == "table"
+        and stop.itemSourceDisplayCandidates or stop.routeCandidates or {}
+      stop.itemSourceDisplayCandidates = candidates
+    end
+    if candidates then
+      local selectedCandidates = selectItemSourceCandidates(
+        candidates, selected, allowAuctionFallback)
+      stop.routeCandidates = selectedCandidates
+      stop.points = selectedCandidates
+      if #selectedCandidates == 0 then
+        stop.noLocation = true
+        stop.requiresHeldItem = true
+      else
+        stop.noLocation = nil
+        stop.requiresHeldItem = nil
+      end
+    end
+  end
+  return retained
+end
+
 Settings.SourceDefaults = sourceDefaults
 Settings.AlwaysEnabledGoalFilters = alwaysEnabledGoalFilters
 Settings.TaskListAvailableFilterModes = taskListAvailableFilterModes
 Settings.QuestObjectiveSourceModes = QUEST_OBJECTIVE_SOURCE_MODES
 Settings.SearchAlgorithmModes = SEARCH_ALGORITHM_MODES
 Settings.SearchOrderModes = SEARCH_ORDER_MODES
+Settings.QuestPickupWindowModes = QUEST_PICKUP_WINDOW_MODES
 Settings.SearchEffortModes = SEARCH_EFFORT_MODES
-Settings.NearTermFocusModes = NEAR_TERM_FOCUS_MODES
 Settings.TaskListOrderingModes = TASK_LIST_ORDERING_MODES
 Settings.TaskListGroupModes = TASK_LIST_GROUP_MODES
 Settings.ReadyQuestDelayPenaltyModes = READY_QUEST_DELAY_PENALTY_MODES
@@ -224,20 +299,19 @@ function Settings.NormalizeSearchOrder(value)
   return SEARCH_ORDER_MODES[1].id
 end
 
-function Settings.NormalizeNearTermFocusHours(value)
-  value = tonumber(value)
-  for _, mode in ipairs(NEAR_TERM_FOCUS_MODES) do
-    if value == mode.hours then return mode.hours end
-  end
-  return DEFAULT_NEAR_TERM_FOCUS_HOURS
+function Settings.NormalizeQuestPickupLevelGates(value)
+  return value ~= false
 end
 
-function Settings.GetNearTermFocusLabel(value)
-  value = Settings.NormalizeNearTermFocusHours(value)
-  for _, mode in ipairs(NEAR_TERM_FOCUS_MODES) do
-    if mode.hours == value then return mode.label end
+function Settings.NormalizeQuestPickupWindowLevels(value)
+  value = tonumber(value)
+  if type(value) == "number" and value == value
+    and value ~= math.huge and value ~= -math.huge
+    and value == math.floor(value)
+    and value >= 1 and value <= MAX_QUEST_PICKUP_WINDOW_LEVELS then
+    return value
   end
-  return NEAR_TERM_FOCUS_MODES[1].label
+  return DEFAULT_QUEST_PICKUP_WINDOW_LEVELS
 end
 
 function Settings.NormalizeTaskListOrdering(value)
@@ -354,7 +428,12 @@ function Settings.NormalizeTaskListOrderingTimerDelayMS(value)
     Settings.MAX_TASK_LIST_ORDERING_TIMER_DELAY_MS)
 end
 
-Settings.DEFAULT_GOAL_SEARCH_MINUTES = 10
+Settings.NormalizeIncrementalWorkBudgetMS =
+  Settings.NormalizeTaskListOrderingWorkBudgetMS
+Settings.NormalizeIncrementalWorkTimerDelayMS =
+  Settings.NormalizeTaskListOrderingTimerDelayMS
+
+Settings.DEFAULT_GOAL_SEARCH_MINUTES = 0
 Settings.DEFAULT_DANGER_RADIUS_YARDS = 110
 Settings.MAX_DANGER_RADIUS_YARDS = 1000
 
@@ -367,23 +446,9 @@ function Settings.NormalizeDangerRadiusYards(value)
   return math.min(Settings.MAX_DANGER_RADIUS_YARDS, math.floor(value))
 end
 
--- In-game goal-search time budget in whole minutes; 0 means no time limit.
+-- Kept for saved-setting compatibility; route search is always unlimited.
 function Settings.NormalizeGoalSearchMinutes(value)
-  value = tonumber(value)
-  if not value or value ~= value or value < 0 then
-    return Settings.DEFAULT_GOAL_SEARCH_MINUTES
-  end
-  value = math.floor(value)
-  local nearest, nearestDistance
-  for _, mode in ipairs(SEARCH_EFFORT_MODES) do
-    if value == mode.minutes then return mode.minutes end
-    local distance = math.abs(value - mode.minutes)
-    if not nearestDistance or distance < nearestDistance
-      or distance == nearestDistance and mode.minutes > nearest then
-      nearest, nearestDistance = mode.minutes, distance
-    end
-  end
-  return nearest or Settings.DEFAULT_GOAL_SEARCH_MINUTES
+  return Settings.DEFAULT_GOAL_SEARCH_MINUTES
 end
 
 function Settings.EffectiveGoalFilters(planTarget, filters, includeDungeons)
@@ -525,6 +590,7 @@ function Settings.NormalizeInPlace(db)
   db.experimentalWalkRefinement = nil
   if type(db.openOnLogin) ~= "boolean" then db.openOnLogin = true end
   if type(db.autoRebuildOnEvents) ~= "boolean" then db.autoRebuildOnEvents = true end
+  if type(db.autoTarget) ~= "boolean" then db.autoTarget = false end
   if type(db.autoLoadCatalogs) ~= "boolean" then db.autoLoadCatalogs = true end
   for id, enabled in pairs(routeDisplayDefaults) do
     if type(db.routeDisplays[id]) ~= "boolean" then db.routeDisplays[id] = enabled end
@@ -540,16 +606,24 @@ function Settings.NormalizeInPlace(db)
   db.questObjectiveClusterRadius = ToDo.QuestObjectiveRules.NormalizeClusterRadius(
     db.questObjectiveClusterRadius)
   if type(db.includeDungeons) ~= "boolean" then db.includeDungeons = true end
-  local itemSources = db.questObjectiveSources
-  if type(itemSources) ~= "table" then
-    itemSources = db.questObjectiveFallback
+  local legacyItemSources = db.questObjectiveSources
+  if type(legacyItemSources) ~= "table" then
+    legacyItemSources = db.questObjectiveFallback
   end
-  db.questObjectiveSources = Settings.NormalizeQuestObjectiveSources(itemSources)
+  db.routeQuestItemSources = Settings.NormalizeQuestObjectiveSources(
+    db.routeQuestItemSources or legacyItemSources)
+  db.taskListItemSourceFilters = Settings.NormalizeQuestObjectiveSources(
+    db.taskListItemSourceFilters or legacyItemSources)
+  db.questObjectiveSources = nil
   db.questObjectiveFallback = nil
   db.taskGrouping = nil
-  if type(db.autoOptimize) ~= "boolean" then db.autoOptimize = false end
+  db.autoOptimize = true
   db.searchAlgorithm = Settings.NormalizeSearchAlgorithm(db.searchAlgorithm)
   db.searchOrder = Settings.NormalizeSearchOrder(db.searchOrder)
+  db.questPickupLevelGates =
+    Settings.NormalizeQuestPickupLevelGates(db.questPickupLevelGates)
+  db.questPickupWindowLevels =
+    Settings.NormalizeQuestPickupWindowLevels(db.questPickupWindowLevels)
   db.taskListOrdering = Settings.NormalizeTaskListOrdering(db.taskListOrdering)
   db.taskListGroupOrder = Settings.NormalizeTaskListGroupOrder(db.taskListGroupOrder)
   db.taskListGroupBy = Settings.NormalizeTaskListGroupBy(db.taskListGroupBy)
@@ -573,8 +647,7 @@ function Settings.NormalizeInPlace(db)
     Settings.NormalizeReadyQuestDelayPenaltyWeight(db.readyQuestDelayPenaltyWeight)
   db.minimumImprovementSeconds =
     Settings.NormalizeMinimumImprovementSeconds(db.minimumImprovementSeconds)
-  db.nearTermFocusHours =
-    Settings.NormalizeNearTermFocusHours(db.nearTermFocusHours)
+  db.nearTermFocusHours = nil
   db.mobDifficulty = Settings.NormalizeMobDifficulty(db.mobDifficulty)
   db.nearbyTaskRadiusYards = Settings.NormalizeNearbyTaskRadiusYards(
     db.nearbyTaskRadiusYards or db.areaSweepYards)

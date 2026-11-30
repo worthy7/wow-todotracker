@@ -618,15 +618,17 @@ local function initializeMasterData()
         options.searchAlgorithm = ROUTE_SEARCH_ALGORITHM
       end
       local maxExpansions = tonumber(ROUTE_SEARCH_MAX_EXPANSIONS)
-      if maxExpansions then options.maxExpansions = maxExpansions end
+      if maxExpansions and not options.maxExpansions then
+        options.maxExpansions = maxExpansions
+      end
       local maxQueuedStates = tonumber(ROUTE_SEARCH_MAX_QUEUED_STATES)
       if maxQueuedStates then options.maxQueuedStates = maxQueuedStates end
     end
     if ROUTE_CAPTURE_SEARCH_TREE == true then
       options.captureSearchTree = true
     end
-    if type(ROUTE_FIRST_SOLUTION_ONLY) == "boolean" then
-      options.firstSolutionOnly = ROUTE_FIRST_SOLUTION_ONLY
+    if ROUTE_FIRST_SOLUTION_ONLY == true then
+      options.firstSolutionOnly = true
     end
     if type(ROUTE_SEED_WITH_GREEDY) == "boolean" then
       options.seedWithGreedy = ROUTE_SEED_WITH_GREEDY
@@ -1296,6 +1298,7 @@ local function buildSnapshot(candidatePreview, onProgress, yieldBetweenProgress,
         #(snapshot.route or {}),
         true
       )
+    snapshot.route.replayObjectiveCatalog = nil
     if not entries then
       error("Could not capture optimized route states: "
         .. tostring(replayError), 0)
@@ -1607,6 +1610,15 @@ function runtime.SetSearchEventCallback(callback)
     and ToDo.RouteAnalysis.SetSearchEventCallback
   if type(setter) ~= "function" then
     return false, "Route search event callback support is unavailable."
+  end
+  return setter(callback)
+end
+
+function runtime.SetSearchFinishCallback(callback)
+  local setter = ToDo.RouteAnalysis
+    and ToDo.RouteAnalysis.SetSearchFinishCallback
+  if type(setter) ~= "function" then
+    return false, "Route search finish callback support is unavailable."
   end
   return setter(callback)
 end

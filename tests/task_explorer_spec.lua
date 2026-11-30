@@ -1134,6 +1134,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       function frame:GetChecked() return self.checked end
       function frame:Disable() self.disabled = true end
       function frame:Enable() self.disabled = false end
+      function frame:SetEnabled(enabled) self.disabled = not enabled end
       function frame:SetSize(width) self.width = width end
       function frame:SetWidth(width) self.width = width end
       function frame:SetHeight(height) self.height = height end
@@ -1181,7 +1182,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       flightToDo.RouteAnalysis.SetPlanningHorizonLevels
     local oldSetApplyQuestFiltersToQuestLog =
       flightToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog
-    local oldSetQuestItemSources = flightToDo.RouteAnalysis.SetQuestItemSources
+    local oldSetRouteQuestItemSources =
+      flightToDo.RouteAnalysis.SetRouteQuestItemSources
     local oldSetAutoOptimize = flightToDo.RouteAnalysis.SetAutoOptimize
     local oldGoalFilters = flightToDo.GoalFilters
     local oldLoadTaskList = flightToDo.LoadTaskList
@@ -1191,7 +1193,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local taskLoadCount = 0
     local targetOptions = {
       planTarget = { mode = flightToDo.PlanTarget.ALL_TASKS, level = 60 },
-      questObjectiveSources = {
+      routeQuestItemSources = {
         auctionHouse = true, farming = true, crafting = true, vendor = true,
       },
       constraints = {
@@ -1214,8 +1216,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       targetOptions.constraints.applyQuestFiltersToQuestLog = value
       return true
     end
-    flightToDo.RouteAnalysis.SetQuestItemSources = function(value)
-      targetOptions.questObjectiveSources = value
+    flightToDo.RouteAnalysis.SetRouteQuestItemSources = function(value)
+      targetOptions.routeQuestItemSources = value
       return true
     end
     flightToDo.RouteAnalysis.SetAutoOptimize = function(enabled)
@@ -1365,18 +1367,20 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Load tasks", taskExplorerWindow.refreshButton.text)
     Harness.assertNil(taskExplorerWindow.tabs.abandon,
       "abandon recommendations no longer occupy a Settings tab control")
-    Harness.assertTrue(taskExplorerWindow.allTasksRadio.checked,
-      "Settings starts with all tasks selected")
+    Harness.assertFalse(taskExplorerWindow.allTasksRadio.shown,
+      "route goals are not shown on the Quests tab")
+    taskExplorerWindow.tabs.route.scripts.OnClick()
     taskExplorerWindow.reachLevelRadio.scripts.OnClick()
     Harness.assertEqual(flightToDo.PlanTarget.REACH_LEVEL,
       targetOptions.planTarget.mode)
-    Harness.assertTrue(taskExplorerWindow.filterPanel.shown,
-      "shared source filters remain editable for reach-level planning")
     taskExplorerWindow.allTasksRadio.scripts.OnClick()
     Harness.assertEqual(flightToDo.PlanTarget.ALL_TASKS,
       targetOptions.planTarget.mode)
+    Harness.assertEqual(0, taskLoadCount,
+      "changing the route goal reuses the loaded task pool")
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
     Harness.assertTrue(taskExplorerWindow.filterPanel.shown,
-      "manual source filters return for all-tasks planning")
+      "source filters remain editable on the Quests tab")
     taskExplorerWindow.refreshButton.scripts.OnClick()
     Harness.assertEqual(1, taskLoadCount, "the Load tasks button builds one planner snapshot")
     Harness.assertEqual("Loading...", taskExplorerWindow.refreshButton.text)
@@ -1749,13 +1753,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(questAcceptWasRendered and questTurnInWasRendered,
       "ordinary quest IDs search accept and turn-in tasks")
     Harness.assertEqual("ROUTE OPTIONS", taskExplorerWindow.routingOptionsHeading.text)
-    Harness.assertEqual("Quest item sources", taskExplorerWindow.itemSourceHeading.text)
-    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.auctionHouse)
-    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.farming)
-    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.crafting)
-    Harness.assertTrue(taskExplorerWindow.itemSourceDropdown.selectedValues.vendor)
-    Harness.assertEqual("All sources",
-      taskExplorerWindow.itemSourceDropdown.selectedLabel)
     Harness.assertEqual("Flight", taskExplorerWindow.tabs.flight.text)
     Harness.assertEqual("Quests", taskExplorerWindow.tabs.quests.text)
     Harness.assertEqual("Skills", taskExplorerWindow.tabs.skills.text)
@@ -1764,20 +1761,21 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("General", taskExplorerWindow.tabs.general.text)
     Harness.assertEqual("Debug", taskExplorerWindow.tabs.debug.text)
     Harness.assertEqual("Settings", taskExplorerWindow.title.text)
-    local function assertTargetGoalControlsShown(expectedShown, tabName)
+    local function assertRouteGoalControlsShown(expectedShown, tabName)
       for _, control in ipairs({
           taskExplorerWindow.allTasksRadio,
           taskExplorerWindow.reachLevelRadio,
           taskExplorerWindow.targetLevelInput,
           taskExplorerWindow.targetDescription,
-          taskExplorerWindow.editHint,
         }) do
         Harness.assertEqual(expectedShown, control.shown,
-          "Target Goal controls should match the Quests tab on " .. tabName)
+          "Route goal controls should match the Route tab on " .. tabName)
       end
+      Harness.assertEqual(tabName == "Quests", taskExplorerWindow.editHint.shown,
+        "task-input guidance should match the Quests tab on " .. tabName)
     end
     taskExplorerWindow.tabs.general.scripts.OnClick()
-    assertTargetGoalControlsShown(false, "General")
+    assertRouteGoalControlsShown(false, "General")
     Harness.assertTrue(taskExplorerWindow.generalSettingsPanel.shown,
       "general preferences are available in the unified Settings window")
     Harness.assertEqual(-84, taskExplorerWindow.generalSettingsPanel.anchors[1][5],
@@ -1793,7 +1791,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
       "quest-specific controls are hidden on the General tab")
     taskExplorerWindow.tabs.nav.scripts.OnClick()
-    assertTargetGoalControlsShown(false, "Nav")
+    assertRouteGoalControlsShown(false, "Nav")
     Harness.assertTrue(taskExplorerWindow.navSettingsPanel.shown,
       "navigation settings have their own tab")
     Harness.assertEqual("TOPLEFT", taskExplorerWindow.navSettingsPanel.anchors[1][1])
@@ -1809,7 +1807,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "the navigation page has no duplicate outer title")
     Harness.assertFalse(taskExplorerWindow.generalSettingsPanel.shown)
     taskExplorerWindow.tabs.debug.scripts.OnClick()
-    assertTargetGoalControlsShown(false, "Debug")
+    assertRouteGoalControlsShown(false, "Debug")
     Harness.assertTrue(taskExplorerWindow.debugSettingsPanel.shown,
       "debug settings have their own tab")
     Harness.assertEqual(-84, taskExplorerWindow.debugSettingsPanel.anchors[1][5],
@@ -1822,7 +1820,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "the Debug page does not repeat its tab title")
     Harness.assertFalse(taskExplorerWindow.navSettingsPanel.shown)
     taskExplorerWindow.tabs.quests.scripts.OnClick()
-    assertTargetGoalControlsShown(true, "Quests")
+    assertRouteGoalControlsShown(false, "Quests")
     Harness.assertTrue(taskExplorerWindow.questSettingsPanel.shown,
       "quest task-time settings are shown alongside quest options")
     local duplicateQuestHeading = false
@@ -1852,7 +1850,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Also apply to current quest log",
       taskExplorerWindow.questLogFilterCheck.label.text)
     taskExplorerWindow.tabs.flight.scripts.OnClick()
-    assertTargetGoalControlsShown(false, "Flight")
+    assertRouteGoalControlsShown(false, "Flight")
     Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
       "quest level horizon is hidden on the Flight tab")
     Harness.assertFalse(taskExplorerWindow.questXPFilterSlider.shown,
@@ -1860,7 +1858,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertFalse(taskExplorerWindow.questLogFilterCheck.shown,
       "the accepted-quest scope is hidden on the Flight tab")
     taskExplorerWindow.tabs.skills.scripts.OnClick()
-    assertTargetGoalControlsShown(false, "Skills")
+    assertRouteGoalControlsShown(false, "Skills")
     Harness.assertFalse(taskExplorerWindow.horizonLabel.shown,
       "quest level horizon is hidden on the Skills tab")
     taskExplorerWindow.tabs.quests.scripts.OnClick()
@@ -1889,7 +1887,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("BOTTOMRIGHT", scrollAnchor[1])
     Harness.assertStringContains(taskExplorerWindow.status.text, staleReason)
     taskExplorerWindow.tabs.route.scripts.OnClick()
-    assertTargetGoalControlsShown(false, "Route")
+    assertRouteGoalControlsShown(true, "Route")
     Harness.assertNil(taskExplorerWindow.routeButton,
       "Settings has no duplicate Pause control")
     Harness.assertTrue(taskExplorerWindow.routeSettingsPanel.shown,
@@ -1926,31 +1924,19 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(taskExplorerWindow.buildRouteButton.shown,
       "the Route tab always provides a plan-generation control")
     Harness.assertEqual("Build plan", taskExplorerWindow.buildRouteButton.text)
-    Harness.assertTrue(taskExplorerWindow.improvePathToggle.shown,
-      "Auto-improve is available on the Route page")
-    Harness.assertEqual("Auto-improve", taskExplorerWindow.improvePathToggle.label.text)
-    Harness.assertTrue(taskExplorerWindow.improvePathToggle.label.width > 0)
-    Harness.assertEqual("LEFT", taskExplorerWindow.improvePathToggle.label.justifyH)
-    taskExplorerWindow.improvePathToggle:SetChecked(true)
-    taskExplorerWindow.improvePathToggle.scripts.OnClick(
-      taskExplorerWindow.improvePathToggle)
-    Harness.assertTrue(targetOptions.autoOptimize,
-      "Auto-improve enables ongoing route optimization")
-    taskExplorerWindow.improvePathToggle:SetChecked(false)
-    taskExplorerWindow.improvePathToggle.scripts.OnClick(
-      taskExplorerWindow.improvePathToggle)
-    Harness.assertFalse(targetOptions.autoOptimize,
-      "disabling Auto-improve preserves first-solution pause behavior")
+    Harness.assertTrue(taskExplorerWindow.optimizationNote.shown)
+    Harness.assertEqual("Optimizes until stopped", taskExplorerWindow.optimizationNote.text)
     Harness.assertTrue(taskExplorerWindow.tabs.quests.shown)
     taskExplorerWindow.tabs.quests.scripts.OnClick()
     Harness.assertFalse(taskExplorerWindow.routingOptionsPanel.shown)
     local originalGetBuildState = flightToDo.RouteAnalysis.GetBuildState
     local originalPauseBuild = flightToDo.RouteAnalysis.PauseBuild
     local originalResumeBuild = flightToDo.RouteAnalysis.ResumeBuild
+    local originalStopBuild = flightToDo.RouteAnalysis.StopBuild
     local originalCancelBuild =
       flightToDo.RouteAnalysis.CancelBuildForSettingsChange
-    local buildState = { active = true }
-    local pauseCount, resumeCount, cancelCount = 0, 0, 0
+    local buildState = { active = true, searching = true }
+    local pauseCount, resumeCount, stopCount, cancelCount = 0, 0, 0, 0
     flightToDo.RouteAnalysis.GetBuildState = function() return buildState end
     flightToDo.RouteAnalysis.CancelBuildForSettingsChange = function()
       cancelCount = cancelCount + 1
@@ -1965,6 +1951,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.RouteAnalysis.ResumeBuild = function()
       resumeCount = resumeCount + 1
       buildState.paused = false
+      return true
+    end
+    flightToDo.RouteAnalysis.StopBuild = function()
+      stopCount = stopCount + 1
+      buildState.stopRequested = true
       return true
     end
     taskExplorerWindow.tabs.route.scripts.OnClick()
@@ -1986,6 +1977,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Resume", taskExplorerWindow.buildRouteButton.text)
     taskExplorerWindow.buildRouteButton.scripts.OnClick()
     Harness.assertEqual(1, resumeCount)
+    Harness.assertTrue(taskExplorerWindow.stopRouteButton.shown)
+    taskExplorerWindow.stopRouteButton.scripts.OnClick()
+    Harness.assertEqual(1, stopCount)
+    flightToDo.TaskExplorer.UpdateRouteStatus()
+    Harness.assertTrue(taskExplorerWindow.stopRouteButton.disabled,
+      "repeated stop requests are prevented")
     taskExplorerWindow.tabs.quests.scripts.OnClick()
     filterCheck:SetChecked(false)
     filterCheck.scripts.OnClick(filterCheck)
@@ -1994,13 +1991,16 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     taskExplorerWindow.tabs.route.scripts.OnClick()
     flightToDo.TaskExplorer.UpdateRouteStatus()
     Harness.assertEqual("Stopping...", taskExplorerWindow.buildRouteButton.text)
-    taskExplorerWindow.tabs.quests.scripts.OnClick()
+    taskExplorerWindow.tabs.route.scripts.OnClick()
     taskExplorerWindow.reachLevelRadio.scripts.OnClick()
     Harness.assertEqual(flightToDo.PlanTarget.REACH_LEVEL,
       targetOptions.planTarget.mode,
-      "Target Goal mode remains editable while cancellation is pending")
+      "Route goal remains editable while cancellation is pending")
+    Harness.assertEqual(2, cancelCount,
+      "changing the route goal cancels the active search without reloading tasks")
     Harness.assertFalse(taskExplorerWindow.targetLevelInput.disabled,
       "the level target remains editable during a build")
+    taskExplorerWindow.tabs.quests.scripts.OnClick()
     buildState = { active = true, paused = true }
     flightToDo.RouteAnalysis.CancelBuildForSettingsChange = function()
       cancelCount = cancelCount + 1
@@ -2020,6 +2020,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.RouteAnalysis.GetBuildState = originalGetBuildState
     flightToDo.RouteAnalysis.PauseBuild = originalPauseBuild
     flightToDo.RouteAnalysis.ResumeBuild = originalResumeBuild
+    flightToDo.RouteAnalysis.StopBuild = originalStopBuild
     flightToDo.RouteAnalysis.CancelBuildForSettingsChange = originalCancelBuild
     Harness.assertTrue(flightToDo.RouteStaleness.Clear())
     flightToDo.TaskExplorer.UpdateRouteStatus()
@@ -2112,30 +2113,6 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertNil(taskExplorerWindow.status.text:find(
       "Existing route needs rebuilding", 1, true),
       "a stale route does not appear as a task-list reload error")
-    local itemSourceDropdown = taskExplorerWindow.itemSourceDropdown
-    activeDropdownInitialization = itemSourceDropdown
-    dropdownInitializers[itemSourceDropdown](itemSourceDropdown, 1)
-    activeDropdownInitialization = nil
-    local itemSourceOptions = {}
-    for _, info in ipairs(dropdownButtons[itemSourceDropdown] or {}) do
-      itemSourceOptions[info.value] = info
-      Harness.assertTrue(info.isNotRadio and info.keepShownOnClick,
-        "each item source is an independent checkbox")
-    end
-    Harness.assertEqual(4, #dropdownButtons[itemSourceDropdown])
-    for _, sourceID in ipairs({ "auctionHouse", "farming", "crafting", "vendor" }) do
-      Harness.assertTrue(itemSourceOptions[sourceID].checked(),
-        sourceID .. " is enabled by default")
-    end
-    itemSourceOptions.auctionHouse.func()
-    itemSourceOptions.vendor.func()
-    Harness.assertFalse(targetOptions.questObjectiveSources.auctionHouse)
-    Harness.assertTrue(targetOptions.questObjectiveSources.farming)
-    Harness.assertTrue(targetOptions.questObjectiveSources.crafting)
-    Harness.assertFalse(targetOptions.questObjectiveSources.vendor)
-    Harness.assertEqual("Mob, Craft", itemSourceDropdown.selectedLabel)
-    Harness.assertEqual(3, taskListReloads,
-      "source checkbox changes mark task-list inputs dirty")
     flightToDo.LoadTaskList = oldLoadTaskList
     flightToDo._taskListMode = oldTaskListMode
     flightToDo._taskListPathActive = oldTaskListPathActive
@@ -2147,7 +2124,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       oldSetPlanningHorizonLevels
     flightToDo.RouteAnalysis.SetApplyQuestFiltersToQuestLog =
       oldSetApplyQuestFiltersToQuestLog
-    flightToDo.RouteAnalysis.SetQuestItemSources = oldSetQuestItemSources
+    flightToDo.RouteAnalysis.SetRouteQuestItemSources =
+      oldSetRouteQuestItemSources
     flightToDo.RouteAnalysis.SetAutoOptimize = oldSetAutoOptimize
     flightToDo.GoalFilters = oldGoalFilters
   end)

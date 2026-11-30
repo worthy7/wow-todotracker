@@ -326,6 +326,21 @@ local function execute(path, payload, runtime)
     appendSearchEvent(job.active, { type = "cancelRequested" })
     return { formatVersion = 1, job = jobStatus(job.active) }
   end
+  if path == "/api/plan/finish" then
+    if not job.active then
+      return nil, { status = 404, error = "No plan build job is running." }
+    end
+    job.active.stepper.Finish()
+    if job.active.status == "paused" then
+      job.active.pausedSeconds = (job.active.pausedSeconds or 0)
+        + os.clock() - job.active.pausedAt
+      job.active.pausedAt = nil
+    end
+    job.active.status = "running"
+    job.active.progress = "Finishing the best route found..."
+    appendSearchEvent(job.active, { type = "finishRequested" })
+    return { formatVersion = 1, job = jobStatus(job.active) }
+  end
   if path == "/api/plan/pause" then
     if not job.active then
       return nil, { status = 404, error = "No plan build job is running." }
@@ -559,7 +574,8 @@ function API.Handle(path, payload, runtime)
   if job.active and path ~= "/api/plan" and path ~= "/api/plan/job"
     and path ~= "/api/plan/events" and path ~= "/api/plan/map"
     and path ~= "/api/world-geometry" and path ~= "/api/plan/cancel"
-    and path ~= "/api/plan/pause" and path ~= "/api/plan/resume" then
+    and path ~= "/api/plan/pause" and path ~= "/api/plan/resume"
+    and path ~= "/api/plan/finish" then
     if not job.interactionRuntime then
       job.interactionRuntime = service.NewRuntime()
     end

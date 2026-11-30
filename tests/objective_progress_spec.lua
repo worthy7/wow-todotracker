@@ -1541,6 +1541,29 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(3, #triedNames)
   end)
 
+  Harness.test("target macro includes every enemy available for the focused objective", function()
+    local names = ToDo.Targeting.NamesForStep({
+      point = { targetName = "Selected Wolf", locationEntityType = "enemy" },
+      routeCandidates = {
+        { targetName = "Selected Wolf", locationEntityType = "enemy" },
+        { targetName = "Alternate Wolf", locationEntityType = "enemy" },
+        { targetName = "Quest Chest", locationEntityType = "object" },
+        { targetName = "Nearby Guard", locationEntityType = "npc" },
+      },
+    })
+    Harness.assertEqual("Selected Wolf,Alternate Wolf", table.concat(names, ","))
+    local macroText = ToDo.Targeting.MacroText(names)
+    Harness.assertStringContains(macroText, "/targetexact Selected Wolf")
+    Harness.assertStringContains(macroText, "Alternate Wolf")
+    Harness.assertNil(macroText:find("Quest Chest", 1, true))
+    Harness.assertNil(macroText:find("Nearby Guard", 1, true))
+
+    names = ToDo.Targeting.NamesForStep({
+      points = { { targetName = "Alternate Bear", locationEntityType = "enemy" } },
+    })
+    Harness.assertEqual("Alternate Bear", table.concat(names, ","))
+  end)
+
   Harness.test("target macro follows a provisional route during BnB search", function()
     local step = { mobTargetNames = { "Venture Co. Agent" } }
     local provisionalRoute = { step, routeBuildProvisional = true }

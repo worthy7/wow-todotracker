@@ -117,6 +117,7 @@ function BestRouteTemplate.Reconcile(data, currentRoute)
     matchedSteps = 0,
     missingSavedSteps = 0,
     currentOnlySteps = 0,
+    missingSelectedPointSteps = 0,
   }
   for key, value in pairs(currentRoute) do
     if type(key) ~= "number" then candidate[key] = value end
@@ -139,6 +140,15 @@ function BestRouteTemplate.Reconcile(data, currentRoute)
       and (type(stop.routeKey) ~= "string" or not savedKeys[stop.routeKey]) then
       candidate[#candidate + 1] = copyStop(stop, {})
       stats.currentOnlySteps = stats.currentOnlySteps + 1
+    end
+  end
+
+  for _, stop in ipairs(candidate) do
+    local point = stop.point
+    if stop.noLocation ~= true
+      and not (type(point) == "table" and finiteNumber(point.c)
+        and finiteNumber(point.x) and finiteNumber(point.y)) then
+      stats.missingSelectedPointSteps = stats.missingSelectedPointSteps + 1
     end
   end
 

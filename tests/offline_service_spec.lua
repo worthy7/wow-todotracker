@@ -432,6 +432,45 @@ return function(Harness, sharedRuntime)
     Harness.assertEqual(3, response.mapRevision)
   end)
 
+  Harness.test("finishing a paused plan keeps its route while cancellation discards it", function()
+    local isolated = dofile(ADDON_DIR .. "\\offline\\fakewow_web_api.lua")
+    local runtime = {
+      begin_plan = function()
+        local finished, cancelled = false, false
+        return {
+          Finish = function() finished = true end,
+          Cancel = function() cancelled = true end,
+          Step = function()
+            if cancelled then return { done = true, cancelled = true } end
+            if finished then
+              return { done = true, snapshot = { route = { { routeKey = "best" } } } }
+            end
+            return { done = false }
+          end,
+        }
+      end,
+    }
+    local status, result = isolated.Handle("/api/plan", { state = "TTFW2:test" }, runtime)
+    Harness.assertEqual(200, status)
+    status, result = isolated.Handle("/api/plan/pause", {}, runtime)
+    Harness.assertEqual("paused", result.job.status)
+    status, result = isolated.Handle("/api/plan/finish", {}, runtime)
+    Harness.assertEqual(200, status)
+    Harness.assertEqual("running", result.job.status)
+    isolated.StepJob(0)
+    status, result = isolated.Handle("/api/plan/job", nil, runtime)
+    Harness.assertEqual("done", result.job.status)
+    Harness.assertEqual("best", result.job.planSnapshot.route[1].routeKey)
+
+    isolated.Handle("/api/plan", { state = "TTFW2:test" }, runtime)
+    isolated.Handle("/api/plan/pause", {}, runtime)
+    isolated.Handle("/api/plan/cancel", {}, runtime)
+    isolated.StepJob(0)
+    status, result = isolated.Handle("/api/plan/job", nil, runtime)
+    Harness.assertEqual("cancelled", result.job.status)
+    Harness.assertNil(result.job.planSnapshot)
+  end)
+
   Harness.test("optimizer job retains its trace when stopped and reports proof", function()
     local isolated = dofile(ADDON_DIR .. "\\offline\\fakewow_web_api.lua")
     local callback, cancelled, exact = nil, false, false
@@ -1468,6 +1507,54 @@ return function(Harness, sharedRuntime)
       return assert(namespace.FakeWoWState.Encode(state))
     end
 
+    Harness.test("Lua focused plan job finishes with its best replayed route", function()
+      local state = service.LoadNamedStates().island
+      local namespace = {}
+      assert(loadfile(ADDON_DIR .. "\\core\\FakeWoWState.lua"))("ToDoTracker", namespace)
+      local decoded = assert(namespace.FakeWoWState.Decode(state))
+      local settings = decoded.plannerSettings or {}
+      settings.planTarget = { mode = "allTasks", level = 60 }
+      local incumbent = false
+      local job = runtime:begin_plan(state, {
+        settings = settings, maxExpansions = 1000,
+        onSearchEvent = function(event)
+          if event.type == "incumbent" then incumbent = true end
+        end,
+      })
+      local requested, result = false
+      for _ = 1, 10000 do
+        result = job.Step()
+        if incumbent and not requested and not result.done then
+          job.Finish()
+          requested = true
+        end
+        if result.done then break end
+      end
+      Harness.assertTrue(requested, "a focused incumbent should be available")
+      Harness.assertTrue(result.done)
+      Harness.assertNil(result.error)
+      Harness.assertNotNil(result.snapshot)
+      local info = result.snapshot.summary.goalSearch
+      Harness.assertEqual("searchWorkStopped", info.terminationReason)
+      Harness.assertTrue(info.partial)
+      Harness.assertTrue(#result.snapshot.route > 0)
+      Harness.assertEqual(#result.snapshot.route + 1, #result.snapshot.stateSnapshots)
+      Harness.assertNotNil(result.snapshot.stateSnapshots[1].stateExport)
+      Harness.assertFalse(runtime:is_busy())
+
+      local early = runtime:begin_plan(state, { settings = settings })
+      early.Finish()
+      local stopped
+      for _ = 1, 10000 do
+        stopped = early.Step()
+        if stopped.done then break end
+      end
+      Harness.assertTrue(stopped.done)
+      Harness.assertNil(stopped.snapshot)
+      Harness.assertStringContains(stopped.error, "before a route was found")
+      Harness.assertFalse(runtime:is_busy())
+    end)
+
     Harness.test("Lua plan job builds a level-two plan with progress updates", function()
       collectgarbage("collect")
       local states = service.LoadNamedStates()
@@ -1553,7 +1640,7 @@ return function(Harness, sharedRuntime)
       Harness.assertTrue(sawProgress, "the job should report progress text")
       local plan = response.job.planSnapshot
       Harness.assertEqual("rebuilt", plan.status)
-      Harness.assertFalse(plan.settings.autoOptimize)
+      Harness.assertNil(plan.settings.autoOptimize)
       Harness.assertEqual("depthFirst", plan.summary.goalSearch.searchAlgorithm)
       Harness.assertFalse(plan.summary.goalSearch.partial == true)
       Harness.assertEqual("input", plan.summary.goalSearch.searchOrder)

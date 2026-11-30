@@ -64,14 +64,25 @@ The **Options > Re-sort after running** checkbox checks player movement every
 20 yards from the last sort origin. It uses the current task snapshot and
 travel model; it does not recollect task data. Checks stop when movement stops,
 and the next threshold is measured from the latest ordering origin.
+With **Current route plan**, the same option refreshes travel estimates from the
+current player position to each planned task without changing the route order.
+
+The optional **Options > Navigation > Auto-target** setting runs the normal
+navigation action when a Nearest sort changes the first task. It is off by
+default and does not affect other ordering modes. The Navigation tab toggle
+should be checked manually in WoW.
 
 Route generation is separate from Task List sorting. Build or rebuild the plan
 from the Task Explorer's **Route** tab; selecting **Current route plan** in the
 Task List applies the latest available plan and does not start a search or
 reload task sources.
+Use **Clear route** on the Route tab to remove the current plan and its
+navigation markers without changing saved route settings.
 That path-based ordering defers travel-model construction; switching from it
 to a travel-time ordering builds the model from the already-loaded planner
-snapshot and applies the new order without recollecting task sources.
+snapshot and applies the new order without recollecting task sources. A manual
+distance re-estimate or enabled movement updates also builds that model on
+demand, without recollecting task sources or changing the route order.
 
 The route coroutine regression `goal search keeps the previous route when no
 result is found` exercises the user sequence through the normal Task List
@@ -80,14 +91,13 @@ drains FakeWoW timer callbacks. FakeWoW already provides a controllable clock
 and timer queue; tests can advance time explicitly when exercising work-slice
 budgets rather than introducing a separate scheduler.
 
-Route search keeps every selected task in the plan and minimizes estimated
-total time. Its near-term focus can optimize the first 15 minutes, 30 minutes,
-1, 2, 4, or 8 estimated route-hours; tasks after that prefix retain the valid
-baseline ordering and are marked provisional. **Whole route** searches the
-complete ordering. Search effort is a separate wall-clock budget (1, 2, 5, or
-10 minutes, or Unlimited), and the quality cutoff is Exact or improvements of
-at least one minute. Changing these search-only options does not require
-recollecting planner task sources.
+Route goals operate on the currently loaded task pool: all-task plans optimize
+the selected tasks, while level-target plans seek that level using eligible
+loaded tasks. Quest source and eligibility filters define the pool; changing
+the route goal does not reload it. In-game goal-route search keeps optimizing
+after its first complete route until **Stop search** is requested; the best
+verified route is retained, and optimality is not claimed. **Pause/Resume**
+suspends and continues the same search. There is no wall-clock search budget.
 
 The separate Task List estimate-refresh operation can still update estimates
 incrementally. Runtime `Task-list estimate refresh` diagnostics include
@@ -99,6 +109,9 @@ route-map redraw time. Progressive full-window renders are coalesced to at
 most one per second; the list still fills only the visible widget rows that
 intersect the scroll viewport. The full route layout metadata is retained for
 grouping and scrollbar extent, but offscreen row widgets are not filled. The
+Task Planner debug work-budget and callback-delay settings also control route
+build slices. Changing either setting while a job is paused between slices
+updates the active job without restarting it. The
 event log measures event-handler work; these refreshes run in separate timer
 callbacks.
 
@@ -117,10 +130,10 @@ Do not treat mock-frame or browser automation as acceptance for human-visible
 interface behavior. Layout, rendering, labels, click/scroll behavior, and
 other presentation changes require a person to inspect the actual browser or
 WoW UI. Manually confirm the Route tab offers the 15/30-minute, 1/2/4/8-hour,
-and Whole route
-focus choices, the 1/2/5/10-minute and Unlimited search-effort choices, and
-Exact/1-minute quality cutoff; confirm that a focused plan retains its full
-task list and labels the tail provisional. Also confirm selecting **Current
+and Whole route focus choices and the Exact/1-minute quality cutoff; confirm
+that the planner optimizes until stopped, and that **Stop search** keeps the best verified route. Confirm that a
+focused plan shows the collected near-term actions and indicates that later
+tasks require a rebuild. Also confirm selecting **Current
 route plan** in the Task List consumes the latest plan without starting another
 search. Keep automated tests focused on the underlying state, data, and
 planning behavior consumed by the interface.
@@ -133,6 +146,9 @@ performance or when explicitly requested. For all-task planner search work,
 read the [planner-search research log](./PLANNER_SEARCH_RESEARCH.md) and follow
 the [planner-search research skill](../.github/skills/planner-search-research/SKILL.md)
 so measurements remain comparable.
+
+The fixed all-task `benchmark_search_heuristics.lua` workload measures one
+search over the complete loaded task pool.
 
 The Task List ownership benchmark compares copy-on-write, indexed mirrored
 source/order rows, and one canonical task-record set with an ordered array of
@@ -254,7 +270,8 @@ Quest 97263 verifies that factionless Boborus Overvolt does not create an
 object-starter danger estimate.
 Quest 2771 verifies that Mithril Bar progress comes from the bag snapshot
 instead of a stale targeted count, that 16 held bars cover a 12-bar recipe,
-and that missing recipe-catalog data is explained on the quest objective.
+that missing recipe-catalog data is explained on the quest objective, and that
+a learned craft-only objective uses its forge locations.
 
 The catalog-wide objective coverage audit uses the `lvl50` state, All Tasks,
 zero minimum quest XP, and a 60-level horizon. It expands all QuestieDB quest
@@ -384,6 +401,33 @@ lua tests\benchmark_search_heuristics.lua frames 4 "" 250000
 The four runs use A-B-B-A order (ordinary, pooled, pooled, ordinary) to reduce
 run-order drift.
 
+The experimental `suffix-cache` benchmark compares ordinary memo dominance
+with reuse of a route suffix only when a depth-first all-task state was fully
+explored. States interrupted or cut short by bounds, limits, or dynamic task
+discovery are not marked solved. The four runs use A-B-B-A order at the same
+fixed `lvl1human` workload and expansion budget:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua suffix-cache 4 "" 200000
+```
+
+`solvedStateSuffixCacheAvoidedExpansions` counts revisits with a better
+cost-so-far that used a proven suffix instead of re-expanding the state. The
+feature remains opt-in via `reuseSolvedStateSuffixes` pending benchmark
+results.
+
+To compare the suffix cache on the saved level-50 character's quest log only:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua suffix-cache-lvl50-log 4 "tests\benchmark_lvl50_suffix_cache_history.jsonl" 1000000
+```
+
+This mode uses the 37 active quest-log entries, disables available-quest
+discovery and class-skill tasks, and prints and records each incumbent as it
+is found, along with the first solution and suffix-cache counters.
+`bookQuests` is the separate Bookgiver quest-source filter; it is enabled here
+so it does not exclude a quest already present in the log.
+
 The opt-in `actions` mode uses the existing `onActionCandidate` callback to
 stream aggregate counts by stable route key and action kind. It separates
 candidates considered before the first solution, after the first solution, and
@@ -425,6 +469,63 @@ lua tests\benchmark_search_heuristics.lua region 1 "" 200000
 
 This is a benchmark-only prototype, not a live-planner setting. It does not
 add explicit travel actions or change production route behavior.
+
+The `same-map` experiment is an ordering-only preference. It adds a fixed
+seconds bias to candidates whose selected `point.zone` differs from the
+current point, while keeping all candidates eligible. The values are source
+map IDs, not validated parent-zone identities; treat the result as a proxy
+experiment, not a production zone model. The mode runs nearest/same-map/
+same-map/nearest (A-B-B-A) and reports the best route's source-map sequence:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua same-map 4 "" 200000 300
+lua tests\benchmark_search_heuristics.lua same-map 4 "" 200000 1800
+```
+
+The benchmark-only `map-batch` prototype adds a hierarchy to candidate
+ordering: it groups the 0–10 quest workload by source `point.zone`, favors
+regions with more route actions in the initial and potential stop sets, then
+retains nearest-first ordering within that bias. The bias is soft;
+cross-region candidates remain eligible.
+These are source map IDs, not validated parent-zone identities. The mode runs
+nearest / map-batch / map-batch / nearest (A-B-B-A):
+
+```powershell
+lua tests\benchmark_search_heuristics.lua map-batch 4 "" 200000 300
+```
+
+The benchmark-only `quest-range` mode restricts quest tasks to an inclusive
+quest-level range. Its default is 0–10; the level-1 fixture's planning ceiling
+is raised to the selected maximum, class-skill tasks are disabled, and
+quest-levels that cannot be resolved are excluded. Non-quest tasks retain their
+existing filters. This is a separate workload, not a comparable sample of the
+standard one-level all-task benchmark:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua quest-range 1 "" 200000 0,10
+```
+
+The `pickup-window` mode runs a matched off/on/on/off (A-B-B-A) comparison of
+the rolling pickup-action window. Its default window width is 2 levels; the
+optional fifth argument changes it. The optional sixth argument sets the
+inclusive pickup quest-level range as `min,max` (default `1,10`); the
+source-planning horizon is raised to `max - 1` so later levels can become
+available during simulation. For example, a 5-level window over levels 1–20
+uses:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua pickup-window "" "" 200000 5 1,20
+```
+
+Only new available-quest actions are gated; objectives and turn-ins remain
+available. The window advances after all currently available or active quests
+at the lowest unfinished level are completed. Locked lower-level quests do not
+hold the window closed, and may become the frontier if they unlock later. This
+is a wider candidate workload, not the standard one-level benchmark. Results
+include first- and best-route timings; a budget-limited best route is not proof
+of optimality. Each pickup-window incumbent also prints its summed travel and
+task costs and the three largest individual stop costs, including mob-level
+inputs, for diagnosis.
 
 ## Persisted best-route template
 

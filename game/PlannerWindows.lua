@@ -45,6 +45,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local OUTCOME_COLORS = {
     good = { 0.45, 0.85, 0.45 },
     warn = { 1, 0.78, 0.3 },
+    bad = { 1, 0.3, 0.3 },
     info = ACCENT,
   }
 
@@ -90,6 +91,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function CreateTaskListOptionsDropdown(parent)
     local sortModes = ToDo.RouteSettings.TaskListOrderingModes
     local availableFilters = ToDo.RouteSettings.TaskListAvailableFilterModes
+    local itemSourceModes = ToDo.RouteSettings.QuestObjectiveSourceModes
     local taskFilters = {
       { id = "nearestHideCompleted", label = "Completed" },
       { id = "nearestHideFuture", label = "Future" },
@@ -137,6 +139,23 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       refresh(2)
       SetStatus(option.label .. " available quests " .. (shown and "shown." or "hidden."))
     end
+    local function toggleItemSourceFilter(option)
+      local settings = read.Settings()
+      if type(settings) ~= "table" then
+        SetStatus("Task List item-source display filters are unavailable.")
+        return
+      end
+      local filters = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
+        settings.taskListItemSourceFilters)
+      filters[option.id] = not filters[option.id]
+      settings.taskListItemSourceFilters = filters
+      if windows.frame and type(windows.frame.Render) == "function" then
+        windows.frame.Render()
+      end
+      refresh(2)
+      SetStatus(option.label .. " item sources "
+        .. (filters[option.id] and "shown." or "hidden."))
+    end
     local function toggleMovementResort()
       local settings = read.Settings()
       if type(settings) ~= "table" then
@@ -156,7 +175,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         windows.frame.Render()
       end
       refresh(1)
-      SetStatus("Automatic Task List re-sorting after movement "
+      local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+        settings.taskListOrdering)
+      local action = ordering == "path"
+        and "Current route plan distance updates "
+        or "Automatic Task List re-sorting after movement "
+      SetStatus(action
         .. (settings.taskListResortAfterMovement and "enabled." or "disabled."))
     end
 
@@ -180,8 +204,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           info.isNotRadio = true
           info.keepShownOnClick = true
           info.tooltipTitle = "Re-sort after running"
-          info.tooltipText =
-            "Re-run the selected ordering after moving 20 yards from the last sort point. Uses loaded tasks and the travel model without recollecting task data."
+          local settings = read.Settings()
+          local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+            type(settings) == "table" and settings.taskListOrdering or nil)
+          info.tooltipText = ordering == "path"
+            and "After moving 20 yards, refresh travel estimates from your current position to each planned task. The route order stays fixed."
+            or "Re-run the selected ordering after moving 20 yards from the last sort point. Uses loaded tasks and the travel model without recollecting task data."
           info.tooltipOnButton = true
           info.checked = function()
             local settings = read.Settings()
@@ -218,6 +246,23 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             end
             info.func = function(_, _, _, checked)
               toggleTaskFilter(option, checked)
+            end
+            UIDropDownMenu_AddButton(info, level)
+          end
+          for _, option in ipairs(itemSourceModes) do
+            local info = UIDropDownMenu_CreateInfo()
+            info.text = "Item source: " .. option.label
+            info.isNotRadio = true
+            info.keepShownOnClick = true
+            info.checked = function()
+              local settings = read.Settings()
+              local filters = type(settings) == "table"
+                and ToDo.RouteSettings.NormalizeQuestObjectiveSources(
+                  settings.taskListItemSourceFilters)
+              return filters and filters[option.id] == true
+            end
+            info.func = function()
+              toggleItemSourceFilter(option)
             end
             UIDropDownMenu_AddButton(info, level)
           end
@@ -501,6 +546,17 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
 
+  local function TaskListField(step, field)
+    if type(step) ~= "table" then return nil end
+    if type(ToDo.TaskListEstimates) == "table"
+      and type(ToDo.TaskListEstimates.Get) == "function"
+      and type(read.IsTaskListMode) == "function"
+      and read.IsTaskListMode() == true then
+      return ToDo.TaskListEstimates.GetCurrent(step, field)
+    end
+    return step[field]
+  end
+
   local function CanIgnoreTask(step)
     if type(step) ~= "table" then return false end
     local questTask = step.kind == "availableQuest" or step.kind == "objective"
@@ -513,7 +569,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function IsFutureTask(step)
     if type(step) ~= "table" then return false end
     return step.futureTurnIn == true
-      or step.nearestBlocked == true
+      or TaskListField(step, "nearestBlocked") == true
       or (step.preQuestCollectible ~= true
         and (step.futureUntilAccepted == true
           or (step.futureQuestStage == true and step.kind ~= "dungeonEntry")))
@@ -662,22 +718,22 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function TaskListEstimateSeconds(step, ordering)
     if ordering == nil then ordering = CurrentTaskListOrdering() end
-    if ordering == "travel" then
-      return tonumber(step.estimatedTravelSeconds)
+    if ordering == "path" or ordering == "travel" then
+      return tonumber(TaskListField(step, "estimatedTravelSeconds"))
     elseif ordering == "time" then
       if tonumber(step.questID) then
-        return tonumber(step.estimatedQuestCompletionSeconds)
+        return tonumber(TaskListField(step, "estimatedQuestCompletionSeconds"))
       end
-      return tonumber(step.estimatedTotalSeconds)
+      return tonumber(TaskListField(step, "estimatedTotalSeconds"))
     elseif ordering == "nearest" then
-      return tonumber(step.estimatedTotalSeconds)
+      return tonumber(TaskListField(step, "estimatedTotalSeconds"))
     elseif ordering == "chain" then
       if tonumber(step.questID) then
-        return tonumber(step.estimatedQuestChainCompletionSeconds)
+        return tonumber(TaskListField(step, "estimatedQuestChainCompletionSeconds"))
       end
-      return tonumber(step.estimatedTotalSeconds)
+      return tonumber(TaskListField(step, "estimatedTotalSeconds"))
     end
-    return tonumber(step.estimatedTotalSeconds)
+    return tonumber(TaskListField(step, "estimatedTotalSeconds"))
   end
 
   local function PickupTaskEstimate(step, questXPByID)
@@ -696,7 +752,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   local function RouteTaskLocation(step)
-    local point = type(step.point) == "table" and step.point or nil
+    local stepPoint = TaskListField(step, "point")
+    local point = type(stepPoint) == "table" and stepPoint or nil
     local described = ToDo.RouteAnalysis.DescribeTaskLocation(step, point)
     if type(described) == "string" and described ~= ""
       and not described:find("Unknown entity · ", 1, true) then
@@ -792,8 +849,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       else
         for index, step in ipairs(steps) do
           local previous = cache.steps[index]
-          local point = type(step.point) == "table" and step.point or nil
-          if previous.step ~= step or previous.point ~= step.point
+          local taskPoint = TaskListField(step, "point")
+          local point = type(taskPoint) == "table" and taskPoint or nil
+          if previous.step ~= step or previous.point ~= taskPoint
             or previous.satisfied ~= step.objectiveSatisfied
             or previous.x ~= (point and point.x) or previous.y ~= (point and point.y)
             or previous.c ~= (point and point.c) then
@@ -818,13 +876,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local used, unprojected, cells = 0, 0, {}
     local rect = map.rect
     for index, step in ipairs(steps) do
-      local point = type(step.point) == "table" and step.point or nil
+      local taskPoint = TaskListField(step, "point")
+      local point = type(taskPoint) == "table" and taskPoint or nil
       routeMap.cache.steps[index] = {
-        step = step, point = step.point, satisfied = step.objectiveSatisfied,
+        step = step, point = taskPoint, satisfied = step.objectiveSatisfied,
         x = point and point.x, y = point and point.y, c = point and point.c,
       }
-      if step.objectiveSatisfied ~= true and HasWorldPoint(step.point) then
-        local x, y = projector:Projection(step.point)
+      if step.objectiveSatisfied ~= true and HasWorldPoint(taskPoint) then
+        local x, y = projector:Projection(taskPoint)
         if not Number(x) or not Number(y) then unprojected = unprojected + 1 end
         if Number(x) and Number(y) and x >= rect[1] and x <= rect[3]
           and y >= rect[2] and y <= rect[4] then
@@ -925,7 +984,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     routeMap.cache = nil
     local missing = 0
     for _, step in ipairs(DisplaySteps()) do
-      if step.objectiveSatisfied ~= true and not HasWorldPoint(step.point) then
+      if step.objectiveSatisfied ~= true
+        and not HasWorldPoint(TaskListField(step, "point")) then
         missing = missing + 1
       end
     end
@@ -962,11 +1022,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       local questID = tonumber(step.questID)
       local requiresSelectedEstimate =
         ToDo.RouteSettings.IsTravelTaskListOrdering(taskListOrdering)
+        or taskListOrdering == "path"
         or (taskListOrdering == "time" or taskListOrdering == "chain")
           and questID ~= nil
       if not requiresSelectedEstimate then
-        local taskSeconds = tonumber(step.estimatedTaskSeconds)
-        local travelSeconds = tonumber(step.estimatedTravelSeconds)
+        local taskSeconds = tonumber(TaskListField(step, "estimatedTaskSeconds"))
+        local travelSeconds = tonumber(TaskListField(step, "estimatedTravelSeconds"))
         if Number(taskSeconds) and taskSeconds >= 0
           or Number(travelSeconds) and travelSeconds >= 0 then
           totalSeconds = (Number(taskSeconds) and taskSeconds >= 0 and taskSeconds or 0)
@@ -995,7 +1056,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function QuestTooltipEstimate(step, questXPByID)
     if type(step) ~= "table" then return nil end
     local estimate = {}
-    local seconds = tonumber(step.estimatedQuestCompletionSeconds)
+    local seconds = tonumber(
+      TaskListField(step, "estimatedQuestCompletionSeconds"))
     if Number(seconds) and seconds >= 0 then
       local duration = DurationText(seconds)
       if type(duration) == "string" and duration ~= "" then
@@ -1416,12 +1478,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.settingsFrame.taskListActivityTimeToggle:Enable()
     windows.settingsFrame.autoOpenToggle:SetChecked(db and db.openOnLogin == true)
     windows.settingsFrame.autoRebuildToggle:SetChecked(ToDo.RouteAutoRebuild.IsEnabled())
+    windows.settingsFrame.autoTargetToggle:SetChecked(db and db.autoTarget == true)
     windows.settingsFrame.autoLoadCatalogsToggle:SetChecked(db and db.autoLoadCatalogs == true)
     windows.settingsFrame.autoOpenToggle:Enable()
     windows.settingsFrame.autoRebuildToggle:Enable()
+    windows.settingsFrame.autoTargetToggle:Enable()
     windows.settingsFrame.autoLoadCatalogsToggle:Enable()
-    windows.settingsFrame.searchMinutesDropdown:SetSelection(
-      ToDo.RouteSettings.NormalizeGoalSearchMinutes(db and db.goalSearchMinutes))
     if not windows.settingsFrame.questAbandonSuggestionRadiusInput:HasFocus() then
       windows.settingsFrame.questAbandonSuggestionRadiusInput:SetText(tostring(
         db and db.nearbyTaskRadiusYards
@@ -1441,13 +1503,13 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     showOnTab(windows.settingsFrame.autoLoadCatalogsToggle.label, "general")
     showOnTab(windows.settingsFrame.autoRebuildToggle, "nav")
     showOnTab(windows.settingsFrame.autoRebuildToggle.label, "nav")
+    showOnTab(windows.settingsFrame.autoTargetToggle, "nav")
+    showOnTab(windows.settingsFrame.autoTargetToggle.label, "nav")
     showOnTab(windows.settingsFrame.taskListActivityTimeToggle, "quests")
     showOnTab(windows.settingsFrame.taskListActivityTimeToggle.label, "quests")
     showOnTab(windows.settingsFrame.dangerRadiusLabel, "quests")
     showOnTab(windows.settingsFrame.dangerRadiusInput, "quests")
     showOnTab(windows.settingsFrame.dangerRadiusSuffix, "quests")
-    showOnTab(windows.settingsFrame.searchMinutesLabel, "route")
-    showOnTab(windows.settingsFrame.searchMinutesDropdown, "route")
     showOnTab(windows.settingsFrame.questAbandonSuggestionRadiusLabel, "quests")
     showOnTab(windows.settingsFrame.questAbandonSuggestionRadiusInput, "quests")
     showOnTab(windows.settingsFrame.questAbandonSuggestionRadiusSuffix, "quests")
@@ -1470,9 +1532,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       position(windows.settingsFrame.autoOpenToggle, 12, -16)
       position(windows.settingsFrame.autoLoadCatalogsToggle, 12, -44)
       position(windows.settingsFrame.autoRebuildToggle, 12, -76)
+      position(windows.settingsFrame.autoTargetToggle, 12, -104)
       position(windows.settingsFrame.taskListActivityTimeToggle, 12, -42)
       position(windows.settingsFrame.dangerRadiusLabel, 12, -80)
-      position(windows.settingsFrame.searchMinutesLabel, 12, -42)
       position(windows.settingsFrame.questAbandonSuggestionRadiusLabel, 12, -112)
       for index, id in ipairs({ "blizzardWaypoint", "mapWiseRoute", "tomTomArrow" }) do
         local toggle = windows.settingsFrame.routeDisplayToggles[id]
@@ -1821,7 +1883,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       or title
     row.title:SetText(breakdown and completionLabel
       or (tostring(index) .. ". " .. completionLabel))
-    SetColor(row.title, future and MUTED
+    SetColor(row.title, step.kind == "unknownSource" and not complete
+      and OUTCOME_COLORS.bad
+      or future and MUTED
       or complete and OUTCOME_COLORS.good
       or (active or windows.frame.findIndex == index) and ACCENT or TEXT)
     local rowHeight = 32
@@ -2017,9 +2081,16 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if type(settings) ~= "table" or settings.nearestHideOtherOptions ~= false then
       options = nil
     elseif type(options) == "table" then
+      local filters = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
+        settings.taskListItemSourceFilters)
       local alternatives = {}
       for _, option in ipairs(options) do
-        if option.planned ~= true then alternatives[#alternatives + 1] = option end
+        local category = option.category
+        if category == "questData" then category = "farming" end
+        if option.planned ~= true
+          and (not category or filters[category] ~= false) then
+          alternatives[#alternatives + 1] = option
+        end
       end
       options = alternatives
     end
@@ -2064,9 +2135,16 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function VisibleOtherOptionCount(options, db)
     if not db or db.nearestHideOtherOptions ~= false
       or type(options) ~= "table" then return 0 end
+    local filters = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
+      db.taskListItemSourceFilters)
     local count = 0
     for _, option in ipairs(options) do
-      if option.planned ~= true then count = count + 1 end
+      local category = option.category
+      if category == "questData" then category = "farming" end
+      if option.planned ~= true
+        and (not category or filters[category] ~= false) then
+        count = count + 1
+      end
     end
     return count
   end
@@ -2135,7 +2213,23 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return used
   end
 
-  local function BuildTaskListHierarchy(routeSteps, visibleSteps, groupQuests, groupModes)
+  local function BuildTaskListHierarchy(routeSteps, visibleSteps, groupQuests, groupModes,
+      ordering)
+    local hierarchy = {}
+    if not groupQuests then
+      for index in ipairs(routeSteps or {}) do
+        if visibleSteps[index] == true then
+          hierarchy[#hierarchy + 1] = {
+            index = index,
+            depth = 0,
+            breakdown = false,
+            displayEntryStart = true,
+          }
+        end
+      end
+      return hierarchy
+    end
+
     local routeKeyIndices, parentByIndex, childrenByIndex = {}, {}, {}
     for index, step in ipairs(routeSteps or {}) do
       if type(step.routeKey) == "string" then
@@ -2153,7 +2247,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
 
-    local hierarchy, visited = {}, {}
+    local visited = {}
     local function append(index, depth)
       if visited[index] or visibleSteps[index] ~= true then return end
       visited[index] = true
@@ -2195,7 +2289,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
               sortValue = string.lower(label),
             }
           end
-          local point = type(step.point) == "table" and step.point or nil
+          local taskPoint = TaskListField(step, "point")
+          local point = type(taskPoint) == "table" and taskPoint or nil
           local zone = step.zoneName or (point and (point.zoneName or point.zone or point.zoneID))
           local zoneID = tonumber(zone)
           if zoneID then
@@ -2352,6 +2447,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             parent.childrenByKey[childKey] = child
             parent.children[#parent.children + 1] = child
           end
+          if not child.nearestRankIndex or rankIndex < child.nearestRankIndex then
+            child.nearestRankIndex = rankIndex
+          end
           parent = child
         end
         parent.entries[#parent.entries + 1] = entry
@@ -2359,6 +2457,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
       local function sortChildren(children)
         table.sort(children, function(first, second)
+          if first.modeID == "zone"
+            and ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+            and first.nearestRankIndex ~= second.nearestRankIndex then
+            return first.nearestRankIndex < second.nearestRankIndex
+          end
           local firstValue, secondValue = first.value.sortValue, second.value.sortValue
           if firstValue == nil then return secondValue ~= nil end
           if secondValue == nil then return false end
@@ -2673,6 +2776,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       windows.frame.taskListOptions:ClearAllPoints()
       windows.frame.taskListGroupingButton:ClearAllPoints()
       if taskListMode then
+        local pathOrdering =
+          ToDo.RouteSettings.NormalizeTaskListOrdering(
+            db and db.taskListOrdering) == "path"
         if taskListControlsInTitle then
           windows.frame.taskListOptions:SetPoint(
             "RIGHT", windows.frame.routeMapButton, "LEFT", -2, 0)
@@ -2684,6 +2790,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           "RIGHT", windows.frame.taskListOptions, "LEFT", -2, 0)
         windows.frame.taskListOptions:Show()
         windows.frame.taskListGroupingButton:Show()
+        if pathOrdering then
+          windows.frame.taskListGroupingButton:Disable()
+          windows.frame.taskListGroupingPanel:Hide()
+        else
+          windows.frame.taskListGroupingButton:Enable()
+        end
         windows.frame.zonePrepButton:Show()
         windows.frame.abandonButton:Show()
       else
@@ -2999,7 +3111,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         end
       end
       local hierarchy = BuildTaskListHierarchy(
-        routeSteps, visibleTaskSteps, ordering ~= "path", groupModes)
+        routeSteps, visibleTaskSteps, ordering ~= "path", groupModes, ordering)
       local displayEdges = DisplayTaskEdges()
       local previousTaskQuestKey, currentZone
       for position, node in ipairs(hierarchy) do
@@ -3027,7 +3139,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
               error("The typed task-list display is out of sync with route tasks.")
             end
             local currentTaskQuestKey = taskQuestKey(step)
-            if currentTaskQuestKey == nil
+            if ordering == "path" or currentTaskQuestKey == nil
               or currentTaskQuestKey ~= previousTaskQuestKey then
               addItem({ kind = "task", key = "task:" .. stepKey,
                 step = taskDisplayStep.task, index = index }, 32)
@@ -3569,6 +3681,25 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     windows.settingsFrame.autoRebuildToggle:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
+    windows.settingsFrame.autoTargetToggle = createSettingsToggle("Auto-target", 120)
+    windows.settingsFrame.autoTargetToggle:SetScript("OnClick", function(self)
+      local db = read.Settings()
+      db.autoTarget = self:GetChecked() == true
+      SetStatus(db.autoTarget
+        and "Automatic targeting of a changed top task in Nearest mode is enabled."
+        or "Automatic targeting of a changed top task in Nearest mode is off.")
+    end)
+    windows.settingsFrame.autoTargetToggle:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:AddLine("Auto-target", 1, 1, 1)
+      GameTooltip:AddLine(
+        "When Nearest ordering changes the first task, automatically do the same navigation action as selecting that task. Other ordering modes are not affected.",
+        0.75, 0.8, 0.82, true)
+      GameTooltip:Show()
+    end)
+    windows.settingsFrame.autoTargetToggle:SetScript(
+      "OnLeave", function() GameTooltip:Hide() end)
+
     windows.settingsFrame.autoLoadCatalogsToggle =
       createSettingsToggle("Load catalogs automatically", 180)
     windows.settingsFrame.autoLoadCatalogsToggle:SetPoint("TOPLEFT", windows.settingsFrame, "TOPLEFT", 12, -132)
@@ -3622,67 +3753,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end)
     windows.settingsFrame.autoLoadCatalogsToggle:SetScript(
       "OnLeave", function() GameTooltip:Hide() end)
-
-    windows.settingsFrame.searchMinutesLabel =
-      windows.settingsFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    windows.settingsFrame.searchMinutesLabel:SetPoint(
-      "TOPLEFT", windows.settingsFrame, "TOPLEFT", 16, -164)
-    windows.settingsFrame.searchMinutesLabel:SetText("Search effort")
-    SetColor(windows.settingsFrame.searchMinutesLabel, TEXT)
-    windows.settingsFrame.searchMinutesDropdown = CreateFrame("Frame", nil,
-      windows.settingsFrame, "UIDropDownMenuTemplate")
-    local searchEffortDropdown = windows.settingsFrame.searchMinutesDropdown
-    if type(UIDropDownMenu_SetWidth) == "function" then
-      UIDropDownMenu_SetWidth(searchEffortDropdown, 100)
-    end
-    searchEffortDropdown:SetPoint(
-      "LEFT", windows.settingsFrame.searchMinutesLabel, "RIGHT", 10, 0)
-    function searchEffortDropdown:SetSelection(value)
-      value = ToDo.RouteSettings.NormalizeGoalSearchMinutes(value)
-      self.selectedValue = value
-      local label = "Unlimited"
-      for _, mode in ipairs(ToDo.RouteSettings.SearchEffortModes) do
-        if mode.minutes == value then label = mode.label; break end
-      end
-      if type(UIDropDownMenu_SetSelectedValue) == "function" then
-        UIDropDownMenu_SetSelectedValue(self, value)
-      end
-      if type(UIDropDownMenu_SetText) == "function" then
-        UIDropDownMenu_SetText(self, label)
-      end
-    end
-    if type(UIDropDownMenu_Initialize) == "function" then
-      UIDropDownMenu_Initialize(searchEffortDropdown, function()
-        for _, mode in ipairs(ToDo.RouteSettings.SearchEffortModes) do
-          local value = mode.minutes
-          local info = UIDropDownMenu_CreateInfo()
-          info.text = mode.label
-          info.value = value
-          info.checked = searchEffortDropdown.selectedValue == value
-          info.func = function()
-            local changed, reason = ToDo.RouteAnalysis.SetGoalSearchMinutes(value)
-            if changed == nil then
-              SetStatus(tostring(reason or "Could not update search effort."))
-              return
-            end
-            searchEffortDropdown:SetSelection(value)
-          end
-          UIDropDownMenu_AddButton(info)
-        end
-      end)
-    end
-    searchEffortDropdown:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      GameTooltip:AddLine("Search effort", 1, 1, 1)
-      GameTooltip:AddLine(
-        "Limits how long route search spends improving the plan. Unlimited keeps searching until paused or the search completes. This is separate from the route-hours focus.",
-        0.75, 0.8, 0.82, true)
-      GameTooltip:Show()
-    end)
-    searchEffortDropdown:SetScript(
-      "OnLeave", function() GameTooltip:Hide() end)
-    searchEffortDropdown:SetSelection(
-      ToDo.RouteSettings.NormalizeGoalSearchMinutes(read.Settings().goalSearchMinutes))
 
     local function questAbandonSuggestionRadiusText()
       return tostring(read.Settings().nearbyTaskRadiusYards
@@ -3909,9 +3979,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
       SetStatus("Re-estimating displayed tasks without changing their order.")
     end)
+    local reestimateSettings = read.Settings()
+    local reestimateOrdering = ToDo.RouteSettings.NormalizeTaskListOrdering(
+      type(reestimateSettings) == "table"
+        and reestimateSettings.taskListOrdering or nil)
     setTaskListStageTooltip(windows.settingsFrame.taskListReestimateButton,
       "Re-estimate distances",
-      "Re-estimate the displayed rows using the loaded travel model. Keeps their current order and runs once, even while stationary.")
+      reestimateOrdering == "path"
+        and "Re-estimates each planned task from your current position without changing route order. Builds the travel model on demand without reloading task data."
+        or "Re-estimate the displayed rows using the loaded travel model. Keeps their current order and runs once, even while stationary.")
 
     windows.settingsFrame.taskListResortButton =
       CreateFrame("Button", nil, windows.settingsFrame, "UIPanelButtonTemplate")

@@ -46,6 +46,7 @@ Core ideas:
 | `/api/plan/map` | GET | Read retained candidate locations, map geometry and latest best route for the current job |
 | `/api/plan/pause` | POST | Pause the active plan job without discarding its search |
 | `/api/plan/resume` | POST | Resume the paused plan job |
+| `/api/plan/finish` | POST | Stop optimization and return the best route found |
 | `/api/plan/cancel` | POST | Cancel the running job |
 
 Plan submissions may set `captureSearchEvents` to include lightweight progress
@@ -68,9 +69,10 @@ the titled completed-quest list (`state.completedQuests` still lists the IDs;
 the browser takes titles from earlier quest-log entries). The finished plan
 response is streamed.
 
-The in-game `settings.autoOptimize` checkbox is a live build scheduling policy,
-not another search algorithm. Headless builds continue normally regardless of
-that preference; use the plan job's pause/resume endpoints for offline control.
+In-game route searches optimize until the user stops them and retain the best
+verified route found. The Task Planner also supports pausing and resuming a
+search; offline jobs remain unlimited unless a diagnostic expansion limit is
+explicitly supplied.
 
 ## Resumable Northshire quest route
 
@@ -154,6 +156,9 @@ The offline tools require Lua 5.1, LuaSocket, LuaJSON, and the sibling
 QuestieDB, Questie, and MapWise addons. Questie's existing LibDeflate library
 provides pure-Lua zlib decompression; no native zlib build is needed. The web
 server binds only to `127.0.0.1`.
+
+Route search optimizes the complete selected task pool. Search controls change
+the route search without reloading task sources.
 
 The **offline world quest map** link opens a separate map without requiring a
 character export. It defaults to quest levels 1–62 and uses QuestieDB's quest

@@ -13,6 +13,31 @@ comparing timings. The standard budget was raised from 50,000 to 200,000
 expansions on 2026-11-27; the 50k measurements below remain historical
 comparisons.
 
+## Diagnostic: near-term island route and cooperative finish
+
+On 2026-11-30 at 03:26 JST, revision `fa8f277` with a dirty worktree,
+the named `island` export was run through `planner_service.NewRuntime()` using
+`begin_plan`/`Step`, `planTarget = allTasks`, `nearTermFocusHours = 0.25`,
+and `maxExpansions = 1000`. The existing exported settings and default search
+order and cost model were otherwise retained. This is a diagnostic of a new
+focused workload, not the fixed `lvl1human` benchmark; no matched baseline or
+timing comparison is available.
+
+Raw search output:
+
+```text
+GOAL_SEARCH_RESULT status=partial elapsed_seconds=0.706 expanded=28 visited=27 active=0 peak_active=28 queued=0 peak_queued=0 algorithm=depthFirst memoized=27 memo_resets=0 best_seconds=936 lua_heap_kb=411313 error=
+GOAL_SEARCH_PROFILE expanded=500 candidates=973 elapsed=2.4s visited=228 active=24 peak_active=28 queued=0 peak_queued=0 memoized=228 memo_resets=0 best_seconds=932 lua_heap_kb=482952 apply=0.2s/747 eligibility=0.2s/1613 cost=0.1s/741 discovery=0.5s/154 eval=0.0s/57 travel=0.0s/2215 other=1.7s
+GOAL_SEARCH_RESULT status=bestFound elapsed_seconds=4.199 expanded=972 visited=337 active=0 peak_active=28 queued=0 peak_queued=0 algorithm=depthFirst memoized=337 memo_resets=0 best_seconds=868 lua_heap_kb=537071 error=Goal search reached its 972-expansion diagnostic limit.
+ISLAND_DIAGNOSTIC elapsed=24.850 expansions=1000 baseline_plus_optimization total=1000 termination=maxExpansions route_steps=27 cost_seconds=868.269 incumbents=4 peak_observed_heap_kb=548454 budget=1000 partial=true prefix_exact=false
+```
+
+The route replayed successfully; the 27 selected actions improved from about
+936.3 to 868.3 estimated seconds. The heap is sampled at job yields, not the
+process's peak memory. This budget-limited sample neither proves optimality nor
+establishes memory safety for unlimited optimization. A separate stop-after-
+incumbent run returned the 27-action route with `searchWorkStopped`.
+
 ## Experiment: remove dynamic in-search grouping
 
 **Change date:** 2026-11-27 (JST). The edited planner files have last-write
@@ -541,6 +566,250 @@ their noisy wall times are insufficient to establish a regression either.
 Keep the 400-yard behavior only as a travel-estimate/sorting change, not as a
 performance optimization claim.
 
+## Experiment: same-map-first candidate ordering
+
+**Run:** 2026-11-30 JST; completed by approximately 12:43. Base `HEAD` was
+`fa8f277`; the worktree was dirty. The benchmark prototype adds a ranking-only
+preference for candidates whose selected `point.zone` matches the current
+point. It does not suppress cross-map candidates or change route costs. Since
+these fields are source map IDs rather than validated parent-zone identities,
+this is only a coarse proxy for the proposed zone batching.
+
+The fixed `lvl1human` all-task fixture used a one-level planning window,
+`taskAndTravel`, depth-first/nearest search, no greedy seed, no DFS frame reuse,
+no dungeon tasks, and a 200,000-expansion limit. The benchmark now explicitly
+sets `nearTermFocusHours = 0`; otherwise the current two-hour default invokes
+the focused-prefix workflow and is not comparable to one fixed-budget search.
+An initial run before pinning this setting entered that focused workflow and
+could not be recorded as a benchmark result.
+
+Commands; each runs nearest / same-map / same-map / nearest (A-B-B-A):
+
+```powershell
+lua tests\benchmark_search_heuristics.lua same-map 4 "" 200000 300
+lua tests\benchmark_search_heuristics.lua same-map 4 "" 200000 1800
+```
+
+The harness appended all eight raw rows to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+Each arm hit the 200,000-expansion budget and returned `bestFound`
+(`exact=false`), with no memoization resets. Every run found the same 44-stop,
+8,704.211-second route at expansion 69,743, with 37 incumbent improvements.
+The best route appeared between 28.35-36.36 search seconds in the nearest arms
+and 28.57-29.61 seconds in the same-map arms.
+All route keys and the compressed source-map sequence were identical:
+`1429, 1453, 1455, 1426, 1429, 1438, 2521` (six source-map transitions).
+These IDs are not necessarily the game's canonical zones or evidence of
+adjacency.
+
+| Preference | Nearest mean search/build | Same-map mean search/build | Search difference | Best route |
+| ---: | ---: | ---: | ---: | --- |
+| 300 s | 86.022 / 86.166 s | 86.167 / 86.304 s | +0.17% | Identical |
+| 1,800 s | 81.379 / 81.510 s | 80.691 / 80.826 s | -0.85% | Identical |
+
+The small, inconsistent timing differences are within run-to-run drift and do
+not establish a throughput gain. The source-map grouping did not improve the
+best route within this budget. This does not reject zone batching: the fixed
+fixture may already rank its local tasks first, and map IDs are a crude grouping
+unit. Keep the candidate order experimental; next compare a validated
+parent-zone grouping and a workload with meaningful inter-zone quest chains.
+
+## Experiment: quest-level range 0–10
+
+**Run:** 2026-11-30 JST, completed by 13:25. Base `HEAD` was `fa8f277`; the
+worktree was dirty. The benchmark-only `quest-range` mode accepts an inclusive
+`min,max` quest-level range. For the level-1 fixture it raises the planning
+ceiling to the requested maximum, filters quest actions by the range, disables
+class-skill tasks, and retains the other configured task filters.
+
+The first two invocations were invalid measurements: the horizon override had
+been placed in the best-route artifact helper instead of the benchmark settings.
+Their raw rows remain in the append-only history, but only the corrected run
+below is evidence for the 0–10 range.
+
+```powershell
+lua tests\benchmark_search_heuristics.lua quest-range 1 "" 200000 0,10
+```
+
+The `lvl1human` fixture used `taskAndTravel`, all-task planning, depth-first /
+nearest ordering, no greedy seed, no DFS frame reuse, no dungeon or class-skill
+tasks, and `nearTermFocusHours = 0`. This is a wider, separate workload, not a
+comparable sample of the standard one-level all-task benchmark.
+
+The corrected run captured 253 unique quest IDs with known levels in the range,
+with no out-of-range or unknown-level quest IDs:
+
+| Quest level | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quest IDs | 2 | 7 | 15 | 11 | 17 | 24 | 35 | 30 | 26 | 28 | 58 |
+
+The planner returned `bestFound` with a 507-action route containing 195 unique
+quest IDs from that candidate set. The result is complete according to the
+planner's search status; the 253-ID count includes conditional/discovered
+candidates and should not be read as a claim that every candidate appears in
+the route. The best route cost was 52,592.944 estimated seconds, found at
+expansion 176,843 after 186.232 search seconds. Search ended at the 200,000
+expansion cap (`exact=false`), taking 211.019 seconds of search and 213.285
+seconds including build, with 27 incumbent improvements and no memoization
+resets. This establishes that the 0–10 workload can produce a route within
+this budget, not that the route is optimal.
+
+The harness appended raw results to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
+## Experiment: static map-batch hierarchy
+
+**Run:** 2026-11-30 JST, completed by 13:46. Base `HEAD` was `fa8f277`; the
+worktree was dirty. The benchmark-only `mapBatchFirst` ordering groups the
+0–10 workload's initial and potential stops by source `point.zone`, then adds
+a soft penalty to actions in smaller groups:
+`preference * ln((largestGroup + 1) / (group + 1))`. Nearest travel/task cost
+still ranks actions within and across groups, and no cross-region candidate is
+removed. This is a static group-size proxy, not a nested zone subplanner or a
+canonical zone model.
+
+The fixed `lvl1human` 0–10 workload used the same `taskAndTravel` settings,
+depth-first/nearest search, 200,000-expansion limit, and zero near-term focus as
+the preceding range run. Each pair alternated nearest and map-batch ordering:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua map-batch 4 "" 200000 300
+```
+
+Both arms had two samples. The range snapshot contained 15 source-map groups;
+the largest accounted for 216 unique route actions. All four searches hit the
+budget and found a `bestFound` route at nearly the same expansion count.
+
+| Ordering | Mean search/build | Best cost | Route actions | Expansion of best |
+| --- | ---: | ---: | ---: | ---: |
+| Nearest | 205.104 / 207.129 s | 52,592.944 s | 507 | 176,843 |
+| Map-batch | 203.591 / 205.415 s | 57,560.101 s | 509 | 176,845 |
+
+Map-batch's best route was about 9.44% more expensive; both map-batch samples
+found the same route, different from the nearest route. The roughly 0.7% lower
+mean elapsed times are too small to distinguish from run-to-run drift. This
+first hierarchy proxy therefore did not improve best-within-budget quality;
+do not promote it. The result also does not reject a real zone-level
+decomposition, since source map IDs and static action counts are crude proxies.
+
+The harness appended all four raw rows to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
+## Experiment: solved-state suffix reuse
+
+**Run:** 2026-11-30 15:01 JST (results captured), base `HEAD` `fa8f277`; the
+worktree was dirty. The latest route-version guard was enabled in the code,
+while the benchmark alternated `reuseSolvedStateSuffixes` off/on/on/off:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua suffix-cache 4 "" 200000
+```
+
+This used the fixed `lvl1human` one-level all-task fixture, `taskAndTravel`,
+depth-first/nearest ordering, no greedy seed, no DFS frame reuse, and the same
+200,000-expansion limit in all four runs. Each search reached the expansion
+limit (`bestFound`, `exact=false`).
+
+| Run | Cache | Search / build | Best cost | Stops | Expansion / search time of best | Candidate suffixes / improvements | Exact hits / avoided expansions / resets |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | 80.839 / 80.980 s | 8,704.211 s | 44 | 69,743 / 29.444 s | 0 / 0 | 0 / 0 / 0 |
+| 2 | On | 79.848 / 79.981 s | 8,704.211 s | 44 | 69,693 / 28.389 s | 69 / 25 | 0 / 0 / 6 |
+| 3 | On | 79.613 / 79.743 s | 8,704.211 s | 44 | 69,693 / 28.189 s | 69 / 25 | 0 / 0 / 6 |
+| 4 | Off | 81.477 / 81.607 s | 8,704.211 s | 44 | 69,743 / 28.770 s | 0 / 0 | 0 / 0 / 0 |
+
+Both arms returned the same 44-stop route and cost. The enabled arm generated
+known-suffix candidate completions, 25 of which improved the incumbent during
+search, but it recorded no fully solved state, exact suffix hit, or avoided
+expansion. Its mean search time was 79.731 s versus 81.158 s with the cache
+off (about 1.8% faster); this small difference is not conclusive in a four-run
+A-B-B-A sample and may reflect run-order variation. The candidate completions
+also did not change the final best-within-budget result. Dynamic route growth
+reset the suffix cache six times in each enabled run.
+
+The route-version guard and focused converging-state regression pass, but this
+fixed workload still provides no evidence of search-throughput improvement.
+Keep suffix reuse opt-in; consider a larger, more convergent workload before
+promoting it. The benchmark history contains the raw four rows. The fast
+suite completed with 595 passing tests, 3 unrelated route-order/task-list
+failures, and 2 catalog-integration tests blocked because QuestieDB/MapWise
+were not loaded.
+
+## Interrupted experiment: 1M-node lvl1 suffix-cache pair
+
+**Run:** 2026-11-30, started about 15:16 JST; base `HEAD` `fa8f277`; the
+worktree was dirty. The requested 1M-node command was stopped after its first
+off/on pair to switch to the level-50 quest-log workload; runs 3 and 4 were
+not completed:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua suffix-cache 4 "" 1000000
+```
+
+Both searches reached the 1,000,000-expansion limit with `bestFound`
+(`exact=false`). The baseline searched for 467.580 s (467.735 s including
+build) and found its best route at expansion 867,383 after 396.984 s. The
+cache-on run searched for 483.630 s (483.764 s including build) and found its
+best route at expansion 867,338 after 413.298 s. Both reported a best cost of
+8,303.475 s. The cache-on run recorded 122 known-suffix candidates and 45
+candidate improvements, but no exact suffix hits or avoided expansions.
+
+These are only one baseline and one cache-on sample, not the planned A-B-B-A
+comparison. Their raw rows remain in
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl);
+do not infer a timing or quality effect from this interrupted pair.
+
+## Experiment: lvl50 quest-log-only suffix cache
+
+**Run:** 2026-11-30 15:35–16:03 JST; base `HEAD` `fa8f277`; the worktree was
+dirty. The saved `lvl50` state contains 37 active quest-log entries, 9 marked
+complete. Available-quest discovery and class-skill tasks were disabled;
+quest, turn-in, PvP, Bookgiver, and dungeon log entries were retained. The
+initial planner snapshot contained 80 route stops across 36 quest IDs (45
+objectives and 35 turn-ins); these route quest IDs were all in the character's
+quest log.
+
+The command used a 1,000,000-expansion cap and fixed depth-first/nearest
+all-task search, `taskAndTravel`, no greedy seed, and no DFS frame reuse:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua suffix-cache-lvl50-log 4 "tests\benchmark_lvl50_suffix_cache_history.jsonl" 1000000
+```
+
+The user requested finishing one baseline/cache-on pair and stopping before
+the repeated B-A runs. Each run found 10 incumbents and reached the expansion
+limit (`bestFound`, `exact=false`). The first and subsequent incumbent costs
+matched at each rank; the suffix-cache run found them at slightly fewer
+expanded states:
+
+| Incumbent | Cache off: expansion / cost (s) | Cache on: expansion / cost (s) |
+| ---: | ---: | ---: |
+| 1 (first) | 72 / 80,029.995 | 72 / 80,029.995 |
+| 2 | 163 / 79,131.524 | 163 / 79,131.524 |
+| 3 | 214 / 76,679.462 | 214 / 76,679.462 |
+| 4 | 4,036 / 76,381.770 | 4,034 / 76,381.770 |
+| 5 | 6,106 / 75,654.743 | 6,105 / 75,654.743 |
+| 6 | 11,143 / 75,643.510 | 11,139 / 75,643.510 |
+| 7 | 51,453 / 75,637.171 | 51,449 / 75,637.171 |
+| 8 | 61,354 / 75,625.938 | 61,349 / 75,625.938 |
+| 9 | 86,120 / 75,598.416 | 86,115 / 75,598.416 |
+| 10 (best) | 86,127 / 75,584.866 | 86,120 / 75,584.866 |
+
+| Cache | Search / build time | Exact suffix hits / avoided expansions | Known-suffix candidates / improvements | Memoized-state prunes |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 760.540 / 761.772 s | 0 / 0 | 0 / 0 | 509,817 |
+| On | 787.364 / 787.717 s | 18 / 7 | 24 / 5 | 509,811 |
+
+The cache produced real exact suffix hits on this static log workload, unlike
+the fixed lvl1 benchmark, but only 7 avoided expansions. Both runs returned
+the same 71-stop route across 35 quest IDs at 75,584.866 estimated seconds.
+The best was reached around expansion 86k; the remaining search did not prove
+optimality before the 1M cap. The single cache-on sample was about 3.5% slower,
+so these measurements show cache activity, not a throughput benefit. The
+comparison is incomplete and too small to draw a reliable timing conclusion.
+
+The raw two-row pair is appended to
+[`benchmark_lvl50_suffix_cache_history.jsonl`](./benchmark_lvl50_suffix_cache_history.jsonl).
+
 ## Next experiments
 
 - Diagnose the four current full-suite failures separately from this planner
@@ -555,7 +824,7 @@ performance optimization claim.
   the planner cannot revisit an equivalent state.
 - If action-level CPU attribution is needed, add a lightweight diagnostic
   around candidate processing that avoids materializing unused route prefixes.
-- Validate the source map-ID semantics and compare coarser grouping levels
+- Validate source map-ID semantics and compare canonical parent-zone grouping
   before using point `zone` values as planner regions or adding travel
   transitions.
 - Record the timestamp and timezone, base revision, dirty-worktree status,
@@ -565,3 +834,209 @@ performance optimization claim.
   planner experiments as separate result groups.
 - Append JSONL via the benchmark script and add a dated summary here. Do not
   overwrite existing measurements or claim optimality when the budget is hit.
+
+## 2026-11-30 staged quest-pickup gate A-B-B-A (fixed thresholds)
+
+This records the earlier fixed-threshold rule (6→1, 7→4, 8+→level−5), not
+the requested rolling pickup window. It is retained as historical data and is
+not evidence for the rolling-window implementation.
+
+Ran locally from 17:29 to 17:46 JST on base revision `fa8f277`. The worktree
+was dirty before and during the run; both settings used the same working tree,
+including the staged-gate implementation. The benchmark mode alternated
+`questPickupLevelGates` off/on/on/off:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua pickup-gates "" "tests\benchmark_search_heuristics_history.jsonl" 200000
+```
+
+This is the `lvl1human` fixture with quest levels 0–10 and planning horizon
+9, not the standard one-level workload. The fixture contributed 253 eligible
+quest IDs, including 35 level-6, 30 level-7, 28 level-9, and 58 level-10
+quests. All other measured settings were held fixed: depth-first, nearest
+ordering, no greedy seed, no DFS-frame or solved-suffix reuse, task-and-travel
+costs, and a 200,000-expansion budget. Each run ended `bestFound` at the
+budget; none proved an optimum.
+
+| Pickup gates | Best route cost (seconds) | Route stops | Expansions at best | Best elapsed (seconds) | Total search elapsed (seconds) | Build elapsed (seconds) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off, runs 1 and 4 | 52,592.94 | 507 | 176,843 | 231.42 / 299.22 (avg 265.32) | 260.66 / 330.82 (avg 295.74) | 263.72 / 333.47 (avg 298.60) |
+| On, runs 2 and 3 | 48,974.73 | 476 | 152,564 | 160.82 / 197.82 (avg 179.32) | 225.66 / 276.88 (avg 251.27) | 228.13 / 279.52 (avg 253.82) |
+
+The first complete route was found at 526 expansions (5.86 / 4.89 seconds)
+with gates off, and 505 expansions (3.48 / 3.86 seconds) with gates on.
+
+Both gate-on runs found the same best cost and expansion count, as did both
+gate-off runs. In this workload the gate-on incumbent was about 6.9% cheaper,
+was found about 32.4% sooner on average, and required about 13.7% fewer
+expansions to reach that incumbent. Average total search elapsed time was
+about 15.0% lower with gates on. This is encouraging for this widened
+diagnostic only: it is a small sample, the gate changes eligible action order,
+and budget-limited incumbent quality is not a general guarantee.
+
+The four raw JSONL records were appended to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
+## 2026-11-30 rolling quest-pickup window A-B-B-A
+
+Ran from 18:15 to 18:46 JST on base revision `fa8f277`; the worktree was dirty.
+The tested implementation uses a two-level pickup window and advances based on
+the lowest quest level with incomplete quests that are currently available or
+active. Unavailable lower-level quests do not hold the window closed; if one
+becomes available later, it can become the frontier. This behavior was chosen
+after a stricter exploratory version dead-ended after 55 expansions. That
+failed attempt's baseline result and error record remain in the append-only
+history file.
+
+The successful run used the `lvl1human` fixture, quest levels 1–10, source
+horizon 9, zero near-term focus, `taskAndTravel`, depth-first/nearest ordering,
+no greedy seed, no DFS frame reuse, and a 200,000-expansion limit:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua pickup-window "" "tests\benchmark_search_heuristics_history.jsonl" 200000 2
+```
+
+| Run | Gate | Search / build | First route cost; expansion / time | Best cost | Stops | Best expansion / time | Improvements |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | 238.883 / 241.400 s | 54,111.135; 526 / 5.195 s | 52,592.944 s | 507 | 176,843 / 210.897 s | 27 |
+| 2 | On | 262.049 / 264.527 s | 115,055.628; 488 / 2.398 s | 111,729.804 s | 454 | 168,980 / 220.122 s | 117 |
+| 3 | On | 268.776 / 271.236 s | 115,055.628; 488 / 4.166 s | 111,729.804 s | 454 | 168,980 / 228.173 s | 117 |
+| 4 | Off | 231.610 / 233.772 s | 54,111.135; 526 / 3.896 s | 52,592.944 s | 507 | 176,843 / 204.402 s | 27 |
+
+All four searches reached the expansion limit (`bestFound`, `exact=false`).
+Mean search time was 235.247 s with the gate off and 265.413 s with it on,
+about 12.8% slower; mean build time was 237.586 s off and 267.882 s on. The
+gate-on first route appeared at fewer expansions and in less elapsed time, but
+its cost and task set differ from the gate-off first route.
+
+The source filter contained the same 251 eligible quest IDs in both modes, but
+dynamic discovery and the resulting route coverage differed: the off routes
+had 507 stops and the on routes 454, with 355 route keys in common, 152 only
+off, and 99 only on. The gate-on route's 111,729.804-second cost therefore
+cannot be treated as a like-for-like quality comparison against the
+52,592.944-second gate-off route. Each arm repeated its own best route exactly,
+but this benchmark provides no evidence that the pickup gate improves
+throughput or best-route quality. Keep it opt-in and do not infer optimality
+from these budget-limited results.
+
+The successful A-B-B-A rows were appended to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
+## 2026-11-30 rolling quest-pickup window A-B-B-A, levels 1–20
+
+Ran from 18:50 to 19:26 JST on base revision `fa8f277`; the worktree was dirty.
+This repeats the prior rolling-window experiment with a five-level pickup
+window and quest candidates from level 1 through 20. The planning horizon was
+raised to 19. Other settings remained matched: `lvl1human`, zero near-term
+focus, `taskAndTravel`, depth-first/nearest ordering, no greedy seed, no
+DFS-frame reuse, and 200,000 expansions per run.
+
+```powershell
+lua tests\benchmark_search_heuristics.lua pickup-window "" "tests\benchmark_search_heuristics_history.jsonl" 200000 5 1,20
+```
+
+| Run | Gate | Search / build | First route cost; expansion / time | Best cost | Stops | Best expansion / time | Improvements |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | 326.331 / 333.212 s | 16,492,674,670,136; 1,371 / 18.398 s | 16,492,674,633,873 s | 1,373 | 165,524 / 277.598 s | 10 |
+| 2 | On | 695.956 / 703.659 s | 263,882,790,895,750; 1,351 / 12.241 s | 263,882,790,887,980 s | 1,353 | 110,973 / 355.902 s | 16 |
+| 3 | On | 739.104 / 746.421 s | 263,882,790,895,750; 1,351 / 20.284 s | 263,882,790,887,980 s | 1,353 | 110,973 / 406.404 s | 16 |
+| 4 | Off | 346.514 / 353.865 s | 16,492,674,670,136; 1,371 / 17.904 s | 16,492,674,633,873 s | 1,373 | 165,524 / 289.087 s | 10 |
+
+All four searches reached the expansion limit (`bestFound`, `exact=false`).
+Mean search time was 336.423 s gate-off versus 717.530 s gate-on, a 113.3%
+increase; mean build time was 343.538 s off versus 725.040 s on. The off runs
+found their best route at 165,524 expansions and the on runs at 110,973, but
+the on runs took longer in wall time. Each setting reproduced its own route
+keys across both samples.
+
+The source filter contained the same 554 eligible quest IDs in both settings.
+Dynamic discovery yielded 1,238 stops off and 1,235 on; the best routes had
+1,345 route keys in common, with 28 only off and 8 only on. A 1,400-expansion
+first-route audit then traced the huge costs to task-time estimates, not travel:
+the off route totaled about 197,880 travel seconds but 1.649e13 task seconds;
+the on route totaled about 179,981 travel seconds but 2.639e14 task seconds.
+
+The largest contributor was quest 98067, “Eyes of the Sentinels.” Its kill
+objectives require one mob each and resolve to NPCs 270419–270421 at levels
+60–60. The planner simulated those objectives at player level 24 with the gate
+off and level 20 with the gate on. Under the default `normal` combat-difficulty
+mode in [`RouteSettings.lua`](../core/RouteSettings.lua),
+`MOB_LEVEL_TIME_DOUBLING_INTERVAL` is 1 in
+[`QuestXPProjection.lua`](../core/QuestXPProjection.lua). The task estimator
+therefore applies `60 seconds * 2^(mobLevel - playerLevel)` per kill:
+4,123,168,604,160 seconds at player level 24, and 65,970,697,666,560 seconds
+at level 20. Four such objectives account for nearly the entire route cost.
+The four-level difference between the simulated player levels multiplies each
+task estimate by 16.
+
+This identifies the cause: the normal combat-time curve doubles for every
+level a mob is above the player, with no upper cap. That extrapolation becomes
+astronomical for level-60 targets even though their quest is in this 1–20
+candidate workload. The benchmark's route costs are therefore not realistic
+quality measures, and the gate-on/off cost comparison is not useful. The
+separate search-time result still shows the gate-on runs slower on this
+workload, but these runs do not establish that the gate itself caused the
+difference independently of the cost model. The five-level gate showed no
+throughput benefit.
+
+The four raw JSONL results were appended to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
+### Correction: quest-credit objective records are not combat targets
+
+The level-60 IDs above were not verified hostile creatures. The installed
+QuestieDB catalog gives quest 98067 the objective text “Place Sentinel Owls…”
+and four `Type=monster` rows, IDs 270418–270421. Each NPC record is named
+“Credit” and has factionID 0; their stored coordinates correspond to the quest's
+placement locations. The previous audit mistook these location/credit records
+for mobs to fight, so its combat-time breakdown and the route-cost comparison
+are invalid as route-quality evidence. Search elapsed times remain observations
+of those runs, but they do not establish planner performance under a valid cost
+model.
+
+`QuestieSources.MobExperienceInfo` now excludes generic “Credit” records from
+combat estimates and requires a hostile-to-player faction record for kill
+objectives. Item-drop lookup remains unchanged. If all objective IDs are
+placeholders or non-hostile, the planner receives no mob target and does not
+apply the player-vs-mob-level multiplier. This is based on the installed
+QuestieDB catalog; it is not a claim about a live client's current NPC
+behavior. A direct post-fix projection for one of these objectives at player
+level 24 now estimates the one required action at the 60-second baseline rather
+than 4,123,168,604,160 seconds.
+
+## 2026-11-30 five-level pickup window vs all levels 1–10
+
+Ran from 19:58:10 to 20:16:55 JST on base revision `fa8f277`; the worktree was
+dirty. This A-B-B-A run used the corrected hostile-target cost model. Both
+settings used the `lvl1human` fixture, quest levels 1–10, source horizon 9,
+zero near-term focus, `taskAndTravel`, depth-first/nearest ordering, no greedy
+seed, no DFS-frame reuse, and 200,000 expansions per run. Gate off makes the
+level 1–10 pickups available together; gate on uses a five-level rolling
+pickup window.
+
+```powershell
+lua tests\benchmark_search_heuristics.lua pickup-window "" "tests\benchmark_search_heuristics_history.jsonl" 200000 5 1,10
+```
+
+| Run | Gate | Search / build | First route cost; expansion / time | Best cost | Stops | Best expansion / time | Improvements |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | 374.934 / 377.574 s | 68,344.070; 584 / 6.073 s | 63,205.311 s | 534 | 190,563 / 358.371 s | 57 |
+| 2 | On | 174.717 / 177.125 s | 62,949.165; 573 / 3.786 s | 61,203.268 s | 545 | 152,632 / 126.290 s | 65 |
+| 3 | On | 177.174 / 179.626 s | 62,949.165; 573 / 3.656 s | 61,203.268 s | 545 | 152,632 / 122.829 s | 65 |
+| 4 | Off | 338.995 / 342.103 s | 68,344.070; 584 / 4.422 s | 63,205.311 s | 534 | 190,563 / 315.330 s | 57 |
+
+All four searches reached the expansion limit (`bestFound`, `exact=false`).
+Mean search time was 356.965 s gate-off versus 175.946 s gate-on, about 50.7%
+lower; mean build time was 359.839 s off versus 178.376 s on, about 50.4%
+lower. Each arm reproduced its route keys across both samples. The best
+gate-on route used 545 stops versus 534 off; 471 route keys were shared, with
+63 off-only and 74 on-only. The best costs and task coverage therefore are not
+like-for-like route-quality measures, and neither incumbent proves optimality.
+By quest turn-in, the all-at-once routes completed 190 quests and the windowed
+routes 194. They shared 165 completed quest IDs; 25 were all-at-once-only and
+29 were window-only. Each route also accepted quests it had not turned in when
+the expansion budget ended (13 off, 7 on). The benchmark found 251 eligible
+quests in both settings.
+
+The four raw JSONL records were appended to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).

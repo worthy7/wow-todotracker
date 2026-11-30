@@ -126,6 +126,27 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(2, #turnIns)
   end)
 
+  Harness.test("planner quest-log selection ignores source, blacklist, dungeon, and book filters", function()
+    local objectives, turnIns = select({
+      { id = 94246, complete = false },
+      { id = 94247, complete = true },
+    }, {
+      includeQuestLogRegardless = true,
+      goalFilters = { quests = false, turnIns = false, pvpQuests = false },
+      questBlacklist = { [94246] = "Ignored" },
+      includeDungeons = false,
+      dungeonStatus = function() return true, true end,
+      bookQuests = false,
+      bookQuestStatus = function() return true end,
+      pvpStatus = function() return false end,
+    })
+
+    Harness.assertEqual(1, #objectives)
+    Harness.assertEqual(94246, objectives[1])
+    Harness.assertEqual(1, #turnIns)
+    Harness.assertEqual(94247, turnIns[1])
+  end)
+
   Harness.test("dungeon filter keeps unclassified quests with an explicit warning count", function()
     local rows = {
       { id = 21, complete = false, level = 10 },

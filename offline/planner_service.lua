@@ -470,6 +470,9 @@ end
 
 local function validatePlanSnapshot(result)
   if type(result) ~= "table" then fail("Lua returned invalid route snapshot data.") end
+  if result.status == "failed" then
+    fail(result.message or "The route build failed.")
+  end
   local route, snapshots = result.route, result.stateSnapshots
   if type(route) ~= "table" or type(snapshots) ~= "table"
     or #snapshots ~= #route + 1 then
@@ -508,20 +511,28 @@ function Runtime:begin_plan(stateExport, options)
   local settings = validateSettings(options.settings)
   local searchEnvironment = validateBuildOptions(options)
   local job, stepper, environment = {}, nil, nil
-  local cancelled, finished = false, false
+  local cancelled, finishRequested, finished = false, false, false
   self._activeBuild = job
   local function finish()
     self._activeBuild = nil
     finished = true
-    if environment then applySearchEnvironment(environment, nil) end
+    if environment then
+      applySearchEnvironment(environment, nil)
+    end
     if self._runtime and type(self._runtime.SetSearchEventCallback) == "function" then
       self._runtime.SetSearchEventCallback(nil)
+    end
+    if self._runtime and type(self._runtime.SetSearchFinishCallback) == "function" then
+      self._runtime.SetSearchFinishCallback(nil)
     end
   end
   function job.Cancel()
     if finished then return end
     cancelled = true
     if stepper then stepper.Cancel() end
+  end
+  function job.Finish()
+    if not finished then finishRequested = true end
   end
   function job.Step()
     if finished then return { done = true, error = "The plan build already finished." } end
@@ -535,6 +546,11 @@ function Runtime:begin_plan(stateExport, options)
         self:_seed(stateExport, settings)
         environment = self._environment
         applySearchEnvironment(environment, searchEnvironment)
+        local finishSet, finishError = self._runtime.SetSearchFinishCallback(
+          function() return finishRequested end)
+        if not finishSet then
+          error(finishError or "Could not configure search finish callback.", 0)
+        end
         local callbackSet, callbackError =
           self._runtime.SetSearchEventCallback(options.onSearchEvent)
         if not callbackSet then

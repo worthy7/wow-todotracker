@@ -59,6 +59,7 @@ core\RouteSettings.lua
 game\PlannerWindows.lua
 game\QuestItemKeep.lua
 game\BestRouteData.lua
+game\TaskListEstimates.lua
 game\FlowUpPlanner.lua
 game\PlannerBindings.lua
 game\TaskExplorer.lua

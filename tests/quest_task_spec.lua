@@ -388,7 +388,28 @@ return function(Harness, options)
         end
         local stops, missing, reason
         if withRecipe then
-          stops, missing, reason = withStaleBarCount(collectStops)
+          local originalItemSources = addon.QuestieSources.ItemObjectiveSources
+          addon.QuestieSources.ItemObjectiveSources = function(game, itemID, ...)
+            local sources = originalItemSources(game, itemID, ...)
+            if tonumber(itemID) ~= 7931 or type(sources) ~= "table" then
+              return sources
+            end
+            local craftOnlySources = {}
+            for key, value in pairs(sources) do
+              craftOnlySources[key] = value
+            end
+            for _, key in ipairs({
+              "auctionHousePoints", "questieMobDropPoints", "farmingPoints",
+              "gatheringPoints", "questieObjectDropPoints", "vendorPoints",
+            }) do
+              craftOnlySources[key] = {}
+            end
+            return craftOnlySources
+          end
+          local ok
+          ok, stops, missing, reason = pcall(withStaleBarCount, collectStops)
+          addon.QuestieSources.ItemObjectiveSources = originalItemSources
+          if not ok then error(stops) end
         else
           stops, missing, reason = collectStops()
         end
@@ -428,6 +449,10 @@ return function(Harness, options)
       end
       Harness.assertNotNil(coifObjective)
       Harness.assertNotNil(coifCraft)
+      Harness.assertNil(coifObjective.noLocation,
+        "a learned craft-only objective should route to its station")
+      Harness.assertTrue(#coifObjective.points > 0)
+      Harness.assertEqual("Forge", coifObjective.points[1].targetName)
       Harness.assertNotNil(mithrilBars,
         "a learned Coif recipe should expose its Mithril Bar ingredient")
       Harness.assertEqual(coifObjective.routeKey, coifCraft.parentRouteKey)

@@ -278,6 +278,14 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
     return nil, nil, "questUnavailable", availabilityQuestID
   end
 
+  if stop.kind == "availableQuest"
+    and type(options.questPickupGate) == "function" then
+    local blocked, blockerQuestID = options.questPickupGate(stop, node)
+    if blocked then
+      return nil, nil, "questPickupLevelGate", blockerQuestID
+    end
+  end
+
   for _, key in ipairs(action.requiredStopKeys) do
     local dependencyIndex = context.routeKeyIndices[key]
     local dependency = dependencyIndex and context.actions[dependencyIndex]
@@ -342,6 +350,9 @@ function GoalActionProvider.GetApplicableAction(stop, index, node, _plan, contex
     if stop.kind == "craftReagent"
       and held(stop.objectiveItemID) >= (tonumber(stop.objectiveRequired) or 1) then
       return nil, nil, "craftNotNeeded", stop.objectiveItemID
+    end
+    if stop.kind == "craftReagent" and stop.requiresHeldItem == true then
+      return nil, nil, "itemsMissing", stop.objectiveItemID
     end
     for _, reagent in ipairs(stop.kind == "craft" and stop.craftReagents or {}) do
       if held(reagent.itemID) < (tonumber(reagent.count) or 1) then
