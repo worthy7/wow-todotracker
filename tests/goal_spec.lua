@@ -35,6 +35,66 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
   local Planner = ToDo.GoalPlanner
   local PlayerState = ToDo.PlayerStateProvider
 
+  Harness.test("objective locations are fixed from their quest start", function()
+    local origin = { c = 0, x = 0, y = 0 }
+    local playerNearest = { c = 0, x = 10, y = 0 }
+    local questStartNearest = { c = 0, x = 90, y = 0 }
+    local state = PlayerState.FromSnapshot({
+      level = 10,
+      faction = "Alliance",
+      worldPosition = origin,
+      quests = { [1] = { active = true } },
+      completedQuests = { [1] = false },
+      questObjectives = {
+        [1] = { [1] = { current = 0, required = 1, complete = false } },
+      },
+      questReadyToTurnIn = { [1] = false },
+      bags = {},
+      bank = {},
+      knownFlightPaths = {},
+      flightPathStatuses = {},
+    }, { level = 10, completedQuests = { [1] = false } })
+    local function makeRoute()
+      return {
+        {
+          kind = "objective",
+          questID = 1,
+          questLevel = 10,
+          questObjectiveIndex = 1,
+          objectiveCurrent = 0,
+          objectiveRequired = 1,
+          routeKey = "quest-objective:1:1",
+          points = { playerNearest, questStartNearest },
+          questStartPoints = { { c = 0, x = 100, y = 0 } },
+          estimatedTaskSeconds = 10,
+        },
+      }
+    end
+    local function travelTime(from, to)
+      return math.abs(to.x - from.x)
+    end
+    local staticRoute = makeRoute()
+    local staticResult, _, staticError = Planner.SearchRoute(
+      staticRoute, { goals = {} }, state, origin, travelTime,
+      { requireAllTasks = true })
+    Harness.assertNotNil(staticResult, staticError)
+    Harness.assertEqual(90, staticResult[1].point.x)
+    Harness.assertNil(staticRoute[1].point, "search must not mutate source tasks")
+
+    local dynamicResult, _, dynamicError = Planner.SearchRoute(
+      makeRoute(), { goals = {} }, state, origin, travelTime, {
+        requireAllTasks = true,
+        objectiveLocationPolicy = "dynamic",
+        closestStopPoint = function(_, fromPoint)
+          return math.abs(playerNearest.x - fromPoint.x)
+              < math.abs(questStartNearest.x - fromPoint.x)
+            and playerNearest or questStartNearest
+        end,
+      })
+    Harness.assertNotNil(dynamicResult, dynamicError)
+    Harness.assertEqual(10, dynamicResult[1].point.x)
+  end)
+
   Harness.test("best-route templates reconcile saved keys to current tasks", function()
     local template = {
       schemaVersion = 1,
@@ -2561,6 +2621,11 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
         routeKey = "quest-objective:20:1",
         requiredStopKeys = { "quest-accept:20" },
         point = { c = 0, x = 3, y = 0 },
+        points = {
+          { c = 0, x = 3, y = 0 },
+          { c = 0, x = 30, y = 0 },
+        },
+        questStartPoints = { { c = 0, x = 100, y = 0 } },
       },
       {
         kind = "turnin",
@@ -2605,6 +2670,8 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertEqual(10, searched[1].questID)
     Harness.assertEqual(20, searched[2].questID)
     Harness.assertEqual("objective", searched[3].kind)
+    Harness.assertEqual(30, searched[3].point.x,
+      "discovered objectives use the location selected from their quest start")
     Harness.assertEqual("turnin", searched[4].kind)
   end)
 
@@ -6181,6 +6248,22 @@ return function(Harness, ToDo, loadAddonChunk, testStates, RouteSearchComparison
     Harness.assertNotNil(boundedRoute)
     Harness.assertTrue(boundedInfo.lowerBoundPrunes > 0)
     Harness.assertEqual(objectiveKeys(route), objectiveKeys(boundedRoute))
+
+    local goalIncumbent = {}
+    for _, stop in ipairs(route) do
+      goalIncumbent[#goalIncumbent + 1] = {
+        routeKey = stop.routeKey,
+        hearthstone = stop.hearthstoneBefore == true,
+      }
+    end
+    local resumedRoute, resumedInfo, resumeError = search({
+      initialIncumbent = goalIncumbent,
+      maxExpansions = 1,
+    })
+    Harness.assertNotNil(resumedRoute, resumeError)
+    Harness.assertTrue(resumedInfo.initialIncumbentUsed)
+    Harness.assertEqual(route[1].routeKey, resumedRoute[1].routeKey)
+    Harness.assertEqual(route[#route].routeKey, resumedRoute[#resumedRoute].routeKey)
   end)
 
   Harness.test("goal search estimates only applicable candidates, once per node", function()

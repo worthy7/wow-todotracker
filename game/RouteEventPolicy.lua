@@ -5,17 +5,12 @@ local Policy = {}
 ToDo.RouteEventPolicy = Policy
 
 local questEvents = {
+  QUEST_LOG_UPDATE = true,
   QUEST_WATCH_UPDATE = true,
   QUEST_ACCEPTED = true,
   QUEST_REMOVED = true,
   QUEST_TURNED_IN = true,
 }
-local questActionEvents = {
-  QUEST_ACCEPTED = true,
-  QUEST_REMOVED = true,
-  QUEST_TURNED_IN = true,
-}
-
 local spellEvents = {
   SPELLS_CHANGED = true,
 }
@@ -483,40 +478,9 @@ function QuestLogTracker:ObserveEvent(eventName, api, eventQuestID)
   return confirmPending(self:Observe(api))
 end
 
-local questDiffAffectsRouteTasks
-local questDiffAffectsAvailability
-local questActionConfirmed
-
-function Policy.QuestDiffRequiresTaskSourceRefresh(questDiff)
-  if type(questDiff) ~= "table" or type(questDiff.quests) ~= "table" then
-    return false
-  end
-  for _, change in pairs(questDiff.quests) do
-    local previous, current = change.previous, change.current
-    if type(previous) == "table" and type(current) == "table"
-      and (current.complete == true and previous.complete ~= true
-        or current.failed == true and previous.failed ~= true) then
-      return true
-    end
-  end
-  return false
-end
-
 function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff,
     actionReconciled)
   enabled = type(enabled) == "table" and enabled or {}
-  if eventName == "QUEST_LOG_UPDATE" or eventName == "QUEST_WATCH_UPDATE" then
-    if actionReconciled == true or eventStateChanged ~= true
-      or not Policy.QuestDiffRequiresTaskSourceRefresh(questDiff) then
-      return false
-    end
-    local refreshes = Policy.SourcesToRefresh(
-      eventName, enabled, questDiff, eventStateChanged)
-    return type(refreshes) == "table" and next(refreshes) ~= nil
-  end
-  if questActionEvents[eventName] then
-    return false
-  end
   if questEvents[eventName] then
     return false
   end
@@ -530,104 +494,6 @@ function Policy.ShouldRefresh(eventName, enabled, eventStateChanged, questDiff,
   if eventName == "PLAYER_ENTERING_WORLD" or eventName == "ZONE_CHANGED_NEW_AREA"
     or eventName == "HEARTHSTONE_BOUND" then
     return false
-  end
-  return false
-end
-
-function Policy.QuestDiffRequiresTaskListReordering(diff, ordering)
-  if type(diff) ~= "table" then return true end
-  if next(diff.addedQuestIDs or {}) or next(diff.removedQuestIDs or {}) then
-    return true
-  end
-  if ordering ~= "nearest" and ordering ~= "travel" then return true end
-  for _, change in pairs(diff.quests or {}) do
-    local previous = type(change) == "table" and change.previous
-    local current = type(change) == "table" and change.current
-    if type(current) == "table" and current.complete == true
-      and (type(previous) ~= "table" or previous.complete ~= true) then
-      return true
-    end
-  end
-  for _, change in ipairs(diff.objectives or {}) do
-    local current = type(change) == "table" and change.current
-    local fulfilled = type(current) == "table" and tonumber(current.numFulfilled)
-    local required = type(current) == "table" and tonumber(current.numRequired)
-    if type(current) == "table" and (current.finished == true
-      or fulfilled and required and required > 0 and fulfilled >= required) then
-      return true
-    end
-  end
-  return false
-end
-
-questDiffAffectsAvailability = function(questDiff)
-  if type(questDiff) ~= "table" then return nil end
-  if next(questDiff.addedQuestIDs or {}) or next(questDiff.removedQuestIDs or {}) then
-    return true
-  end
-  for _, change in pairs(questDiff.quests or {}) do
-    local previous, current = change.previous, change.current
-    if type(previous) ~= "table" or type(current) ~= "table"
-      or previous.complete ~= current.complete then
-      return true
-    end
-  end
-  return false
-end
-
-questActionConfirmed = function(eventName, eventStateChanged, questDiff)
-  if eventStateChanged ~= true or questDiffAffectsRouteTasks(questDiff) ~= true then
-    return false
-  end
-  if eventName == "QUEST_ACCEPTED" then
-    return type(questDiff.addedQuestIDs) == "table"
-      and next(questDiff.addedQuestIDs) ~= nil
-  end
-  if eventName == "QUEST_REMOVED" or eventName == "QUEST_TURNED_IN" then
-    return type(questDiff.removedQuestIDs) == "table"
-      and next(questDiff.removedQuestIDs) ~= nil
-  end
-  return false
-end
-
-local function objectiveIsComplete(objective)
-  if type(objective) ~= "table" then return false end
-  if objective.finished == true then return true end
-  local current = tonumber(objective.numFulfilled)
-  local required = tonumber(objective.numRequired)
-  return current ~= nil and required ~= nil and current >= required
-end
-
-questDiffAffectsRouteTasks = function(questDiff)
-  if type(questDiff) ~= "table"
-    or type(questDiff.addedQuestIDs) ~= "table"
-    or type(questDiff.removedQuestIDs) ~= "table"
-    or type(questDiff.quests) ~= "table"
-    or type(questDiff.objectives) ~= "table" then
-    return nil
-  end
-  if next(questDiff.addedQuestIDs) or next(questDiff.removedQuestIDs) then
-    return true
-  end
-  for _, change in pairs(questDiff.quests) do
-    local previous, current = change.previous, change.current
-    if type(previous) ~= "table" or type(current) ~= "table"
-      or previous.complete ~= current.complete
-      or previous.failed ~= current.failed then
-      return true
-    end
-  end
-  for _, change in ipairs(questDiff.objectives) do
-    local previous, current = change.previous, change.current
-    if type(previous) ~= "table" or type(current) ~= "table"
-      or previous.type ~= current.type
-      or previous.text ~= current.text
-      or previous.numRequired ~= current.numRequired
-      or previous.finished ~= current.finished
-      or objectiveIsComplete(previous) ~= objectiveIsComplete(current) then
-      return true
-    end
-    if previous.numFulfilled == current.numFulfilled then return true end
   end
   return false
 end
@@ -656,32 +522,10 @@ end
 
 function Policy.SourcesToRefresh(eventName, settings, questDiff, eventStateChanged)
   settings = type(settings) == "table" and settings or {}
-  if eventName == "BAG_UPDATE_DELAYED" then
+  if questEvents[eventName] then
     return {}
   end
-  if eventName == "QUEST_LOG_UPDATE" or eventName == "QUEST_WATCH_UPDATE" then
-    if eventStateChanged ~= true or questDiffAffectsRouteTasks(questDiff) ~= true then
-      return {}
-    end
-    local refresh = {}
-    addQuestSourceRefreshes(refresh, settings)
-    local availabilityChanged = questDiffAffectsAvailability(questDiff)
-    if availabilityChanged == nil then availabilityChanged = eventStateChanged == true end
-    if availabilityChanged then
-      addAvailableQuestRefresh(refresh, settings)
-    end
-    return refresh
-  end
-  if questActionEvents[eventName] then
-    if not questActionConfirmed(eventName, eventStateChanged, questDiff) then
-      return {}
-    end
-    local refresh = {}
-    addQuestSourceRefreshes(refresh, settings)
-    addAvailableQuestRefresh(refresh, settings)
-    return refresh
-  end
-  if questEvents[eventName] then
+  if eventName == "BAG_UPDATE_DELAYED" then
     return {}
   end
   if eventName == "PLAYER_LEVEL_UP" then

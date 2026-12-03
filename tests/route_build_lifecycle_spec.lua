@@ -56,9 +56,8 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertTrue(lifecycle:IsRefreshCurrent(current))
   end)
 
-  Harness.test("gameplay events never auto-build after the initial plan", function()
+  Harness.test("quest action events do not schedule generic source refreshes", function()
     Harness.assertTrue(coordinatorLoaded, coordinatorLoadError)
-    local autoRebuild = false
     local callbacks = {}
     local buildCount = 0
     local acceptedDiff = {
@@ -79,7 +78,7 @@ return function(Harness, fixtures, loadAddonChunk)
       lifecycle = ToDo.RouteBuildLifecycle.New(),
       policy = ToDo.RouteEventPolicy,
       enabled = function() return { questSources = true } end,
-      canRun = function() return autoRebuild end,
+      canRun = function() return true end,
       isBuilding = function() return false end,
       build = function() buildCount = buildCount + 1 end,
       after = function(_, callback)
@@ -93,14 +92,12 @@ return function(Harness, fixtures, loadAddonChunk)
     Harness.assertEqual(0, #callbacks)
     Harness.assertEqual(0, buildCount)
 
-    autoRebuild = true
     Harness.assertFalse(coordinator:OnEvent(
       "QUEST_ACCEPTED", false, "Quest accepted", true, acceptedDiff))
     Harness.assertEqual(0, #callbacks)
     Harness.assertEqual(0, buildCount)
     Harness.assertFalse(coordinator:OnEvent(
       "QUEST_TURNED_IN", false, "Quest turned in", true, turnedInDiff))
-    autoRebuild = false
     Harness.assertEqual(0, #callbacks)
     Harness.assertEqual(0, buildCount)
   end)

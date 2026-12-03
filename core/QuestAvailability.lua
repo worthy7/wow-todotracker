@@ -183,6 +183,10 @@ local function identityAllowed(provider, state, quest, allowUnknown)
   local requiredClasses = tonumber(quest.requiredClasses)
   local classMask = tonumber(state.classMask)
   if requiredClasses and requiredClasses ~= 0
+    and provider.options.excludeClassGatedQuests == true then
+    return false, "class"
+  end
+  if requiredClasses and requiredClasses ~= 0
     and (not allowUnknown or number(classMask) and classMask > 0)
     and not bitContains(requiredClasses, classMask) then
     return false, "class"
@@ -195,6 +199,31 @@ local function anyCompleted(state, ids)
     if completed(state, math.abs(questID)) then return true end
   end
   return false
+end
+
+local function anyActiveOrCompleted(state, ids)
+  for _, questID in ipairs(type(ids) == "table" and ids or {}) do
+    if active(state, questID) or completed(state, questID) then return true end
+  end
+  return false
+end
+
+local function breadcrumbTargetUnavailable(state, quest)
+  local targetQuestID = tonumber(type(quest) == "table" and quest.breadcrumbForQuestId)
+  return targetQuestID and targetQuestID ~= 0
+    and (active(state, targetQuestID) or completed(state, targetQuestID)) or false
+end
+
+local function singlePrerequisiteBlocked(provider, state, quest)
+  local prerequisites = type(quest) == "table" and quest.preQuestSingle
+  if type(prerequisites) ~= "table" or #prerequisites ~= 1 then return false end
+  local prerequisiteID = tonumber(prerequisites[1])
+  if not number(prerequisiteID) or prerequisiteID == 0 then return false end
+  prerequisiteID = math.abs(prerequisiteID)
+  if completed(state, prerequisiteID) then return false end
+  local prerequisite = provider:GetQuest(prerequisiteID)
+  return type(prerequisite) == "table"
+    and anyActiveOrCompleted(state, prerequisite.exclusiveTo) or false
 end
 
 local function prerequisiteGroupSatisfied(provider, state, group)
@@ -292,7 +321,12 @@ local function eligible(provider, state, quest, options)
   if not (type(options) == "table" and options.ignorePrerequisites == true) then
     local single = quest.preQuestSingle
     if type(single) == "table" and next(single) ~= nil then
-      if not anyCompleted(state, single) then return false, "pre_quest_single" end
+      if not anyCompleted(state, single) then
+        if singlePrerequisiteBlocked(provider, state, quest) then
+          return false, "pre_quest_exclusive"
+        end
+        return false, "pre_quest_single"
+      end
     elseif type(quest.preQuestGroup) == "table" and next(quest.preQuestGroup) ~= nil then
       if not prerequisiteGroupSatisfied(provider, state, quest.preQuestGroup) then
         return false, "pre_quest_group"
@@ -315,11 +349,7 @@ local function eligible(provider, state, quest, options)
     return false, "later_quest_active_or_complete"
   end
 
-  for _, exclusiveID in ipairs(type(quest.exclusiveTo) == "table" and quest.exclusiveTo or {}) do
-    if active(state, exclusiveID) or completed(state, exclusiveID) then
-      return false, "exclusive_quest"
-    end
-  end
+  if anyActiveOrCompleted(state, quest.exclusiveTo) then return false, "exclusive_quest" end
 
   local availableStartingWith = tonumber(quest.availableStartingWith)
   if availableStartingWith and availableStartingWith ~= 0
@@ -336,6 +366,11 @@ local function eligible(provider, state, quest, options)
   local disabledByQuest = tonumber(quest.disabledByQuest)
   if disabledByQuest and disabledByQuest ~= 0 and active(state, disabledByQuest) then
     return false, "disabled_by_quest"
+  end
+
+  if breadcrumbTargetUnavailable(state, quest) then return false, "breadcrumb_target" end
+  for _, breadcrumbID in ipairs(type(quest.breadcrumbs) == "table" and quest.breadcrumbs or {}) do
+    if active(state, breadcrumbID) then return false, "active_breadcrumb" end
   end
 
   local requiredSpell = tonumber(quest.requiredSpell)
@@ -405,12 +440,21 @@ function QuestAvailability:StateInputIDs(questID)
       local prerequisite = tonumber(id) and self:GetQuest(math.abs(tonumber(id)))
       addAll(prerequisite and prerequisite.exclusiveTo)
     end
+    for _, id in ipairs(type(quest.preQuestSingle) == "table"
+        and quest.preQuestSingle or {}) do
+      local prerequisiteID = tonumber(id)
+      local prerequisite = prerequisiteID and prerequisiteID ~= 0
+        and self:GetQuest(math.abs(prerequisiteID))
+      addAll(prerequisite and prerequisite.exclusiveTo)
+    end
     addAll(quest.exclusiveTo)
     add(quest.parentQuest)
     add(quest.nextQuestInChain)
     add(quest.availableStartingWith)
     add(quest.availableUntilCompleted)
     add(quest.disabledByQuest)
+    add(quest.breadcrumbForQuestId)
+    addAll(quest.breadcrumbs)
   end
   if self.options.enforceQuestChainOrder == true then
     for _, predecessorID in ipairs(chainPredecessors(self)[questID] or {}) do
@@ -455,6 +499,8 @@ function QuestAvailability.FromQuestie(questieDB, libQuestieDB, options)
     "nextQuestInChain",
     "parentQuest",
     "childQuests",
+    "breadcrumbForQuestId",
+    "breadcrumbs",
     "requiredMaxLevel",
     "availableUntilCompleted",
     "availableStartingWith",
@@ -643,7 +689,8 @@ function QuestAvailability:PrerequisiteBlockedQuestIDs(state, availability)
         or reason == "pre_quest_chain") then
       local quest = availability.records and availability.records[questID]
         or self:GetQuest(questID)
-      local allowed = eligible(self, state, quest, { ignorePrerequisites = true })
+        local allowed = not singlePrerequisiteBlocked(self, state, quest)
+          and eligible(self, state, quest, { ignorePrerequisites = true })
       if allowed then questIDs[#questIDs + 1] = questID end
     end
   end
@@ -686,6 +733,12 @@ function QuestAvailability:EvaluatePotential(state, options)
       reason = "completed"
     elseif active(state, questID) or not quest then
       allowed = true
+    elseif anyActiveOrCompleted(state, quest.exclusiveTo) then
+      reason = "exclusive_quest"
+    elseif singlePrerequisiteBlocked(self, state, quest) then
+      reason = "pre_quest_exclusive"
+    elseif breadcrumbTargetUnavailable(state, quest) then
+      reason = "breadcrumb_target"
     elseif quest.hidden == true or quest.isHidden == true then
       reason = "hidden"
     elseif quest.incompletePickup then

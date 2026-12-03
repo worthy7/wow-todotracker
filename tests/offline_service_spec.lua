@@ -7,7 +7,45 @@ return function(Harness, sharedRuntime)
   local codec = dofile(ADDON_DIR .. "\\offline\\questie_db_support.lua")
   local json = require("json")
 
-  Harness.test("world catalog resolves quest sources without character state", function()
+  Harness.test("world catalog resolves sources and projects shared quest eligibility", function()
+    local zoneDataAddon = {}
+    assert(loadfile(ADDON_DIR .. "\\core\\QuestieData.lua"))(
+      "ToDoTracker", zoneDataAddon)
+    local identityQuest = zoneDataAddon.QuestieData.New({
+      Quest = {
+        GetAll = function(id, fields)
+          if id ~= 1 then return nil end
+          local record = {
+            name = "Identity quest", questLevel = 5,
+            requiredRaces = 12, requiredClasses = 8
+          }
+          local values = {}
+          for index, field in ipairs(fields) do values[index] = record[field] end
+          return values
+        end,
+        Get = function(_, field)
+          return field == "specialFlags" and 0 or nil
+        end
+      }
+    }).GetQuest(1)
+    Harness.assertEqual(12, identityQuest.requiredRaces)
+    Harness.assertEqual(8, identityQuest.requiredClasses)
+    local zoneDB = zoneDataAddon.QuestieData.NewZoneDB({
+      Support = { Get = function(name)
+        Harness.assertEqual("ZoneDB", name)
+        return { private = {
+          areaIdToUiMapId = { [100] = 10 },
+          dungeons = { [1337] = { "Uldaman", { 1338 }, nil,
+            { { 100, 40, 40 } } } }
+        } }
+      end }
+    })
+    local entrancePoints, dungeonID, dungeonName =
+      zoneDB:GetDungeonLocation(1338)
+    Harness.assertEqual(40, entrancePoints[1][2])
+    Harness.assertEqual(1337, dungeonID)
+    Harness.assertEqual("Uldaman", dungeonName)
+
     local quests = {
       [1] = { Id = 1, name = "Test quest", level = 5, requiredLevel = 3,
         Starts = { NPC = { 10 }, Item = { 30 } }, Finisher = { GameObject = { 20 } },
@@ -103,10 +141,32 @@ return function(Harness, sharedRuntime)
         preQuestSingle = { 25 } },
       [33] = { Id = 33, name = "Item-start quest", level = 6,
         Starts = { NPC = { 10 }, Item = { 39 } }, Finisher = {}, ObjectiveData = {} },
+      [34] = { Id = 34, name = "Dungeon objective", level = 6,
+        Starts = { NPC = { 10 } }, Finisher = { GameObject = { 20 } },
+        requiredRaces = 12, requiredClasses = 8,
+        ObjectiveData = { { Type = "monster", Id = 16, Text = "Defeat the dungeon mob" } } },
+      [1498] = { Id = 1498, name = "Path of Defense", level = 10,
+        Starts = { NPC = { 10 } }, Finisher = {}, requiredRaces = 12,
+        requiredClasses = 1, ObjectiveData = {} },
     }
     quests[3].nextQuestInChain = 25
     local lib = {
-      Quest = { GetAllIds = function() return { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33 } end,
+      flavor = { expansion = 1 },
+      Enum = {
+        factionRaceMasks = { Alliance = 3, Horde = 12 },
+        classKeys = { WARRIOR = 1, PALADIN = 2, ROGUE = 8 },
+        byExpansion = { [1] = { raceKeys = { HUMAN = 1, ORC = 4 } } },
+      },
+      Quest = { GetAllIds = function() return { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 1498 } end,
+        GetAll = function(id, fields)
+          local quest = quests[id]
+          if not quest then return nil end
+          local values = {}
+          for index, field in ipairs(fields or {}) do
+            values[index] = field == "questLevel" and quest.level or quest[field]
+          end
+          return values
+        end,
         Get = function(id, field)
           if id == 12 and field == "zoneOrSort" then return 300 end
           if id == 11 and field == "extraObjectives" then
@@ -118,13 +178,24 @@ return function(Harness, sharedRuntime)
           end
           return quests[id] and quests[id][field]
         end },
-      Npc = { GetAll = function(id)
-        if id == 10 then return { "Starter", { [100] = { { 25, 50 } } } } end
-        if id == 11 then return { "Dropper", { [100] = { { 50, 50 } } } } end
-        if id == 12 then return { "Other continent", { [200] = { { 50, 50 } } } } end
-        if id == 13 then return { "Alternative", { [100] = { { 70, 25 } } } } end
-        if id == 14 then return { "Battleground enemy", { [300] = { { 20, 20 } } } } end
-        if id == 15 then return { "Mixed enemy", { [300] = { { 20, 20 } }, [100] = { { 30, 30 } } } } end
+      Npc = { GetAll = function(id, fields)
+        local records = {
+          [10] = { name = "Starter", friendlyToFaction = "H",
+            spawns = { [100] = { { 25, 50 } } } },
+          [11] = { name = "Dropper", friendlyToFaction = "AH",
+            spawns = { [100] = { { 50, 50 } } } },
+          [12] = { name = "Other continent", spawns = { [200] = { { 50, 50 } } } },
+          [13] = { name = "Alternative", spawns = { [100] = { { 70, 25 } } } },
+          [14] = { name = "Battleground enemy", spawns = { [300] = { { 20, 20 } } } },
+          [15] = { name = "Mixed enemy",
+            spawns = { [300] = { { 20, 20 } }, [100] = { { 30, 30 } } } },
+          [16] = { name = "Uldaman Mob", spawns = { [1337] = { { 20, 20 } } } },
+        }
+        local record = records[id]
+        if not record then return nil end
+        local values = {}
+        for index, field in ipairs(fields or {}) do values[index] = record[field] end
+        return values
       end },
       Object = { GetAll = function(id)
         if id == 20 then return { "Chest", { [100] = { { 10, 20 } } } } end
@@ -166,6 +237,9 @@ return function(Harness, sharedRuntime)
           if id == 200 then return 20 end
           if id == 300 then return 1459 end
           if id == 400 then return 2524 end
+          if id == 1337 then return 10 end
+        end, GetDungeonLocation = function(_, id)
+          if id == 1337 then return { { 100, 40, 40 } }, 1337, "Uldaman" end
         end } end,
         Database = function() return { GetQuest = function(id) return quests[id] end,
           GetQuestTagInfo = function(id) if id == 9 then return 41, "PvP" end end } end,
@@ -175,6 +249,8 @@ return function(Harness, sharedRuntime)
           if id == 3 then return { { kind = "monster", rootID = 11, npcIDs = { 11 }, count = 4 } } end
           if id == 20 then return { { kind = "item", itemID = 34, count = 8 } } end
           if id == 21 then return { { kind = "item", itemID = 35, count = 8 } } end
+          if id == 34 then return { { kind = "monster", rootID = 16,
+            npcIDs = { 16 }, count = 1 } } end
           if id == 22 then return { { kind = "item", itemID = 36, count = 2 } } end
           if id == 23 then return { { kind = "item", itemID = 37, count = 2 } } end
           return {}
@@ -187,6 +263,7 @@ return function(Harness, sharedRuntime)
       },
     }
     assert(loadfile(ADDON_DIR .. "\\core\\QuestAvailability.lua"))("ToDoTracker", addon)
+    assert(loadfile(ADDON_DIR .. "\\core\\GoalQuestDiscovery.lua"))("ToDoTracker", addon)
     assert(loadfile(ADDON_DIR .. "\\core\\TaskGoalCatalog.lua"))("ToDoTracker", addon)
     assert(loadfile(ADDON_DIR .. "\\core\\QuestXPProjection.lua"))("ToDoTracker", addon)
     local mapwise = {
@@ -229,6 +306,7 @@ return function(Harness, sharedRuntime)
     local npcInfo = result.sourceInfo[result.tasks[1].points[1][8]]
     Harness.assertEqual("npc", npcInfo.entityKind)
     Harness.assertEqual(10, npcInfo.entityID)
+    Harness.assertEqual("H", npcInfo.friendlyToFaction)
     local object = result.sourceInfo["QuestieDB: item Supplies (#31) from object drop (#20)"]
     Harness.assertEqual("object", object.entityKind)
     Harness.assertEqual(20, object.entityID)
@@ -242,6 +320,104 @@ return function(Harness, sharedRuntime)
     Harness.assertNil(getmetatable(addon.WalkNetworkData.continents[0].edges))
     Harness.assertEqual(5, #catalog(5, 5, true).tasks)
     local otherRange = catalog(6, 6, false)
+    local vendorObjective
+    for _, task in ipairs(otherRange.tasks) do
+      if task.questID == 21 and task.kind == "objective" then
+        vendorObjective = task
+        break
+      end
+    end
+    Harness.assertTrue(vendorObjective ~= nil)
+    local vendorSource = otherRange.sourceInfo[vendorObjective.points[1][8]]
+    Harness.assertEqual("vendor", vendorSource.relation)
+    Harness.assertEqual(35, vendorSource.items[1].id)
+    local mobDropObjective
+    for _, task in ipairs(otherRange.tasks) do
+      if task.questID == 20 and task.kind == "objective" then
+        mobDropObjective = task
+        break
+      end
+    end
+    Harness.assertTrue(mobDropObjective ~= nil)
+    local mobDropSource = otherRange.sourceInfo[mobDropObjective.points[1][8]]
+    Harness.assertEqual("NPC drop", mobDropSource.relation)
+    Harness.assertEqual(34, mobDropSource.items[1].id)
+    local dungeonObjective
+    for _, task in ipairs(otherRange.tasks) do
+      if task.questID == 34 and task.kind == "objective" then
+        dungeonObjective = task
+        break
+      end
+    end
+    Harness.assertTrue(dungeonObjective ~= nil)
+    Harness.assertEqual(10, dungeonObjective.points[1][4],
+      "the point is placed at the known entrance's parent map")
+    Harness.assertEqual(40, dungeonObjective.points[1][5],
+      "the point uses entrance coordinates instead of a parent-map spawn marker")
+    Harness.assertEqual(1337, dungeonObjective.points[1][9])
+    Harness.assertEqual("Uldaman", dungeonObjective.points[1][10])
+    local function hasEligibleQuest(result, questID)
+      for _, id in ipairs(result.eligibleQuestIDs or {}) do
+        if id == questID then return true end
+      end
+      return false
+    end
+    addon.MasterDataCatalog = {
+      GetQuestTaskData = function(id)
+        if id ~= 1498 then return nil, "No fixture task plan." end
+        return {
+          questID = id,
+          starts = { {
+            id = 10,
+            name = "Master catalog giver",
+            positions = { {
+              c = 0, x = 70, y = 80, zone = "10", mx = 0.7, my = 0.8,
+              targetName = "Master catalog giver", recordID = 10,
+              locationEntityType = "npc",
+            }, {
+              c = 0, x = 40, y = 40, zone = "10", mx = 0.4, my = 0.4,
+              targetName = "Master catalog giver", recordID = 10,
+              locationEntityType = "npc", questieDungeonID = 1337,
+              questieDungeonName = "Uldaman",
+            } },
+          } },
+          turnIns = {},
+          goals = {},
+          missing = 0,
+        }
+      end,
+    }
+    local allianceState = { faction = "Alliance", class = "WARRIOR", race = "Human" }
+    local hordeWarriorState = { faction = "Horde", class = "WARRIOR", race = "Orc" }
+    local hordePaladinState = { faction = "Horde", class = "PALADIN", race = "Orc" }
+    local allianceRange = catalog(10, 10, false, false, false, allianceState)
+    local hordeWarriorRange = catalog(10, 10, false, false, false, hordeWarriorState)
+    local hordePaladinRange = catalog(10, 10, false, false, false, hordePaladinState)
+    Harness.assertFalse(hasEligibleQuest(allianceRange, 1498),
+      "shared eligibility excludes Path of Defense for Alliance")
+    Harness.assertTrue(hasEligibleQuest(hordeWarriorRange, 1498),
+      "shared eligibility retains Path of Defense for Horde Warriors")
+    local pathOfDefenseTask
+    for _, task in ipairs(hordeWarriorRange.tasks) do
+      if task.questID == 1498 and task.kind == "pickup" then
+        pathOfDefenseTask = task
+        break
+      end
+    end
+    Harness.assertNotNil(pathOfDefenseTask)
+    Harness.assertEqual("Master catalog giver", pathOfDefenseTask.points[1][7])
+    Harness.assertEqual(0.7, pathOfDefenseTask.points[1][2],
+      "character-scoped hints use the cached master task plan's resolved location")
+    Harness.assertNil(pathOfDefenseTask.points[1][9],
+      "ordinary locations must not be interpreted as dungeon locations")
+    Harness.assertNil(pathOfDefenseTask.points[1][10],
+      "ordinary locations must not be interpreted as dungeon locations")
+    Harness.assertEqual(1337, pathOfDefenseTask.points[2][9])
+    Harness.assertEqual("Uldaman", pathOfDefenseTask.points[2][10])
+    Harness.assertFalse(hasEligibleQuest(hordePaladinRange, 1498),
+      "class masks derived from the character name exclude Path of Defense for Paladins")
+    Harness.assertEqual(1, hordeWarriorState.classMask)
+    Harness.assertEqual(4, hordeWarriorState.raceMask)
     local byQuest = {}
     for _, task in ipairs(otherRange.tasks) do
       byQuest[task.questID] = byQuest[task.questID] or {}
@@ -333,6 +509,11 @@ return function(Harness, sharedRuntime)
     local cached = catalog(3, 6, false)
     Harness.assertEqual(path, cached.travelPaths["3"])
     local output = dofile(ADDON_DIR .. "\\offline\\json_output.lua")
+    local projectedOutput = json.decode(output.Encode(hordeWarriorRange))
+    Harness.assertTrue(json.util.IsArray(projectedOutput.eligibleQuestIDs))
+    local emptyProjection = json.decode(output.Encode(
+      catalog(99, 99, false, false, false, allianceState)))
+    Harness.assertTrue(json.util.IsArray(emptyProjection.eligibleQuestIDs))
     local chunks = {}
     output.EncodeTo(otherRange, { write = function(_, part) chunks[#chunks + 1] = part end })
     local encoded = table.concat(chunks)
@@ -348,9 +529,10 @@ return function(Harness, sharedRuntime)
     Harness.assertEqual("{}", output.Encode(catalog(99, 99, false).travelPaths))
   end)
 
-  Harness.test("world map API validates range without requiring a state", function()
-    local runtime = { get_world_catalog = function(_, low, high, unknown, pvp)
-      return { tasks = {}, maps = {}, missing = 0, low = low, high = high, unknown = unknown, pvp = pvp }
+  Harness.test("world map API validates range and forwards optional character state", function()
+    local runtime = { get_world_catalog = function(_, low, high, unknown, pvp, state)
+      return { tasks = {}, maps = {}, missing = 0, low = low, high = high,
+        unknown = unknown, pvp = pvp, state = state }
     end }
     local status, result = api.Handle("/api/world",
       { minLevel = 3, maxLevel = 10, includeUnknown = true }, runtime)
@@ -358,6 +540,11 @@ return function(Harness, sharedRuntime)
     Harness.assertEqual(3, result.low)
     Harness.assertTrue(result.unknown)
     Harness.assertFalse(result.pvp)
+    status, result = api.Handle("/api/world",
+      { minLevel = 3, maxLevel = 10, includeUnknown = true,
+        state = { faction = "Alliance" } }, runtime)
+    Harness.assertEqual(200, status)
+    Harness.assertEqual("Alliance", result.state.faction)
     status, result = api.Handle("/api/world",
       { minLevel = 3, maxLevel = 10, includeUnknown = true, includePvP = true }, runtime)
     Harness.assertEqual(200, status)
@@ -369,6 +556,9 @@ return function(Harness, sharedRuntime)
       { minLevel = 10, maxLevel = 3, includeUnknown = false }, runtime)
     Harness.assertEqual(400, status)
     status = api.Handle("/api/world", { minLevel = 1, maxLevel = 5 }, runtime)
+    Harness.assertEqual(400, status)
+    status = api.Handle("/api/world",
+      { minLevel = 1, maxLevel = 5, includeUnknown = false, state = "Alliance" }, runtime)
     Harness.assertEqual(400, status)
   end)
 
@@ -559,6 +749,13 @@ return function(Harness, sharedRuntime)
   Harness.test("offline JSON output keeps empty search paths and event lists as arrays", function()
     local output = dofile(ADDON_DIR .. "\\offline\\json_output.lua")
     local value = {
+      candidateExport = {
+        limitations = {},
+        nodes = { { prerequisiteQuestIDs = {} } },
+        precedence = {},
+        precedenceAny = {},
+        questIDs = {},
+      },
       run = {
         events = {},
         title = "Quote \" slash \\ newline\n",
@@ -583,6 +780,12 @@ return function(Harness, sharedRuntime)
       Harness.assertTrue(json.util.IsArray(cursor.remainingCandidates))
       Harness.assertTrue(json.util.IsArray(cursor.remainingTravelChoices))
       Harness.assertTrue(json.util.IsArray(decoded.run.currentEvent.path))
+      local candidateExport = decoded.candidateExport
+      Harness.assertTrue(json.util.IsArray(candidateExport.limitations))
+      Harness.assertTrue(json.util.IsArray(candidateExport.nodes[1].prerequisiteQuestIDs))
+      Harness.assertTrue(json.util.IsArray(candidateExport.precedence))
+      Harness.assertTrue(json.util.IsArray(candidateExport.precedenceAny))
+      Harness.assertTrue(json.util.IsArray(candidateExport.questIDs))
     end
   end)
 
@@ -751,6 +954,23 @@ return function(Harness, sharedRuntime)
     end)
 
     local runtime = sharedRuntime
+    Harness.test("character-scoped world catalog uses shared master task resolution", function()
+      local state = {
+        faction = "Alliance",
+        race = "Human",
+        class = "PALADIN",
+        level = 10,
+      }
+      local result = runtime:get_world_catalog(1, 10, false, false, state)
+      Harness.assertTrue(type(result.eligibleQuestIDs) == "table",
+        "the selected character snapshot reaches the world catalog")
+      local eligible = {}
+      for _, questID in ipairs(result.eligibleQuestIDs) do eligible[questID] = true end
+      Harness.assertTrue(eligible[1498] ~= true,
+        "shared character availability excludes Path of Defense for an Alliance Paladin")
+      Harness.assertTrue(#result.tasks > 0,
+        "shared master quest-task plans still provide future-zone hints")
+    end)
 
     Harness.test("offline Zephras coordinates match the observed live world", function()
       runtime:get_state(service.LoadNamedStates().lvl1human)

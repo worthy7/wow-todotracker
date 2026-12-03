@@ -150,6 +150,7 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
   for _, warning in ipairs(type(extraWarnings) == "table" and extraWarnings or {}) do
     appendWarning(warnings, warning)
   end
+  appendWarning(warnings, snapshot and snapshot.positionWarning)
 
   local snapshotQuests = snapshot and snapshot.quests
   local completedQuests = copyNumericMap(snapshot and snapshot.completedQuests,
@@ -185,7 +186,8 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
   local worldPosition = snapshot and snapshot.worldPosition
   local worldPositionKnown = type(worldPosition) == "table"
     and number(worldPosition.c) and number(worldPosition.x) and number(worldPosition.y)
-  if not positionKnown and not worldPositionKnown and snapshot then
+  if not positionKnown and not worldPositionKnown and snapshot
+    and not snapshot.positionWarning then
     appendWarning(warnings, "Character position is unavailable in the planner state.")
   end
 
@@ -193,7 +195,9 @@ function PlayerStateProvider.FromSnapshot(snapshot, progress, xpState, extraWarn
     level = level,
     faction = snapshot and snapshot.faction or "Unknown",
     class = snapshot and snapshot.class,
+    classMask = snapshot and snapshot.classMask,
     race = snapshot and snapshot.race,
+    raceMask = snapshot and snapshot.raceMask,
     inCombat = snapshot and snapshot.inCombat,
     position = position,
     activeQuests = activeQuests,

@@ -108,7 +108,7 @@ function Rules.CandidatePoint(candidate, label)
   return nil, "The candidate location has not been resolved to a world point."
 end
 
-function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
+function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints, onWork)
   local selected, candidates, seen, detailsByCategory = {}, {}, {}, {}
   local sourceCategories = { "auctionHouse", "farming", "crafting", "vendor" }
   if categories == nil then
@@ -120,14 +120,22 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
   -- no mob drop, vendor, Auction House, crafting, or marker location exists.
   local objectDropKeys, deferredObjectDrops = {}, {}
   local objectDropPoints = itemSources and itemSources.questieObjectDropPoints
-  for _, point in ipairs(type(objectDropPoints) == "table" and objectDropPoints or {}) do
+  local objectDropRows = type(objectDropPoints) == "table" and objectDropPoints or {}
+  for _, point in ipairs(objectDropRows) do
+    if type(onWork) == "function" then
+      onWork("indexing object-drop points")
+    end
     if type(point) == "table" then
       objectDropKeys[tostring(point.c) .. ":" .. tostring(point.x) .. ":"
         .. tostring(point.y)] = true
     end
   end
   local function addCandidates(category, points, objectDrops)
-    for _, candidate in ipairs(type(points) == "table" and points or {}) do
+    local rows = type(points) == "table" and points or {}
+    for _, candidate in ipairs(rows) do
+      if type(onWork) == "function" then
+        onWork("collecting item source candidates")
+      end
       if type(candidate) == "table" and Number(candidate.c)
         and Number(candidate.x) and Number(candidate.y) then
         local key = category .. ":" .. candidate.c .. ":" .. candidate.x .. ":" .. candidate.y
@@ -160,7 +168,11 @@ function Rules.ItemSourceCandidates(itemSources, categories, extraFarmingPoints)
       local details = {}
       local fallbackDetails = itemSources and itemSources.fallbackDetails
         and itemSources.fallbackDetails[category]
-      for _, detail in ipairs(type(fallbackDetails) == "table" and fallbackDetails or {}) do
+      local detailRows = type(fallbackDetails) == "table" and fallbackDetails or {}
+      for _, detail in ipairs(detailRows) do
+        if type(onWork) == "function" then
+          onWork("collecting item source details")
+        end
         details[#details + 1] = detail
       end
       detailsByCategory[category] = details

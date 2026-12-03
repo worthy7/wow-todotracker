@@ -9,6 +9,65 @@ local flightEvents = {
   TAXI_NODE_STATUS_CHANGED = true,
 }
 
+local function applyTaskWorkBreakdown(task, bagItems, learnedOverride)
+  local resolver = ToDo.TaskWorkBreakdown
+  if type(resolver) ~= "table"
+    or type(resolver.ApplyTaskProgress) ~= "function" then
+    return nil, "Task work-breakdown resolution is unavailable."
+  end
+
+  local state = {
+    inventory = { bags = type(bagItems) == "table" and bagItems or {} },
+    progress = {},
+    completedActions = {},
+  }
+  for actionID, completed in pairs(type(task.completedActions) == "table"
+      and task.completedActions or {}) do
+    state.completedActions[actionID] = completed == true
+  end
+  local learned = task.recipeLearned == true
+  if learnedOverride ~= nil then learned = learnedOverride == true end
+  if not learned and tonumber(task.recipeID) then
+    local catalog = ToDo.RecipeCatalog
+    learned = type(catalog) == "table"
+      and type(catalog.IsKnown) == "function"
+      and catalog.IsKnown(task.recipeID) == true
+  end
+  local itemID = tonumber(task.recipeItemID or task.objectiveItemID)
+  local rawItemCount = itemID and type(bagItems) == "table"
+    and (bagItems[itemID] or bagItems[tostring(itemID)])
+  local itemInBags = task.recipeItemInBags == true
+    or tonumber(rawItemCount) ~= nil and tonumber(rawItemCount) > 0
+
+  local function collect(node)
+    if type(node) ~= "table" then return end
+    if node.kind == "quantity" and type(node.progressID) == "string" then
+      state.progress[node.progressID] =
+        tonumber(task.objectiveCurrent) or tonumber(node.current) or 0
+    elseif node.kind == "action" then
+      local actionID = node.actionID
+      if state.completedActions[actionID] == nil then
+        local completed = task.objectiveSatisfied == true
+          and actionID == task.routeKey
+        if actionID == task.recipeAcquisitionRouteKey
+          or ((task.kind == "recipeAcquisition"
+            or task.kind == "recipeBankRetrieve") and actionID == task.routeKey) then
+          completed = itemInBags or learned
+        elseif actionID == task.recipeLearnRouteKey
+          or (task.kind == "recipeLearn" and actionID == task.routeKey) then
+          completed = learned
+        end
+        state.completedActions[actionID] = completed == true
+      end
+    end
+    for _, child in ipairs(type(node.children) == "table" and node.children or {}) do
+      collect(child)
+    end
+  end
+  collect(task.workBreakdown)
+  return resolver.ApplyTaskProgress(task, state)
+end
+
 function Confirmation.ExpectedAction(step)
   if type(step) ~= "table" then return nil end
   if step.preQuestCollectible == true then return nil end
@@ -65,6 +124,17 @@ function Confirmation.BuildPlannedQuestTaskIndex(steps, unmappedGroups,
       index.accepts[questID] = true
     elseif task.kind == "turnin" and questID then
       index.turnIns[questID] = true
+    end
+    for _, alias in ipairs(type(task.parentQuestObjectiveAliases) == "table"
+        and task.parentQuestObjectiveAliases or {}) do
+      local parentQuestID = type(alias) == "table" and tonumber(alias.questID)
+      local parentObjectiveID = type(alias) == "table"
+        and tonumber(alias.objectiveIndex)
+      if parentQuestID then index.quests[parentQuestID] = true end
+      if parentQuestID and parentObjectiveID then
+        index.objectives[parentQuestID] = index.objectives[parentQuestID] or {}
+        index.objectives[parentQuestID][parentObjectiveID] = true
+      end
     end
   end
   local function recordTasks(tasks)
@@ -438,6 +508,17 @@ function Confirmation.ApplyBagItemProgress(
   end
   local updated = type(selectedIndices) == "table" and steps or copyFields(steps)
   local changedCount, thresholdChanged = 0, false
+  local function sameItems(left, right)
+    if left == right then return true end
+    if type(left) ~= "table" or type(right) ~= "table"
+      or #left ~= #right then
+      return false
+    end
+    for itemIndex, item in ipairs(left) do
+      if item ~= right[itemIndex] then return false end
+    end
+    return true
+  end
   local function copyStep(step)
     local copy = {}
     for field, value in pairs(step) do copy[field] = value end
@@ -495,6 +576,114 @@ function Confirmation.ApplyBagItemProgress(
     end
 
     if not craftChainObsolete and type(progressStep) == "table"
+      and (progressStep.kind == "recipeVendorReminder"
+        or progressStep.kind == "recipeLearn"
+        or progressStep.kind == "recipeAcquisition"
+        or progressStep.kind == "recipeBankRetrieve"
+        or progressStep.kind == "recipeUse") then
+      local itemID = tonumber(progressStep.recipeItemID or progressStep.objectiveItemID)
+      local count = itemID and bagCount(itemID)
+      if itemID and count and count >= 0 then
+        local recipeCatalog = ToDo.RecipeCatalog
+        local learned = progressStep.recipeLearned == true
+          or type(recipeCatalog) == "table"
+            and type(recipeCatalog.IsKnown) == "function"
+            and recipeCatalog.IsKnown(progressStep.recipeID) == true
+        local itemInBags = count > 0
+        local itemName = tostring(progressStep.recipeItemName or "recipe item")
+        local recipeName = tostring(progressStep.recipeName or progressStep.questTitle or "recipe")
+        local objectiveText, progressText, objectiveSatisfied, point, points
+        if progressStep.kind == "recipeAcquisition" then
+          objectiveText = "Have " .. itemName .. " in your bags."
+          progressText = itemInBags and "In your bags." or "Find the recipe item."
+          objectiveSatisfied = learned or itemInBags
+          local sourcePoints = progressStep.recipeSourceCandidates
+            or progressStep.itemSourceDisplayCandidates
+            or progressStep.routeCandidates or {}
+          points = (itemInBags or learned) and {} or sourcePoints
+          point = not itemInBags and not learned and sourcePoints[1] or nil
+        elseif progressStep.kind == "recipeBankRetrieve" then
+          objectiveText = "Take " .. itemName .. " out of your bank."
+          progressText = learned and "Recipe learned."
+            or itemInBags and "In your bags."
+            or "Stored in your bank."
+          objectiveSatisfied = learned or itemInBags
+          local sourcePoints = progressStep.recipeSourceCandidates
+            or progressStep.routeCandidates or {}
+          points = (itemInBags or learned) and {} or sourcePoints
+          point = not itemInBags and not learned and sourcePoints[1] or nil
+        elseif progressStep.kind == "recipeUse" then
+          objectiveText = "Use " .. itemName .. " to learn " .. recipeName .. "."
+          progressText = learned and "Recipe learned."
+            or itemInBags and "Use the item from your bags."
+            or "Available after you get the recipe item."
+          objectiveSatisfied = learned
+          points, point = {}, nil
+        elseif progressStep.kind == "recipeLearn" then
+          objectiveText = learned and ("Learned " .. recipeName .. ".")
+            or itemInBags and ("Use " .. itemName .. " from your bags to learn "
+              .. recipeName .. ".")
+            or progressStep.recipeResolution == "bank"
+              and ("Take " .. itemName .. " from your bank and use it to learn "
+                .. recipeName .. ".")
+              or ("Get " .. itemName .. " to learn " .. recipeName .. ".")
+          progressText = learned and "Recipe learned."
+            or itemInBags and "Use the item from your bags."
+            or progressStep.recipeResolution == "bank"
+              and "Take the recipe item from your bank to continue."
+              or "Get the recipe item to continue."
+          objectiveSatisfied = learned
+          local sourcePoints = progressStep.routeCandidates or {}
+          points = (itemInBags or learned) and {} or sourcePoints
+          point = not itemInBags and not learned and sourcePoints[1] or nil
+        else
+          objectiveText = learned and ("Learned " .. recipeName .. ".")
+            or itemInBags and ("Use " .. itemName .. " from your bags to learn " .. recipeName .. ".")
+            or ("Get " .. itemName .. " to learn " .. recipeName .. ".")
+          progressText = learned and "Recipe learned."
+            or itemInBags and "Use the item from your bags."
+            or "Get the recipe item to continue."
+          objectiveSatisfied = learned
+          local vendorPoints = progressStep.vendorRouteCandidates
+            or progressStep.routeCandidates or {}
+          points = (itemInBags or learned) and {} or vendorPoints
+          point = not itemInBags and not learned
+            and (progressStep.vendorPoint or vendorPoints[1]) or nil
+        end
+        if progressStep.objectiveCurrent ~= count
+          or progressStep.objectiveCurrentKnown ~= true
+          or progressStep.inventoryCurrent ~= count
+          or progressStep.recipeItemInBags ~= itemInBags
+          or progressStep.recipeUseLocked
+            ~= (progressStep.kind == "recipeUse" and not itemInBags and not learned)
+          or progressStep.recipeLearned ~= learned
+          or progressStep.objectiveSatisfied ~= objectiveSatisfied
+          or progressStep.objectiveText ~= objectiveText
+          or progressStep.progressText ~= progressText
+          or progressStep.point ~= point
+          or not sameItems(progressStep.routeCandidates, points)
+          or not sameItems(progressStep.points, points) then
+          if replacement == step then replacement = copyStep(progressStep) end
+          replacement.objectiveCurrent = count
+          replacement.objectiveCurrentKnown = true
+          replacement.inventoryCurrent = count
+          replacement.recipeItemInBags = itemInBags
+          replacement.recipeUseLocked = progressStep.kind == "recipeUse"
+            and not itemInBags and not learned or false
+          replacement.recipeLearned = learned
+          replacement.objectiveSatisfied = objectiveSatisfied
+          replacement.objectiveText = objectiveText
+          replacement.progressText = progressText
+          replacement.point = point
+          replacement.points = points
+          replacement.routeCandidates = points
+          changed = true
+          if (progressStep.objectiveSatisfied == true) ~= objectiveSatisfied then
+            thresholdChanged = true
+          end
+        end
+      end
+    elseif not craftChainObsolete and type(progressStep) == "table"
       and progressStep.kind == "availableQuest"
       and type(progressStep.precollectItemRequirements) == "table" then
       local requirements, requirementsChanged = {}, false
@@ -557,6 +746,18 @@ function Confirmation.ApplyBagItemProgress(
         end
       end
     end
+    if type(replacement) == "table"
+      and type(replacement.workBreakdown) == "table"
+      and (changed or type(step.workBreakdownProgress) ~= "table") then
+      local resolved, progressError =
+        applyTaskWorkBreakdown(replacement, bagItems)
+      if not resolved then error(progressError, 0) end
+      if step.objectiveSatisfied ~= resolved.objectiveSatisfied then
+        thresholdChanged = true
+      end
+      if not changed then changed = true end
+      replacement = resolved
+    end
     if changed then changedCount = changedCount + 1 end
     if replacement ~= step then
       if type(selectedIndices) == "table" then
@@ -571,6 +772,71 @@ function Confirmation.ApplyBagItemProgress(
   return updated, changedCount, thresholdChanged
 end
 
+function Confirmation.ApplyRecipeLearned(steps, recipeID)
+  if type(steps) ~= "table" then return steps, 0 end
+  recipeID = tonumber(recipeID)
+  if not recipeID then return steps, 0 end
+  local changedCount = 0
+  for _, step in ipairs(steps) do
+    if type(step) == "table"
+      and (step.kind == "recipeVendorReminder"
+        or step.kind == "recipeLearn"
+        or step.kind == "recipeAcquisition"
+        or step.kind == "recipeBankRetrieve"
+        or step.kind == "recipeUse")
+      and tonumber(step.recipeID) == recipeID then
+      local recipeName = tostring(step.recipeName or step.questTitle or "recipe")
+      local replacement = {}
+      for field, value in pairs(step) do replacement[field] = value end
+      replacement.recipeLearned = true
+      replacement.objectiveSatisfied = true
+      if step.kind == "recipeAcquisition" then
+        replacement.objectiveText = "Have "
+          .. tostring(step.recipeItemName or "the recipe item") .. " in your bags."
+      elseif step.kind == "recipeBankRetrieve" then
+        replacement.objectiveText = "Take "
+          .. tostring(step.recipeItemName or "the recipe item")
+          .. " out of your bank."
+      elseif step.kind == "recipeUse" then
+        replacement.objectiveText = "Use "
+          .. tostring(step.recipeItemName or "the recipe item")
+          .. " to learn " .. recipeName .. "."
+      elseif step.kind == "recipeLearn" then
+        replacement.objectiveText = "Learned " .. recipeName .. "."
+      else
+        replacement.objectiveText = "Learned " .. recipeName .. "."
+      end
+      replacement.progressText = "Recipe learned."
+      replacement.point = nil
+      replacement.points = {}
+      replacement.routeCandidates = {}
+      replacement.recipeLearned = true
+      replacement.recipeItemInBags = step.recipeItemInBags == true
+        or step.kind == "recipeAcquisition"
+      replacement.recipeUseLocked = false
+      if type(replacement.workBreakdown) == "table" then
+        local resolved, progressError =
+          applyTaskWorkBreakdown(replacement, {}, true)
+        if not resolved then error(progressError, 0) end
+        replacement = resolved
+      end
+      local changed = step.recipeLearned ~= true
+        or step.objectiveSatisfied ~= true
+        or step.objectiveText ~= replacement.objectiveText
+        or step.progressText ~= replacement.progressText
+        or step.point ~= nil
+        or type(step.routeCandidates) ~= "table"
+        or #step.routeCandidates > 0
+        or type(step.points) ~= "table" or #step.points > 0
+      if changed then
+        replaceFields(step, replacement)
+        changedCount = changedCount + 1
+      end
+    end
+  end
+  return steps, changedCount
+end
+
 function Confirmation.ApplyQuestProgressToPlannerInputs(snapshot, diff, questLog, routeSteps)
   local context = type(snapshot) == "table" and snapshot.planningContext
   local state = type(context) == "table" and context.goalState
@@ -578,7 +844,7 @@ function Confirmation.ApplyQuestProgressToPlannerInputs(snapshot, diff, questLog
     or type(diff.quests) ~= "table" or type(questLog) ~= "table" then
     return nil, "quest progress state is unavailable."
   end
-  local changes, completed, changedQuests = {}, {}, {}
+  local changes, completed, changedQuests, removedObjectives = {}, {}, {}, {}
   for questID, change in pairs(diff.quests) do
     local id = tonumber(questID)
     local current = type(change) == "table" and change.current
@@ -593,9 +859,8 @@ function Confirmation.ApplyQuestProgressToPlannerInputs(snapshot, diff, questLog
   end
   for _, change in ipairs(diff.objectives or {}) do
     local questID, objectiveID = tonumber(change.questID), tonumber(change.objectiveID)
-    local previous, current = change.previous, change.current
-    if not questID or not objectiveID or type(previous) ~= "table"
-      or type(current) ~= "table" or previous.type ~= current.type then
+    local current = change.current
+    if not questID or not objectiveID then
       return nil, "a changed objective could not be reconciled."
     end
     local quest = questLog[questID]
@@ -604,8 +869,15 @@ function Confirmation.ApplyQuestProgressToPlannerInputs(snapshot, diff, questLog
     end
     changedQuests[questID] = true
     if quest.complete then completed[questID] = true end
-    changes[questID] = changes[questID] or {}
-    changes[questID][objectiveID] = current
+    if type(current) == "table" then
+      changes[questID] = changes[questID] or {}
+      changes[questID][objectiveID] = current
+    elseif current == nil then
+      removedObjectives[questID] = removedObjectives[questID] or {}
+      removedObjectives[questID][objectiveID] = true
+    else
+      return nil, "the changed objective data is invalid."
+    end
   end
   local removedKeys, reservedByKey = {}, {}
   for _, step in ipairs(type(routeSteps) == "table" and routeSteps or {}) do
@@ -632,7 +904,10 @@ function Confirmation.ApplyQuestProgressToPlannerInputs(snapshot, diff, questLog
       local required = type(change) == "table" and tonumber(change.numRequired)
       local awaitingReservedItems = task.inventoryRequired
         and (tonumber(task.inventoryCurrent) or 0) < task.inventoryRequired
+      local objectiveRemoved = removedObjectives[questID]
+        and removedObjectives[questID][objectiveID] == true
       if task.kind == "objective" and not awaitingReservedItems and (completed[questID]
+        or objectiveRemoved
         or type(change) == "table" and (change.finished == true
           or current and required and required > 0 and current >= required)) then
         if type(task.routeKey) == "string" then removedKeys[task.routeKey] = true end

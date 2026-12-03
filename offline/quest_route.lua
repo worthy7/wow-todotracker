@@ -4,9 +4,32 @@ local addonDir = offlineDir:match("^(.*)\\[^\\]+$") or "."
 local service = dofile(offlineDir .. "\\planner_service.lua")
 local json = require("json")
 local jsonOutput = dofile(offlineDir .. "\\json_output.lua")
-local profileID = "northshire-human-quest-level-travel-v1"
-local jobPath = offlineDir .. "\\quest_route_job.json"
-local stopPath = offlineDir .. "\\quest_route.stop"
+local profileName = arg and arg[2]
+local profiles = {
+  default = {
+    id = "northshire-human-quest-level-travel-v1",
+    job = "quest_route_job.json",
+    stop = "quest_route.stop",
+  },
+  ["human-starter-1-5"] = {
+    id = "human-starter-1-5-v1",
+    job = "human_starter_1_5_job.json",
+    stop = "human_starter_1_5.stop",
+    bakedID = "human-starter-1-5",
+    bakedName = "Human starter (levels 1-5)",
+    targetLevel = 5,
+  },
+}
+local selectedProfile = profileName and profiles[profileName]
+  or (not profileName and profiles.default)
+if profileName and not selectedProfile then
+  error("Unknown quest-route profile: " .. tostring(profileName)
+    .. ". Use human-starter-1-5 or omit the profile.", 0)
+end
+local profileID = selectedProfile.id
+local jobPath = offlineDir .. "\\" .. selectedProfile.job
+local stopPath = offlineDir .. "\\" .. selectedProfile.stop
+local isHumanStarterProfile = selectedProfile.targetLevel == 5
 
 local function fail(message)
   error(message, 0)
@@ -98,10 +121,14 @@ local function removeFileIfPresent(path)
 end
 
 local function newSettings()
-  return {
+  local settings = {
     offlineQuestPlanProfile = profileID,
-    planTarget = { mode = "allTasks", level = 1 },
-    constraints = { planningHorizonLevels = 60 },
+    planTarget = isHumanStarterProfile
+      and { mode = "reachLevel", level = selectedProfile.targetLevel }
+      or { mode = "allTasks", level = 1 },
+    constraints = {
+      planningHorizonLevels = isHumanStarterProfile and 4 or 60,
+    },
     includeDungeons = true,
     goalFilters = {
       quests = true,
@@ -114,6 +141,15 @@ local function newSettings()
       classSkills = false,
     },
   }
+  if isHumanStarterProfile then
+    settings.routeQuestItemSources = {
+      auctionHouse = true,
+      farming = true,
+      crafting = false,
+      vendor = true,
+    }
+  end
+  return settings
 end
 
 local function freshStateExport()
@@ -138,7 +174,13 @@ local function freshStateExport()
   state.level = 1
   state.faction = "Alliance"
   state.race = "Human"
-  state.class = "Hunter"
+  if isHumanStarterProfile then
+    state.class = nil
+    state.classMask = 0
+    state.raceMask = 1
+  else
+    state.class = "Hunter"
+  end
   state.inCombat = false
   state.mapPosition = nil
   state.worldPosition = {
@@ -260,7 +302,11 @@ local function newJob()
     assumptions = {
       startLocation = "Northshire, Elwynn Forest (lvl1human fixture coordinates)",
       race = "Human",
-      class = "Hunter",
+      class = isHumanStarterProfile
+        and "Generic; all class-gated quests excluded"
+        or "Hunter",
+      targetLevel = selectedProfile.targetLevel,
+      classGatedQuestsExcluded = isHumanStarterProfile,
       allQuestLevelTiers = true,
       scalingQuestLevels = "Questie -1 levels follow simulated player level, bounded by requiredLevel",
       unknownQuestLevels = "deferred until all known quest-level tiers are complete",
@@ -270,6 +316,9 @@ local function newJob()
       flightPathUnlockDetoursOmitted = true,
       flightPathCharacterStateUnchanged = true,
       classSkillsExcluded = true,
+      professionsAndCraftingExcluded = isHumanStarterProfile,
+      maxExpectedFarmingKillsWithVendorOrAuctionHouseAlternative =
+        isHumanStarterProfile and 50 or nil,
     },
     best = saved and saved.best or nil,
   }
@@ -371,7 +420,8 @@ local function run()
       fail("The validated saved route does not match the persisted best-route steps.")
     end
     if job.best and tonumber(job.best.costSeconds)
-      and cost >= job.best.costSeconds and not hydratingSavedRoute then
+      and cost >= job.best.costSeconds and not hydratingSavedRoute
+      and not event.initialIncumbent then
       return
     end
     local totalXP = 0
@@ -394,6 +444,8 @@ local function run()
     job.expandedStates = event.expandedStates
     job.progress = hydratingSavedRoute
       and "Recorded projected player XP at every saved route step."
+      or event.initialIncumbent
+      and "Revalidated the saved route for the current search."
       or "Saved an improved travel-only route."
     persist(job)
     io.write(string.format("Improved route: %d stops, %.1f travel seconds, at %s expansions.\n",
@@ -487,12 +539,59 @@ local function run()
   end
 end
 
+local function exportBakedOrder()
+  if not isHumanStarterProfile then
+    fail("Baked-order export is only available for the human-starter-1-5 profile.")
+  end
+  local job = readJob()
+  local steps = job and job.best and job.best.steps
+  if type(steps) ~= "table" or #steps == 0 then
+    fail("No completed best route is available to export.")
+  end
+  local routeKeys, reachedTarget = {}, false
+  for index, step in ipairs(steps) do
+    if type(step.routeKey) ~= "string" or step.routeKey == "" then
+      fail("Best route step " .. tostring(index) .. " has no task ID.")
+    end
+    routeKeys[#routeKeys + 1] = step.routeKey
+    local levelAfter = tonumber(step.playerLevelAfter)
+    if levelAfter and levelAfter >= selectedProfile.targetLevel then
+      reachedTarget = true
+      break
+    end
+  end
+  if not reachedTarget then
+    fail("The best route does not contain an XP trace reaching level "
+      .. tostring(selectedProfile.targetLevel) .. ".")
+  end
+  local namespace = {}
+  local settingsChunk, settingsError =
+    loadfile(addonDir .. "\\core\\RouteSettings.lua")
+  if not settingsChunk then
+    fail("Could not load baked-order validation: " .. tostring(settingsError))
+  end
+  settingsChunk("ToDoTracker", namespace)
+  local encoded, encodeError =
+    namespace.RouteSettings.EncodeTaskOrderProfile({
+      id = selectedProfile.bakedID,
+      name = selectedProfile.bakedName,
+      routeKeys = routeKeys,
+    })
+  if not encoded then fail("Could not encode baked order: " .. tostring(encodeError)) end
+  local outputPath = offlineDir .. "\\human_starter_1_5_order.txt"
+  writeFileAtomically(outputPath, encoded .. "\n")
+  io.write(string.format(
+    "Exported %d task IDs through level %d to %s\n",
+    #routeKeys, selectedProfile.targetLevel, outputPath))
+end
+
 local function status()
   local job = readJob()
   if not job then
     io.write("No saved quest-route job. Run `lua offline\\quest_route.lua run` to start one.\n")
     return
   end
+
   io.write("Profile: ", tostring(job.profile), "\n")
   io.write("Status: ", tostring(job.status), "\n")
   io.write("Progress: ", tostring(job.progress), "\n")
@@ -538,11 +637,13 @@ local commands = {
   status = status,
   stop = requestStop,
   reset = reset,
+  export = exportBakedOrder,
 }
 local command = arg and arg[1] or "run"
 if command == "--help" or command == "-h" then
-  io.write("Usage: lua offline\\quest_route.lua [run|resume|status|stop|reset]\n")
+  io.write("Usage: lua offline\\quest_route.lua [run|resume|status|stop|reset|export] [human-starter-1-5]\n")
   io.write("The default command resumes the saved incumbent or creates a fresh Human Hunter Northshire job.\n")
+  io.write("The human-starter-1-5 profile builds and exports a generic Human level-1-to-5 order.\n")
   os.exit(0)
 end
 if not commands[command] then

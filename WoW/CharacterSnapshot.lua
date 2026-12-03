@@ -80,12 +80,19 @@ function Snapshot.Capture(game, readers)
   if not factionOK or type(faction) ~= "string" then
     return nil, "Could not read the character faction: " .. tostring(faction)
   end
-  if type(readers.worldPosition) ~= "function" then
-    return nil, "ToDo Tracker's player-position API is unavailable."
-  end
-  local positionOK, position = pcall(readers.worldPosition)
-  if not positionOK or not HasWorldPoint(position) then
-    return nil, "Could not read a routeable player position: " .. tostring(position)
+  local position, positionWarning
+  if type(readers) == "table" and type(readers.worldPosition) == "function" then
+    local positionOK, result, reason = pcall(readers.worldPosition)
+    if positionOK and HasWorldPoint(result) then
+      position = result
+    elseif positionOK then
+      positionWarning = tostring(reason or "Could not read a routeable player position.")
+    else
+      positionWarning = "Could not read a routeable player position: "
+        .. tostring(result)
+    end
+  else
+    positionWarning = "ToDo Tracker's player-position API is unavailable."
   end
 
   local quests, questLogReason = readers.questLog(game)
@@ -129,9 +136,10 @@ function Snapshot.Capture(game, readers)
     level = level,
     faction = faction,
     mapPosition = mapPosition,
-    worldPosition = {
+    worldPosition = position and {
       c = position.c, x = position.x, y = position.y, zone = zone,
-    },
+    } or nil,
+    positionWarning = positionWarning,
     quests = {},
     completedQuests = {},
     questObjectives = {},
@@ -201,7 +209,6 @@ function Snapshot.Capture(game, readers)
   local recipes = readers.recipes and readers.recipes()
   if type(recipes) == "table" then
     state.knownRecipes = recipes.knownRecipes
-    state.recipeCatalog = recipes.recipeCatalog
     state.professions = recipes.professions
   end
   return state

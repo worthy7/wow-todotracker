@@ -50,6 +50,8 @@ core\MasterDataCatalog.lua
 core\TaskGoalCatalog.lua
 core\TaskGoalReconciler.lua
 core\QuestObjectiveRules.lua
+core\TaskLocation.lua
+core\TaskWorkBreakdown.lua
 core\TaskDiscovery.lua
 core\QuestStopCollector.lua
 core\RouteInputs.lua

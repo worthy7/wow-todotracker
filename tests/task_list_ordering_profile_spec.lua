@@ -100,6 +100,22 @@ return function(Harness, ToDo, testStates, stateName)
         "the named state produced no Task List source tasks")
       Harness.assertTrue(type(orderedTasks) == "table",
         "the named state did not publish its ordered task list")
+      if stateName == "97536" then
+        local snapshot = ToDo.RoutePlannerInputSnapshot.Get()
+        local context = type(snapshot) == "table" and snapshot.planningContext
+        local foundObjective = false
+        for _, row in ipairs(type(context) == "table"
+            and context.unmappedRows or {}) do
+          local task = type(row) == "table" and row.task
+          if type(task) == "table" and task.questID == 97536
+            and task.kind == "objective" then
+            foundObjective = true
+            break
+          end
+        end
+        Harness.assertTrue(foundObjective,
+          "the active quest's unmapped objective remains in the loaded Task List snapshot")
+      end
       Harness.assertNotNil(orderingStartedAt,
         "the ordering start diagnostic was not emitted")
       Harness.assertNotNil(orderingCompletedAt,

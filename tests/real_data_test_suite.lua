@@ -389,6 +389,69 @@ Harness = setmetatable({
     end)
   end,
 }, { __index = Harness })
+Harness.test(
+  "Real quest data: lvl50 excludes quest 420 blocked by a completed exclusive prerequisite",
+  function()
+    local player = testStates.load_state("lvl50")
+    local state = player.plannerState
+    local provider = ToDo.QuestAvailability.FromPorts()
+    local quest = provider:GetQuest(420)
+    local prerequisite = provider:GetQuest(282)
+    local hasCompletedExclusivePrerequisite = false
+
+    Harness.assertTrue(state.completedQuests[287], "lvl50 must include completed quest 287")
+    Harness.assertEqual(282, tonumber(quest.preQuestSingle[1]))
+    for _, exclusiveQuestID in ipairs(prerequisite.exclusiveTo or {}) do
+      if tonumber(exclusiveQuestID) == 287 then
+        hasCompletedExclusivePrerequisite = true
+        break
+      end
+    end
+    Harness.assertTrue(hasCompletedExclusivePrerequisite,
+      "quest 282 must be exclusive with completed quest 287")
+
+    local potential = provider:EvaluatePotential(state)
+    Harness.assertFalse(potential.potential[420],
+      "quest 420 cannot be future when its only prerequisite is locked out")
+  end
+)
+Harness.test(
+  "Real quest data: lvl50 excludes breadcrumb quest 469 after its target is completed",
+  function()
+    local state = testStates.load_state("lvl50").plannerState
+    local identityOK, identityError =
+      ToDo.GoalQuestDiscovery.IdentityMasks(state, nil, libQuestieDB)
+    Harness.assertTrue(identityOK, identityError)
+    local targetID = tonumber(libQuestieDB.Quest.Get(469, "breadcrumbForQuestId"))
+    local provider = ToDo.QuestAvailability.FromPorts()
+
+    Harness.assertEqual(484, targetID)
+    Harness.assertTrue(state.completedQuests[targetID],
+      "lvl50 must include completed breadcrumb target 484")
+
+    local quest = provider:GetQuest(469)
+    Harness.assertEqual(targetID, tonumber(quest.breadcrumbForQuestId))
+    local availability = provider:Evaluate(state)
+    Harness.assertFalse(availability.available[469],
+      "a completed breadcrumb target makes quest 469 unavailable")
+    Harness.assertEqual("breadcrumb_target", availability.excluded[469])
+    local potential = provider:EvaluatePotential(state)
+    Harness.assertFalse(potential.potential[469],
+      "an unavailable breadcrumb must not remain a future candidate")
+    Harness.assertEqual("breadcrumb_target", potential.excluded[469])
+    local stateInputs = {}
+    for _, questID in ipairs(provider:StateInputIDs(469)) do stateInputs[questID] = true end
+    Harness.assertTrue(stateInputs[targetID],
+      "completing the breadcrumb target must invalidate quest 469 eligibility")
+
+    local goals, goalError = ToDo.TaskGoalCatalog.GetQuestGoals(provider, state)
+    Harness.assertTrue(type(goals) == "table", goalError)
+    for _, goal in ipairs(goals) do
+      Harness.assertFalse(tonumber(goal.questID) == 469,
+        "unavailable breadcrumb quest 469 must not enter the Task Explorer catalog")
+    end
+  end
+)
 local profileStateName = rawget(_G, "TASK_LIST_PROFILE_STATE")
 if type(profileStateName) == "string" and profileStateName ~= "" then
   dofile(TESTS_DIR .. "\\task_list_ordering_profile_spec.lua")(
@@ -690,7 +753,7 @@ Harness.test("Real quest data: Quest 1175 uses objective-text kill counts for XP
   if not ok then error(testError, 0) end
 end)
 
-Harness.test("Real quest data: quest-only drops are not bought or precollected", function()
+Harness.test("Real quest data: quest-only drops stay gated and object items can be precollected", function()
   local Sources = ToDo.QuestieSources
   -- Quest 719's Ryedol's Lucky Pick (4616) only drops while the quest is
   -- active; QuestieDB marks it MULTI_DROP. Shadow Hunter Knife (5040) is a
@@ -706,23 +769,36 @@ Harness.test("Real quest data: quest-only drops are not bought or precollected",
   -- can still be gathered before the quest.
   Harness.assertTrue(Sources.ItemObjectiveSources(wow, 3703, nil, {}).precollectable)
   Harness.assertTrue(Sources.ItemObjectiveSources(wow, 2845, nil, {}).precollectable)
-  -- Object-only loot QuestieDB lists as consumables: quest 2438's Emerald
-  -- Dreamcatcher (8048), Kodo Bone (13703), and misc Bloodcap (22434).
-  for _, itemID in ipairs({ 8048, 13703, 22434 }) do
+  -- Known non-quest items from objects can be collected before acceptance,
+  -- including ordinary misc items whose source is object-only.
+  for _, itemID in ipairs({ 8048, 13703, 22434, 203754, 220347 }) do
     local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
     Harness.assertEqual(0, #sources.auctionHousePoints, tostring(itemID))
-    Harness.assertFalse(sources.precollectable, tostring(itemID))
+    Harness.assertTrue(sources.precollectable, tostring(itemID))
   end
-  -- Object-only loot is not precollected or bought, regardless of item type.
-  local objectLoot = Sources.ItemObjectiveSources(wow, 203754, nil, { "auctionHouse" })
-  Harness.assertEqual(0, #objectLoot.auctionHousePoints)
-  Harness.assertFalse(objectLoot.precollectable)
   -- These ordinary items, including Lesser Troll's Blood Elixir (3388), use
   -- the deterministic Auction House fallback without live item metadata.
   for _, itemID in ipairs({ 3388, 4611, 2589, 6037 }) do
     local sources = Sources.ItemObjectiveSources(wow, itemID, nil, { "auctionHouse" })
     Harness.assertTrue(#sources.auctionHousePoints > 0, tostring(itemID))
   end
+end)
+
+Harness.test("Real quest data: Questie indexes vendor plans by recipe name", function()
+  local database, databaseError = ToDo.QuestieData.Database()
+  Harness.assertTrue(type(database) == "table", tostring(databaseError))
+  local items, itemError = database:GetVendorRecipeItems()
+  Harness.assertTrue(type(items) == "table", tostring(itemError))
+  local plan
+  for _, item in ipairs(items) do
+    if item.itemID == 12164 then plan = item; break end
+  end
+  Harness.assertTrue(type(plan) == "table", "Questie should expose vendor plan 12164")
+  Harness.assertTrue(type(plan.name) == "string" and plan.name:match(": .+") ~= nil,
+    "Questie should provide the recipe item's prefixed name")
+  local itemData = database:GetItem(12164)
+  Harness.assertTrue(type(itemData) == "table" and type(itemData.vendors) == "table")
+  Harness.assertTrue(#itemData.vendors > 0, "Questie should expose plan vendors")
 end)
 
 Harness.test("Real quest data: legacy item sources migrate to routing and display preferences", function()
@@ -814,7 +890,7 @@ Harness.test("Real quest data: legacy item sources migrate to routing and displa
   if not ok then error(testError, 0) end
 end)
 
-Harness.test("Real quest data: accepting quest 94316 routes its item through QuestieDB data", function()
+Harness.test("Real quest data: accepting quest 94316 does not collect tasks during gameplay", function()
   local questID, itemID = 94316, 264116
   local starterData = libQuestieDB.Quest.Get(questID, "startedBy")
   local startedByItem = false
@@ -853,12 +929,7 @@ Harness.test("Real quest data: accepting quest 94316 routes its item through Que
   local previousEventCount = #wow.eventHistory
   local originalGetQuestTaskData = ToDo.MasterDataCatalog.GetQuestTaskData
   local originalReconcileQuest = ToDo.RouteActionIntegration.ReconcileQuest
-  local originalAppendUnplannedQuestTasks =
-    ToDo.RouteActionIntegration.AppendUnplannedQuestTasks
-  local originalDiagnostic = ToDo.LogDiagnostic
-  local diagnostics = {}
   local requestedQuestIDs = {}
-  local reconciliationUnmappedRows = {}
   local eventReconciliation
   local questLogIndex
   for index, activeQuestID in ipairs(questIDs) do
@@ -881,10 +952,6 @@ Harness.test("Real quest data: accepting quest 94316 routes its item through Que
       requestedQuestIDs[#requestedQuestIDs + 1] = tonumber(requestedQuestID)
       return originalGetQuestTaskData(requestedQuestID, ...)
     end
-    ToDo.LogDiagnostic = function(source, message)
-      diagnostics[#diagnostics + 1] = tostring(source) .. ": " .. tostring(message)
-      return true
-    end
     ToDo.RouteActionIntegration.ReconcileQuest = function(event, ...)
       local handled, needsRefresh, summary = originalReconcileQuest(event, ...)
       if event == "QUEST_ACCEPTED" then
@@ -896,10 +963,6 @@ Harness.test("Real quest data: accepting quest 94316 routes its item through Que
       end
       return handled, needsRefresh, summary
     end
-    ToDo.RouteActionIntegration.AppendUnplannedQuestTasks = function(stops, unmappedRows)
-      reconciliationUnmappedRows = unmappedRows or {}
-      return originalAppendUnplannedQuestTasks(stops, unmappedRows)
-    end
 
     questTitles[questID] = libQuestieDB.Quest.Get(questID, "name")
     objectivesByQuest[questID] = objectiveRows
@@ -908,56 +971,17 @@ Harness.test("Real quest data: accepting quest 94316 routes its item through Que
     Harness.assertTrue(acceptedEventObserved, "FakeWoW emitted QUEST_ACCEPTED")
 
     Harness.assertNotNil(eventReconciliation, "the addon reconciled the emitted event")
-    Harness.assertTrue(eventReconciliation.handled)
     Harness.assertFalse(eventReconciliation.needsRefresh)
     local summary = eventReconciliation.summary
-    Harness.assertEqual(1, #summary.questIDs)
-    Harness.assertEqual(questID, summary.questIDs[1])
-    local itemObjectiveUnmapped, handInBlockedByObjective = false, false
-    for _, row in ipairs(reconciliationUnmappedRows) do
-      if tostring(row.title):find("Potion of Demonslaying", 1, true)
-        and tostring(row.reason):find("no route coordinates for this objective", 1, true) then
-        itemObjectiveUnmapped = true
-      end
-      if tostring(row.reason):find("at least one unfinished objective has no routeable task", 1, true) then
-        handInBlockedByObjective = true
-      end
-    end
-    Harness.assertFalse(itemObjectiveUnmapped,
-      "the static Auction House fallback routes the item objective")
-    Harness.assertFalse(handInBlockedByObjective,
-      "the route no longer blocks the hand-in on a missing item location")
-    local itemTask, handInTask
-    for _, task in ipairs(summary.tasks) do
-      if task.questID == questID and task.kind == "objective"
-        and task.itemSourceCategory then
-        itemTask = task
-      elseif task.questID == questID and task.kind == "turnin" then
-        handInTask = task
-      end
-    end
-    Harness.assertNotNil(itemTask, "the known item objective is mapped to a permitted source")
-    Harness.assertNotNil(itemTask.point, "the known item objective has a selected location")
-    Harness.assertNotNil(handInTask, "the quest retains its future hand-in task")
-    local matchesQuestObjective = false
-    for _, goal in ipairs(plan.goals or {}) do
-      if goal.kind == "item" and tonumber(goal.id) == itemTask.objectiveItemID then
-        matchesQuestObjective = true
-      end
-    end
-    Harness.assertTrue(matchesQuestObjective,
-      "the mapped item is an objective of the accepted quest")
-    Harness.assertTrue(#requestedQuestIDs > 0)
-    for _, requestedQuestID in ipairs(requestedQuestIDs) do
-      Harness.assertEqual(questID, requestedQuestID,
-        "acceptance resolution does not request unrelated quest plans")
-    end
+    Harness.assertNotNil(summary)
+    Harness.assertEqual(0, #summary.tasks,
+      "an unplanned acceptance is reported without adding new task data")
+    Harness.assertEqual(0, #requestedQuestIDs,
+      "acceptance must not query Questie task data")
   end)
 
   ToDo.MasterDataCatalog.GetQuestTaskData = originalGetQuestTaskData
   ToDo.RouteActionIntegration.ReconcileQuest = originalReconcileQuest
-  ToDo.RouteActionIntegration.AppendUnplannedQuestTasks = originalAppendUnplannedQuestTasks
-  ToDo.LogDiagnostic = originalDiagnostic
   wow:Off("QUEST_ACCEPTED", acceptListener)
   for index = #questIDs, 1, -1 do
     if questIDs[index] == questID then table.remove(questIDs, index) end

@@ -15,7 +15,8 @@ for index = 1, #BASE64_ALPHABET do
 end
 
 local STATE_FIELDS = {
-  "level", "faction", "class", "race", "inCombat", "mapPosition", "worldPosition",
+  "level", "faction", "class", "classMask", "race", "raceMask", "inCombat",
+  "mapPosition", "worldPosition",
   "quests", "completedQuests", "questObjectives", "questReadyToTurnIn",
   "bags", "bank", "knownFlightPaths", "flightPathStatuses",
   "skills", "knownSpells", "knownRecipes", "recipeCatalog", "professions", "professionSlots",
@@ -157,6 +158,14 @@ local function projectState(source)
   end
   if state.class ~= nil and type(state.class) ~= "string" then
     error("FakeWoW state class must be a string", 0)
+  end
+  if state.classMask ~= nil and (not finiteNumber(state.classMask)
+    or state.classMask < 0 or state.classMask ~= math.floor(state.classMask)) then
+    error("FakeWoW state classMask must be a nonnegative integer", 0)
+  end
+  if state.raceMask ~= nil and (not finiteNumber(state.raceMask)
+    or state.raceMask < 0 or state.raceMask ~= math.floor(state.raceMask)) then
+    error("FakeWoW state raceMask must be a nonnegative integer", 0)
   end
   if state.race ~= nil and type(state.race) ~= "string" then
     error("FakeWoW state race must be a string", 0)

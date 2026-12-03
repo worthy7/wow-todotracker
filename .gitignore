@@ -1,3 +1,6 @@
 offline/quest_route_job.json
 offline/quest_route_job.json.tmp
 offline/quest_route.stop
+offline/ortools_rolling_route_job.json
+offline/ortools_rolling_route_job.json.tmp
+offline/ortools_rolling_route_job.json.stop

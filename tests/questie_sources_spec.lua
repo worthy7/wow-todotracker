@@ -150,6 +150,85 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
     }
   end
 
+  Harness.test("Questie event NPC availability excludes only dynamic blacklist additions", function()
+    local context = makeContext()
+    local originalQuestie = context.ToDo.Ports.Get("questie")
+    local modules = {
+      QuestieCorrections = {
+        questNPCBlacklist = {
+          [13420] = true,
+          [13429] = true,
+          [13432] = false,
+          ["13435"] = true,
+          [8001] = true,
+        },
+      },
+      QuestieNPCBlacklist = {
+        Load = function()
+          return {
+            [13429] = true,
+            [8001] = true,
+          }
+        end,
+      },
+    }
+    context.ToDo.Ports.Set("questie", {
+      ImportModule = function(_, name) return modules[name] end,
+    })
+    local unavailable, err = context.sources.EventUnavailableNPCs()
+    context.ToDo.Ports.Set("questie", originalQuestie)
+
+    Harness.assertNil(err)
+    Harness.assertTrue(unavailable[13420])
+    Harness.assertTrue(unavailable[13435])
+    Harness.assertNil(unavailable[13429],
+      "static Questie exclusions are not treated as event exclusions")
+    Harness.assertNil(unavailable[8001],
+      "a baseline exclusion remains separate from dynamic event state")
+    Harness.assertNil(unavailable[13432],
+      "a false runtime entry is not unavailable")
+  end)
+
+  Harness.test("Questie vendor source points retain their NPC identity", function()
+    local context = makeContext()
+    local getNPC = context.questieDB.Npc.GetAll
+    context.questieDB.Npc.GetAll = function(id, fields)
+      if tonumber(id) == 302 then
+        return {
+          "Mage Trainer",
+          "Mage Trainer",
+          "AH",
+          16,
+          { [100] = { { 50, 50 } } },
+        }
+      end
+      return getNPC(id, fields)
+    end
+    context.questieDB.Item.GetAll = function(id, fields)
+      local result = {}
+      for index, field in ipairs(fields) do
+        if field == "name" then result[index] = "Item " .. id
+        elseif field == "npcDrops" then result[index] = {}
+        elseif field == "objectDrops" then result[index] = {}
+        elseif field == "vendors" then result[index] = { 301, 302 }
+        elseif field == "class" then result[index] = 15
+        elseif field == "flags" then result[index] = 0 end
+      end
+      return result
+    end
+    local sources = context.sources.ItemObjectiveSources(
+      context.api, 6011, nil, { "vendor" })
+
+    Harness.assertEqual(2, #sources.vendorPoints,
+      "co-located vendors must not lose identity during point deduplication")
+    local vendorIDs = {}
+    for _, point in ipairs(sources.vendorPoints) do
+      vendorIDs[point.vendorNPCID] = true
+    end
+    Harness.assertTrue(vendorIDs[301])
+    Harness.assertTrue(vendorIDs[302])
+  end)
+
   Harness.test("fake client exposes saved profession skill levels", function()
     local context = makeContext()
     local previousGame = context.ToDo.Ports.Get("wow")
@@ -318,6 +397,33 @@ return function(Harness, fixtures, ToDo, loadAddonChunk, portNames)
         sources.questieMobDropPoints[1].locationEntityType)
       Harness.assertEqual("QuestieDB",
         sources.questieMobDropPoints[1].locationSource)
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "object-only non-quest items are precollectable but quest items are not",
+    callback = function()
+      local context = makeContext()
+      context.questieDB.Enum.itemClasses = { QUEST = 12 }
+      context.questieDB.Item.GetAll = function(itemID, fields)
+        local values = {}
+        for index, field in ipairs(fields) do
+          if field == "class" then values[index] = itemID == 6011 and 15 or 12
+          elseif field == "flags" then values[index] = 0
+          elseif field == "objectDrops" then values[index] = { 901 } end
+        end
+        return values
+      end
+
+      local ordinary = context.sources.ItemObjectiveSources(
+        context.api, 6011, nil, { "auctionHouse" })
+      Harness.assertTrue(ordinary.precollectable)
+      Harness.assertEqual(0, #ordinary.auctionHousePoints,
+        "object-only items remain unavailable from the Auction House")
+
+      local questItem = context.sources.ItemObjectiveSources(
+        context.api, 6012, nil, { "auctionHouse" })
+      Harness.assertFalse(questItem.precollectable)
     end,
   }
 

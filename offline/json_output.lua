@@ -12,6 +12,7 @@ local ARRAY_KEYS = {
   goals = true,
   history = true,
   items = true,
+  eligibleQuestIDs = true,
   links = true,
   locations = true,
   maps = true,
@@ -19,6 +20,10 @@ local ARRAY_KEYS = {
   objectives = true,
   points = true,
   path = true,
+  precedence = true,
+  precedenceAny = true,
+  prerequisiteQuestIDs = true,
+  questIDs = true,
   route = true,
   remainingCandidates = true,
   remainingTravelChoices = true,
@@ -34,6 +39,7 @@ local ARRAY_KEYS = {
   turnIns = true,
   unmapped = true,
   warnings = true,
+  limitations = true,
 }
 
 local function isDenseArray(value)

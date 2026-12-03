@@ -79,6 +79,11 @@ local TASK_LIST_ORDERING_MODES = {
       .. "ignoring objective work and activity time.",
   },
   {
+    id = "level",
+    label = "By level",
+    description = "Orders tasks by level, lowest first, then by current travel time. Tasks without a known level appear last.",
+  },
+  {
     id = "path",
     label = "Current route plan",
     description = "Orders by the latest route plan generated from the Route tab. Selecting this sort "
@@ -97,6 +102,10 @@ local TASK_LIST_ORDERING_MODES = {
       .. "from each hand-in to the next pickup. Per-quest completion routes are reused when available.",
   },
 }
+local BAKED_ORDER_HEADER = "TDT-ORDER-V1"
+local BAKED_ORDER_MAX_PROFILES = 20
+local BAKED_ORDER_MAX_KEYS = 10000
+local BAKED_ORDER_ID_PATTERN = "^[a-z0-9][a-z0-9-]*$"
 local TASK_LIST_GROUP_MODES = {
   { id = "zone", label = "Zone" },
   { id = "requiredLevel", label = "Level" },
@@ -172,7 +181,31 @@ local function itemSourceCategory(point)
   return category
 end
 
-local function selectItemSourceCandidates(candidates, selected, allowAuctionFallback)
+local function expectedFarmingKills(task, point)
+  task = type(task) == "table" and task or {}
+  point = type(point) == "table" and point or {}
+  local required = tonumber(task.inventoryRequired or task.objectiveRequired) or 1
+  local current = tonumber(task.inventoryCurrent or task.objectiveCurrent) or 0
+  local deficit = math.max(0, required - current)
+  if deficit == 0 then return 0 end
+
+  local rate = tonumber(point.dropRatePercent)
+  local npcID = tonumber(point.dropNPCID or point.targetID)
+  if not rate and npcID then
+    for _, target in ipairs(type(task.mobXPTargets) == "table"
+        and task.mobXPTargets or {}) do
+      if type(target) == "table" and tonumber(target.npcID) == npcID then
+        rate = tonumber(target.dropRatePercent)
+        break
+      end
+    end
+  end
+  if not rate or rate <= 0 or rate > 100 then return nil end
+  return deficit * 100 / rate
+end
+
+local function selectItemSourceCandidates(
+    candidates, selected, allowAuctionFallback, task, maxFarmingExpectedKills)
   local selectedPoints, selectedNonAuction, auctionPoints = {}, 0, {}
   for _, point in ipairs(type(candidates) == "table" and candidates or {}) do
     local category = itemSourceCategory(point)
@@ -190,12 +223,42 @@ local function selectItemSourceCandidates(candidates, selected, allowAuctionFall
       selectedPoints[#selectedPoints + 1] = point
     end
   end
+  if type(maxFarmingExpectedKills) == "number"
+    and maxFarmingExpectedKills > 0 then
+    local hasAlternative = false
+    for _, point in ipairs(selectedPoints) do
+      local category = itemSourceCategory(point)
+      if category == "auctionHouse" or category == "vendor" then
+        hasAlternative = true
+        break
+      end
+    end
+    if hasAlternative then
+      local affordablePoints = {}
+      for _, point in ipairs(selectedPoints) do
+        local expectedKills = itemSourceCategory(point) == "farming"
+          and expectedFarmingKills(task, point) or nil
+        if expectedKills == nil
+          or expectedKills < maxFarmingExpectedKills then
+          affordablePoints[#affordablePoints + 1] = point
+        end
+      end
+      selectedPoints = affordablePoints
+    end
+  end
   return selectedPoints
 end
 
-function Settings.ApplyQuestObjectiveSourceSelection(stops, value)
+function Settings.ApplyQuestObjectiveSourceSelection(stops, value, options)
   if type(stops) ~= "table" then
     return nil, "Quest objective tasks are unavailable."
+  end
+  options = type(options) == "table" and options or {}
+  local maxFarmingExpectedKills =
+    tonumber(options.maxFarmingExpectedKills)
+  if maxFarmingExpectedKills and (maxFarmingExpectedKills <= 0
+      or maxFarmingExpectedKills ~= math.floor(maxFarmingExpectedKills)) then
+    return nil, "The farming kill limit must be a positive whole number."
   end
   local selected = Settings.NormalizeQuestObjectiveSources(value)
   local craftObjectives, retained = {}, {}
@@ -231,7 +294,8 @@ function Settings.ApplyQuestObjectiveSourceSelection(stops, value)
     end
     if candidates then
       local selectedCandidates = selectItemSourceCandidates(
-        candidates, selected, allowAuctionFallback)
+        candidates, selected, allowAuctionFallback, stop,
+        maxFarmingExpectedKills)
       stop.routeCandidates = selectedCandidates
       stop.points = selectedCandidates
       if #selectedCandidates == 0 then
@@ -318,18 +382,215 @@ function Settings.NormalizeTaskListOrdering(value)
   for _, option in ipairs(TASK_LIST_ORDERING_MODES) do
     if option.id == value then return value end
   end
+  if Settings.TaskOrderProfileID(value) then return value end
   return TASK_LIST_ORDERING_MODES[1].id
+end
+
+local function validTaskOrderProfile(profile)
+  if type(profile) ~= "table"
+    or type(profile.id) ~= "string"
+    or #profile.id > 48
+    or not profile.id:match(BAKED_ORDER_ID_PATTERN)
+    or type(profile.name) ~= "string"
+    or profile.name:match("^%s*$")
+    or #profile.name > 80
+    or profile.name:find("[%z\1-\31\127]")
+    or type(profile.routeKeys) ~= "table"
+    or #profile.routeKeys < 1
+    or #profile.routeKeys > BAKED_ORDER_MAX_KEYS then
+    return nil, "The baked order profile has invalid metadata or task IDs."
+  end
+  local seen = {}
+  for index, key in ipairs(profile.routeKeys) do
+    if type(key) ~= "string" or key == ""
+      or #key > 512 or key:find("[%z\1-\31\127]") or seen[key] then
+      return nil, "The baked order profile has an invalid or duplicate task ID at row "
+        .. tostring(index) .. "."
+    end
+    seen[key] = true
+  end
+  return {
+    version = 1,
+    id = profile.id,
+    name = profile.name,
+    routeKeys = profile.routeKeys,
+  }
+end
+
+local function taskOrderChecksum(routeKeys)
+  local a, b = 1, 0
+  local data = table.concat(routeKeys, "\n")
+  for index = 1, #data do
+    a = (a + data:byte(index)) % 65521
+    b = (b + a) % 65521
+  end
+  return b * 65536 + a
+end
+
+function Settings.ParseTaskOrderProfile(text)
+  if type(text) ~= "string" or text == "" or #text > 600000 then
+    return nil, "Paste a baked order profile under 600 KB."
+  end
+  local lines = {}
+  for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+    lines[#lines + 1] = line
+  end
+  if lines[1] ~= BAKED_ORDER_HEADER then
+    return nil, "The profile must start with " .. BAKED_ORDER_HEADER .. "."
+  end
+  local profile = {
+    version = 1,
+    id = lines[2],
+    name = lines[3],
+    routeKeys = {},
+  }
+  local expectedCount = type(lines[4]) == "string"
+    and tonumber(lines[4]:match("^count=(%d+)$"))
+  local expectedChecksum = type(lines[5]) == "string"
+    and tonumber(lines[5]:match("^checksum=(%d+)$"))
+  if not expectedCount or expectedCount < 1
+    or expectedCount > BAKED_ORDER_MAX_KEYS
+    or expectedCount ~= math.floor(expectedCount)
+    or not expectedChecksum then
+    return nil, "The baked order profile is missing valid count/checksum metadata."
+  end
+  for index = 6, #lines do
+    if lines[index] ~= "" then
+      profile.routeKeys[#profile.routeKeys + 1] = lines[index]
+    end
+  end
+  local valid, validationError = validTaskOrderProfile(profile)
+  if not valid then return nil, validationError end
+  if #valid.routeKeys ~= expectedCount then
+    return nil, "The baked order profile row count does not match its header."
+  end
+  if taskOrderChecksum(valid.routeKeys) ~= expectedChecksum then
+    return nil, "The baked order profile checksum does not match its task IDs."
+  end
+  return valid
+end
+
+function Settings.EncodeTaskOrderProfile(profile)
+  local valid, reason = validTaskOrderProfile(profile)
+  if not valid then return nil, reason end
+  local lines = {
+    BAKED_ORDER_HEADER,
+    valid.id,
+    valid.name,
+    "count=" .. tostring(#valid.routeKeys),
+    "checksum=" .. tostring(taskOrderChecksum(valid.routeKeys)),
+  }
+  for _, key in ipairs(valid.routeKeys) do
+    lines[#lines + 1] = key
+  end
+  return table.concat(lines, "\n")
+end
+
+function Settings.ImportTaskOrderProfile(profiles, text)
+  local profile, reason = Settings.ParseTaskOrderProfile(text)
+  if not profile then return nil, reason end
+  local updated, count = {}, 0
+  for id, stored in pairs(type(profiles) == "table" and profiles or {}) do
+    if id ~= profile.id then
+      local valid, validationError = validTaskOrderProfile(stored)
+      if not valid or id ~= valid.id then
+        return nil, "Saved baked order profile is invalid: "
+          .. tostring(validationError or "profile ID mismatch.")
+      end
+      updated[id] = valid
+      count = count + 1
+    end
+  end
+  if count >= BAKED_ORDER_MAX_PROFILES then
+    return nil, "At most " .. tostring(BAKED_ORDER_MAX_PROFILES)
+      .. " baked order profiles can be stored."
+  end
+  updated[profile.id] = profile
+  return updated, profile, type(profiles) == "table"
+    and type(profiles[profile.id]) == "table"
+end
+
+function Settings.TaskOrderProfileID(ordering)
+  if type(ordering) ~= "string" then return nil end
+  local id = ordering:match("^baked:([a-z0-9][a-z0-9-]*)$")
+  return id and #id <= 48 and id or nil
+end
+
+function Settings.TaskOrderOrderingID(profileID)
+  if type(profileID) ~= "string" or #profileID > 48
+    or not profileID:match(BAKED_ORDER_ID_PATTERN) then
+    return nil, "A valid baked order profile ID is required."
+  end
+  return "baked:" .. profileID
+end
+
+function Settings.GetTaskOrderProfile(profiles, ordering)
+  local profileID = Settings.TaskOrderProfileID(ordering)
+  local profile = profileID and type(profiles) == "table"
+    and profiles[profileID]
+  if type(profile) ~= "table" then return nil end
+  local valid = validTaskOrderProfile(profile)
+  return valid and valid.id == profileID and valid or nil
+end
+
+function Settings.GetTaskListOrderingModes(profiles)
+  local modes = {}
+  for _, mode in ipairs(TASK_LIST_ORDERING_MODES) do
+    modes[#modes + 1] = mode
+  end
+  local profilesByID = {}
+  for id, profile in pairs(type(profiles) == "table" and profiles or {}) do
+    local valid = validTaskOrderProfile(profile)
+    if valid and id == valid.id then profilesByID[#profilesByID + 1] = valid end
+  end
+  table.sort(profilesByID, function(first, second)
+    return first.name == second.name and first.id < second.id
+      or first.name < second.name
+  end)
+  for _, profile in ipairs(profilesByID) do
+    modes[#modes + 1] = {
+      id = "baked:" .. profile.id,
+      label = "Baked: " .. profile.name,
+      description = "Orders only the live tasks whose task IDs occur in this baked profile. "
+        .. "Tasks missing from the profile are hidden; live progress and task data remain authoritative.",
+    }
+  end
+  return modes
 end
 
 function Settings.IsTravelTaskListOrdering(value)
   return value == "nearest" or value == "travel"
 end
 
+function Settings.IsTaskListSnapshotOrdering(value)
+  for _, option in ipairs(TASK_LIST_ORDERING_MODES) do
+    if option.id == value then return value ~= "path" end
+  end
+  return Settings.TaskOrderProfileID(value) ~= nil
+end
+
 function Settings.GetTaskListOrderingLabel(value)
   for _, mode in ipairs(TASK_LIST_ORDERING_MODES) do
     if mode.id == value then return mode.label end
   end
+  local profileID = Settings.TaskOrderProfileID(value)
+  local profile = profileID and type(FlowUpPlannerDB) == "table"
+    and Settings.GetTaskOrderProfile(
+      FlowUpPlannerDB.taskOrderProfiles, value)
+  if profile then return "Baked: " .. profile.name end
+  if profileID then return "Baked order" end
   return "Source order"
+end
+
+Settings.OFFLINE_HUMAN_STARTER_PROFILE = "human-starter-1-5-v1"
+
+function Settings.IsOfflineQuestRouteProfile(profileID)
+  return profileID == Settings.OFFLINE_QUEST_ROUTE_PROFILE
+    or profileID == Settings.OFFLINE_HUMAN_STARTER_PROFILE
+end
+
+function Settings.IsGenericHumanStarterProfile(profileID)
+  return profileID == Settings.OFFLINE_HUMAN_STARTER_PROFILE
 end
 
 function Settings.NormalizeTaskListGroupOrder(value)
@@ -489,8 +750,30 @@ function Settings.IsAvailableQuestVisible(task, filters)
     task.availableQuestCategories, filters)
 end
 
+local function normalizeRecipeGoalIDs(value)
+  if type(value) ~= "table" then return {}, value ~= nil end
+  local selected, invalid = {}, false
+  for key, entry in pairs(value) do
+    local recipeID
+    if entry == true then
+      recipeID = tonumber(key)
+    elseif entry == false then
+      recipeID = nil
+    else
+      recipeID = tonumber(entry)
+    end
+    if recipeID ~= nil and recipeID > 0 and recipeID == math.floor(recipeID) then
+      selected[recipeID] = true
+    elseif entry ~= false then
+      invalid = true
+    end
+  end
+  return selected, invalid
+end
+
 -- The caller owns this table (working settings or the addon's saved variables).
 function Settings.NormalizeInPlace(db)
+  local recipeGoalWarning
   db.eventLog = nil
   local legacySources = type(db.sources) == "table" and db.sources or {}
   local legacyGoalFilters = type(db.goalFilters) == "table" and db.goalFilters
@@ -565,6 +848,22 @@ function Settings.NormalizeInPlace(db)
     minimumQuestXPPercent = savedConstraints.minimumQuestXPPercent,
     applyQuestFiltersToQuestLog = savedConstraints.applyQuestFiltersToQuestLog,
   })
+  if db.recipeGoalMode ~= "all" and db.recipeGoalMode ~= "selected" then
+    if db.recipeGoalMode ~= nil then
+      recipeGoalWarning = "Invalid recipe goal mode was reset to all recipes."
+    end
+    db.recipeGoalMode = "all"
+  end
+  local selectedRecipeIDs, invalidRecipeIDs =
+    normalizeRecipeGoalIDs(db.selectedRecipeIDs)
+  db.selectedRecipeIDs = selectedRecipeIDs
+  if invalidRecipeIDs then
+    recipeGoalWarning = (recipeGoalWarning and (recipeGoalWarning .. " ") or "")
+      .. "Invalid selected recipe IDs were ignored."
+  end
+  if type(db.allowEarlyRecipeAcquisition) ~= "boolean" then
+    db.allowEarlyRecipeAcquisition = false
+  end
   local planTarget, planTargetWarning
   if db.planTarget ~= nil then
     planTarget, planTargetWarning = ToDo.PlanTarget.Normalize(db.planTarget)
@@ -588,9 +887,10 @@ function Settings.NormalizeInPlace(db)
   db.planTarget = planTarget
   db.goalPlan = nil
   db.experimentalWalkRefinement = nil
+  db.autoRebuildOnEvents = nil
+  db.autoTarget = nil
+  db.autoTargetNearby = nil
   if type(db.openOnLogin) ~= "boolean" then db.openOnLogin = true end
-  if type(db.autoRebuildOnEvents) ~= "boolean" then db.autoRebuildOnEvents = true end
-  if type(db.autoTarget) ~= "boolean" then db.autoTarget = false end
   if type(db.autoLoadCatalogs) ~= "boolean" then db.autoLoadCatalogs = true end
   for id, enabled in pairs(routeDisplayDefaults) do
     if type(db.routeDisplays[id]) ~= "boolean" then db.routeDisplays[id] = enabled end
@@ -632,12 +932,21 @@ function Settings.NormalizeInPlace(db)
   if type(db.nearestHideOtherOptions) ~= "boolean" then
     db.nearestHideOtherOptions = true
   end
+  if type(db.taskListThisZoneOnly) ~= "boolean" then
+    db.taskListThisZoneOnly = false
+  end
+  if type(db.taskListOnlyReadyZones) ~= "boolean" then
+    db.taskListOnlyReadyZones = false
+  end
   if type(db.taskListEstimateActivityTime) ~= "boolean" then
     db.taskListEstimateActivityTime = true
   end
-  if type(db.taskListResortAfterMovement) ~= "boolean" then
-    db.taskListResortAfterMovement = false
+  if type(db.taskListRecalculateTravelAfterMovement) ~= "boolean" then
+    db.taskListRecalculateTravelAfterMovement =
+      type(db.taskListResortAfterMovement) == "boolean"
+        and db.taskListResortAfterMovement or false
   end
+  db.taskListResortAfterMovement = nil
   db.taskListOrderingWorkBudgetMS =
     Settings.NormalizeTaskListOrderingWorkBudgetMS(db.taskListOrderingWorkBudgetMS)
   db.taskListOrderingTimerDelayMS =
@@ -655,5 +964,9 @@ function Settings.NormalizeInPlace(db)
   db.goalSearchMinutes = Settings.NormalizeGoalSearchMinutes(db.goalSearchMinutes)
   db.dangerRadiusYards = Settings.NormalizeDangerRadiusYards(db.dangerRadiusYards)
   db.routeBuildLog = type(db.routeBuildLog) == "table" and db.routeBuildLog or {}
+  if recipeGoalWarning then
+    planTargetWarning = (planTargetWarning and (planTargetWarning .. " ") or "")
+      .. recipeGoalWarning
+  end
   return db, planTargetWarning
 end

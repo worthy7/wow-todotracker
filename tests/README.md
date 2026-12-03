@@ -59,13 +59,15 @@ the existing ordering breakdown, and source/ordered task counts. Future
 prerequisite-task collection is part of the planner-input snapshot and its load
 timings, rather than a separate post-order collection.
 
-The **Options > Re-sort after running** checkbox checks player movement every
-0.5 seconds and re-runs the selected Task List ordering after the player moves
-20 yards from the last sort origin. It uses the current task snapshot and
-travel model; it does not recollect task data. Checks stop when movement stops,
-and the next threshold is measured from the latest ordering origin.
-With **Current route plan**, the same option refreshes travel estimates from the
-current player position to each planned task without changing the route order.
+The **Options > Recalculate on run** checkbox checks player movement every
+0.5 seconds and refreshes estimates after the player moves 20 yards from the
+last estimate origin. It uses the current task snapshot and travel model; it
+does not recollect task data. Checks stop when movement stops, and the next
+threshold is measured from the latest estimate origin. The selected sorter
+determines whether refreshed estimates reorder the rows: By level preserves
+level tiers but reorders same-level tasks by current travel time;
+**Current route plan** keeps its route order, and baked profiles keep their
+imported order.
 
 The optional **Options > Navigation > Auto-target** setting runs the normal
 navigation action when a Nearest sort changes the first task. It is off by
@@ -76,13 +78,20 @@ Route generation is separate from Task List sorting. Build or rebuild the plan
 from the Task Explorer's **Route** tab; selecting **Current route plan** in the
 Task List applies the latest available plan and does not start a search or
 reload task sources.
+Imported baked orders are also sort-only: they match their task IDs against
+loaded live rows and hide unmatched tasks. Manually verify the import dialog
+and Sort menu in WoW; automated tests cover profile validation and ordering,
+not interface layout or interaction.
 Use **Clear route** on the Route tab to remove the current plan and its
 navigation markers without changing saved route settings.
-That path-based ordering defers travel-model construction; switching from it
-to a travel-time ordering builds the model from the already-loaded planner
-snapshot and applies the new order without recollecting task sources. A manual
-distance re-estimate or enabled movement updates also builds that model on
-demand, without recollecting task sources or changing the route order.
+When player position and planner context are available, the Task List builds
+its travel model in the background for every ordering so navigation can choose
+transport boarding points independently of row order. The selected sorter
+alone controls row order. Switching from path-based
+ordering to a travel-time ordering reuses the already-loaded model and planner
+snapshot without recollecting task sources. A manual distance re-estimate or
+enabled movement update can also build the model on demand without recollecting
+task sources or changing the route order.
 
 The route coroutine regression `goal search keeps the previous route when no
 result is found` exercises the user sequence through the normal Task List
@@ -137,6 +146,34 @@ tasks require a rebuild. Also confirm selecting **Current
 route plan** in the Task List consumes the latest plan without starting another
 search. Keep automated tests focused on the underlying state, data, and
 planning behavior consumed by the interface.
+Also inspect **Options > Zone Prep** in WoW: it should show one selected zone
+at a time, include an unlearned vendor recipe for an active profession when its
+recipe data has been captured, and stop showing that reminder after the recipe
+is learned. In the main Task List, verify that **Learn Profession: Recipe** is
+future work while its item is outside the bags, and that the **Future** filter
+hides/shows it consistently with future quest stages. A currently available
+acquisition step should remain visible while learning is future. In the bank,
+a bank-retrieval step replaces external sources; otherwise, mapped vendor
+sources are offered for routing. When the item reaches the bags, the acquisition
+step disappears and the learn task becomes local work (when learning gates
+permit it); its instruction tells the player to use the item. Moving the item
+across bags/bank updates the rows without reloading unrelated sources. Using
+the item should complete the workflow after the observed learned-recipe event.
+Confirm the local learning step has zero travel in **Nearest** ordering without
+creating a waypoint.
+Hover a recipe task and confirm it shows both its recipe ID and its recipe-item
+ID; the latter is the item identifier to search in QuestieDB.
+Also inspect the Task Explorer **Shopping** tab: an external recipe acquisition
+with an Auction House source should appear there, but not as a route stop; items
+already in bags or bank should not be listed for purchase. The list is advisory
+and should not imply live stock or price.
+On the **Recipes** tab, confirm **Add**/**Remove** and **Select only** update
+which recipe goals appear in both the Task List and Zone Guide, and **All
+unlearned** restores the default selection. Confirm the **Early acquisition**
+row toggles and persists its skill-gate override. The live trade-skill capture
+currently does not supply a verified required-skill field, so validate actual
+skill gating only with recipe metadata that includes a trusted requirement.
+Confirm these informational tasks do not change the planner route.
 
 ## Performance and search diagnostics
 
@@ -149,6 +186,33 @@ so measurements remain comparable.
 
 The fixed all-task `benchmark_search_heuristics.lua` workload measures one
 search over the complete loaded task pool.
+
+Compare player-relative objective-point selection with fixed quest-start
+selection using alternating matched samples:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua objective-location 4 "" 200000
+```
+
+This runs dynamic, quest-start, quest-start, dynamic on the fixed one-level
+`lvl1human` all-task workload.
+
+Compare one quest-level 1–10 search against cumulative staged searches
+(levels 1–5, then 1–6 through 1–10) with:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua incremental-window 4 "" 200000
+```
+
+The mode runs single, staged, staged, single. The expansion budget applies to
+each stage, so the staged arm can use up to six times the single-search budget.
+For each expanded stage, overlapping prior-route keys are retained in order
+and remaining current route tasks are appended to form an initial incumbent;
+search can still reorder the expanded task set. It reports whether the first
+window was proven exact; only an exact, complete first-window route is marked
+eligible to publish as a partial plan. If a stage dead-ends, the error is
+recorded and later stages continue without an incumbent. This benchmark does
+not change live planner behavior.
 
 The Task List ownership benchmark compares copy-on-write, indexed mirrored
 source/order rows, and one canonical task-record set with an ordered array of
@@ -194,8 +258,11 @@ available quests or unrelated task sources.
 The Task List Options > Filter regression verifies that Completed, Future,
 available-quest categories, and Other options only change visibility and
 rerender; they do not collect or reorder tasks. Future prerequisite tasks are
-included in the task-list snapshot before the filters are applied, without
-duplicating stages already present through an available quest chain.
+included in the task-list snapshot before the filters are applied only when
+their prerequisite can still be completed; branches locked by a completed or
+active exclusive quest, and breadcrumbs whose target is active or completed,
+are excluded. This does not duplicate stages already present through an
+available quest chain.
 Bag-progress coverage verifies that obtaining a crafted quest item retires its
 optional craft and reagent rows, including with Completed visibility enabled,
 and that losing the item restores the chain. Quest-objective progress coverage
@@ -666,7 +733,9 @@ coordinates and covers missing locations. It also exercises source-filter
 initialization, clearing stale actions, and the actual discovery, candidate,
 action-application, and optimization request paths. Source choices must reach
 planner settings, including the addon's top-level dungeon flag. It does not
-start a server or replace live-browser validation.
+start a server or replace live-browser validation. Zone-guide data tests keep
+character-current tasks separate from catalog-only cross-zone pickup and
+objective hints.
 The optimizer visualizer test exercises live event playback, time-scaled edges
 and unknown-time traces, branch rendering, trace export, fitting deep graphs,
 zooming while following or using a manual view, and optimizer map projection,
@@ -834,6 +903,103 @@ player position, and checks that a level-1 Deadmines objective retains its
 level-scaled activity cost. The dungeon model adds a fixed 40-minute entry
 cost; interior objectives are anchored to the entrance, so this is not an
 estimate of travel between individual interior targets.
+
+To inspect the current nearest-first planner's first complete route for this
+same real-data quest set, run:
+
+```powershell
+lua tests\audit_deadmines_first_solution.lua [expansions=50000] [questID ...]
+```
+
+To attempt an optimality proof for the same restricted candidates, run:
+
+```powershell
+lua tests\audit_deadmines_first_solution.lua --optimal
+```
+
+This mode runs depth-first search to completion with no expansion cap. It may
+take a long time. It prints the first and best estimated costs, their
+difference, and the first action where they diverge, then prints the best
+route. Any proof is only within this audit's restricted quest pool and cost
+model, not a global WoW route optimum. The command exits with an error if it
+cannot prove optimality.
+
+The audit resolves the Deadmines entrance from prepared Questie/MapWise task
+data, then starts a level-60 state there with an empty quest log and no
+completed quests. By default it filters initial, conditional, and dynamically
+discovered planner stops to quests 166, 167, 168, 214, 373, 2040, and 92753,
+plus their recursive `preQuestSingle`/`preQuestGroup` and
+`nextQuestInChain` predecessor closure. The chain closure is required because
+the all-task planner enforces quest-chain order even when Questie does not list
+the predecessor in the target quest's `preQuest` fields. An optional quest-ID
+list replaces that default. It prints the first nearest-first solution, or the
+deepest partial route and dead-end reason when the restricted set has no
+complete solution. The expansion cap bounds the audit. This is a diagnostic
+of the current search order, not a change to production behavior or a proof
+of optimality.
+
+An isolated OR-Tools RoutingModel prototype can optimize the QuestieDB-backed
+candidate actions without using a Lua-planned route order or changing the
+production planner. The exporter stops before Lua route search, after task
+collection and location/travel estimation:
+
+```powershell
+$input = Join-Path $env:TEMP "deadmines_ortools_input.json"
+$job = Join-Path $env:TEMP "deadmines_ortools_job.json"
+lua tests\audit_deadmines_first_solution.lua "--export-ortools=$input"
+python offline\deadmines_ortools.py $input $job --time-limit 30
+```
+
+The Python prototype requires the optional `ortools` package
+(`python -m pip install ortools`). Its output is a schema-version-1 saved
+route-job JSON; open `/quest_route.html` and use **Choose JSON from offline
+folder...** to view the generated job. It models task lifecycle and prerequisite
+order, quest-log capacity, and pairwise travel from the offline travel model,
+including dungeon-entry cost. It selects one location per task from the
+scenario start and does not simulate inventory changes or all dynamic quest
+availability. Treat the result as an optimization prototype for visualization,
+not as a state-validated in-game route or an optimality proof.
+
+Run its small synthetic dependency/capacity regression with:
+
+```powershell
+python offline\test_deadmines_ortools.py
+```
+
+For a matched Lua BnB versus CP-SAT benchmark, run GoalPlanner against the
+same exported action set, locations, and frozen travel matrix:
+
+```powershell
+lua tests\audit_deadmines_first_solution.lua "--export-ortools=$input" --run-lua-bnb
+$luaJob = "$input.lua-bnb.json"
+$cpSatJob = Join-Path $env:TEMP "deadmines_cp_sat_job.json"
+python offline\deadmines_cp_sat.py $input $cpSatJob --time-limit 120
+```
+
+Both outputs are saved route-job JSON files that can be opened in
+`offline\quest_route.html`. The Lua mode adapts the existing GoalPlanner BnB:
+all exported actions are required, locations and travel costs are fixed to
+the export, task duration has zero objective weight, and quest-log capacity
+and inventory requirements are disabled (except the objective-credit behavior
+needed for pre-quest collectables). The CP-SAT model uses the same fixed
+actions, costs, and exported precedence constraints. The Lua run uses the
+script's expansion budget (50,000 by default); `--optimal` removes the budget
+but may take a long time. For a time-limited comparison, pass
+`--lua-bnb-seconds=60` (or `120`) with `--run-lua-bnb`. That limit uses Lua
+process CPU time and cancels while retaining the best complete route found
+so far.
+
+CP-SAT reports `best.exact: true` only when it returns `OPTIMAL`; a
+`FEASIBLE` result found a route but did not prove optimality before the time
+limit. Its optimality proof applies only to the exported travel matrix, fixed
+task locations, selected action set, and precedence rules. It does not prove
+a live-game route optimal because runtime character state and inventory are
+not modeled. The RoutingModel prototype retains a quest-log capacity
+dimension, but it is nonbinding for the frozen 61-action comparison: its 23
+pickup actions are below the capacity of 40. Its objective scale matches
+CP-SAT's microsecond precision. The five-minute comparison and its resource
+caveats are recorded in
+[`PLANNER_SEARCH_RESEARCH.md`](./PLANNER_SEARCH_RESEARCH.md).
 
 The Deadmines search benchmark compares route quality for `lvl1human` at a
 fixed search-node budget:
@@ -1040,8 +1206,10 @@ The browser, Lua runtime, and usage instructions live in
 - The unified Settings window has General, Flight, Quests, Skills, Nav, Route,
   and Debug tabs. Startup/catalog preferences, navigation, route search and
   grouping, task-time estimation, and FakeWoW export controls stay in their
-  corresponding tabs. The Task List's Show menu filters completed and future
-  rows at render time without changing task sources or order. It loads one
+  corresponding tabs.   The Task List's Show menu filters completed and future
+  rows at render time without changing task sources or order. Showing future
+  rows must not change the automatic navigation target from the next actionable
+  task. It loads one
   location-resolved planner-input snapshot only when
   requested, showing immediately available and conditional future tasks with
   the unlocking quest identified. Available-quest source filters apply to
@@ -1231,6 +1399,9 @@ The browser, Lua runtime, and usage instructions live in
   vendors, such as quest 719's Ryedol's Lucky Pick and Shadow Hunter Knife)
   have no Auction House option and are not precollectable; vendor-sold
   MULTI_DROP items and crafted objective gear stay precollectable.
+- Object-only drops remain unavailable from the Auction House. When QuestieDB
+  identifies the item as a non-quest item, it can be precollected before quest
+  acceptance; unknown-class or quest-item drops remain gated.
 - Auction House eligibility uses QuestieDB item flags and sources without
   querying client item metadata; ordinary and crafted objectives, including
   Lesser Troll's Blood Elixir (3388), use the fallback unless QuestieDB marks

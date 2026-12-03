@@ -81,7 +81,7 @@ function Instance:Schedule(forceRebuild, trigger)
     end
     self.debounceStartedAt = nil
     if not self.canRun() then
-      log(self, trigger, "Task-source evaluation skipped (automatic updates are off)")
+      log(self, trigger, "Task-source evaluation skipped (no loaded task sources)")
       return
     end
     self.build(forceRebuild == true, trigger)
@@ -125,7 +125,7 @@ function Instance:OnEvent(eventName, forceRebuild, trigger, eventStateChanged,
   end
   if not self.canRun() then
     log(self, trigger or eventName,
-      "Task-source evaluation skipped (automatic updates are off)")
+      "Task-source evaluation skipped (no loaded task sources)")
     return false
   end
   self:Schedule(forceRebuild, trigger or eventName)
@@ -137,7 +137,7 @@ function Instance:AfterBuild()
   if not pending then return false end
   if not self.canRun() then
     log(self, pending.trigger or "Automatic refresh",
-      "Queued route refresh was not run (automatic updates are off)")
+      "Queued task-source refresh was not run (no loaded task sources)")
     return false
   end
   self:Schedule(pending.forceRebuild, pending.trigger)

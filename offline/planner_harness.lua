@@ -107,7 +107,9 @@ local function captureSimulationState()
     level = wow.level,
     faction = wow.faction,
     class = wow.class,
+    classMask = state.classMask,
     race = wow.race,
+    raceMask = state.raceMask,
     inCombat = wow.inCombat,
     mapPosition = hasMapPosition and wow.position or nil,
     worldPosition = wow.worldPosition,
@@ -1069,7 +1071,8 @@ end
 
 local runtime = {}
 
-function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
+function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP,
+    geometryOnly, state)
   if not masterInitialized then
     setClient(FakeWoWClient.new())
     applyClientOverrides()
@@ -1079,7 +1082,8 @@ function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
   if not runtime.worldCatalog then
     runtime.worldCatalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(ToDo, mapwise)
   end
-  return runtime.worldCatalog(minLevel, maxLevel, includeUnknown, includePvP)
+  return runtime.worldCatalog(minLevel, maxLevel, includeUnknown, includePvP,
+    geometryOnly, state)
 end
 
 function runtime.WorldGeometry()

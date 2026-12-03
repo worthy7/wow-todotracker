@@ -4,7 +4,27 @@ return function(Harness)
     local originalBind = socket.bind
     local originalArguments = arg
     local originalWrite = io.write
+    local originalOpen = io.open
     local responses = {}
+    local routeJobBodies = {
+      [ADDON_DIR .. "\\offline\\quest_route_job.json"] = '{"job":"default"}',
+      [ADDON_DIR .. "\\offline\\human_starter_1_5_job.json"] =
+        '{"job":"human-starter"}',
+      [ADDON_DIR .. "\\offline\\ortools_rolling_route_job.json"] =
+        '{"job":"ortools-rolling"}',
+    }
+    local openedRouteJobs = {}
+    io.open = function(path, mode)
+      local body = routeJobBodies[path]
+      if body then
+        openedRouteJobs[#openedRouteJobs + 1] = path
+        return {
+          read = function() return body end,
+          close = function() end,
+        }
+      end
+      return originalOpen(path, mode)
+    end
     local function clientFor(request)
       local position = 1
       return {
@@ -49,6 +69,14 @@ return function(Harness)
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
       clientFor("GET /route_map.js HTTP/1.1\r\n"
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /api/quest-route HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /api/quest-route?profile=human-starter-1-5 HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /api/quest-route?profile=ortools-rolling HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /api/quest-route?profile=unknown HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
     }
     local accepted = 0
     local listener = {
@@ -73,6 +101,7 @@ return function(Harness)
     socket.bind = originalBind
     arg = originalArguments
     io.write = originalWrite
+    io.open = originalOpen
     if not ok then error(err, 0) end
 
     Harness.assertStringContains(responses[1], "HTTP/1.1 200 OK")
@@ -87,6 +116,18 @@ return function(Harness)
     Harness.assertStringContains(responses[6], '"status":"idle"')
     Harness.assertStringContains(responses[7], "HTTP/1.1 200 OK")
     Harness.assertStringContains(responses[7], "function createView")
+    Harness.assertStringContains(responses[8], '{"job":"default"}')
+    Harness.assertStringContains(responses[9], '{"job":"human-starter"}')
+    Harness.assertStringContains(responses[10], '{"job":"ortools-rolling"}')
+    Harness.assertStringContains(responses[11], "HTTP/1.1 400 Bad Request")
+    Harness.assertStringContains(responses[11], "Unknown quest-route profile.")
+    Harness.assertEqual(3, #openedRouteJobs)
+    Harness.assertEqual(ADDON_DIR .. "\\offline\\quest_route_job.json",
+      openedRouteJobs[1])
+    Harness.assertEqual(ADDON_DIR .. "\\offline\\human_starter_1_5_job.json",
+      openedRouteJobs[2])
+    Harness.assertEqual(ADDON_DIR .. "\\offline\\ortools_rolling_route_job.json",
+      openedRouteJobs[3])
   end)
 
   Harness.test("Lua web server streams world map responses in bounded chunks", function()

@@ -836,6 +836,24 @@ Harness.test("world context uses a marked dungeon entrance when player map posit
   ToDo.Ports.Reset()
 end)
 
+Harness.test("world context preserves player position errors outside instances", function()
+  ToDo.Ports.Reset()
+  ToDo.Ports.Set("wow", {
+    IsInInstance = function() return false, "none" end,
+    GetInstanceInfo = function() return nil end,
+    C_Map = {
+      GetBestMapForUnit = function() return nil end,
+      GetPlayerMapPosition = function() return nil end,
+    },
+  })
+
+  local origin, reason = ToDo.WorldContext.RouteOrigin()
+
+  Harness.assertNil(origin)
+  Harness.assertEqual("The client could not determine the player's map.", reason)
+  ToDo.Ports.Reset()
+end)
+
 Harness.test("world context matches the observed Hall of Thanes instance name", function()
   ToDo.Ports.Reset()
   ToDo.Ports.Set("wow", {

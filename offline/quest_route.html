@@ -315,15 +315,25 @@
       font: inherit;
       padding: 6px;
     }
+    .route-map-controls {
+      align-items: end;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .route-map-controls button { padding: 6px 9px; }
     .route-map-canvas {
       background: #101820;
       border: 1px solid #293744;
       border-radius: 5px;
+      cursor: grab;
       display: block;
       height: 480px;
       margin-top: 10px;
+      touch-action: none;
       width: 100%;
     }
+    .route-map-canvas:active { cursor: grabbing; }
     .route-map-legend {
       color: #b7c3cf;
       display: flex;
@@ -362,10 +372,17 @@
 </head>
 <body>
   <header>
-    <h1>Saved Northshire quest route</h1>
+    <h1 id="route-page-title">Saved Northshire quest route</h1>
     <p><a href="/">Back to FakeWoW Scenario Explorer</a></p>
+    <p>
+      <a href="/quest_route.html">Human Hunter route</a> |
+      <a href="/quest_route.html?profile=human-starter-1-5">Human starter route (levels 1-5)</a> |
+      <a href="/quest_route.html?profile=ortools-rolling">All-task OR-Tools route</a>
+    </p>
     <p id="status" role="status" aria-live="polite">Loading saved route...</p>
-    <button id="refresh" type="button">Refresh</button>
+    <button id="refresh" type="button">Refresh server job</button>
+    <button id="choose-json" type="button">Choose JSON from offline folder...</button>
+    <input id="json-file" type="file" accept=".json,application/json" hidden>
   </header>
   <section id="overview" hidden>
     <h2>Best route found</h2>
@@ -412,18 +429,53 @@
         </div>
       </div>
     </div>
+    <div id="quest-level-timeline" class="timeline" hidden>
+      <div class="timeline-heading">
+        <div>
+          <strong>Quest level range</strong>
+          <p class="muted timeline-note">
+            Select quest levels to show; matching quests include all route actions, including pickup and hand-in.
+            When both filters are narrowed, the player-level window selects quests but does not clip their actions.
+          </p>
+        </div>
+        <div>
+          <div id="quest-level-range-label" class="timeline-status"></div>
+          <button id="quest-level-reset" type="button">Show all quest levels</button>
+        </div>
+      </div>
+      <div class="timeline-chart">
+        <div id="quest-level-track" class="timeline-track">
+          <div id="quest-level-window" class="timeline-window"></div>
+          <button id="quest-level-start" class="timeline-handle" type="button" role="slider"
+            aria-label="Minimum quest level"></button>
+          <button id="quest-level-end" class="timeline-handle" type="button" role="slider"
+            aria-label="Maximum quest level"></button>
+        </div>
+        <div class="timeline-scale">
+          <span id="quest-level-min"></span>
+          <span>Unknown quest levels are excluded when this range is narrowed.</span>
+          <span id="quest-level-max"></span>
+        </div>
+      </div>
+    </div>
     <div id="route-map-panel" class="route-map-panel" hidden>
       <div class="route-map-toolbar">
         <div>
           <h3>Map of the selected steps</h3>
-          <p class="muted">Schematic map locations, not walking paths. The selected timeline range controls these markers.</p>
+          <p class="muted">Schematic map locations, not walking paths. Both level filters control these markers.</p>
         </div>
-        <label>
-          World
-          <select id="route-map-world">
-            <option value="all">All continents</option>
-          </select>
-        </label>
+        <div class="route-map-controls">
+          <label>
+            World
+            <select id="route-map-world">
+              <option value="all">All continents</option>
+            </select>
+          </label>
+          <button id="route-map-focus" type="button">Focus filtered area</button>
+          <button id="route-map-zoom-out" type="button" aria-label="Zoom out">−</button>
+          <button id="route-map-zoom-in" type="button" aria-label="Zoom in">+</button>
+          <button id="route-map-reset" type="button">Reset view</button>
+        </div>
       </div>
       <canvas id="route-map-canvas" class="route-map-canvas"
         role="img" aria-label="Map of route steps selected by the timeline"></canvas>
@@ -454,10 +506,24 @@
       identity: null,
       drag: null,
     };
+    const questLevelView = {
+      levelsByQuest: new Map(),
+      minimum: null,
+      maximum: null,
+      start: null,
+      end: null,
+      drag: null,
+    };
     let routeMapData = null;
     let routeMapLoad = null;
     let routeMapError = null;
     let routeMapMarkers = [];
+    let routeMapZoom = 1;
+    let routeMapPanX = 0;
+    let routeMapPanY = 0;
+    let routeMapDrag = null;
+    const routePointZoneCache = new WeakMap();
+    const routeAreaNames = new Map();
     let routeMapDrawPending = false;
     const routeMapCanvas = $("route-map-canvas");
     const routeMapContext = routeMapCanvas.getContext("2d");
@@ -465,6 +531,7 @@
       ? `${(Number(value) / 60).toFixed(1)} min` : "—";
     const ROUTE_ACTION_ICONS = {
       availableQuest: "!",
+      pickup: "!",
       turnin: "?",
       objective: "\u{1F5FA}\uFE0F",
       objectiveKill: "\u2694\uFE0F",
@@ -477,6 +544,7 @@
     };
     const ROUTE_KIND_LABELS = {
       availableQuest: "Pick up",
+      pickup: "Pick up",
       turnin: "Turn in",
       objective: "Objective",
       dungeonEntry: "Dungeon",
@@ -519,19 +587,21 @@
 
       const maps = Array.isArray(routeMapData.maps) ? routeMapData.maps : [];
       const view = ToDoRouteMap.createView(
-        maps, $("route-map-world").value, width, height);
+        maps, $("route-map-world").value, width, height,
+        routeMapZoom, routeMapPanX, routeMapPanY);
       if (!view) {
         $("route-map-status").textContent = "No map geometry is available for this selection.";
         return;
       }
       view.drawBackground(routeMapContext);
-      const steps = routeView.steps.slice(routeView.start, routeView.end + 1);
+      const entries = visibleRouteEntries();
+      const steps = entries.map(({ step, index }) => ({ ...step, routeIndex: index }));
       const result = view.drawPath(routeMapContext, steps, {
         color: "rgba(69,255,150,.32)",
         lineWidth: 1,
         radius: 3,
         connectOrigin: false,
-        indexOffset: routeView.start,
+        indexOffset: 0,
         markerColor: step => ToDoRouteMap.taskStyle(step).color,
       });
       routeMapContext.setLineDash([]);
@@ -542,6 +612,61 @@
         + `have locations on this map view; ${result.missing.toLocaleString()} lack coordinates and `
         + `${notShown.toLocaleString()} are location-free or on another map. `
         + "Dots show task locations; the line connects steps in route order, not actual travel paths.";
+    }
+
+    function focusSelectedRouteArea() {
+      if (!routeMapData) return;
+      const points = visibleRouteEntries()
+        .map(({ step }) => step.point)
+        .filter(point => point && Number.isFinite(Number(point.c)));
+      const counts = new Map();
+      for (const point of points) {
+        const key = String(point.c);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      const continent = [...counts.entries()]
+        .sort((left, right) => right[1] - left[1])[0]?.[0];
+      if (!continent) return;
+      const map = routeMapData.maps.find(item => String(item.continent) === continent);
+      if (!map) return;
+      const normalized = points.map(point => ToDoRouteMap.normalized(point, map))
+        .filter(Boolean);
+      if (!normalized.length) return;
+
+      const westMin = Math.min(...normalized.map(point => point.west));
+      const westMax = Math.max(...normalized.map(point => point.west));
+      const northMin = Math.min(...normalized.map(point => point.north));
+      const northMax = Math.max(...normalized.map(point => point.north));
+      const westSpan = Math.max(0.015, westMax - westMin);
+      const northSpan = Math.max(0.015, northMax - northMin);
+      const width = Math.max(1, routeMapCanvas.clientWidth);
+      const height = Math.max(1, routeMapCanvas.clientHeight);
+      const mapWidth = Math.max(1,
+        Math.min(width - 20, (height - 20) * map.aspect));
+      const mapHeight = mapWidth / map.aspect;
+      routeMapZoom = Math.min(100, Math.max(1, Math.min(
+        (width - 48) / (mapWidth * westSpan),
+        (height - 48) / (mapHeight * northSpan),
+      )));
+      routeMapPanX = (0.5 - (westMin + westMax) / 2) * mapWidth * routeMapZoom;
+      routeMapPanY = (0.5 - (northMin + northMax) / 2) * mapHeight * routeMapZoom;
+      $("route-map-world").value = continent;
+      scheduleRouteMapDraw();
+    }
+
+    function zoomRouteMap(nextZoom, x, y) {
+      const width = Math.max(1, routeMapCanvas.clientWidth);
+      const height = Math.max(1, routeMapCanvas.clientHeight);
+      const centerX = x ?? width / 2;
+      const centerY = y ?? height / 2;
+      const next = Math.max(1, Math.min(100, nextZoom));
+      const factor = next / routeMapZoom;
+      routeMapPanX = centerX - width / 2
+        - (centerX - width / 2 - routeMapPanX) * factor;
+      routeMapPanY = centerY - height / 2
+        - (centerY - height / 2 - routeMapPanY) * factor;
+      routeMapZoom = next;
+      scheduleRouteMapDraw();
     }
 
     async function loadRouteMap() {
@@ -559,6 +684,21 @@
             throw new Error("The server did not return world map geometry.");
           }
           routeMapData = result;
+          const ambiguousAreaIDs = new Set();
+          for (const map of result.maps) {
+            for (const boundary of map.boundaries || []) {
+              const id = String(boundary.mapID ?? "");
+              const name = typeof boundary.name === "string" ? boundary.name.trim() : "";
+              if (!id || !name || ambiguousAreaIDs.has(id)) continue;
+              const existing = routeAreaNames.get(id);
+              if (existing && existing !== name) {
+                routeAreaNames.delete(id);
+                ambiguousAreaIDs.add(id);
+              } else {
+                routeAreaNames.set(id, name);
+              }
+            }
+          }
           const select = $("route-map-world");
           const previous = select.value;
           select.replaceChildren();
@@ -574,6 +714,7 @@
           }
           select.value = previous === "all" || !result.maps.some(
             map => String(map.continent) === previous) ? "all" : previous;
+          if (routeView.steps.length) renderFilteredRoute();
           scheduleRouteMapDraw();
         } catch (error) {
           routeMapError = `Could not load map geometry: ${error.message}`;
@@ -583,6 +724,29 @@
         }
       })();
       return routeMapLoad;
+    }
+
+    function routePoint(step) {
+      if (step.point && typeof step.point === "object") return step.point;
+      return Array.isArray(step.points) && step.points[0]
+        && typeof step.points[0] === "object" ? step.points[0] : {};
+    }
+
+    function routeStepName(step) {
+      for (const value of [step.questTitle, step.task, step.routeKey]) {
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+      return "Route task";
+    }
+
+    function routeTargetName(step) {
+      const value = step.targetName ?? routePoint(step).targetName;
+      return typeof value === "string" && value.trim() ? value.trim() : null;
+    }
+
+    function routeStepSource(step) {
+      const value = step.source ?? routePoint(step).source;
+      return typeof value === "string" && value.trim() ? value.trim() : null;
     }
 
     function updateRouteMapHover(event) {
@@ -597,9 +761,11 @@
         return;
       }
       const step = marker.step;
-      const details = [`Step ${marker.index + 1}`, step.task || step.routeKey || "Route task"];
+      const details = [`Step ${marker.index + 1}`, routeStepName(step)];
       if (step.kind) details.push(ROUTE_KIND_LABELS[step.kind] || step.kind);
       if (step.questID != null) details.push(`Quest ${step.questID}`);
+      const targetName = routeTargetName(step);
+      if (targetName) details.push(targetName);
       tip.textContent = details.join(" · ");
       tip.hidden = false;
     }
@@ -611,11 +777,49 @@
       if (className) element.className = className;
       return element;
     };
+    const zoneAtPoint = (point) => {
+      if (!point || typeof point !== "object" || !routeMapData) return null;
+      if (routePointZoneCache.has(point)) return routePointZoneCache.get(point);
+      const mapName = routeAreaNames.get(String(point.mapID ?? ""));
+      if (mapName) {
+        routePointZoneCache.set(point, mapName);
+        return mapName;
+      }
+      for (const map of routeMapData.maps) {
+        const normalized = ToDoRouteMap.normalized(point, map);
+        if (!normalized) continue;
+        for (const boundary of map.boundaries || []) {
+          const vertices = boundary.points || [];
+          let inside = false;
+          for (let index = 0, previous = vertices.length - 1;
+            index < vertices.length; previous = index, index += 1) {
+            const [west, north] = vertices[index];
+            const [previousWest, previousNorth] = vertices[previous];
+            if ((north > normalized.north) !== (previousNorth > normalized.north)
+              && normalized.west < (previousWest - west)
+                * (normalized.north - north) / (previousNorth - north) + west) {
+              inside = !inside;
+            }
+          }
+          if (inside && typeof boundary.name === "string" && boundary.name.trim()) {
+            const name = boundary.name.trim();
+            routePointZoneCache.set(point, name);
+            return name;
+          }
+        }
+      }
+      routePointZoneCache.set(point, null);
+      return null;
+    };
     const regionForStep = (step) => {
       const point = step.point || {};
       const zone = step.zoneName ?? point.zoneName ?? point.zone;
       if (typeof zone === "string" && zone.trim()) {
         return { key: `zone:${zone.toLowerCase()}`, label: zone, type: "zone" };
+      }
+      const mapName = zoneAtPoint(point);
+      if (mapName) {
+        return { key: `zone:${mapName.toLowerCase()}`, label: mapName, type: "zone" };
       }
       if (zone != null && Number.isFinite(Number(zone))) {
         return { key: `zone:${Number(zone)}`, label: `Zone ${Number(zone)}`, type: "zone" };
@@ -628,6 +832,13 @@
       if (step.noLocation) return "No mapped location";
       const point = step.point;
       if (!point) return "Location unavailable";
+      if (region?.type === "zone") {
+        const mapX = Number(point.mapX), mapY = Number(point.mapY);
+        if (Number.isFinite(mapX) && Number.isFinite(mapY)) {
+          return `${region.label} · ${mapX.toFixed(1)}, ${mapY.toFixed(1)}`;
+        }
+        return region.label;
+      }
       const x = Number(point.x), y = Number(point.y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return "Location unavailable";
       return `${region?.label || `Map ${point.c ?? "?"}`} · ${x.toFixed(1)}, ${y.toFixed(1)}`;
@@ -789,16 +1000,175 @@
         endStep.playerXPToNextLevelAfter)}`;
     }
 
+    function questLevelRangeIsNarrowed() {
+      return questLevelView.minimum !== null
+        && (questLevelView.start > questLevelView.minimum
+          || questLevelView.end < questLevelView.maximum);
+    }
+
+    function visibleRouteEntries() {
+      const { steps, start, end } = routeView;
+      if (!questLevelRangeIsNarrowed()) {
+        return steps.slice(start, end + 1).map((step, offset) => ({
+          step,
+          index: start + offset,
+        }));
+      }
+
+      const inPlayerWindow = new Set();
+      for (let index = start; index <= end; index += 1) {
+        const questID = routeView.steps[index].questID;
+        if (questID != null) inPlayerWindow.add(String(questID));
+      }
+      const selectedQuests = new Set();
+      for (const [questID, level] of questLevelView.levelsByQuest) {
+        if (level >= questLevelView.start && level <= questLevelView.end
+          && inPlayerWindow.has(questID)) {
+          selectedQuests.add(questID);
+        }
+      }
+      return steps.flatMap((step, index) =>
+        step.questID != null && selectedQuests.has(String(step.questID))
+          ? [{ step, index }] : []);
+    }
+
+    function updateQuestLevelControls() {
+      if (questLevelView.minimum === null) return;
+      const { minimum, maximum, start, end } = questLevelView;
+      const span = Math.max(1, maximum - minimum);
+      const startHandle = $("quest-level-start");
+      const endHandle = $("quest-level-end");
+      $("quest-level-window").style.left = `${((start - minimum) / span) * 100}%`;
+      $("quest-level-window").style.width = `${((end - start) / span) * 100}%`;
+      startHandle.style.left = `${((start - minimum) / span) * 100}%`;
+      endHandle.style.left = `${((end - minimum) / span) * 100}%`;
+      for (const handle of [startHandle, endHandle]) {
+        handle.setAttribute("aria-valuemin", String(minimum));
+        handle.setAttribute("aria-valuemax", String(maximum));
+      }
+      startHandle.setAttribute("aria-valuenow", String(start));
+      startHandle.setAttribute("aria-valuetext", `Minimum quest level ${start}`);
+      endHandle.setAttribute("aria-valuenow", String(end));
+      endHandle.setAttribute("aria-valuetext", `Maximum quest level ${end}`);
+      $("quest-level-min").textContent = `Level ${minimum}`;
+      $("quest-level-max").textContent = `Level ${maximum}`;
+      const entries = visibleRouteEntries();
+      const quests = new Set(entries
+        .map(({ step }) => step.questID)
+        .filter(questID => questID != null)
+        .map(String));
+      $("quest-level-range-label").textContent = questLevelRangeIsNarrowed()
+        ? `Quest levels ${start}–${end} · ${formatNumber(quests.size)} quests · ${formatNumber(entries.length)} actions`
+        : `${formatNumber(quests.size)} quests · ${formatNumber(entries.length)} steps`;
+    }
+
+    function setQuestLevelRange(start, end, render = true) {
+      const { minimum, maximum } = questLevelView;
+      if (minimum === null) return;
+      questLevelView.start = Math.max(minimum, Math.min(end, start));
+      questLevelView.end = Math.min(maximum, Math.max(start, end));
+      if (questLevelView.start > questLevelView.end) {
+        questLevelView.start = questLevelView.end;
+      }
+      updateQuestLevelControls();
+      if (render) {
+        renderFilteredRoute();
+        focusSelectedRouteArea();
+      }
+      scheduleRouteMapDraw();
+    }
+
+    function questLevelValueAt(event) {
+      const rect = $("quest-level-track").getBoundingClientRect();
+      const fraction = Math.max(0, Math.min(1,
+        (event.clientX - rect.left) / rect.width));
+      return Math.round(questLevelView.minimum
+        + fraction * (questLevelView.maximum - questLevelView.minimum));
+    }
+
+    function beginQuestLevelDrag(event, mode) {
+      if (questLevelView.minimum === null) return;
+      if (mode === "window") event.preventDefault();
+      const track = $("quest-level-track");
+      questLevelView.drag = {
+        mode,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        start: questLevelView.start,
+        end: questLevelView.end,
+      };
+      track.setPointerCapture(event.pointerId);
+      if (mode === "window") $("quest-level-window").classList.add("dragging");
+      if (mode === "start") {
+        const value = Math.min(questLevelValueAt(event), questLevelView.end);
+        setQuestLevelRange(value, questLevelView.end, false);
+      }
+      if (mode === "end") {
+        const value = Math.max(questLevelValueAt(event), questLevelView.start);
+        setQuestLevelRange(questLevelView.start, value, false);
+      }
+    }
+
+    function moveQuestLevelDrag(event) {
+      const drag = questLevelView.drag;
+      if (!drag || drag.pointerId !== event.pointerId) return false;
+      if (drag.mode === "window") {
+        const rect = $("quest-level-track").getBoundingClientRect();
+        const levelSpan = questLevelView.maximum - questLevelView.minimum;
+        const delta = Math.round(((event.clientX - drag.startX) / rect.width) * levelSpan);
+        const selectedSpan = drag.end - drag.start;
+        const start = Math.max(questLevelView.minimum, Math.min(
+          questLevelView.maximum - selectedSpan, drag.start + delta));
+        setQuestLevelRange(start, start + selectedSpan, false);
+      } else if (drag.mode === "start") {
+        setQuestLevelRange(
+          Math.min(questLevelValueAt(event), questLevelView.end),
+          questLevelView.end,
+          false,
+        );
+      } else {
+        setQuestLevelRange(
+          questLevelView.start,
+          Math.max(questLevelValueAt(event), questLevelView.start),
+          false,
+        );
+      }
+      return true;
+    }
+
+    function handleQuestLevelKey(event, mode) {
+      const current = mode === "start" ? questLevelView.start : questLevelView.end;
+      let next = current;
+      if (event.key === "ArrowLeft" || event.key === "ArrowDown") next -= 1;
+      else if (event.key === "ArrowRight" || event.key === "ArrowUp") next += 1;
+      else if (event.key === "PageDown") next -= 5;
+      else if (event.key === "PageUp") next += 5;
+      else if (event.key === "Home") next = questLevelView.minimum;
+      else if (event.key === "End") next = questLevelView.maximum;
+      else return;
+      event.preventDefault();
+      if (mode === "start") {
+        setQuestLevelRange(Math.min(next, questLevelView.end), questLevelView.end);
+      } else {
+        setQuestLevelRange(questLevelView.start, Math.max(next, questLevelView.start));
+      }
+    }
+
     function renderFilteredRoute() {
       const { steps } = routeView;
       const routeList = $("route-steps");
       routeList.replaceChildren();
-      if (!steps.length) return;
+      const entries = visibleRouteEntries();
+      $("empty").hidden = entries.length > 0 || !steps.length;
+      $("empty").textContent = steps.length
+        ? "No route actions match the selected level ranges."
+        : "No complete route has been saved yet.";
+      $("route-steps").hidden = entries.length === 0;
+      if (!entries.length) return;
 
       let currentRegion = null;
       let currentTier = null;
-      for (let index = routeView.start; index <= routeView.end; index += 1) {
-        const step = steps[index];
+      for (const { step, index } of entries) {
         const region = regionForStep(step);
         if (region && region.key !== currentRegion) {
           appendDivider(routeList, "region", region.label,
@@ -821,7 +1191,7 @@
         const content = makeElement("div", undefined, "route-step-main");
         const titleLine = makeElement("div", undefined, "route-title-line");
         titleLine.append(makeElement("strong",
-          step.task || step.routeKey || "Unnamed task", "route-task-title"));
+          routeStepName(step), "route-task-title"));
         titleLine.append(makeElement("span",
           ROUTE_KIND_LABELS[step.kind] || step.kind || "Task",
           "route-kind"));
@@ -834,12 +1204,29 @@
         content.append(titleLine);
 
         const detailParts = [];
-        if (step.objectiveText) detailParts.push(step.objectiveText);
-        if (step.targetName && step.kind !== "objective") {
-          detailParts.push(`At ${step.targetName}`);
+        const taskLabel = typeof step.task === "string" ? step.task.trim() : "";
+        const kind = typeof step.kind === "string" ? step.kind.toLowerCase() : "";
+        const questTitle = typeof step.questTitle === "string"
+          ? step.questTitle.trim() : "";
+        if (taskLabel && taskLabel !== questTitle && taskLabel.toLowerCase() !== kind) {
+          detailParts.push(taskLabel);
         }
-        const detail = detailParts.join(" · ");
-        if (detail) content.append(makeElement("div", detail, "route-step-detail"));
+        if (step.objectiveText && !detailParts.includes(step.objectiveText)) {
+          detailParts.push(step.objectiveText);
+        }
+        const targetName = routeTargetName(step);
+        if (targetName) {
+          detailParts.push(`${step.kind === "objective" ? "Target" : "At"} ${targetName}`);
+        }
+        const source = routeStepSource(step);
+        if (!targetName && source) detailParts.push(source);
+        if (detailParts.length) {
+          const detail = makeElement(
+            "div", detailParts.join(" · "), "route-step-detail"
+          );
+          if (source) detail.title = source;
+          content.append(detail);
+        }
         content.append(makeElement("div", routeLocation(step, region), "route-step-location"));
         row.append(content);
 
@@ -871,8 +1258,39 @@
       routeView.start = Math.max(0, Math.min(count - 1, start));
       routeView.end = Math.max(routeView.start, Math.min(count - 1, end));
       updateRangeControls();
-      if (render) renderFilteredRoute();
+      updateQuestLevelControls();
+      if (render) {
+        renderFilteredRoute();
+        if (questLevelRangeIsNarrowed()) focusSelectedRouteArea();
+      }
       scheduleRouteMapDraw();
+    }
+
+    function initializeQuestLevelRange(steps) {
+      const { levelsByQuest } = questLevelView;
+      levelsByQuest.clear();
+      for (const step of steps) {
+        if (step.questID == null) continue;
+        const level = Number(step.questLevel);
+        if (Number.isInteger(level) && level > 0) {
+          const key = String(step.questID);
+          if (!levelsByQuest.has(key)) levelsByQuest.set(key, level);
+        }
+      }
+      const levels = [...levelsByQuest.values()];
+      $("quest-level-timeline").hidden = levels.length === 0;
+      if (!levels.length) {
+        questLevelView.minimum = null;
+        questLevelView.maximum = null;
+        questLevelView.start = null;
+        questLevelView.end = null;
+        return;
+      }
+      questLevelView.minimum = Math.min(...levels);
+      questLevelView.maximum = Math.max(...levels);
+      questLevelView.start = questLevelView.minimum;
+      questLevelView.end = questLevelView.maximum;
+      updateQuestLevelControls();
     }
 
     function setRouteSteps(steps) {
@@ -886,6 +1304,7 @@
         routeView.end = Math.max(routeView.start, Math.min(steps.length - 1, routeView.end));
       }
       routeView.steps = steps;
+      initializeQuestLevelRange(steps);
       const hasTrace = hasCompleteXPTrace(steps);
       $("timeline").hidden = !hasTrace;
       if (hasTrace) renderLevelChart(steps);
@@ -949,6 +1368,37 @@
     ]) {
       $(id).addEventListener("pointerdown", (event) => beginTimelineDrag(event, mode));
     }
+    for (const [id, mode] of [
+      ["quest-level-start", "start"],
+      ["quest-level-end", "end"],
+      ["quest-level-window", "window"],
+    ]) {
+      $(id).addEventListener("pointerdown",
+        (event) => beginQuestLevelDrag(event, mode));
+    }
+    $("quest-level-track").addEventListener("pointermove", moveQuestLevelDrag);
+    $("quest-level-track").addEventListener("pointerup", (event) => {
+      if (!questLevelView.drag || questLevelView.drag.pointerId !== event.pointerId) return;
+      questLevelView.drag = null;
+      $("quest-level-window").classList.remove("dragging");
+      renderFilteredRoute();
+      focusSelectedRouteArea();
+      if ($("quest-level-track").hasPointerCapture(event.pointerId)) {
+        $("quest-level-track").releasePointerCapture(event.pointerId);
+      }
+    });
+    $("quest-level-track").addEventListener("pointercancel", () => {
+      questLevelView.drag = null;
+      $("quest-level-window").classList.remove("dragging");
+      renderFilteredRoute();
+    });
+    $("quest-level-start").addEventListener("keydown",
+      (event) => handleQuestLevelKey(event, "start"));
+    $("quest-level-end").addEventListener("keydown",
+      (event) => handleQuestLevelKey(event, "end"));
+    $("quest-level-reset").addEventListener("click", () => {
+      setQuestLevelRange(questLevelView.minimum, questLevelView.maximum);
+    });
     $("timeline-track").addEventListener("pointermove", (event) => {
       if (moveTimelineDrag(event)) return;
       if (!hasCompleteXPTrace(routeView.steps) || event.pointerType === "touch") return;
@@ -970,6 +1420,7 @@
       routeView.drag = null;
       $("timeline-window").classList.remove("dragging");
       renderFilteredRoute();
+      if (questLevelRangeIsNarrowed()) focusSelectedRouteArea();
       if ($("timeline-track").hasPointerCapture(event.pointerId)) {
         $("timeline-track").releasePointerCapture(event.pointerId);
       }
@@ -1000,52 +1451,143 @@
         else setRange(routeView.start, Math.max(next, routeView.start));
       });
     }
-    $("route-map-world").addEventListener("change", scheduleRouteMapDraw);
-    routeMapCanvas.addEventListener("pointermove", updateRouteMapHover);
-    routeMapCanvas.addEventListener("pointerleave", () => { $("route-map-hover").hidden = true; });
+    $("route-map-world").addEventListener("change", () => {
+      routeMapZoom = 1;
+      routeMapPanX = 0;
+      routeMapPanY = 0;
+      scheduleRouteMapDraw();
+    });
+    $("route-map-focus").addEventListener("click", focusSelectedRouteArea);
+    $("route-map-zoom-in").addEventListener("click",
+      () => zoomRouteMap(routeMapZoom * 1.25));
+    $("route-map-zoom-out").addEventListener("click",
+      () => zoomRouteMap(routeMapZoom * 0.8));
+    $("route-map-reset").addEventListener("click", () => {
+      routeMapZoom = 1;
+      routeMapPanX = 0;
+      routeMapPanY = 0;
+      $("route-map-world").value = "all";
+      scheduleRouteMapDraw();
+    });
+    routeMapCanvas.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      const rect = routeMapCanvas.getBoundingClientRect();
+      zoomRouteMap(
+        routeMapZoom * (event.deltaY < 0 ? 1.25 : 0.8),
+        event.clientX - rect.left,
+        event.clientY - rect.top,
+      );
+    }, { passive: false });
+    routeMapCanvas.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      $("route-map-hover").hidden = true;
+      routeMapDrag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+      routeMapCanvas.setPointerCapture(event.pointerId);
+    });
+    routeMapCanvas.addEventListener("pointermove", (event) => {
+      if (routeMapDrag?.pointerId === event.pointerId) {
+        routeMapPanX += event.clientX - routeMapDrag.x;
+        routeMapPanY += event.clientY - routeMapDrag.y;
+        routeMapDrag.x = event.clientX;
+        routeMapDrag.y = event.clientY;
+        scheduleRouteMapDraw();
+        return;
+      }
+      updateRouteMapHover(event);
+    });
+    routeMapCanvas.addEventListener("pointerup", (event) => {
+      if (routeMapDrag?.pointerId !== event.pointerId) return;
+      routeMapDrag = null;
+      if (routeMapCanvas.hasPointerCapture(event.pointerId)) {
+        routeMapCanvas.releasePointerCapture(event.pointerId);
+      }
+    });
+    routeMapCanvas.addEventListener("pointercancel", () => { routeMapDrag = null; });
+    routeMapCanvas.addEventListener("pointerleave", () => {
+      if (!routeMapDrag) $("route-map-hover").hidden = true;
+    });
     window.addEventListener("resize", scheduleRouteMapDraw);
+
+    const routeProfile = new URLSearchParams(window.location.search).get("profile");
+    const jobEndpoint = routeProfile === null
+      ? "/api/quest-route"
+      : `/api/quest-route?profile=${encodeURIComponent(routeProfile)}`;
+    if (routeProfile === "ortools-rolling") {
+      document.title = "All-task OR-Tools rolling route";
+      $("route-page-title").textContent = "All-task OR-Tools rolling route";
+    }
+
+    function renderJob(job, source) {
+      if (!job || typeof job !== "object" || Array.isArray(job)
+        || job.schemaVersion !== 1 || typeof job.profile !== "string") {
+        throw new Error("The selected JSON is not a saved ToDoTracker quest-route job.");
+      }
+      if (job.best && (typeof job.best !== "object"
+        || !Array.isArray(job.best.steps))) {
+        throw new Error("The saved route job has an invalid best.steps list.");
+      }
+      const status = `${job.status || "unknown"} — ${job.progress || "No progress detail"}`;
+      const resultMessage = job.error
+        || (job.status === "done" ? job.summary?.message : null);
+      $("status").classList.toggle("error", job.status === "failed");
+      $("status").textContent = status
+        + (source ? `\nSource: ${source}` : "")
+        + (resultMessage && resultMessage !== job.progress
+          ? `\n${resultMessage}` : "");
+      $("overview").hidden = false;
+      $("summary").replaceChildren();
+      if (job.best) {
+        addSummary("Best route", `${job.best.stopCount || 0} steps`);
+        addSummary("Travel objective", seconds(job.best.costSeconds));
+        addSummary("Search status", job.best.exact
+          ? "Exact search complete"
+          : "Best found so far; optimality not proven");
+        addSummary("Expanded states", String(job.best.expandedStates ?? "—"));
+      } else {
+        addSummary("Best route", "Not found yet");
+        addSummary("Search status", job.status || "Initializing");
+      }
+      $("assumptions").replaceChildren();
+      for (const [key, value] of Object.entries(job.assumptions || {})) {
+        const item = document.createElement("li");
+        item.textContent = `${key}: ${typeof value === "object"
+          ? JSON.stringify(value) : String(value)}`;
+        $("assumptions").append(item);
+      }
+      setRouteSteps(job.best?.steps || []);
+    }
 
     async function refresh() {
       $("status").classList.remove("error");
       $("status").textContent = "Reading the persisted planner job...";
       try {
-        const response = await fetch("/api/quest-route", { cache: "no-store" });
+        const response = await fetch(jobEndpoint, { cache: "no-store" });
         if (!response.ok) throw new Error(response.status === 404
           ? "No saved quest-route job exists yet. Start it with the CLI."
           : `Could not read the route (${response.status}).`);
         const job = await response.json();
-        const status = `${job.status || "unknown"} — ${job.progress || "No progress detail"}`;
-        const resultMessage = job.error
-          || (job.status === "done" ? job.summary?.message : null);
-        $("status").classList.toggle("error", job.status === "failed");
-        $("status").textContent = status
-          + (resultMessage && resultMessage !== job.progress ? `\n${resultMessage}` : "");
-        $("overview").hidden = false;
-        $("summary").replaceChildren();
-        if (job.best) {
-          addSummary("Best route", `${job.best.stopCount || 0} steps`);
-          addSummary("Travel objective", seconds(job.best.costSeconds));
-          addSummary("Search status", job.best.exact
-            ? "Exact search complete"
-            : "Best found so far; optimality not proven");
-          addSummary("Expanded states", String(job.best.expandedStates ?? "—"));
-        } else {
-          addSummary("Best route", "Not found yet");
-          addSummary("Search status", job.status || "Initializing");
-        }
-        $("assumptions").replaceChildren();
-        for (const [key, value] of Object.entries(job.assumptions || {})) {
-          const item = document.createElement("li");
-          item.textContent = `${key}: ${typeof value === "object"
-            ? JSON.stringify(value) : String(value)}`;
-          $("assumptions").append(item);
-        }
-        setRouteSteps(job.best?.steps || []);
+        renderJob(job, routeProfile
+          ? `server job (${routeProfile})` : "default server job");
       } catch (error) {
         $("status").classList.add("error");
         $("status").textContent = String(error);
       }
     }
+    const jsonFile = $("json-file");
+    $("choose-json").addEventListener("click", () => jsonFile.click());
+    jsonFile.addEventListener("change", async () => {
+      const file = jsonFile.files?.[0];
+      jsonFile.value = "";
+      if (!file) return;
+      $("status").classList.remove("error");
+      $("status").textContent = `Reading ${file.name}...`;
+      try {
+        renderJob(JSON.parse(await file.text()), file.name);
+      } catch (error) {
+        $("status").classList.add("error");
+        $("status").textContent = String(error);
+      }
+    });
     $("refresh").addEventListener("click", refresh);
     refresh();
   </script>

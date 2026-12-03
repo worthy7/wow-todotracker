@@ -3,6 +3,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   loadAddonChunk("TaskGoalCatalog.lua", ToDo)
   loadAddonChunk("TaskGoalReconciler.lua", ToDo)
   loadAddonChunk("QuestObjectiveRules.lua", ToDo)
+  loadAddonChunk("TaskLocation.lua", ToDo)
+  loadAddonChunk("TaskWorkBreakdown.lua", ToDo)
   loadAddonChunk("TaskDiscovery.lua", ToDo)
   loadAddonChunk("TaskExplorer.lua", ToDo)
   loadAddonChunk("TaskActionSimulator.lua", ToDo)
@@ -132,11 +134,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     if not ok then error(err) end
   end)
 
-  Harness.test("Task Explorer Zone Prep shows incoming quests only", function()
+  Harness.test("Task Explorer Zone Guide averages planner snapshot quest levels", function()
     local pickup = {
       routeKey = "quest:92461:pickup",
       kind = "availableQuest",
       questID = 92461,
+      questLevel = 16,
       questTitle = "Cross-zone chain",
       futureQuestStage = true,
       plannedForAvailableQuestID = 92461,
@@ -147,6 +150,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       kind = "objective",
       questID = 92461,
       questTitle = "Cross-zone chain",
+      details = { questLevel = 24 },
       objectiveText = "Complete the objective",
       futureQuestStage = true,
       plannedForAvailableQuestID = 92461,
@@ -156,6 +160,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       routeKey = "quest:92461:turnin",
       kind = "turnin",
       questID = 92461,
+      questLevel = 40,
       questTitle = "Cross-zone chain",
       futureQuestStage = true,
       plannedForAvailableQuestID = 92461,
@@ -173,12 +178,37 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       kind = "objective",
       questID = 100,
       questTitle = "Local-only quest",
+      details = { questLevel = 18 },
       objectiveText = "Complete it locally",
       points = { { zone = 102, c = 0, x = 0.4, y = 0.5 } },
     }
+    local turninOnly = {
+      routeKey = "quest:101:turnin",
+      kind = "turnin",
+      questID = 101,
+      questLevel = 30,
+      points = { { zone = 102, c = 0, x = 0.6, y = 0.7 } },
+    }
+    local unknownLevel = {
+      routeKey = "quest:102:objective",
+      kind = "objective",
+      questID = 102,
+      points = { { zone = 102, c = 0, x = 0.7, y = 0.8 } },
+    }
+    local availableHere = {
+      routeKey = "quest:103:pickup",
+      kind = "availableQuest",
+      questID = 103,
+      questLevel = 12,
+      routeCandidates = { { zone = 102, c = 0, x = 0.8, y = 0.9 } },
+    }
+    local plannerTasks = {
+      pickup, objective, turnin, localPickup, localObjective, turninOnly,
+      unknownLevel, availableHere,
+    }
     local rows, zones = ToDo.TaskExplorer.BuildZonePrepRows({
-      taskListSeedTasks = { pickup, objective, turnin, localPickup, localObjective },
-      tasks = { pickup, objective, turnin, localPickup, localObjective },
+      taskListSeedTasks = plannerTasks,
+      tasks = plannerTasks,
       planningContext = {
         availableQuestProjection = {
           availability = { excluded = { [92461] = "pre_quest_chain" } },
@@ -191,8 +221,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
 
     Harness.assertEqual(2, #rows,
       "only incoming pickups and objectives remain, without local-only or hand-in rows")
-    Harness.assertEqual(2, #zones)
-    Harness.assertEqual("102", zones[2].id)
+    Harness.assertEqual(1, #zones)
+    Harness.assertEqual("102", zones[1].id)
+    Harness.assertEqual("notReady", zones[1].status)
+    Harness.assertEqual(1, zones[1].pendingCount)
+    Harness.assertEqual("|cffff7777", zones[1].colorCode)
+    Harness.assertEqual(6.5, zones[1].averageQuestLevel,
+      "only distinct available quests in this zone contribute to its level")
+    Harness.assertEqual("Cross-zone chain", zones[1].pendingPickups[1].questTitle)
+    Harness.assertEqual("Zone 101", zones[1].pendingPickups[1].pickupZones)
     local zone102 = {}
     for _, row in ipairs(rows) do
       Harness.assertEqual("Blocked · prerequisites", row.statusText)
@@ -202,6 +239,742 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(zone102["Pick up before arrival"] ~= nil)
     Harness.assertTrue(zone102["Do here"] ~= nil)
     Harness.assertNil(zone102["Turn in here"])
+  end)
+
+  Harness.test("static Questie zone levels include each resolved zone once and reuse the cache", function()
+    local originalCatalog, originalRunner, originalSources =
+      ToDo.MasterDataCatalog, ToDo.TaskListEstimates, ToDo.QuestieSources
+    local planCalls, runCalls, sourceCalls = 0, 0, 0
+    local plans = {
+      [7101] = {
+        starts = {
+          { positions = { { zone = 101 }, { zone = 101 } } },
+        },
+        goals = {
+          { points = { { zone = 102 }, { zone = 102 } } },
+          { kind = "item", id = 2320, points = { { zone = 102 } } },
+        },
+        extraObjectivePoints = { { zone = 102 } },
+      },
+      [7102] = {
+        turnIns = { { positions = { { mapID = 102 } } } },
+        goals = { { points = { { zone = 103 } } } },
+      },
+    }
+    local provider = {
+      GetQuestIDs = function() return { 7101, 7102 } end,
+      GetQuest = function(_, questID)
+        return {
+          questLevel = questID == 7101 and 10 or 20,
+          faction = "other faction",
+          requiredClasses = { 99 },
+        }
+      end,
+    }
+    ToDo.MasterDataCatalog = {
+      GetQuestAvailabilityProvider = function() return provider end,
+      GetQuestTaskData = function(questID)
+        planCalls = planCalls + 1
+        return plans[questID]
+      end,
+    }
+    ToDo.QuestieSources = {
+      ItemObjectiveSources = function(_, itemID, _, categories)
+        sourceCalls = sourceCalls + 1
+        Harness.assertEqual(2320, itemID)
+        Harness.assertEqual("farming", categories[1])
+        Harness.assertEqual("vendor", categories[2])
+        return {
+          questieMobDropPoints = { { zone = 102 } },
+          vendorPoints = { { mapID = 104 } },
+        }
+      end,
+    }
+    ToDo.TaskListEstimates = {
+      Run = function(_, worker, onComplete, onError)
+        runCalls = runCalls + 1
+        while true do
+          local ok, index, counts = coroutine.resume(worker, false)
+          if not ok then onError(index); return false, index end
+          if coroutine.status(worker) == "dead" then
+            onComplete(index, counts)
+            break
+          end
+        end
+        return true
+      end,
+    }
+
+    local ok, err = pcall(function()
+      local _, state = ToDo.TaskExplorer.GetStaticZoneQuestLevelData()
+      Harness.assertEqual("loading", state)
+      local index, cachedState = ToDo.TaskExplorer.GetStaticZoneQuestLevelData()
+      Harness.assertEqual("ready", cachedState)
+      Harness.assertEqual(10, index["101"][7101])
+      Harness.assertEqual(10, index["102"][7101])
+      Harness.assertEqual(20, index["102"][7102])
+      Harness.assertEqual(20, index["103"][7102])
+      Harness.assertEqual(10, index["104"][7101],
+        "resolved item vendor sources contribute their actual zone")
+      Harness.assertEqual(1, runCalls)
+      Harness.assertEqual(2, planCalls)
+      Harness.assertEqual(1, sourceCalls, "item sources are cached by item ID")
+      ToDo.TaskExplorer.GetStaticZoneQuestLevelData()
+      Harness.assertEqual(1, runCalls, "the completed static catalog is reused")
+      Harness.assertEqual(2, planCalls, "resolved Questie plans are not rescanned")
+      Harness.assertEqual(1, sourceCalls, "resolved item sources are not rescanned")
+    end)
+    ToDo.MasterDataCatalog, ToDo.TaskListEstimates, ToDo.QuestieSources =
+      originalCatalog, originalRunner, originalSources
+    if not ok then error(err, 0) end
+  end)
+
+  Harness.test("Task Explorer Zone Guide sorts ready zones before pickup-blocked zones", function()
+    local pickup = {
+      routeKey = "quest:92500:pickup",
+      kind = "availableQuest",
+      questID = 92500,
+      questTitle = "Cross-zone chain",
+      routeCandidates = { { zone = 101, c = 0, x = 0.2, y = 0.3 } },
+    }
+    local objective = {
+      routeKey = "quest:92500:objective",
+      kind = "objective",
+      questID = 92500,
+      questTitle = "Cross-zone chain",
+      objectiveText = "Complete the objective",
+      points = { { zone = 102, c = 0, x = 0.4, y = 0.5 } },
+    }
+    local recipeData = {
+      recipes = {
+        [3498] = {
+          recipeID = 3498,
+          name = "Massive Iron Axe",
+          professionID = 164,
+          professionName = "Blacksmithing",
+        },
+      },
+      knownRecipes = {},
+      professions = { Blacksmithing = { skillLine = 164, name = "Blacksmithing" } },
+      items = { { itemID = 12164, name = "Plans: Massive Iron Axe" } },
+      vendorPointsByItem = {
+        [12164] = {
+          { mapID = 103, targetName = "Vendor A" },
+          { mapID = 104, targetName = "Vendor B" },
+        },
+      },
+    }
+    local _, zones = ToDo.TaskExplorer.BuildZonePrepRows({
+      taskListSeedTasks = { pickup, objective },
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, recipeData)
+
+    Harness.assertEqual(3, #zones)
+    Harness.assertEqual("103", zones[1].id)
+    Harness.assertEqual("ready", zones[1].status)
+    Harness.assertEqual(1, zones[1].averageQuestLevel,
+      "vendor-only zones default to level 1")
+    Harness.assertEqual("104", zones[2].id)
+    Harness.assertEqual("ready", zones[2].status)
+    Harness.assertEqual("102", zones[3].id)
+    Harness.assertEqual("notReady", zones[3].status)
+    local readyZoneIDs = ToDo.TaskExplorer.ReadyZoneIDsFromZones(zones)
+    Harness.assertTrue(readyZoneIDs["103"])
+    Harness.assertTrue(readyZoneIDs["104"])
+    Harness.assertNil(readyZoneIDs["102"])
+    Harness.assertTrue(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
+      routeCandidates = { { point = { mapID = 103 } } },
+    }, readyZoneIDs, function(point)
+      return "Zone " .. tostring(point.zone)
+    end))
+    Harness.assertFalse(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
+      point = { zone = "102" },
+    }, readyZoneIDs))
+    Harness.assertFalse(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
+      kind = "objective",
+    }, readyZoneIDs))
+  end)
+
+  Harness.test("Task Explorer Zone Prep lists unlearned vendor recipes by zone", function()
+    local recipeData = {
+      recipes = {
+        [3498] = {
+          recipeID = 3498,
+          name = "Massive Iron Axe",
+          professionID = 164,
+          professionName = "Blacksmithing",
+        },
+        [7001] = {
+          recipeID = 7001,
+          name = "Savory Deviate Delight",
+          professionID = 185,
+          professionName = "Cooking",
+        },
+      },
+      knownRecipes = {},
+      professions = { Blacksmithing = { skillLine = 164, name = "Blacksmithing" } },
+      items = {
+        { itemID = 12164, name = "Plans: Massive Iron Axe" },
+        { itemID = 9999, name = "Recipe: Savory Deviate Delight" },
+        { itemID = 9998, name = "Plans: No matching recipe" },
+      },
+      vendorPointsByItem = {
+        [12164] = {
+          { mapID = 1434, c = 0, x = 100, y = 200, targetName = "Vharr" },
+          { mapID = 1434, c = 0, x = 150, y = 250, targetName = "Vharr" },
+        },
+        [9999] = { { mapID = 1434, targetName = "A vendor" } },
+      },
+      itemSourcesByItem = {
+        [12164] = {
+          vendorPoints = {
+            { mapID = 1434, c = 0, x = 100, y = 200, targetName = "Vharr" },
+          },
+          auctionHousePoints = {
+            { c = 0, x = 25, y = 35, targetName = "Auction House" },
+          },
+        },
+      },
+    }
+    local rows, zones = ToDo.TaskExplorer.BuildZonePrepRows({
+      tasks = {},
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, recipeData)
+
+    Harness.assertEqual(1, #rows)
+    Harness.assertEqual("Plans: Massive Iron Axe", rows[1].quest)
+    Harness.assertEqual("Not learned", rows[1].statusText)
+    Harness.assertEqual("Vharr", rows[1].location)
+    Harness.assertEqual(3498, rows[1].recipeID)
+    Harness.assertEqual("1434", rows[1].zoneID)
+    Harness.assertEqual(1, #zones)
+    Harness.assertEqual("1434", zones[1].id)
+    Harness.assertEqual("ready", zones[1].status)
+    Harness.assertEqual(0, zones[1].pendingCount)
+    Harness.assertTrue(type(zones[1].colorCode) == "string")
+    Harness.assertStringContains(zones[1].label, "Ready")
+
+    local reminderTasks = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(2, #reminderTasks)
+    local learnTask, acquireTask = reminderTasks[1], reminderTasks[2]
+    Harness.assertEqual("recipeLearn", learnTask.kind)
+    Harness.assertStringContains(learnTask.title, "Learn Blacksmithing: Massive Iron Axe")
+    Harness.assertStringContains(learnTask.objectiveText, "Get Plans: Massive Iron Axe")
+    Harness.assertEqual("future", learnTask.status,
+      "learning is future work until the recipe item is in bags")
+    Harness.assertEqual("available", acquireTask.status,
+      "an available vendor purchase is the current prerequisite")
+    Harness.assertFalse(learnTask.noLocation,
+      "before acquisition the workflow is located at an available source")
+    Harness.assertEqual(acquireTask and acquireTask.point, learnTask.point)
+    Harness.assertEqual("recipeAcquisition", acquireTask.kind)
+    Harness.assertEqual("candidates",
+      type(acquireTask.location) == "table" and acquireTask.location.kind,
+      "acquisition keeps its alternative source locations as one work location")
+    Harness.assertEqual(learnTask.routeKey, acquireTask.parentRouteKey)
+    Harness.assertStringContains(acquireTask.objectiveText, "in your bags")
+    Harness.assertEqual(1, #acquireTask.routeCandidates,
+      "ordinary routing uses purchase sources, not Auction Houses")
+    Harness.assertEqual("all", learnTask.workBreakdown.kind)
+    Harness.assertEqual("any", learnTask.workBreakdown.children[1].kind,
+      "source choices remain alternatives within one acquisition requirement")
+    Harness.assertEqual("all", learnTask.workBreakdownProgress.kind)
+    Harness.assertFalse(learnTask.workBreakdownProgress.complete)
+    Harness.assertFalse(learnTask.workBreakdownProgress.children[1].complete,
+      "the shared resolver sees that the acquisition prerequisite is unmet")
+    Harness.assertEqual("any", acquireTask.workBreakdown.kind)
+    Harness.assertEqual("quantity", acquireTask.workBreakdown.children[1].kind)
+    Harness.assertFalse(acquireTask.workBreakdownProgress.complete)
+    Harness.assertEqual(learnTask.routeKey,
+      learnTask.workBreakdown.children[2].actionID,
+      "learning is represented by the single goal task")
+    Harness.assertEqual("vendor", acquireTask.routeCandidates[1].itemSourceCategory)
+    Harness.assertEqual(1, #acquireTask.shoppingCandidates)
+    Harness.assertEqual("auctionHouse",
+      acquireTask.shoppingCandidates[1].itemSourceCategory)
+    Harness.assertFalse(acquireTask.progressText:find("not in bags", 1, true) ~= nil)
+    local shoppingRows =
+      ToDo.TaskExplorer.BuildRecipeShoppingRows(reminderTasks)
+    Harness.assertEqual(1, #shoppingRows,
+      "Auction House purchases appear in a separate shopping list")
+    Harness.assertEqual(12164, shoppingRows[1].itemID)
+    Harness.assertEqual("Plans: Massive Iron Axe", shoppingRows[1].itemName)
+    Harness.assertEqual("Massive Iron Axe", shoppingRows[1].requirements)
+    Harness.assertEqual(1, #shoppingRows[1].shoppingCandidates)
+    local carriedRecipeTasks = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+      recipeData, nil, { [12164] = 1 })
+    Harness.assertEqual(1, #carriedRecipeTasks,
+      "items already in bags leave only the learn goal")
+    Harness.assertTrue(carriedRecipeTasks[1].noLocation,
+      "once the item is held, learning is local zero-travel work")
+    Harness.assertEqual("current", carriedRecipeTasks[1].location
+      and carriedRecipeTasks[1].location.kind,
+      "self work is distinct from a missing source location")
+    Harness.assertEqual("available", carriedRecipeTasks[1].status,
+      "learning becomes current work once the recipe item is in bags")
+    Harness.assertNil(carriedRecipeTasks[1].point,
+      "local learning does not create a map waypoint")
+    Harness.assertTrue(carriedRecipeTasks[1].recipeItemInBags)
+    Harness.assertTrue(carriedRecipeTasks[1].workBreakdownProgress.children[1].complete,
+      "the shared resolver sees the item-in-bags state")
+    Harness.assertFalse(carriedRecipeTasks[1].workBreakdownProgress.children[2].complete,
+      "the shared resolver still waits for confirmed learning")
+    Harness.assertFalse(carriedRecipeTasks[1].objectiveSatisfied,
+      "the learn goal remains incomplete until recipe knowledge is confirmed")
+    Harness.assertStringContains(carriedRecipeTasks[1].progressText, "Use")
+    Harness.assertEqual(0,
+      #ToDo.TaskExplorer.BuildRecipeShoppingRows(carriedRecipeTasks),
+      "items already in bags are not listed for purchase")
+
+    local bankedRecipeTasks = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+      recipeData, nil, nil, { [12164] = 1 })
+    Harness.assertEqual(2, #bankedRecipeTasks)
+    Harness.assertEqual("bank", bankedRecipeTasks[1].recipeResolution)
+    Harness.assertEqual("future", bankedRecipeTasks[1].status,
+      "learning remains future until the banked item is in bags")
+    Harness.assertEqual("recipeBankRetrieve", bankedRecipeTasks[2].kind)
+    Harness.assertEqual("available", bankedRecipeTasks[2].status,
+      "bank retrieval is the current prerequisite")
+    Harness.assertStringContains(bankedRecipeTasks[2].title, "Take from bank")
+    Harness.assertStringContains(bankedRecipeTasks[2].objectiveText, "out of your bank")
+    Harness.assertStringContains(bankedRecipeTasks[1].objectiveText, "bank")
+    Harness.assertTrue(bankedRecipeTasks[2].recipeAcquireFromBank)
+    Harness.assertEqual(0, #bankedRecipeTasks[2].itemSourceDisplayCandidates,
+      "banked items do not offer external acquisition choices")
+    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeShoppingRows(bankedRecipeTasks),
+      "bank retrieval does not create an Auction House shopping entry")
+
+    local routeablePoints = recipeData.vendorPointsByItem[12164]
+    local routeableSources = recipeData.itemSourcesByItem[12164]
+    recipeData.itemSourcesByItem[12164] = nil
+    recipeData.vendorPointsByItem[12164] = {
+      { mapID = 1434, targetName = "Vharr" },
+    }
+    local unrouteableTasks, locationWarning =
+      ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(2, #unrouteableTasks)
+    Harness.assertNil(unrouteableTasks[2].point)
+    Harness.assertFalse(unrouteableTasks[2].noLocation,
+      "an unmapped acquisition must not be estimated as zero-travel work")
+    Harness.assertEqual("unknown", unrouteableTasks[2].location
+      and unrouteableTasks[2].location.kind)
+    Harness.assertStringContains(locationWarning, "remain listed without a waypoint")
+    recipeData.vendorPointsByItem[12164] = routeablePoints
+    recipeData.itemSourcesByItem[12164] = routeableSources
+
+    recipeData.knownRecipes[3498] = true
+    local learnedRows, learnedZones = ToDo.TaskExplorer.BuildZonePrepRows({
+      tasks = {},
+      planningContext = { goalState = { activeQuests = {} } },
+    }, nil, recipeData)
+    Harness.assertEqual(0, #learnedRows, "known recipes do not produce reminders")
+    Harness.assertEqual(0, #learnedZones)
+    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData),
+      "known recipes do not produce Task List reminders")
+  end)
+
+  Harness.test("task work breakdown resolves AND, OR and combined quantities", function()
+    local graph = ToDo.TaskWorkBreakdown
+    Harness.assertTrue(type(graph) == "table" and type(graph.Evaluate) == "function")
+    local work = {
+      kind = "all",
+      children = {
+        {
+          kind = "any",
+          children = {
+            { kind = "quantity", itemID = 6011, required = 3,
+              sources = { "bags", "bank" } },
+            { kind = "action", actionID = "retrieve:6011" },
+          },
+        },
+        { kind = "action", actionID = "use:recipe:9001" },
+      },
+    }
+
+    local state = {
+      inventory = {
+        bags = { [6011] = 1 },
+        bank = { [6011] = 2 },
+      },
+      completedActions = {},
+    }
+    local result, err = graph.Evaluate(work, state)
+    Harness.assertTrue(type(result) == "table", err)
+    Harness.assertFalse(result.complete,
+      "having ingredients is not enough while the required use action remains")
+    Harness.assertTrue(result.children[1].complete,
+      "combined source quantities satisfy the OR-side item requirement")
+    Harness.assertEqual(3, result.children[1].children[1].current)
+
+    state.inventory = {}
+    state.completedActions["retrieve:6011"] = true
+    local retrieved, retrieveError = graph.Evaluate(work, state)
+    Harness.assertTrue(type(retrieved) == "table", retrieveError)
+    Harness.assertTrue(retrieved.children[1].complete,
+      "the alternative retrieval action can satisfy the OR requirement")
+    Harness.assertFalse(retrieved.complete)
+
+    state.completedActions["use:recipe:9001"] = true
+    local completed, completeError = graph.Evaluate(work, state)
+    Harness.assertTrue(type(completed) == "table", completeError)
+    Harness.assertTrue(completed.complete,
+      "all required work is complete after the learned/use action is confirmed")
+  end)
+
+  Harness.test("recipe goals honor selection, profession skill and known vendor cost", function()
+    local recipeData = {
+      recipes = {
+        [9001] = {
+          recipeID = 9001, name = "Iron Widget", professionID = 164,
+          professionName = "Blacksmithing", requiredSkill = 50,
+        },
+        [9002] = {
+          recipeID = 9002, name = "Steel Widget", professionID = 164,
+          professionName = "Blacksmithing", requiredSkill = 100,
+        },
+      },
+      knownRecipes = {},
+      professions = {
+        Blacksmithing = { skillLine = 164, skill = 75, name = "Blacksmithing" },
+      },
+      playerMoneyCopper = 40,
+      vendorPricesByItem = { [9201] = 50, [9202] = 25 },
+      items = {
+        { itemID = 9201, name = "Plans: Iron Widget" },
+        { itemID = 9202, name = "Plans: Steel Widget" },
+      },
+      vendorPointsByItem = {
+        [9201] = { { mapID = 1434, c = 0, x = 10, y = 20, targetName = "Vendor" } },
+        [9202] = { { mapID = 1434, c = 0, x = 30, y = 40, targetName = "Vendor" } },
+      },
+      selectedRecipeIDs = { 9001 },
+    }
+
+    local selected = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(2, #selected,
+      "an explicit recipe goal selection excludes other known recipes")
+    Harness.assertEqual(9001, selected[1].recipeID)
+    local selectedRows = ToDo.TaskExplorer.BuildRecipeVendorRows(recipeData)
+    Harness.assertEqual(1, #selectedRows,
+      "the Zone Guide and Task List use the same selected recipe goals")
+    Harness.assertEqual(9001, selectedRows[1].recipeID)
+    local goalRows = ToDo.TaskExplorer.BuildRecipeGoalRows(recipeData)
+    Harness.assertEqual(3, #goalRows)
+    Harness.assertEqual("early", goalRows[1].recipeGoalAction)
+    Harness.assertTrue(goalRows[2].selected)
+    Harness.assertEqual("Remove", goalRows[2].recipeGoalActionLabel)
+    Harness.assertFalse(goalRows[3].selected)
+
+    recipeData.selectedRecipeIDs = { 9002 }
+    local gated = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(1, #gated,
+      "a future recipe remains visible as a goal but is not acquired below its skill gate")
+    Harness.assertEqual("future", gated[1].status)
+    Harness.assertEqual("skill", gated[1].blockedBy)
+    Harness.assertEqual("unknown", gated[1].location.kind)
+
+    recipeData.allowEarlyRecipeAcquisition = true
+    local early = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(2, #early,
+      "the explicit early-acquisition option bypasses only the acquisition skill gate")
+
+    recipeData.selectedRecipeIDs = { 9001 }
+    recipeData.allowEarlyRecipeAcquisition = false
+    local unaffordable = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(2, #unaffordable)
+    Harness.assertEqual("blocked", unaffordable[2].status)
+    Harness.assertEqual("money", unaffordable[2].blockedBy)
+    Harness.assertEqual(0, #unaffordable[2].routeCandidates,
+      "an unaffordable vendor is not presented as a route destination")
+
+    recipeData.playerMoneyCopper = 100
+    local affordable = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(2, #affordable)
+    Harness.assertEqual("available", affordable[2].status)
+    Harness.assertEqual(1, #affordable[2].routeCandidates)
+
+    recipeData.selectedRecipeIDs = {}
+    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData),
+      "an empty explicit selection means no recipe goals")
+    recipeData.selectedRecipeIDs = nil
+    recipeData.allowEarlyRecipeAcquisition = true
+    Harness.assertEqual(4, #ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData),
+      "an absent selection retains the all-unlearned-recipes behavior")
+  end)
+
+  Harness.test("Questie event-hidden vendors gate every recipe they sell", function()
+    local vendorNPCIDs = { 13420, 13429, 13432, 13433, 13435 }
+    local eventUnavailableVendorNPCIDs = {}
+    for _, npcID in ipairs(vendorNPCIDs) do
+      eventUnavailableVendorNPCIDs[npcID] = true
+    end
+    local function vendorPoint(npcID, x)
+      return {
+        mapID = 1434,
+        c = 0,
+        x = x,
+        y = 20,
+        targetName = "Vendor " .. npcID,
+        vendorNPCID = npcID,
+        itemSourceCategory = "vendor",
+      }
+    end
+    local firstItemVendors = {
+      vendorPoint(13420, 10),
+      vendorPoint(13435, 11),
+    }
+    local secondItemVendors = {
+      vendorPoint(13429, 12),
+      vendorPoint(13433, 13),
+    }
+    local recipeData = {
+      recipes = {
+        [21143] = {
+          recipeID = 21143,
+          name = "Gingerbread Cookie",
+          professionID = 185,
+          professionName = "Cooking",
+        },
+        [21144] = {
+          recipeID = 21144,
+          name = "Egg Nog",
+          professionID = 185,
+          professionName = "Cooking",
+        },
+      },
+      knownRecipes = {},
+      professions = { Cooking = { skillLine = 185, skill = 1 } },
+      items = {
+        {
+          itemID = 17200,
+          name = "Recipe: Gingerbread Cookie",
+          vendorNPCIDs = vendorNPCIDs,
+        },
+        {
+          itemID = 17201,
+          name = "Recipe: Egg Nog",
+          vendorNPCIDs = vendorNPCIDs,
+        },
+      },
+      vendorPointsByItem = {
+        [17200] = firstItemVendors,
+        [17201] = secondItemVendors,
+      },
+      eventUnavailableVendorNPCIDs = eventUnavailableVendorNPCIDs,
+    }
+    local function tasksFor(tasks, recipeID)
+      local matching = {}
+      for _, task in ipairs(tasks) do
+        if task.recipeID == recipeID then matching[#matching + 1] = task end
+      end
+      return matching
+    end
+
+    local unavailable = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    Harness.assertEqual(4, #unavailable)
+    for _, recipeID in ipairs({ 21143, 21144 }) do
+      local tasks = tasksFor(unavailable, recipeID)
+      Harness.assertEqual(2, #tasks)
+      Harness.assertEqual("future", tasks[1].status)
+      Harness.assertEqual("event", tasks[1].blockedBy)
+      Harness.assertStringContains(tasks[1].blockReason, "event")
+      Harness.assertEqual("future", tasks[2].status)
+      Harness.assertEqual("event", tasks[2].blockedBy)
+      Harness.assertEqual(0, #tasks[2].routeCandidates)
+      Harness.assertEqual("unknown", tasks[2].location.kind)
+    end
+    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeVendorRows(recipeData),
+      "the Zone Guide omits vendors Questie currently marks unavailable")
+
+    recipeData.eventUnavailableVendorNPCIDs = {}
+    local available = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    for _, recipeID in ipairs({ 21143, 21144 }) do
+      local tasks = tasksFor(available, recipeID)
+      Harness.assertEqual("future", tasks[1].status,
+        "learning remains future until the recipe item is in bags")
+      Harness.assertEqual("available", tasks[2].status)
+      Harness.assertEqual(2, #tasks[2].routeCandidates)
+    end
+    Harness.assertTrue(#ToDo.TaskExplorer.BuildRecipeVendorRows(recipeData) > 0)
+
+    recipeData.eventUnavailableVendorNPCIDs = { [13420] = true }
+    local oneVendorBlocked = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local gingerbreadTasks = tasksFor(oneVendorBlocked, 21143)
+    Harness.assertEqual("available", gingerbreadTasks[2].status,
+      "a remaining vendor source keeps the recipe obtainable")
+    Harness.assertEqual(1, #gingerbreadTasks[2].routeCandidates)
+    Harness.assertEqual(13435, gingerbreadTasks[2].routeCandidates[1].vendorNPCID)
+
+    local carried = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+      recipeData, nil, { [17200] = 1 })
+    local carriedTasks = tasksFor(carried, 21143)
+    Harness.assertEqual(1, #carriedTasks,
+      "a recipe already in bags leaves only the learn goal")
+    Harness.assertEqual("available", carriedTasks[1].status)
+    Harness.assertStringContains(carriedTasks[1].progressText, "Use")
+
+    local banked = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+      recipeData, nil, nil, { [17200] = 1 })
+    local bankedTasks = tasksFor(banked, 21143)
+    Harness.assertEqual("bank", bankedTasks[1].recipeResolution)
+    Harness.assertEqual("recipeBankRetrieve", bankedTasks[2].kind,
+      "bank retrieval remains available when vendors are event-hidden")
+
+    recipeData.itemSourcesByItem = {
+      [17200] = {
+        vendorPoints = firstItemVendors,
+        auctionHousePoints = {
+          { c = 0, x = 30, y = 40, targetName = "Auction House" },
+        },
+      },
+    }
+    recipeData.eventUnavailableVendorNPCIDs = eventUnavailableVendorNPCIDs
+    local auctionHouseAlternative =
+      ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local auctionHouseTasks = tasksFor(auctionHouseAlternative, 21143)
+    Harness.assertEqual("available", auctionHouseTasks[2].status,
+      "an Auction House alternative remains valid when vendors are event-hidden")
+    Harness.assertEqual(0, #auctionHouseTasks[2].routeCandidates)
+    Harness.assertEqual(1, #auctionHouseTasks[2].shoppingCandidates)
+    Harness.assertEqual(1,
+      #ToDo.TaskExplorer.BuildRecipeShoppingRows(auctionHouseAlternative))
+
+    recipeData.eventUnavailableVendorNPCIDs = nil
+    local unknownEventPolicy = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local unknownTasks = tasksFor(unknownEventPolicy, 21144)
+    Harness.assertEqual("available", unknownTasks[2].status,
+      "unknown Questie event data does not falsely mark a source unavailable")
+    Harness.assertEqual(2, #unknownTasks[2].routeCandidates)
+  end)
+
+  Harness.test("recipe goals expose the early acquisition policy", function()
+    local rows = ToDo.TaskExplorer.BuildRecipeGoalRows({
+      recipes = {},
+      items = {},
+      allowEarlyRecipeAcquisition = false,
+    })
+    Harness.assertEqual(1, #rows)
+    Harness.assertEqual("Early acquisition", rows[1].recipeName)
+    Harness.assertEqual("Off", rows[1].statusText)
+    Harness.assertEqual("Allow", rows[1].recipeGoalActionLabel)
+    Harness.assertEqual("early", rows[1].recipeGoalAction)
+
+    local enabledRows = ToDo.TaskExplorer.BuildRecipeGoalRows({
+      recipes = {},
+      items = {},
+      allowEarlyRecipeAcquisition = true,
+    })
+    Harness.assertEqual("On", enabledRows[1].statusText)
+    Harness.assertEqual("Disable", enabledRows[1].recipeGoalActionLabel)
+  end)
+
+  Harness.test("early acquisition changes persisted settings and refreshes recipe work", function()
+    if not ToDo.RouteSettings then loadAddonChunk("RouteSettings.lua", ToDo) end
+    local oldAnalysis = ToDo.RouteAnalysis
+    local oldWorkflowRefresh = ToDo.RefreshRecipeTaskListWorkflows
+    local oldExplorerRefresh = ToDo.TaskExplorer.Refresh
+    local settings = {
+      recipeGoalMode = "all",
+      selectedRecipeIDs = {},
+      allowEarlyRecipeAcquisition = false,
+    }
+    local refreshed
+    ToDo.RouteAnalysis = { GetSettings = function() return settings end }
+    ToDo.RefreshRecipeTaskListWorkflows = function(_, _, _, force)
+      refreshed = force
+      return true
+    end
+    ToDo.TaskExplorer.Refresh = function() end
+    local ok, failure = pcall(function()
+      Harness.assertTrue(ToDo.TaskExplorer.ChangeRecipeGoalSelection(nil, "early"))
+      Harness.assertTrue(settings.allowEarlyRecipeAcquisition)
+      Harness.assertTrue(refreshed,
+        "changing the gate must re-resolve recipe workflows")
+      refreshed = false
+      Harness.assertTrue(ToDo.TaskExplorer.ChangeRecipeGoalSelection(nil, "early"))
+      Harness.assertFalse(settings.allowEarlyRecipeAcquisition)
+      Harness.assertTrue(refreshed)
+    end)
+    ToDo.RouteAnalysis = oldAnalysis
+    ToDo.RefreshRecipeTaskListWorkflows = oldWorkflowRefresh
+    ToDo.TaskExplorer.Refresh = oldExplorerRefresh
+    if not ok then error(failure) end
+  end)
+
+  Harness.test("captured recipe definitions retain trusted skill requirements", function()
+    local isolated = {}
+    loadAddonChunk("RecipeCatalog.lua", isolated)
+    local merged = isolated.RecipeCatalog.Merge({
+      [9001] = {
+        outputItemID = 6011,
+        outputQuantity = 1,
+        requiredSkill = 50,
+        reagents = { { itemID = 2589, count = 1 } },
+      },
+    }, {
+      [9001] = {
+        outputItemID = 6011,
+        outputQuantity = 1,
+        reagents = { { itemID = 2589, count = 1 } },
+      },
+    })
+    Harness.assertEqual(50, merged[9001].requiredSkill,
+      "trade-skill-window capture must not erase trusted master-catalog metadata")
+  end)
+
+  Harness.test("Questie data caches vendor recipe items and seller IDs", function()
+    local isolated = {}
+    loadAddonChunk("QuestieData.lua", isolated)
+    local idsCalls, itemCalls = 0, {}
+    local itemRows = {
+      [17200] = {
+        name = "Recipe: Gingerbread Cookie",
+        class = 9,
+        vendors = { 13420 },
+      },
+      [12164] = { name = "Plans: Massive Iron Axe", class = 9, vendors = { 1146, 2483 } },
+      [12165] = { name = "Stone: Fine", class = 4, vendors = { 1146 } },
+      [12166] = { name = "Plans: Not sold", class = 9, vendors = {} },
+      [12167] = { name = "Plans Massive Iron Axe", class = 9, vendors = { 1146 } },
+    }
+    local lib = {
+      Quest = {},
+      Enum = { itemClasses = { RECIPE = 9 } },
+      Item = {
+        GetAllIds = function()
+          idsCalls = idsCalls + 1
+          return { 17200, 12167, 12166, 12165, 12164 }
+        end,
+        GetAll = function(itemID, fields)
+          itemCalls[itemID] = (itemCalls[itemID] or 0) + 1
+          local values = {}
+          for index, field in ipairs(fields) do
+            values[index] = itemRows[itemID][field]
+          end
+          return values
+        end,
+      },
+    }
+    local database = isolated.QuestieData.New(lib)
+    local items, itemError = database:GetVendorRecipeItems()
+    Harness.assertTrue(type(items) == "table", itemError)
+    Harness.assertEqual(2, #items)
+    Harness.assertEqual(12164, items[1].itemID)
+    Harness.assertEqual(17200, items[2].itemID)
+    Harness.assertEqual("Recipe: Gingerbread Cookie", items[2].name)
+    Harness.assertEqual(1146, items[1].vendorNPCIDs[1])
+    Harness.assertEqual(2483, items[1].vendorNPCIDs[2])
+    Harness.assertEqual(13420, items[2].vendorNPCIDs[1])
+
+    Harness.assertEqual(items, database:GetVendorRecipeItems(),
+      "the Questie item catalog is cached for the provider")
+    Harness.assertEqual(1, idsCalls)
+    Harness.assertEqual(1, itemCalls[12164])
+    Harness.assertEqual(1, itemCalls[17200])
   end)
 
   Harness.test("Task Explorer combines active and future quests in one catalog", function()
@@ -238,9 +1011,24 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       [503] = { id = 503, name = "Completed quest" },
       [504] = { id = 504, name = "Class restricted", requiredClasses = 2 },
       [505] = { id = 505, name = "Available now", questLevel = -1 },
+      [507] = {
+        id = 507,
+        name = "Locked future quest",
+        preQuestSingle = { 508 },
+      },
+      [508] = {
+        id = 508,
+        name = "Completed exclusive branch",
+        exclusiveTo = { 503 },
+      },
+      [509] = {
+        id = 509,
+        name = "Completed breadcrumb target",
+        breadcrumbForQuestId = 503,
+      },
     }
     local provider = ToDo.QuestAvailability.New({
-      GetQuestIDs = function() return { 501, 502, 503, 504, 505, 506 } end,
+      GetQuestIDs = function() return { 501, 502, 503, 504, 505, 506, 507, 508, 509 } end,
       GetQuest = function(_, questID) return records[questID] end,
     })
     local previousFromPorts = ToDo.QuestAvailability.FromPorts
@@ -297,6 +1085,9 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertStringContains(byID[506].masterData, "record unavailable")
     Harness.assertNil(byID[503], "completed quests are excluded")
     Harness.assertNil(byID[504], "quests restricted to another class are excluded")
+    Harness.assertNil(byID[507], "a future quest with an impossible prerequisite is excluded")
+    Harness.assertNil(byID[508], "a quest with a completed exclusive is excluded")
+    Harness.assertNil(byID[509], "a quest with a completed breadcrumb target is excluded")
     Harness.assertStringContains(warning, "1 QuestieDB records are unavailable")
   end)
 
@@ -789,6 +1580,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end,
     }
     local reports = {}
+    local collectionCalls, appendCalls = 0, 0
+    projectionToDo.AvailableQuest.CollectStops = function()
+      collectionCalls = collectionCalls + 1
+      return {}
+    end
+    projectionToDo.RouteActionIntegration.AppendUnplannedQuestTasks = function()
+      appendCalls = appendCalls + 1
+      return {}, {}
+    end
     projectionToDo.RouteActionIntegration.ReportUnplannedEventTask = function(
         _, eventName, taskIdentity)
       reports[#reports + 1] = { event = eventName, task = taskIdentity }
@@ -822,6 +1622,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         }))
     Harness.assertEqual(2, projection.state.position.mapID)
     Harness.assertEqual("available quest #9003", reports[3].task)
+    Harness.assertEqual(0, collectionCalls,
+      "player-state changes must not recollect available-quest sources")
+    Harness.assertEqual(0, appendCalls,
+      "newly eligible quests must not be appended automatically")
   end)
 
   Harness.test("Task Explorer lists only paths captured at flight masters", function()
@@ -2130,7 +2934,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     flightToDo.GoalFilters = oldGoalFilters
   end)
 
-  Harness.test("FakeWoW character-state export separates positions and excludes planner settings", function()
+  Harness.test("FakeWoW character-state export excludes settings and master recipe catalog", function()
     local captureToDo = {}
     for _, fileName in ipairs({
       "IntegrationPorts.lua",
@@ -2182,6 +2986,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end,
       bank = function() return { [2589] = 3 } end,
       observedTurnIns = function() return { [308] = true } end,
+      recipes = function()
+        return {
+          knownRecipes = { [7002] = true },
+          recipeCatalog = { [7002] = { outputItemID = 2589 } },
+          professions = { [164] = { skill = 50, maxSkill = 75 } },
+        }
+      end,
     })
     Harness.assertTrue(type(snapshot) == "table", captureError)
     Harness.assertTrue(snapshot.completedQuests[308],
@@ -2192,6 +3003,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(0, snapshot.worldPosition.c)
     Harness.assertEqual(-11526.8, snapshot.worldPosition.x)
     Harness.assertNil(snapshot.plannerSettings)
+    Harness.assertTrue(snapshot.knownRecipes[7002])
+    Harness.assertEqual(50, snapshot.professions[164].skill)
+    Harness.assertNil(snapshot.recipeCatalog,
+      "master recipe definitions are not part of character state")
     Harness.assertTrue(snapshot.quests[7001].active)
     Harness.assertTrue(snapshot.knownFlightPaths[2])
     Harness.assertNil(snapshot.knownFlightPaths[3])
@@ -2201,6 +3016,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     local decoded, decodeError = captureToDo.FakeWoWState.Decode(encoded)
     Harness.assertTrue(type(decoded) == "table", decodeError)
     Harness.assertNil(decoded.plannerSettings)
+    Harness.assertNil(decoded.recipeCatalog)
     local imported, importError = fixtures.FakeWoWClient.FromEncodedState(
       encoded, captureToDo.FakeWoWState)
     Harness.assertTrue(imported ~= nil, importError)
@@ -2211,6 +3027,46 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(-11526.8, worldPosition.x)
     Harness.assertEqual(101, imported.position.mapID)
     Harness.assertEqual(0.75, imported.position.y)
+  end)
+
+  Harness.test("character snapshot retains task state without player coordinates", function()
+    local snapshotToDo = {}
+    loadAddonChunk("ActionState.lua", snapshotToDo)
+    loadAddonChunk("PlayerStateProvider.lua", snapshotToDo)
+    loadAddonChunk("WoW\\CharacterSnapshot.lua", snapshotToDo)
+
+    local player = fixtures.FakeWoWClient.new({
+      level = 35,
+      faction = "Alliance",
+    })
+    player.C_Map = {}
+    local snapshot, captureError = snapshotToDo.CharacterSnapshot.Capture(player, {
+      worldPosition = function()
+        return nil, "The player is not in a detected instance."
+      end,
+      questLog = function()
+        return { [7001] = { complete = false, objectives = {} } }
+      end,
+      flightNodes = function() return {} end,
+    })
+    Harness.assertTrue(type(snapshot) == "table", tostring(captureError))
+    Harness.assertNil(snapshot.mapPosition)
+    Harness.assertNil(snapshot.worldPosition)
+    Harness.assertEqual("The player is not in a detected instance.",
+      snapshot.positionWarning)
+
+    local state, stateError = snapshotToDo.PlayerStateProvider.FromSnapshot(snapshot, {
+      level = 35,
+      completedQuests = {},
+    })
+    Harness.assertTrue(type(state) == "table", tostring(stateError))
+    Harness.assertTrue(state.simulationReady,
+      "missing coordinates do not invalidate captured character state")
+    Harness.assertFalse(state.captureAvailability.position)
+    Harness.assertTrue(type(state.activeQuests[7001]) == "table")
+    Harness.assertTrue(state.captureAvailability.bagItems)
+    Harness.assertTrue(state.captureWarning:find(
+      "The player is not in a detected instance.", 1, true) ~= nil)
   end)
 
   Harness.test("task discovery reconciles only current filtered simulation quests", function()
@@ -2334,6 +3190,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     for _, task in ipairs(snapshot.tasks) do byID[task.id] = task end
     Harness.assertTrue(byID["quest:501:accept"] ~= nil)
     Harness.assertTrue(byID["quest:503:objective:1"] ~= nil)
+    Harness.assertEqual("quantity",
+      byID["quest:503:objective:1"].action.workBreakdown.kind)
+    Harness.assertEqual(2,
+      byID["quest:503:objective:1"].action.workBreakdown.required)
+    Harness.assertEqual(1,
+      byID["quest:503:objective:1"].action.workBreakdownProgress.current)
+    Harness.assertEqual(2,
+      byID["quest:503:objective:1"].action.workBreakdownProgress.required)
+    Harness.assertFalse(
+      byID["quest:503:objective:1"].action.workBreakdownProgress.complete,
+      "the shared resolver retains quest-log objective progress")
     Harness.assertEqual(
       "Active quest: Collect two wolf fangs - Enemies: Sand Crawler (levels 12-14, normal); Dust Howler (level 20, elite)",
       byID["quest:503:objective:1"].title)

@@ -13,6 +13,10 @@ local VISUALIZER_PATH = offlineDir .. "\\optimizer_visualizer.html"
 local WORLD_MAP_PATH = offlineDir .. "\\world_map.html"
 local QUEST_ROUTE_PATH = offlineDir .. "\\quest_route.html"
 local QUEST_ROUTE_JOB_PATH = offlineDir .. "\\quest_route_job.json"
+local HUMAN_STARTER_ROUTE_JOB_PATH =
+  offlineDir .. "\\human_starter_1_5_job.json"
+local ORTOOLS_ROLLING_ROUTE_JOB_PATH =
+  offlineDir .. "\\ortools_rolling_route_job.json"
 local ROUTE_CROSSINGS_PATH = offlineDir .. "\\route_crossings.js"
 local ROUTE_MAP_PATH = offlineDir .. "\\route_map.js"
 local ROLLING_TRACE_PATH = offlineDir .. "\\rolling_route_trace.json"
@@ -262,7 +266,19 @@ local function handle(client, port)
       if not ok then return send(client, 500, { error = tostring(body) }) end
       return send(client, 200, body, "text/html; charset=utf-8")
     elseif path == "/api/quest-route" then
-      local file, err = io.open(QUEST_ROUTE_JOB_PATH, "rb")
+      local profileRequested = request.target:match("[?&]profile=") ~= nil
+      local profile = request.target:match("[?&]profile=([^&]*)")
+      local jobPath = QUEST_ROUTE_JOB_PATH
+      if profileRequested then
+        if profile == "human-starter-1-5" then
+          jobPath = HUMAN_STARTER_ROUTE_JOB_PATH
+        elseif profile == "ortools-rolling" then
+          jobPath = ORTOOLS_ROLLING_ROUTE_JOB_PATH
+        else
+          return send(client, 400, { error = "Unknown quest-route profile." })
+        end
+      end
+      local file, err = io.open(jobPath, "rb")
       if not file then return send(client, 404, { error = tostring(err) }) end
       local body = file:read("*a")
       file:close()

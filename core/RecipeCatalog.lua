@@ -37,6 +37,7 @@ local function normalizeRecipe(recipeID, raw)
     name = type(raw.name) == "string" and raw.name or nil,
     professionID = positiveInteger(raw.professionID),
     professionName = type(raw.professionName) == "string" and raw.professionName or nil,
+    requiredSkill = positiveInteger(raw.requiredSkill),
     outputItemID = outputItemID,
     outputQuantity = positiveInteger(raw.outputQuantity) or 1,
     reagents = reagents,
@@ -56,6 +57,10 @@ end
 function Catalog.Merge(base, captured)
   local result = Catalog.Normalize(base)
   for recipeID, entry in pairs(Catalog.Normalize(captured)) do
+    local previous = result[recipeID]
+    if previous and entry.requiredSkill == nil then
+      entry.requiredSkill = previous.requiredSkill
+    end
     result[recipeID] = entry
   end
   return result
@@ -79,6 +84,7 @@ end
 function Catalog.Signature(entry)
   if type(entry) ~= "table" then return "" end
   local parts = { tostring(entry.outputItemID), tostring(entry.outputQuantity) }
+  parts[#parts + 1] = tostring(entry.requiredSkill or "")
   for _, reagent in ipairs(entry.reagents or {}) do
     parts[#parts + 1] = reagent.itemID .. "x" .. reagent.count
   end

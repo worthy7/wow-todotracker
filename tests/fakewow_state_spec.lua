@@ -109,6 +109,30 @@ return function(Harness, ToDo, fixtures)
     Harness.assertEqual("Old Zone", fake.position.zone)
   end)
 
+  Harness.test("FakeWoW state preserves generic class and Human race masks", function()
+    local encoded, encodeError = stateCodec.Encode({
+      level = 1,
+      faction = "Alliance",
+      classMask = 0,
+      race = "Human",
+      raceMask = 1,
+      worldPosition = { c = 0, x = -8940, y = -129 },
+    })
+    Harness.assertTrue(type(encoded) == "string", encodeError)
+    local decoded, decodeError = stateCodec.Decode(encoded)
+    Harness.assertTrue(type(decoded) == "table", decodeError)
+    Harness.assertEqual(0, decoded.classMask)
+    Harness.assertEqual(1, decoded.raceMask)
+
+    local fake, fakeError = fixtures.FakeWoWClient.FromEncodedState(encoded, stateCodec)
+    Harness.assertTrue(fake ~= nil, fakeError)
+    Harness.assertEqual(0, fake.actionState.classMask)
+    Harness.assertEqual(1, fake.actionState.raceMask)
+    fake:ApplyAction({ type = "setBagCount", itemID = 12345, count = 1 })
+    Harness.assertEqual(0, fake.actionState.classMask)
+    Harness.assertEqual(1, fake.actionState.raceMask)
+  end)
+
   Harness.test("FakeWoW state decoder rejects malformed and unknown-version exports", function()
     local decoded, malformedReason = stateCodec.Decode("TTFW2:not-base64!")
     Harness.assertNil(decoded)

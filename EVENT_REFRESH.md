@@ -9,41 +9,40 @@ the route must be rebuilt.
 ## Current runtime behavior
 
 The dependency ledger below is not a promise that every event starts source
-evaluation. `RouteEventPolicy.ShouldRefresh` requests it for confirmed quest
-completion or failure transitions observed in `QUEST_LOG_UPDATE` or
-`QUEST_WATCH_UPDATE`; ordinary objective counts, quest acceptance/removal and
-bag changes do not trigger this generic refresh. `HandleAddonEvent` still reads
-event-relevant WoW APIs and reconciles supported, already-planned actions in
-place. Confirmed quest
-acceptance, removal and turn-in events also update matching Target Goals tasks from the
-event and current character state; they do not recollect unrelated task
-sources or re-optimize the route. A successfully reconciled route and Target
+evaluation. Quest-log, quest-action, and bag events reconcile the character
+state and matching loaded tasks in place; they do not recollect task sources,
+reorder the Task List, or rebuild the route. Accepted quests activate matching
+cached Future rows when present. An unplanned accepted quest is reported but
+does not trigger task collection. A successfully reconciled route and Target
 Goals snapshot remain usable. A quest-log capacity or dependency conflict
 marks the route as potentially blocked independently of whether the inputs need
 reloading. Unexpected work is reported; incomplete reconciliation marks the
 inputs stale rather than silently treating them as current.
 Loaded conditional, Task List seed, and Task List source tasks count as planned
 quest work during event reconciliation, even when hidden by the Future display
-filter or absent from the current route.
+filter or absent from the current route. Parent objective aliases on loaded
+child-page tasks also count as coverage for their parent quest objective.
+When an objective update marks a quest complete, a loaded hand-in covers that
+completion even if the objective itself has no planned row. Turn-in coverage is
+captured before the completed quest's Task List rows are removed.
 An accepted or completed quest only produces an unplanned-task warning when
 that quest is absent from all loaded task data.
 Confirmed objective progress, acceptance, supported removals and turn-ins
 update the visible route and prepared snapshot without stopping an active
 goal search when the changes reconcile with loaded tasks. A confirmed quest
-readiness transition may trigger route-source evaluation when automatic updates
-are enabled and another enabled source, such as available quests, also needs
-refreshing. In nearest/travel Task List mode, the changed quest's current
-objective or turn-in tasks are collected and repositioned directly; the
-generic route-source evaluation is suppressed when no other source needs
-refreshing. The prepared planner snapshot is updated with that quest's
-refreshed tasks, so a later Path build does not need to reload task sources.
+snapshot is authoritative when an objective row changes type or is added or
+removed; removed rows and their dependent stop keys are cleared in place.
+Quest readiness updates existing objective and hand-in rows from the quest-log
+snapshot. A missing task that was not in the loaded data requires an explicit
+task reload; ordinary actions do not recollect sources or reorder existing
+rows. The installed route is never replanned automatically.
 When the route action itself was already reconciled in place, the generic route
 evaluation is also suppressed to avoid doing that work twice.
-Accepted or removed quests in a nearest/travel Task List are handled the same
-way: only those quest IDs are collected or removed from the current source
-tasks and planner snapshot.
-Unplanned or
-unreconcilable changes use the conservative refresh path.
+Accepted and removed quests are reconciled against already-loaded rows and
+planner inputs. Missing or newly eligible tasks are reported and require an
+explicit reload; gameplay events do not collect task sources or reorder
+existing rows. Unreconcilable changes are reported and require the same
+explicit user action.
 Quest availability is reevaluated against cached master definitions;
 reconciliation does not rescan the static catalog or reorder the installed
 route. Captured objective counts and completion flags are normalized for
@@ -70,10 +69,10 @@ pickup is marked complete and its already-loaded future stages become active.
 Mutually exclusive available-quest choices are retained as display-only future
 chains when future rows are enabled, while Path planning uses only one choice.
 Accepting either removes the competing chain and promotes the accepted quest's
-stages to current tasks. When those stages are already in the loaded snapshot,
-only the accepted quest and its competing chain are repositioned. If a required
-stage is missing, stale, or no longer matches settings, the list uses its
-normal snapshot refresh path.
+stages to current tasks. Matching rows retain their existing order; cached
+future rows that become active are appended without sorting. If a required
+stage is missing, stale, or no longer matches settings, it is reported and an
+explicit task reload is required.
 On task load, a partially completed selected quest contributes all of its
 objective steps, including steps already complete; those rows remain available
 to **Show → Completed**. Quests whose objectives are all complete but are still
@@ -86,22 +85,25 @@ once; its ordered steps are references to those canonical records, not copied
 rows. Event progress mutates the canonical record and sorting changes only the
 order of references. Source indexes are built over canonical records;
 progress-only updates preserve them, while structural changes rebuild them.
-When an accepted quest becomes ready to turn in, the nearest Task List collects
-only that quest's current turn-in row so it receives its current route location;
-partial progress continues to update and reposition loaded rows. The same
-targeted task replacement is published to the planner snapshot.
+When an accepted quest becomes ready to turn in, already-loaded objective and
+hand-in rows are updated in place. A missing hand-in row is not collected
+automatically and requires an explicit reload. Partial progress does not
+reorder loaded rows.
 Confirmed learning of a loaded class skill similarly completes its indexed
 record and removes that row from the actionable order immediately, without
-rerunning nearest ordering. Newly eligible tasks that were not in the loaded
-snapshot still require a task reload.
-By default, movement does not trigger Task List reordering. The Task List
-**Options > Re-sort after running** checkbox checks movement every 0.5 seconds and re-runs the
-selected ordering after the player moves 20 yards from the last sort origin.
-It reuses the loaded task snapshot and travel model without recollecting task
-data, and stops checking when movement stops. Manual sorting and task-state
-updates remain available regardless of this setting. Zone changes always
-refresh walking navigation, but only trigger a Task List reorder when the
-setting is enabled.
+rerunning nearest ordering. Learning a captured vendor recipe updates its
+reminder in place; newly eligible tasks that were not in the loaded snapshot
+still require a task reload.
+By default, movement does not trigger Task List travel recalculation. The
+Task List **Options > Recalculate on run** checkbox checks movement every
+0.5 seconds and refreshes estimates after the player moves 20 yards from the
+last estimate origin. It reuses the loaded task snapshot and travel model
+without recollecting task data, and stops checking when movement stops. The
+selected sorter determines whether updated estimates reorder rows: By level
+preserves level tiers while reordering same-level tasks by current travel time,
+and Current route plan keeps route order. Zone changes refresh walking
+navigation and, when travel recalculation is enabled, refresh the Task List
+from its current snapshot.
 The Nearest settings can opt into showing completed tasks and/or future tasks.
 Completed rows are marked complete and are not navigable; future rows remain
 faded and disabled until their prerequisites are satisfied. Both options are
@@ -167,20 +169,19 @@ tasks.
 
 ## What “recollect” and “reorder” mean
 
-- **Evaluate** means debounce event signals, rerun affected task sources, and
-  compare their candidate stops and route-planning inputs with the current
-  route. This work does not imply a route rebuild. Gameplay source evaluation
-  is requested for confirmed quest completion/failure transitions; ordinary
-  quest progress and action reconciliation remain in-place.
-- **Recollect** means rerun an affected task source during that evaluation.
-- **Reorder** means run the route optimizer. A changed task count, task kind,
-  selected route point, player origin, hearthstone destination, route objective,
-  or XP projection state requires it. A
-  progress-only change does not. Matching task and planning-state snapshots
-  keep the current order.
-- A confirmed in-place route action can update the active route without a
-  source recollection. Confirmed quest events update Target Goals, but do not
-  re-optimize the installed route. Ordinary events do not force ordering.
+- **Evaluate** means debounce event signals and reconcile the affected
+  character state against loaded tasks and planning inputs. Evaluation alone
+  does not recollect sources, reorder the Task List, or rebuild the installed
+  route.
+- **Recollect** means rerun a task source. Gameplay actions do not do this;
+  startup/readiness paths and explicit user reloads may.
+- **Reorder** means change task or route order. A movement estimate update may
+  reorder only when the selected Task List sorter supports it and travel
+  recalculation is enabled. Normal gameplay progress preserves the relative
+  order of remaining rows; the installed route is not replanned automatically.
+- A confirmed in-place action updates matching loaded task and Target Goals
+  records without source recollection or route optimization. Missing tasks
+  require an explicit reload.
 
 ## Task-source types
 
@@ -192,13 +193,12 @@ tasks.
 
 `SourcesToRefresh` describes which enabled source caches could depend on a
 confirmed change. `Decide` only selects those caches when `ShouldRefresh`
-requests an evaluation. For confirmed quest completion/failure, enabled quest
-objective and availability sources are selected; ordinary progress and quest
-acceptance do not trigger this source evaluation. Quest-log snapshots and
-targeted API reads still support in-place reconciliation. `QUEST_POI_UPDATE`
-and `MAP_EXPLORATION_UPDATED` are not subscribed route-work signals. Regular
-quest objectives and PvP quest objectives remain separate sources. Bookgiver
-quests use the ordinary
+requests an evaluation. Quest-log and quest-action events reconcile against
+loaded task rows and cached dependency data; they do not request task-source
+evaluation. Newly eligible tasks absent from loaded data require an explicit
+reload. `QUEST_POI_UPDATE` and `MAP_EXPLORATION_UPDATED` are not subscribed
+route-work signals. Regular quest objectives and PvP quest objectives remain
+separate sources. Bookgiver quests use the ordinary
 QuestieDB quest pipeline; the optional bookgiver filter only selects quests
 whose QuestieDB NPC starter IDs match its configured IDs.
 
@@ -214,10 +214,9 @@ source evaluation.
 - **Detect:** `QUEST_ACCEPTED` plus the quest-log snapshot identifying an added
   quest ID. A mismatched or unconfirmed event is ignored; a later quest-log
   snapshot can confirm the action.
-- Added quests are only resolved into tasks once Questie reports
-  `API.isReady`. Quest-log snapshots taken during login, before Questie's
-  database initialization, are left to the route build, which also waits for
-  Questie.
+- Acceptance activates matching tasks already in the loaded snapshot. Missing
+  tasks are not resolved from Questie during the event; a later explicit reload
+  or build waits for Questie's `API.isReady`.
 - **Source state:** `questObjectives`, `pvpQuests`, `availableQuests`.
 - **Tasks that may differ:** the new quest's objectives/turn-in, PvP tasks,
   and prerequisite-unlocked quests.
@@ -243,19 +242,16 @@ source evaluation.
   guarantee a time saving. Failed timed quests
   remain visible in the route's Recommended Abandons section.
 - On confirmed acceptance, projected stages are matched to the live objective
-  tasks by stable route keys and activated in their existing positions. The
-  optimizer is skipped when the projected and live task sets reconcile
-  exactly; a mismatch is reported without automatically reordering. Objective
-  progress already present on acceptance is applied to the prepared tasks. If the live
-  quest is already complete on acceptance (objective items collected in
+  tasks by stable route keys and matching cached rows are activated in place.
+  A mismatch is reported without collecting missing tasks or automatically
+  reordering. Objective progress already present on acceptance is applied to
+  the prepared tasks. If the live quest is already complete on acceptance (objective items collected in
   advance), its objective stages are dropped and the hand-in is activated in
   place. Clicking a future hand-in also activates it when the quest log reports
   the quest complete.
-- **Recollect:** No broad source recollection. The event updates quest tasks
-  from projected stages or a targeted collection of this quest only.
-- **Reorder:** The nearest Task List reruns its selected ordering against the
-  reconciled snapshot; it does not recollect unrelated sources. Matching Target
-  Goals tasks and the installed tracker route are updated in place. The
+- **Recollect:** No. The event updates only matching, already-loaded tasks.
+  Missing tasks are reported and require an explicit reload.
+- **Reorder:** No. Matching Target Goals tasks and the installed tracker route are updated in place. The
   remaining pickups are checked against the actual quest log, including quests
   outside the route. Forty held quests are allowed, but a further pickup before
   a hand-in is reported as blocked.
@@ -268,7 +264,7 @@ source evaluation.
   settings; a settings or filter mismatch is logged by field name when a
   restart is rejected. If acceptance occurs before inputs are ready, planned
   coverage is unknown rather than reported as an unplanned quest; a refresh
-  may still be necessary.
+  may be explicitly requested after the inputs finish loading.
 
 ### A timed quest's timer runs or expires
 
@@ -321,8 +317,20 @@ source evaluation.
 - **Recollect:** No broad source recollection. The completed quest's tasks are
   removed from Target Goals and the tracker from the confirmed event. The
   character and projected availability snapshots are updated when the client
-  provides sufficient state. Otherwise Target Goals require a reload.
-- **Reorder:** No. The current route remains in place; a future build uses
+  provides sufficient state. In-place Task List reconciliation is scoped to
+  the confirmed quest and loaded quests whose availability depends on it, using
+  cached relationships (prerequisites, parent/chain, exclusive, breadcrumb,
+  and availability-enable/disable references). It drops that turn-in's
+  completed dependency from affected rows, activates preloaded Future pickups
+  now marked available, and removes affected actionable pickups now marked
+  unavailable. Existing Future rows remain visible as Future; unrelated rows
+  are unchanged. `exclusiveTo` follows its stored direction.
+  A newly eligible pickup absent from the loaded rows is reported and requires
+  an explicit task reload.
+- **Reorder:** No. The Task List preserves its current row order after the
+  confirmed state update; unrelated task sources are not reloaded. The current
+  route remains in place; automatic Task List navigation immediately retargets
+  the first remaining actionable row. A future user-requested build uses
   reconciled inputs when available.
 - If a route search is active, a confirmed planned turn-in updates its live
   inputs when available; candidates are replayed before publication.
@@ -342,20 +350,18 @@ source evaluation.
 - **Detect:** compare the quest-log snapshot's objective type, text,
   `numFulfilled`, `numRequired`, and `finished` fields before and after
   `QUEST_LOG_UPDATE` or `QUEST_WATCH_UPDATE`.
-- **Source state:** `questObjectives` and `pvpQuests`.
+- **Source state:** character quest-log progress.
 - **Tasks that may differ:** displayed progress; if an objective completes, it
   may be replaced by a turn-in or removed. An active quest's planned hand-in
   already follows its objective stops; when the quest becomes ready, that
   placeholder is upgraded to the current hand-in instead of duplicated.
-- **Recollect:** Unchanged snapshots are ignored. Incomplete progress-only
-  changes, including objective text changes limited to the embedded counter,
-  update matching route or unmapped objective tasks in place without
-  recollecting sources. Matched completions also update prepared inputs. A
-  change that cannot be matched or changes an objective definition uses the
-  conservative refresh path.
-- In the nearest Task List, partial counts leave the ordered entries untouched.
-  A confirmed completion updates the quest's remaining frontier and reinserts
-  only that quest's entries using refreshed travel estimates.
+- **Recollect:** No. Unchanged snapshots are ignored. Objective counts,
+  completion, and supported objective-row changes update matching route or
+  Task List rows and prepared inputs in place. A change that cannot be matched
+  marks the inputs stale and asks for an explicit reload.
+- In every Task List ordering, quest actions preserve the relative order of
+  existing rows. Completing a task changes its progress state; it does not
+  trigger a list-wide reorder.
 - Unplanned-objective warnings compare against the current route, unmapped
   tasks, the active planner-input snapshot, and loaded Task List source tasks.
   The Future display filter only hides rows; it does not remove tasks from the
@@ -368,16 +374,13 @@ source evaluation.
 ### A quest's completion state changes
 
 - **Detect:** the quest-log snapshot's `complete` value changes.
-- **Source state:** `questObjectives`, `pvpQuests`; route-source evaluation may
-  also refresh `availableQuests` when automatic updates are enabled and
-  completion changes can affect quest availability.
+- **Source state:** character quest-log progress and the loaded task snapshot.
 - **Tasks that may differ:** an objective can become a turn-in, and completed
   prerequisites can expose new available quests.
-- **Recollect:** Route evaluation follows the automatic-update setting. The
-  nearest Task List independently recollects only the changed quest's current
-  objective/turn-in tasks, never unrelated sources.
-- **Reorder:** The nearest Task List repositions only the changed quest. Route
-  ordering changes only if route evaluation finds a meaningful input change.
+- **Recollect:** No. Existing objective, hand-in, and dependent-task records
+  are reconciled from the event and cached relationship data. A task absent
+  from the loaded snapshot requires an explicit reload.
+- **Reorder:** No. Existing row order and installed route order are preserved.
 
 ### Bag contents change
 
@@ -387,13 +390,14 @@ source evaluation.
   check per 150 ms burst, unions item IDs across the burst, and queries counts
   only for changed items referenced by loaded tasks. The Task List's
   item-to-row index updates only matching rows. Changed counts immediately
-  update the visible task list without recollecting sources or rebuilding the
+  update the visible   task list without recollecting sources or rebuilding the
   route. Once the crafted output
   covers its quest objective, the optional craft and reagent rows are retired
   even when completed tasks are shown; losing the output restores them unless
   the quest objective itself is complete. No-op bag events skip route hashing
   and UI work. In nearest Task List mode, item-indexed rows are patched in
-  place; only threshold changes reposition the affected quest frontier.
+  place; threshold changes retire completed rows while preserving the relative
+  order of remaining rows.
   Quest-log objective progress is handled through `QUEST_LOG_UPDATE`.
 - **Recollect:** No. Relevant increases are replayed against a running search;
   relevant decreases restart it. Unrelated items and unchanged signals do not.
@@ -469,20 +473,21 @@ another qualifying event; superseded timers do not trigger additional evaluation
 
 ### The character levels up
 
-- **Detect:** `PLAYER_LEVEL_UP`; the route handler treats the event as a
-  source-check signal. The candidate tasks and, in XP routing mode, the current
-  XP projection state are compared before ordering.
-- **During an active goal search:** Reconcile a level-up as live XP progress and
-  keep the current search running; published routes are validated against the
-  updated character state. The search keeps its loaded task snapshot. Any newly
-  eligible source tasks are collected only when automatic task updates are
-  enabled or the user reloads tasks.
+- **Detect:** `PLAYER_LEVEL_UP`; the character level and XP projection are
+  reconciled against the prepared inputs.
+- **During an active goal search:** Keep the current search and its loaded task
+  snapshot when the change is supported; validate published routes against the
+  updated character state. Newly eligible quests absent from loaded tasks are
+  reported and require an explicit reload; no task source is collected and no
+  route order changes automatically.
 - **Source state:** `questObjectives`, `pvpQuests`, `skillUpgrades`,
   `availableQuests`.
 - **Tasks that may differ:** level-gated quests, newly eligible available
   quests and skill upgrades.
-- **Evaluate:** Yes for the enabled sources.
-- **Reorder:** Only if task data or route-planning inputs changed.
+- **Evaluate:** Cached quest availability and character state only; no task
+  sources are collected.
+- **Reorder:** No. A future user-requested build can use the updated character
+  state after the user reloads task data if new quests are needed.
 
 ### A spell, skill line, or recipe changes
 
@@ -491,16 +496,26 @@ another qualifying event; superseded timers do not trigger additional evaluation
   signal does not interrupt search; an affected input or a failed comparison
   requires task reload. Outside search, a confirmed learned spell marks a
   matching loaded class-skill task complete and updates the nearest Task List
-  using its current snapshot. Other skill and recipe events remain diagnostic
-  signals under the current generic event policy.
+  using its current snapshot. `NEW_RECIPE_LEARNED` saves the event's recipe ID
+  for the current character and marks matching loaded recipe tasks complete.
+  The event and recipe ID were observed on the user's WoW Forever
+  client; other clients/builds may differ.
 - **Source state:** `skillUpgrades`, `availableQuests`.
-- **Tasks that may differ:** remaining class/profession training tasks and
-  quests gated by a spell or profession requirement.
+- **Tasks that may differ:** loaded class-skill and vendor-recipe reminders,
+  plus quests gated by a spell or profession requirement.
 - **Recollect / reorder:** No source recollection for a loaded skill becoming
-  known; the learned row is removed from the actionable order immediately
-  without rerunning the whole nearest-list ordering.
-  Newly eligible skill or quest tasks that were not already loaded require an
-  explicit task reload.
+  known; matching learned rows update in place without rerunning the whole
+  nearest-list ordering. Recipe workflows use one learn-recipe task, with an
+  acquisition or bank-retrieval step only while the item is not in bags. Once
+  it is in bags, that task's instruction changes to use the item; there is no
+  separate use task. `BAG_UPDATE_DELAYED` re-resolves the workflow and retains
+  available Auction House/vendor sources when needed. Recipe rows are reordered
+  without recollecting unrelated task sources. This inventory update does not
+  mark the recipe learned.
+  `NEW_RECIPE_LEARNED` completes the matching workflow and saves the recipe
+  knowledge. Newly eligible skill or quest tasks that were not already loaded
+  require an explicit task reload. Craft output objectives remain confirmed
+  from bag counts, not from a skill-up signal.
 
 The client does not expose the legacy `TRADE_SKILL_UPDATE` event. `CHAT_MSG_SKILL`
 and `SKILL_LINES_CHANGED` are retained in the Events log to verify which skill-up
@@ -520,6 +535,36 @@ signals this client emits.
 - **Reorder:** Not directly; only after a reload finds changed tasks. Each
   capture logs a "Recipe capture" diagnostic.
 
+### Questie dynamically hides an event vendor
+
+- **Detect:** When recipe task data is generated or refreshed, the addon reads
+  `QuestieCorrections.questNPCBlacklist` and compares its `true` entries with
+  the baseline returned by `QuestieNPCBlacklist:Load()`. A runtime-hidden NPC
+  absent from that static baseline is treated as an event-hidden vendor.
+- **Source state:** QuestieDB recipe-item vendor IDs are kept as catalog data;
+  the runtime blacklist delta is separate dynamic state. Vendor points retain
+  their NPC IDs so only those vendors are filtered. Bag, bank, and Auction
+  House options remain independent.
+- **Tasks that may differ:** Only recipe vendor points for dynamically hidden
+  NPCs are removed from Task List candidates and Zone Guide rows. If every
+  catalog vendor for an item is hidden and no bag, bank, or Auction House
+  alternative exists, acquisition remains future work with a generic event
+  availability reason. Other available vendors remain routable.
+- **Recollect / reorder:** The blacklist is reevaluated when recipe task data
+  is generated; there is no automatic event-boundary timer. A later Task List
+  refresh reevaluates it, and route ordering changes only if the resulting
+  tasks or candidates differ.
+- **Failure behavior:** If Questie modules or blacklist data are unavailable,
+  static vendor candidates are retained and a warning is surfaced. The
+  blacklist is Questie's internal policy, not a merchant-stock API or proof
+  that an NPC is currently spawned; behavior may change with Questie versions.
+- **Evidence:** In the user's WoW Forever client, recipe items 17200 and 17201
+  both reported the vendor IDs 13420, 13429, 13432, 13433, and 13435. Questie's
+  runtime NPC blacklist marked those vendors `true`; inspection found them
+  absent from the static blacklist and in Questie's event-vendor handling.
+  This supports filtering both recipes through shared vendor data without
+  recipe-specific exceptions. It does not confirm real-time merchant stock.
+
 ### A trainer's reviewed offerings change
 
 - **Detect:** `TRAINER_SHOW` or `TRAINER_UPDATE`, followed by a delayed
@@ -528,9 +573,9 @@ signals this client emits.
 - **Source state:** `skillUpgrades`, `availableQuests`.
 - **Tasks that may differ:** newly learned or remaining trainer upgrades and
   quests affected by training prerequisites.
-- **Recollect:** Yes when the review changes and automatic refresh is allowed;
-  otherwise task counts are invalidated for later refresh.
-- **Reorder:** Yes if stops change; otherwise no.
+- **Recollect:** Refresh affected task data when the review changes.
+- **Reorder:** Task List uses its selected sorter; the installed route is not
+  automatically reordered.
 
 ### A taxi-map capture finds changed node data
 
@@ -561,26 +606,28 @@ signals this client emits.
 ### The player changes zones
 
 - **Detect:** `ZONE_CHANGED_NEW_AREA`; refresh walking navigation and, when
-  **Re-sort after running** is enabled, reorder the Task List from its current
+  **Recalculate on run** is enabled, refresh the Task List from its current
   snapshot using the new origin.
 - **Source state:** None. Quest availability depends on quest/player state, not
   the current zone. A zone change does not reload task sources; it reads the
-  new origin only when movement re-sorting is enabled.
+  new origin only when travel recalculation is enabled.
 - **Evaluate / recollect / reorder:** No route rebuild. By default only walking
-  navigation changes; with the setting enabled, the Task List reorder is
-  limited to its own display and does not affect the installed route.
+  navigation changes; with the setting enabled, the Task List updates estimates
+  and only sorters that use travel may reorder its display. The installed route
+  is unchanged.
 
 ### The player starts or stops moving
 
 - **Detect:** `PLAYER_STARTED_MOVING` and `PLAYER_STOPPED_MOVING`.
 - **Source state:** None; the reconciled task snapshot and cached travel model
   are reused.
-- **Evaluate / recollect / reorder:** Disabled by default. When **Re-sort after
-  running** is enabled in Diagnostics, movement is checked every 0.5 seconds.
-  Crossing 20 yards from the last sort origin re-runs the selected ordering
-  from the latest player position. A threshold crossing during an active
-  ordering replaces that job with one from the new origin. No task sources are
-  recollected, and the installed route is unchanged.
+- **Evaluate / recollect / reorder:** Travel recalculation is disabled by
+  default. When **Recalculate on run** is enabled in Task List Options,
+  movement is checked every 0.5 seconds. Crossing 20 yards from the last
+  estimate origin refreshes travel estimates from the latest player position.
+  The selected sorter determines whether rows reorder; a threshold crossing
+  during an active estimate queues a refresh from the latest origin. No task
+  sources are recollected, and the installed route is unchanged.
 
 ### The walk-now target may change
 

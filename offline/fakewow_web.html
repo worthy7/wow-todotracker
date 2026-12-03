@@ -290,6 +290,97 @@
     }
     .state-list { display: grid; gap: 6px; margin-top: 8px; }
     .state-list li { overflow-wrap: anywhere; }
+    .zone-guide-controls {
+      display: flex;
+      align-items: end;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .zone-guide-controls label { display: grid; gap: 4px; }
+    .zone-guide-controls select {
+      min-width: 220px;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      color: #e6edf3;
+      font: inherit;
+      padding: 8px;
+    }
+    .zone-guide-layout {
+      display: grid;
+      grid-template-columns: minmax(190px, 250px) minmax(0, 1fr);
+      align-items: start;
+      gap: 14px;
+    }
+    .zone-guide-toc {
+      position: sticky;
+      top: 12px;
+      max-height: calc(100dvh - 24px);
+      overflow: auto;
+      padding: 8px;
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+    }
+    .zone-guide-toc a {
+      display: block;
+      margin: 0 0 4px;
+      padding: 7px 8px;
+      border-left: 3px solid #586674;
+      border-radius: 4px;
+      color: #d7e0e8;
+      font-size: 12px;
+      line-height: 1.35;
+      text-decoration: none;
+    }
+    .zone-guide-toc a[data-status="ready"] { border-left-color: #47b968; }
+    .zone-guide-toc a[data-status="notReady"] { border-left-color: #e15e5e; }
+    .zone-guide-toc a[data-status="complete"] { border-left-color: #777f88; color: #aeb5bc; }
+    .zone-guide-toc a:hover, .zone-guide-toc a:focus-visible {
+      background: #202d38;
+      outline: 1px solid #6c879b;
+    }
+    .zone-guide-main { min-width: 0; }
+    .zone-guide-zone {
+      scroll-margin-top: 12px;
+      margin: 0 0 18px;
+      padding: 12px;
+      background: #0e151c;
+      border: 1px solid #344250;
+      border-radius: 7px;
+    }
+    .zone-guide-zone-heading {
+      display: flex;
+      align-items: start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+      margin-bottom: 10px;
+    }
+    .zone-guide-zone-heading h3 { margin: 0; }
+    .zone-guide-zone-status {
+      flex: 1 1 100%;
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .zone-guide-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+    }
+    .zone-guide-grid > section, .zone-guide-grid > details {
+      min-width: 0;
+      margin: 0;
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      padding: 12px;
+    }
+    .zone-guide-grid h3 { margin: 0 0 8px; }
+    .zone-guide-grid .task-list { margin-top: 8px; }
+    .zone-guide-grid .task-item { overflow-wrap: anywhere; }
     .item-label { display: flex; justify-content: space-between; gap: .75em; }
     .item-quantity { white-space: nowrap; font-variant-numeric: tabular-nums; }
     .quest-objectives { margin: 4px 0; padding-left: 1.5em; }
@@ -323,14 +414,30 @@
         max-height: 45dvh;
       }
       .route-column :focus { scroll-margin-top: 45dvh; }
+      .zone-guide-layout { grid-template-columns: minmax(0, 1fr); }
+      .zone-guide-toc {
+        z-index: 2;
+        top: 8px;
+        display: flex;
+        gap: 4px;
+        max-height: 24dvh;
+        padding: 6px;
+      }
+      .zone-guide-toc a {
+        flex: 0 0 min(210px, 65vw);
+        margin: 0;
+      }
+      .zone-guide-zone { scroll-margin-top: 28dvh; }
     }
   </style>
 </head>
 <body>
   <header>
     <h1>FakeWoW Scenario Explorer</h1>
+    <p><a href="#zone-guide">Open the Zone Guide prototype</a></p>
     <p><a href="/world_map.html">Open the offline world quest map</a></p>
     <p><a href="/quest_route.html">Open the saved Northshire quest route</a></p>
+    <p><a href="/quest_route.html?profile=human-starter-1-5">Open the Human starter route (levels 1-5)</a></p>
     <p>Choose a starting state, inspect the actions available there, and optionally build a full plan from that same simulated state.</p>
     <p class="muted">Route optimization uses GoalPlanner. Optional tree capture applies the diagnostic expansion limit below and may return an unproven result. Without it, the search has no diagnostic expansion limit, but other limitations can prevent an optimality proof. All changes stay in FakeWoW and never affect the live WoW character.</p>
     <div id="status" class="status" role="status">Loading state templates...</div>
@@ -354,6 +461,30 @@
     <div id="state-input-status" class="status" role="status"></div>
     <div id="input-storage-status" class="status warning" role="status" hidden></div>
     <div id="template-buttons" class="template-buttons" role="group" aria-label="Starting state templates"></div>
+  </section>
+
+  <section id="zone-guide">
+    <h2>Zone Guide prototype</h2>
+    <p class="muted">A read-only zone view built from a saved character snapshot and the world quest catalog. It does not change the route planner. Catalog hints use shared character-specific quest eligibility and exclude opposing-faction direct givers. Catalog links do not prove a quest is currently actionable or required.</p>
+    <div class="zone-guide-controls">
+      <label for="zone-guide-state">Saved character state
+        <select id="zone-guide-state" disabled></select>
+      </label>
+      <button id="zone-guide-load" type="button" disabled>Load zone guide</button>
+    </div>
+    <div id="zone-guide-status" class="status" role="status">Loading saved states...</div>
+    <div id="zone-guide-content" hidden>
+      <p id="zone-guide-context" class="muted"></p>
+      <div class="zone-guide-layout">
+        <nav id="zone-guide-toc" class="zone-guide-toc" aria-label="Zones"></nav>
+        <div id="zone-guide-zones" class="zone-guide-main"></div>
+      </div>
+      <details class="zone-guide-professions">
+        <summary><span role="heading" aria-level="3">Current profession progress</span> (<span id="zone-guide-professions-count">0</span>)</summary>
+        <ul id="zone-guide-professions" class="task-list"></ul>
+        <p class="muted">The saved state reports profession skill levels, but this offline catalog does not yet expose nearby vendor recipes, trainers, or skill-up recommendations.</p>
+      </details>
+    </div>
   </section>
 
   <section id="simulator" hidden>
@@ -565,6 +696,12 @@
     let targetLoadActive = false;
     let currentStateSnapshot = null;
     let currentCandidatePreview = null;
+    let zoneGuideWorldData = null;
+    let zoneGuideTaskSnapshot = null;
+    let zoneGuideStateSnapshot = null;
+    const zoneGuideStateExports = new Map();
+    let zoneGuideZones = [];
+    let zoneGuideSectionsByZone = new Map();
     let routeStates = [];
     let routeSteps = [];
     let selectedRouteStateIndex = 0;
@@ -938,7 +1075,6 @@
       $("seed-with-greedy").disabled = !canEdit || levelMode;
       $("ready-quest-delay-penalty").disabled = !canEdit || levelMode;
       $("minimum-improvement").disabled = !canEdit || levelMode;
-      $("near-term-focus-hours").disabled = !canEdit || levelMode;
       $("mob-difficulty").disabled = !canEdit || levelMode;
       $("search-expansion-limit").disabled = !canEdit
         || !$("capture-search-tree").checked;
@@ -1148,7 +1284,655 @@
       button.type = "button";
       button.addEventListener("click", () => selectTemplate(name, state));
       $("template-buttons").append(button);
-      templateButtons.push({ name, button });
+      templateButtons.push({ name, button, state });
+    }
+
+    function zoneGuideStarterFactionAllowed(task, sourceInfo, state) {
+      if (task.kind !== "pickup" || sourceInfo?.relation !== "NPC") return true;
+      const faction = state?.faction;
+      return !(faction === "Alliance" && sourceInfo.friendlyToFaction === "H"
+        || faction === "Horde" && sourceInfo.friendlyToFaction === "A");
+    }
+
+    function zoneGuideEligibleQuestIDs(worldData) {
+      if (!Array.isArray(worldData?.eligibleQuestIDs)) {
+        throw new Error(
+          "The server did not return character-specific quest eligibility. Restart the existing local server, then reload the guide."
+        );
+      }
+      return new Set(worldData.eligibleQuestIDs.map(String));
+    }
+
+    function zoneGuideCatalogRows(worldData, state = {}) {
+      const rows = [];
+      const eligibleQuestIDs = zoneGuideEligibleQuestIDs(worldData);
+      normalizeArray(worldData?.tasks).forEach((task) => {
+        if (!eligibleQuestIDs.has(String(task.questID))) return;
+        normalizeArray(task.points).forEach((point) => {
+          if (!Array.isArray(point) || point.length < 8) return;
+          const source = point[7] || "";
+          const sourceInfo = worldData.sourceInfo?.[source] || null;
+          if (!zoneGuideStarterFactionAllowed(task, sourceInfo, state)) return;
+          const dungeonID = point[8];
+          const dungeonName = point[9];
+          const hasDungeon = dungeonID !== undefined && dungeonID !== null
+            && typeof dungeonName === "string" && dungeonName !== "";
+          rows.push({
+            task,
+            point,
+            zoneID: hasDungeon ? `dungeon:${dungeonID}` : String(point[3]),
+            zoneName: hasDungeon ? `${dungeonName} (Dungeon)` : null,
+            locationName: point[6] || task.title || "Location unavailable",
+            source,
+            sourceInfo
+          });
+        });
+      });
+      return rows;
+    }
+
+    function zoneGuideSharedItemSourceZones(allRows) {
+      const itemSourceZonesByItem = new Map();
+      allRows.forEach((row) => {
+        if (!["NPC drop", "object drop", "vendor"].includes(row.sourceInfo?.relation)) {
+          return;
+        }
+        const items = row.sourceInfo.items;
+        const objectiveItemID = items?.[0]?.id;
+        if (objectiveItemID === undefined || objectiveItemID === null) return;
+        const itemID = String(objectiveItemID);
+        if (!itemSourceZonesByItem.has(itemID)) {
+          itemSourceZonesByItem.set(itemID, new Set());
+        }
+        itemSourceZonesByItem.get(itemID).add(row.zoneID);
+      });
+      return itemSourceZonesByItem;
+    }
+
+    function zoneGuideCatalogZoneIDs(worldData) {
+      const eligibleQuestIDs = zoneGuideEligibleQuestIDs(worldData);
+      const zoneIDs = new Set();
+      normalizeArray(worldData?.tasks).forEach((task) => {
+        if (!eligibleQuestIDs.has(String(task.questID))) return;
+        normalizeArray(task.points).forEach((point) => {
+          if (!Array.isArray(point) || point.length < 8) return;
+          const dungeonID = point[8];
+          const dungeonName = point[9];
+          const hasDungeon = dungeonID !== undefined && dungeonID !== null
+            && typeof dungeonName === "string" && dungeonName !== "";
+          zoneIDs.add(hasDungeon ? `dungeon:${dungeonID}` : String(point[3]));
+        });
+      });
+      return zoneIDs;
+    }
+
+    function zoneGuideCatalogIndex(allRows) {
+      const rowsByZone = new Map();
+      const objectiveZonesByQuest = new Map();
+      const pickupRowsByQuest = new Map();
+      allRows.forEach((row) => {
+        if (!rowsByZone.has(row.zoneID)) rowsByZone.set(row.zoneID, []);
+        rowsByZone.get(row.zoneID).push(row);
+        const questID = String(row.task.questID);
+        if (row.task.kind === "objective") {
+          if (!objectiveZonesByQuest.has(questID)) {
+            objectiveZonesByQuest.set(questID, new Set());
+          }
+          objectiveZonesByQuest.get(questID).add(row.zoneID);
+        } else if (row.task.kind === "pickup") {
+          if (!pickupRowsByQuest.has(questID)) pickupRowsByQuest.set(questID, []);
+          pickupRowsByQuest.get(questID).push(row);
+        }
+      });
+      return { rowsByZone, objectiveZonesByQuest, pickupRowsByQuest };
+    }
+
+    function buildZoneGuideSections(
+      worldData, taskSnapshot, zoneID,
+      allRows = zoneGuideCatalogRows(worldData, taskSnapshot?.state), zoneRows = null,
+      itemSourceZonesByItem = zoneGuideSharedItemSourceZones(allRows),
+      catalogIndex = null
+    ) {
+      const selectedZoneID = String(zoneID);
+      zoneRows ||= allRows.filter((row) => row.zoneID === selectedZoneID);
+      const isSharedItemSource = (row) => {
+        if (!["NPC drop", "object drop", "vendor"].includes(row.sourceInfo?.relation)) {
+          return false;
+        }
+        const items = row.sourceInfo.items;
+        const objectiveItemID = items?.[0]?.id;
+        if (objectiveItemID === undefined || objectiveItemID === null) return false;
+        return (itemSourceZonesByItem.get(String(objectiveItemID))?.size || 0) > 1;
+      };
+      const state = taskSnapshot?.state || {};
+      const quests = state.quests || {};
+      const completedQuests = state.completedQuests || {};
+      const currentTasks = normalizeArray(taskSnapshot?.tasks);
+      const taskKindByCatalogKind = {
+        pickup: "availableQuest",
+        objective: "objective",
+        turnin: "turnin"
+      };
+      const isActiveOrComplete = (questID) => {
+        const progress = quests[String(questID)] || {};
+        return progress.active === true
+          || progress.complete === true
+          || completedQuests[String(questID)] === true;
+      };
+      const otherZoneObjectives = catalogIndex
+        ? null
+        : new Set(allRows
+          .filter((row) => row.task.kind === "objective"
+            && row.zoneID !== selectedZoneID)
+          .map((row) => String(row.task.questID)));
+      const hasObjectiveElsewhere = (questID) => {
+        const id = String(questID);
+        if (catalogIndex) {
+          const objectiveZones = catalogIndex.objectiveZonesByQuest.get(id);
+          if (!objectiveZones) return false;
+          for (const objectiveZone of objectiveZones) {
+            if (objectiveZone !== selectedZoneID) return true;
+          }
+          return false;
+        }
+        return otherZoneObjectives.has(id);
+      };
+      const outsidePickupCache = new Map();
+      const pickupOutsideZone = (questID) => {
+        const id = String(questID);
+        if (outsidePickupCache.has(id)) return outsidePickupCache.get(id);
+        const pickup = catalogIndex
+          ? (catalogIndex.pickupRowsByQuest.get(id) || [])
+            .find((row) => row.zoneID !== selectedZoneID)
+          : allRows.find((row) => row.task.kind === "pickup"
+            && row.zoneID !== selectedZoneID
+            && String(row.task.questID) === id);
+        outsidePickupCache.set(id, pickup || null);
+        return pickup || null;
+      };
+      const currentRows = (taskKind) => {
+        const kind = taskKindByCatalogKind[taskKind];
+        if (!kind) return [];
+        return currentTasks.flatMap((currentTask) => {
+          if (currentTask.kind !== kind) return [];
+          const matches = zoneRows.filter((row) =>
+            row.task.kind === taskKind
+            && String(row.task.questID) === String(currentTask.questID)
+            && (!currentTask.locationName
+              || row.locationName === currentTask.locationName));
+          return matches.map((row) => ({
+            ...row,
+            title: currentTask.questTitle || row.task.title,
+            questLevel: row.task.questLevel,
+            context: `${row.locationName} | ${currentTask.status || "in current task snapshot"}`
+          }));
+        });
+      };
+      const pickupQuestIDsHere = new Set(zoneRows
+        .filter((row) => row.task.kind === "pickup")
+        .map((row) => String(row.task.questID)));
+      const pickupsHereWithObjectivesElsewhere = zoneRows
+        .filter((row) => row.task.kind === "pickup"
+          && !isActiveOrComplete(row.task.questID)
+          && hasObjectiveElsewhere(row.task.questID))
+        .map((row) => ({
+          ...row,
+          title: row.task.title,
+          context: `Pick up at ${row.locationName}; quest objectives also appear outside this zone`
+        }));
+      const upcomingObjectives = zoneRows
+        .filter((row) => row.task.kind === "objective"
+          && !isActiveOrComplete(row.task.questID)
+          && !isSharedItemSource(row)
+          && !pickupQuestIDsHere.has(String(row.task.questID))
+          && pickupOutsideZone(row.task.questID))
+        .map((row) => {
+          const pickup = pickupOutsideZone(row.task.questID);
+          const zoneName = pickup.zoneName || worldData.zoneNames?.[pickup.zoneID]
+            || "another zone";
+          return {
+            ...row,
+            title: row.task.title,
+            pickup,
+            pickupContext: `Quest starter: ${pickup.locationName} in ${zoneName}`
+          };
+        });
+      const uniqueRows = (rows) => {
+        const seen = new Set();
+        return rows.filter((row) => {
+          const key = [
+            row.task.kind, row.task.questID, row.locationName, row.source,
+            row.context
+          ].join("|");
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        }).sort((left, right) =>
+          Number(left.task.questLevel || 0) - Number(right.task.questLevel || 0)
+          || String(left.title).localeCompare(String(right.title)));
+      };
+      const currentPickupIDs = new Set(currentTasks
+        .filter((task) => task.kind === "availableQuest")
+        .map((task) => String(task.questID)));
+      const currentObjectiveIDs = new Set(currentTasks
+        .filter((task) => task.kind === "objective")
+        .map((task) => String(task.questID)));
+      const availableHere = uniqueRows(currentRows("pickup"));
+      const activeHere = uniqueRows(currentRows("objective"));
+      const turnInsHere = uniqueRows(currentRows("turnin"));
+      const upcoming = upcomingObjectives
+        .filter((row) => !currentObjectiveIDs.has(String(row.task.questID)));
+      const pickupBeforeArriving = new Map();
+      upcoming.forEach((row) => {
+        const questID = String(row.task.questID);
+        if (!pickupBeforeArriving.has(questID)) {
+          pickupBeforeArriving.set(questID, {
+            ...row,
+            context: `${row.pickupContext} | objective in ${row.locationName}`
+          });
+        }
+      });
+      return {
+        availableHere,
+        activeHere,
+        turnInsHere,
+        pickupsForOtherZones: uniqueRows(pickupsHereWithObjectivesElsewhere
+          .filter((row) => !currentPickupIDs.has(String(row.task.questID)))),
+        pickUpBeforeArriving: [...pickupBeforeArriving.values()],
+        gatherForLater: uniqueRows(upcoming.map((row) => ({
+          ...row,
+          context: `Gather/source here: ${row.locationName} | ${row.pickupContext}`
+        })))
+      };
+    }
+
+    function zoneGuideAverageQuestLevel(rows, availableQuestIDs) {
+      const levelsByQuest = new Map();
+      rows.forEach(({ task }) => {
+        if (task.kind !== "pickup") return;
+        const questID = String(task.questID ?? "");
+        if (!questID || !availableQuestIDs.has(questID)) return;
+        const rawQuestLevel = Number(task.questLevel);
+        const questLevel = Number.isFinite(rawQuestLevel) && rawQuestLevel > 0
+          ? rawQuestLevel : 1;
+        if (!levelsByQuest.has(questID)
+          || (levelsByQuest.get(questID) === 1 && questLevel > 1)) {
+          levelsByQuest.set(questID, questLevel);
+        }
+      });
+      if (!levelsByQuest.size) return 1;
+      const total = [...levelsByQuest.values()]
+        .reduce((sum, level) => sum + level, 0);
+      return total / levelsByQuest.size;
+    }
+
+    function zoneGuideZoneOptions(worldData, taskSnapshot, preferredMapID, output = null) {
+      const allRows = zoneGuideCatalogRows(worldData, taskSnapshot?.state);
+      const itemSourceZonesByItem = zoneGuideSharedItemSourceZones(allRows);
+      const catalogIndex = zoneGuideCatalogIndex(allRows);
+      const catalogZoneIDs = zoneGuideCatalogZoneIDs(worldData);
+      const { rowsByZone } = catalogIndex;
+      const availableQuestIDs = new Set();
+      [
+        taskSnapshot?.taskListSeedTasks,
+        taskSnapshot?.tasks,
+        taskSnapshot?.conditionalTasks
+      ].forEach((tasks) => {
+        (Array.isArray(tasks) ? tasks : []).forEach((task) => {
+          if (task?.kind !== "availableQuest") return;
+          const questID = String(task?.questID ?? "");
+          if (questID) availableQuestIDs.add(questID);
+        });
+      });
+      const zoneIDs = new Set(Object.keys(worldData.zoneNames || {})
+        .filter((id) => !catalogZoneIDs.has(id) || rowsByZone.has(id)));
+      rowsByZone.forEach((_, id) => zoneIDs.add(id));
+      const preferredID = preferredMapID === undefined || preferredMapID === null
+        ? null : String(preferredMapID);
+      if (preferredID && (!catalogZoneIDs.has(preferredID) || rowsByZone.has(preferredID))) {
+        zoneIDs.add(preferredID);
+      }
+
+      const zones = [...zoneIDs].map((id) => {
+        const rows = rowsByZone.get(id) || [];
+        const sections = buildZoneGuideSections(
+          worldData, taskSnapshot, id, allRows, rows, itemSourceZonesByItem,
+          catalogIndex);
+        output?.sectionsByZone?.set(id, sections);
+        const pendingCount = sections.pickUpBeforeArriving.length;
+        const pendingPickups = sections.pickUpBeforeArriving.map((entry) => {
+          const pickup = entry.pickup || {};
+          const pickupZoneID = pickup.zoneID === undefined || pickup.zoneID === null
+            ? null : String(pickup.zoneID);
+          return {
+            questTitle: entry.title || entry.task.title || "Quest",
+            pickupLocation: pickup.locationName || "quest giver unknown",
+            pickupZone: pickup.zoneName
+              || (pickupZoneID && worldData.zoneNames?.[pickupZoneID])
+              || "another zone",
+            objectiveLocation: entry.locationName || "the objective"
+          };
+        });
+        const hasActivity = [
+          sections.availableHere,
+          sections.activeHere,
+          sections.turnInsHere,
+          sections.pickupsForOtherZones,
+          sections.pickUpBeforeArriving,
+          sections.gatherForLater
+        ].some((entries) => entries.length > 0);
+        return {
+          id,
+          name: worldData.zoneNames?.[id]
+            || rows.find((row) => row.zoneName)?.zoneName || "Unknown zone",
+          status: !hasActivity ? "complete" : pendingCount ? "notReady" : "ready",
+          pendingCount,
+          pendingPickups,
+          averageQuestLevel: zoneGuideAverageQuestLevel(rows, availableQuestIDs)
+        };
+      });
+      const readyLevels = zones
+        .filter((zone) => zone.status === "ready")
+        .map((zone) => zone.averageQuestLevel);
+      const easiestLevel = readyLevels.length ? Math.min(...readyLevels) : null;
+      const hardestLevel = readyLevels.length ? Math.max(...readyLevels) : null;
+      zones.forEach((zone) => {
+        zone.greenStrength = zone.status !== "ready"
+          ? null
+          : easiestLevel === hardestLevel
+            ? 1
+            : (hardestLevel - zone.averageQuestLevel)
+              / (hardestLevel - easiestLevel);
+      });
+      const statusOrder = { ready: 0, notReady: 1, complete: 2 };
+      return zones.sort((left, right) =>
+        statusOrder[left.status] - statusOrder[right.status]
+        || (left.status !== "complete"
+          && (left.averageQuestLevel ?? Infinity)
+            !== (right.averageQuestLevel ?? Infinity)
+          ? (left.averageQuestLevel ?? Infinity)
+            - (right.averageQuestLevel ?? Infinity)
+          : 0)
+        || left.name.localeCompare(right.name));
+    }
+
+    function zoneGuideOptionLabel(zone) {
+      if (zone.status === "complete") return `✓ ${zone.name} · Complete`;
+      if (zone.status === "notReady") {
+        const firstPickup = zone.pendingPickups?.[0];
+        const pickupZone = firstPickup?.pickupZone || "another zone";
+        const remaining = Math.max(0, zone.pendingCount - 1);
+        const more = remaining > 0 ? ` (+${remaining} more)` : "";
+        return `${zone.name} · NOT READY · Start in ${pickupZone}${more}`;
+      }
+      const level = zone.averageQuestLevel === null
+        ? "level unknown"
+        : `avg. level ${Number(zone.averageQuestLevel.toFixed(1))}`;
+      return `${zone.name} · Ready · ${level}`;
+    }
+
+    function zoneGuideNotReadyDetail(zone) {
+      const pickups = Array.isArray(zone.pendingPickups) ? zone.pendingPickups : [];
+      if (!pickups.length) {
+        return `Pick up ${zone.pendingCount} quest${zone.pendingCount === 1 ? "" : "s"} from another zone before coming here.`;
+      }
+      const summaries = pickups.slice(0, 2).map((pickup) =>
+        `${pickup.questTitle} from ${pickup.pickupLocation} in ${pickup.pickupZone}`
+          + ` before working on ${pickup.objectiveLocation} here`);
+      const remaining = pickups.length - summaries.length;
+      const more = remaining > 0
+        ? ` and ${remaining} more quest${remaining === 1 ? "" : "s"}`
+        : "";
+      return `Catalog suggests picking up ${summaries.join("; ")}${more} before coming here. Confirm each quest is available to this character.`;
+    }
+
+    function styleZoneGuideLink(link, zone) {
+      if (zone.status === "notReady") {
+        link.style.backgroundColor = "#6b2525";
+        link.style.color = "#ffe4e4";
+        return;
+      }
+      if (zone.status === "complete") {
+        link.style.backgroundColor = "#41464d";
+        link.style.color = "#d1d5db";
+        return;
+      }
+      const strength = zone.greenStrength ?? 0.4;
+      const lightness = Math.round(22 + strength * 15);
+      link.style.backgroundColor = `hsl(135, 58%, ${lightness}%)`;
+      link.style.color = "#ffffff";
+    }
+
+    function renderZoneGuideList(list, entries, emptyMessage) {
+      list.replaceChildren();
+      if (!entries.length) {
+        list.append(makeElement("li", emptyMessage, "muted"));
+        return;
+      }
+      entries.slice(0, 100).forEach((entry) => {
+        const item = makeElement("li", undefined, "task-item");
+        const title = entry.title || entry.task.title || "Quest";
+        const rawLevel = Number(entry.questLevel ?? entry.task.questLevel);
+        const level = Number.isFinite(rawLevel) && rawLevel > 0
+          ? `Level ${Math.round(rawLevel)}` : "Level unknown";
+        const context = typeof entry.context === "string"
+          ? entry.context.replace(/\s*\|\s*/g, " · ") : "";
+        item.append(makeElement("h3", title));
+        item.append(makeElement("p",
+          context ? `${level} · ${context}` : level,
+          "action-meta"));
+        list.append(item);
+      });
+      if (entries.length > 100) {
+        list.append(makeElement("li",
+          `${entries.length - 100} more catalog entries omitted.`,
+          "muted"));
+      }
+    }
+
+    function createZoneGuideDetails(title, entries, emptyMessage, note) {
+      const details = makeElement("details", undefined, "zone-guide-category");
+      details.open = true;
+      const summary = makeElement("summary");
+      summary.append(
+        makeElement("span", title),
+        document.createTextNode(` (${entries.length.toLocaleString()})`));
+      details.append(summary);
+      if (note) details.append(makeElement("p", note, "muted"));
+      const list = makeElement("ul", undefined, "task-list");
+      renderZoneGuideList(list, entries, emptyMessage);
+      details.append(list);
+      return details;
+    }
+
+    function renderZoneGuideProfessions(state) {
+      const professions = Object.values(state.professions || {})
+        .filter((profession) => profession && typeof profession === "object")
+        .sort((left, right) => String(left.name).localeCompare(String(right.name)));
+      const professionList = $("zone-guide-professions");
+      $("zone-guide-professions-count").textContent = professions.length.toLocaleString();
+      professionList.replaceChildren();
+      if (!professions.length) {
+        professionList.append(makeElement("li", "No profession skill data in this state.", "muted"));
+      } else {
+        professions.forEach((profession) => {
+          const skill = profession.skill ?? "unknown";
+          const maxSkill = profession.maxSkill ?? "unknown";
+          professionList.append(makeElement("li",
+            `${profession.name || "Profession"}: ${skill}/${maxSkill}`));
+        });
+      }
+    }
+
+    function renderZoneGuide() {
+      if (!zoneGuideWorldData || !zoneGuideTaskSnapshot || !zoneGuideStateSnapshot) {
+        return;
+      }
+      const worldData = zoneGuideWorldData;
+      const state = zoneGuideStateSnapshot.state || {};
+      const playerMapID = state.mapPosition?.mapID;
+      const currentZone = playerMapID === undefined || playerMapID === null
+        ? "Player position is not saved."
+        : `Saved player map: ${worldData.zoneNames?.[String(playerMapID)] || "Unknown zone"}.`;
+      $("zone-guide-context").textContent =
+        `${activeZoneGuideStateName || "Saved state"} | ${currentZone} | All listed zones are shown below.`;
+      const toc = $("zone-guide-toc");
+      const zoneList = $("zone-guide-zones");
+      toc.replaceChildren();
+      zoneList.replaceChildren();
+
+      zoneGuideZones.forEach((zone, index) => {
+        const anchorID = `zone-guide-zone-${index + 1}`;
+        const link = makeElement("a", zoneGuideOptionLabel(zone));
+        link.href = `#${anchorID}`;
+        link.dataset.status = zone.status;
+        styleZoneGuideLink(link, zone);
+        toc.append(link);
+
+        const article = makeElement("article", undefined, "zone-guide-zone");
+        article.id = anchorID;
+        article.dataset.status = zone.status;
+        const heading = makeElement("div", undefined, "zone-guide-zone-heading");
+        heading.append(makeElement("h3", zone.name));
+        const zoneStatus = zone.status === "notReady"
+          ? `NOT READY · ${zoneGuideNotReadyDetail(zone)}`
+          : zoneGuideOptionLabel(zone);
+        heading.append(makeElement("p", zoneStatus,
+          `muted zone-guide-zone-status ${zone.status}`));
+        article.append(heading);
+
+        const sections = zoneGuideSectionsByZone.get(zone.id);
+        const grid = makeElement("div", undefined, "zone-guide-grid");
+        grid.append(
+          createZoneGuideDetails("Available to start here", sections.availableHere,
+            "No currently available quest pickups mapped in this zone."),
+          createZoneGuideDetails("Active quest progress here", sections.activeHere,
+            "No active quest progress tasks mapped in this zone."),
+          createZoneGuideDetails("Ready to turn in here", sections.turnInsHere,
+            "No ready quest turn-ins mapped in this zone."),
+          createZoneGuideDetails("Start here for another zone",
+            sections.pickupsForOtherZones,
+            "No catalogued quest starters here link to objectives in another zone."),
+          createZoneGuideDetails("Pick up before arriving",
+            sections.pickUpBeforeArriving,
+            "No inactive catalogued quests here have a starter mapped elsewhere.",
+            "These cross-zone quest suggestions come from catalog links; verify each quest is available before planning the trip."),
+          createZoneGuideDetails("Gather here for later", sections.gatherForLater,
+            "No inactive catalogued objective sources here have a starter mapped elsewhere.",
+            "These are catalog associations, not proof that the quest or item is currently needed."));
+        article.append(grid);
+        zoneList.append(article);
+      });
+
+      renderZoneGuideProfessions(state);
+      $("zone-guide-content").hidden = false;
+      $("zone-guide-status").textContent =
+        `Loaded ${zoneGuideZones.length.toLocaleString()} zones from the shared planner and Questie catalog.`;
+      $("zone-guide-status").className = "status";
+    }
+
+    function populateZoneGuideZones(worldData, preferredMapID) {
+      const output = { sectionsByZone: new Map() };
+      zoneGuideZones = zoneGuideZoneOptions(
+        worldData, zoneGuideTaskSnapshot, preferredMapID, output);
+      zoneGuideSectionsByZone = output.sectionsByZone;
+      return zoneGuideZones;
+    }
+
+    let activeZoneGuideStateName = null;
+
+    async function loadZoneGuide() {
+      const stateName = $("zone-guide-state").value;
+      const stateExport = zoneGuideStateExports.get(stateName);
+      if (!stateExport) {
+        $("zone-guide-status").textContent = "Choose a saved character state.";
+        $("zone-guide-status").className = "status error";
+        return;
+      }
+      const button = $("zone-guide-load");
+      button.disabled = true;
+      $("zone-guide-state").disabled = true;
+      $("zone-guide-content").hidden = true;
+      $("zone-guide-toc").replaceChildren();
+      $("zone-guide-zones").replaceChildren();
+      zoneGuideZones = [];
+      zoneGuideSectionsByZone = new Map();
+      zoneGuideWorldData = null;
+      zoneGuideTaskSnapshot = null;
+      zoneGuideStateSnapshot = null;
+      $("zone-guide-status").textContent = "Loading character tasks and world quest locations...";
+      $("zone-guide-status").className = "status";
+      try {
+        const taskResult = await postJSON("/api/tasks", { state: stateExport });
+        if (!isStateSnapshot(taskResult.stateSnapshot)
+          || !taskResult.taskSnapshot
+          || !Array.isArray(taskResult.taskSnapshot.tasks)
+        ) {
+          throw new Error("The API returned incomplete character task data.");
+        }
+        const worldData = await postJSON("/api/world", {
+          minLevel: 1,
+          maxLevel: 60,
+          includeUnknown: true,
+          includePvP: false,
+          state: taskResult.stateSnapshot.state
+        });
+        zoneGuideEligibleQuestIDs(worldData);
+        if (!worldData.zoneNames
+          || !Array.isArray(worldData.tasks)) {
+          throw new Error("The API returned incomplete zone guide data.");
+        }
+        zoneGuideStateSnapshot = taskResult.stateSnapshot;
+        zoneGuideTaskSnapshot = taskResult.taskSnapshot;
+        zoneGuideWorldData = worldData;
+        activeZoneGuideStateName = displayTemplateName(stateName);
+        const zones = populateZoneGuideZones(
+          worldData, zoneGuideStateSnapshot.state?.mapPosition?.mapID);
+        if (!zones.length) {
+          throw new Error("The world catalog did not include any zones.");
+        }
+        renderZoneGuide();
+      } catch (error) {
+        $("zone-guide-status").textContent = error.message;
+        $("zone-guide-status").className = "status error";
+      } finally {
+        $("zone-guide-state").disabled = zoneGuideStateExports.size === 0;
+        button.disabled = zoneGuideStateExports.size === 0;
+      }
+    }
+
+    function populateZoneGuideStates(states) {
+      const select = $("zone-guide-state");
+      select.replaceChildren();
+      zoneGuideStateExports.clear();
+      normalizeArray(states).forEach((entry) => {
+        if (typeof entry.name !== "string" || typeof entry.export !== "string") return;
+        zoneGuideStateExports.set(entry.name, entry.export);
+        const option = makeElement("option", displayTemplateName(entry.name));
+        option.value = entry.name;
+        select.append(option);
+      });
+      if (zoneGuideStateExports.has("long_estimating_latest")) {
+        select.value = "long_estimating_latest";
+      }
+      select.disabled = zoneGuideStateExports.size === 0;
+      $("zone-guide-load").disabled = zoneGuideStateExports.size === 0;
+      $("zone-guide-status").textContent = zoneGuideStateExports.size
+        ? "The latest saved state is selected when available. Load once to populate zones."
+        : "No named saved states are available for the zone guide.";
+    }
+
+    function resetZoneGuideForStateChange() {
+      zoneGuideWorldData = null;
+      zoneGuideTaskSnapshot = null;
+      zoneGuideStateSnapshot = null;
+      zoneGuideSectionsByZone = new Map();
+      zoneGuideZones = [];
+      $("zone-guide-toc").replaceChildren();
+      $("zone-guide-zones").replaceChildren();
+      $("zone-guide-content").hidden = true;
+      $("zone-guide-status").textContent = "Saved state changed. Load the guide to refresh its data.";
+      $("zone-guide-status").className = "status";
     }
 
     function setScenarioRequestPending(pending) {
@@ -2870,7 +3654,9 @@
       const response = await fetch("/api/states");
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Could not load state templates.");
-      normalizeArray(result.states).forEach((entry) => addTemplate(entry.name, entry.export));
+      const states = normalizeArray(result.states);
+      states.forEach((entry) => addTemplate(entry.name, entry.export));
+      populateZoneGuideStates(states);
       setStatus("Choose a starting state.");
     }
 
@@ -2910,10 +3696,11 @@
     rememberInput("seed-with-greedy", updatePathConstraintStatus, true);
     rememberInput("ready-quest-delay-penalty", updatePathConstraintStatus);
     rememberInput("minimum-improvement", updatePathConstraintStatus);
-    rememberInput("near-term-focus-hours", updatePathConstraintStatus);
     rememberInput("mob-difficulty", updatePathConstraintStatus);
     rememberInput("search-expansion-limit", updatePathConstraintStatus);
     $("get-goals").addEventListener("click", getGoals);
+    $("zone-guide-load").addEventListener("click", loadZoneGuide);
+    $("zone-guide-state").addEventListener("change", resetZoneGuideForStateChange);
     $("get-tasks").addEventListener("click", getTasks);
     $("build-plan").addEventListener("click", buildPlan);
     $("open-optimizer-visualizer")

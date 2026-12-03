@@ -25,7 +25,7 @@ local QUEST_TAG_IDS = {
 local QUEST_FIELDS = {
   "name", "startedBy", "finishedBy", "requiredLevel", "questLevel",
   "requiredMaxLevel", "objectivesText", "objectives", "triggerEnd",
-  "specialFlags", "requiredSourceItems",
+  "specialFlags", "requiredSourceItems", "requiredRaces", "requiredClasses",
 }
 local NPC_FIELDS = { "name", "spawns", "friendlyToFaction", "subName", "npcFlags" }
 local OBJECT_FIELDS = { "name", "spawns" }
@@ -128,6 +128,7 @@ function QuestieData.New(lib, policy)
     and policy.questTagCorrections or {}
   local dropDB = policy.dropDB
   local questCache = {}
+  local vendorRecipeItems
 
   local database = { questTagIds = QUEST_TAG_IDS }
 
@@ -197,6 +198,41 @@ function QuestieData.New(lib, policy)
     return item
   end
 
+  function database:GetVendorRecipeItems()
+    if vendorRecipeItems then return vendorRecipeItems end
+    if type(lib.Item) ~= "table" or type(lib.Item.GetAllIds) ~= "function"
+      or type(lib.Item.GetAll) ~= "function" then
+      return nil, "QuestieDB cannot enumerate item names and vendors."
+    end
+    local itemIDs = lib.Item.GetAllIds()
+    if type(itemIDs) ~= "table" then
+      return nil, "QuestieDB returned no item ID list."
+    end
+    local itemClasses = type(lib.Enum) == "table" and lib.Enum.itemClasses
+    local recipeClassID = tonumber(type(itemClasses) == "table" and itemClasses.RECIPE) or 9
+    local items = {}
+    for _, itemID in ipairs(itemIDs) do
+      local item = getEntity(lib.Item, itemID, { "name", "class", "vendors" })
+      if item and tonumber(item.class) == recipeClassID and type(item.name) == "string"
+        and (item.name:find(": ", 1, true) or item.name:find("：", 1, true))
+        and type(item.vendors) == "table" and next(item.vendors) then
+        local vendorNPCIDs = {}
+        for _, npcID in ipairs(item.vendors) do
+          local numericNPCID = tonumber(npcID)
+          if numericNPCID then vendorNPCIDs[#vendorNPCIDs + 1] = numericNPCID end
+        end
+        items[#items + 1] = {
+          itemID = tonumber(itemID),
+          name = item.name,
+          vendorNPCIDs = vendorNPCIDs,
+        }
+      end
+    end
+    table.sort(items, function(first, second) return first.itemID < second.itemID end)
+    vendorRecipeItems = items
+    return vendorRecipeItems
+  end
+
   if type(dropDB) == "table" and type(dropDB.GetItemDroprate) == "function" then
     function database.GetItemDroprate(itemID, npcID)
       return dropDB.GetItemDroprate(itemID, npcID)
@@ -228,7 +264,8 @@ local function mergedTable(private, name)
   return merged
 end
 
--- Mirrors Questie's ZoneDB lookups from LibQuestieDB's ZoneDB support data.
+-- Mirrors Questie's ZoneDB lookups; dungeon locations also return their
+-- primary area ID and name for callers that need to preserve instance identity.
 function QuestieData.NewZoneDB(lib)
   local support = type(lib) == "table" and type(lib.Support) == "table"
     and type(lib.Support.Get) == "function" and lib.Support.Get("ZoneDB")
@@ -256,9 +293,14 @@ function QuestieData.NewZoneDB(lib)
     return alternatives[areaID] or parents[areaID] or parents[tostring(areaID)]
   end
   function zoneDB:GetDungeonLocation(areaID)
-    local primaryID = alternatives[areaID] or areaID
+    local requestedID = tonumber(areaID) or areaID
+    local primaryID = alternatives[requestedID]
+      or alternatives[tostring(requestedID)] or requestedID
     local dungeon = dungeons[primaryID] or dungeons[tostring(primaryID)]
-    return type(dungeon) == "table" and dungeon[4] or nil
+    if type(dungeon) ~= "table" then return nil end
+    return type(dungeon[4]) == "table" and dungeon[4] or nil,
+      tonumber(primaryID) or primaryID,
+      type(dungeon[1]) == "string" and dungeon[1] or nil
   end
   return zoneDB
 end

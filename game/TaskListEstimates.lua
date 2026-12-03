@@ -170,8 +170,8 @@ function TaskListEstimates.StopRefresh()
   end
   state.estimateRefreshScheduled = false
   state.estimateRefreshToken = (state.estimateRefreshToken or 0) + 1
-  state.pathEstimateRetryScheduled = false
-  state.pathEstimateRetryToken = (state.pathEstimateRetryToken or 0) + 1
+  state.travelEstimateRetryScheduled = false
+  state.travelEstimateRetryToken = (state.travelEstimateRetryToken or 0) + 1
   state.progressiveEstimateActive = false
   state.progressiveEstimateOrigins = nil
   state.progressiveEstimateSourceTasks = nil

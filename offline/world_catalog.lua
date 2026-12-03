@@ -72,22 +72,59 @@ return function(addon, mapwise)
   end
 
   local function spawnPoints(spawns)
-    local result, hasBattleground, hasOther = {}, false, false
+    local result, hasBattleground, hasOther, seen = {}, false, false, {}
+    local function addPoint(point, dungeonID, dungeonName)
+      if not point then return end
+      if dungeonID and dungeonName then
+        point[7], point[8] = dungeonID, dungeonName
+      end
+      local key = table.concat({
+        tostring(point[1]), tostring(point[2]), tostring(point[3]),
+        tostring(point[4]), tostring(point[5]), tostring(point[6]),
+        tostring(dungeonID or "")
+      }, "|")
+      if seen[key] then return end
+      seen[key] = true
+      result[#result + 1] = point
+    end
     for areaID, rows in pairs(type(spawns) == "table" and spawns or {}) do
-      if type(rows) ~= "table" or #rows == 0 then hasOther = true end
-      for _, row in ipairs(type(rows) == "table" and rows or {}) do
-        local x, y = type(row) == "table" and tonumber(row[1]), type(row) == "table" and tonumber(row[2])
-        if x and y and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
-          if battlegroundMaps[zones:GetUiMapIdByAreaId(areaID)] then
-            hasBattleground = true
+      local areaNumber = tonumber(areaID)
+      local dungeonLocations, dungeonID, dungeonName
+      if areaNumber and type(zones.GetDungeonLocation) == "function" then
+        local ok, locations, id, name =
+          pcall(zones.GetDungeonLocation, zones, areaNumber)
+        if ok and type(name) == "string" and name ~= "" then
+          dungeonLocations, dungeonID, dungeonName = locations, id, name
+        end
+      end
+      if dungeonName then
+        hasOther = true
+        for _, location in ipairs(type(dungeonLocations) == "table"
+            and dungeonLocations or {}) do
+          if type(location) == "table" then
+            local entranceAreaID = tonumber(location[1])
+            local x, y = tonumber(location[2]), tonumber(location[3])
+            if entranceAreaID and x and y then
+              addPoint(project(entranceAreaID, x, y), dungeonID, dungeonName)
+            end
+          end
+        end
+      else
+        if type(rows) ~= "table" or #rows == 0 then hasOther = true end
+        for _, row in ipairs(type(rows) == "table" and rows or {}) do
+          local x = type(row) == "table" and tonumber(row[1])
+          local y = type(row) == "table" and tonumber(row[2])
+          if x and y and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
+            if battlegroundMaps[zones:GetUiMapIdByAreaId(areaID)] then
+              hasBattleground = true
+            else
+              hasOther = true
+            end
+            addPoint(project(areaID, x, y))
           else
             hasOther = true
           end
-        else
-          hasOther = true
         end
-        local point = project(areaID, x, y)
-        if point then result[#result + 1] = point end
       end
     end
     return result, hasBattleground and not hasOther
@@ -99,13 +136,14 @@ return function(addon, mapwise)
     if entities[kind][id] ~= nil then return entities[kind][id] or nil end
     local source = kind == "npc" and lib.Npc or lib.Object
     local row = source.GetAll(id, kind == "npc"
-      and { "name", "spawns", "minLevel", "maxLevel", "subName" }
+      and { "name", "spawns", "minLevel", "maxLevel", "subName", "friendlyToFaction" }
       or { "name", "spawns" })
     local result = false
     if row then
       local points, battlegroundOnly = spawnPoints(row[2])
       result = { name = row[1], points = points, battlegroundOnly = battlegroundOnly,
-        minLevel = tonumber(row[3]), maxLevel = tonumber(row[4]), subName = row[5] }
+        minLevel = tonumber(row[3]), maxLevel = tonumber(row[4]), subName = row[5],
+        friendlyToFaction = row[6] }
     end
     entities[kind][id] = result
     return result or nil
@@ -327,7 +365,7 @@ return function(addon, mapwise)
     return nil, "No single-continent walking itinerary with mapped locations."
   end
 
-  return function(minLevel, maxLevel, includeUnknown, includePvP, geometryOnly)
+  return function(minLevel, maxLevel, includeUnknown, includePvP, geometryOnly, state)
     if geometryOnly then
       local geometry = {}
       for _, map in ipairs(maps) do
@@ -352,8 +390,12 @@ return function(addon, mapwise)
         if not record.battlegroundOnly then battlegroundOnly = false end
         if record.source then sourceByDescription[record.source] = record end
         for _, point in ipairs(record.points or {}) do
-          points[#points + 1] = { point[1], point[2], point[3], point[4],
+          local catalogPoint = { point[1], point[2], point[3], point[4],
             point[5], point[6], record.name or "", record.source }
+          if point[7] and point[8] then
+            catalogPoint[9], catalogPoint[10] = point[7], point[8]
+          end
+          points[#points + 1] = catalogPoint
         end
       end
       if #points == 0 then missing = missing + 1; return battlegroundOnly end
@@ -376,6 +418,7 @@ return function(addon, mapwise)
               sourceKind = entityKind == "npc" and "NPC" or "object",
               sourceID = tonumber(id), entityKind = entityKind,
               minLevel = record.minLevel, maxLevel = record.maxLevel, subName = record.subName,
+              friendlyToFaction = record.friendlyToFaction,
               source = "QuestieDB: " .. (entityKind == "npc" and "NPC" or "object") .. " (#" .. id .. ")" }
           else
             records[#records + 1] = { battlegroundOnly = false }
@@ -403,7 +446,240 @@ return function(addon, mapwise)
         excluded[reason] = excluded[reason] + 1
       end
     end
+    local function entityMetadata(kind, id)
+      id = tonumber(id)
+      if not id then return {} end
+      local entitySource = kind == "npc" and lib.Npc or lib.Object
+      if type(entitySource) ~= "table" or type(entitySource.GetAll) ~= "function" then
+        return {}
+      end
+      local fields = kind == "npc"
+        and { "name", "minLevel", "maxLevel", "subName", "friendlyToFaction" }
+        or { "name" }
+      local values = entitySource.GetAll(id, fields)
+      if type(values) ~= "table" then return {} end
+      return {
+        name = values[1],
+        minLevel = tonumber(values[2]),
+        maxLevel = tonumber(values[3]),
+        subName = values[4],
+        friendlyToFaction = values[5],
+      }
+    end
+    local function itemName(id)
+      local values = lib.Item.GetAll(tonumber(id), { "name" })
+      return type(values) == "table" and values[1] or nil
+    end
+    local function sharedPlanRecords(rows, goalKind, itemID, label)
+      local records, byKey, seenPoints = {}, {}, {}
+      for _, row in ipairs(rows or {}) do
+        local candidate = row.candidate
+        if type(candidate) == "table" then
+          local mapID = tonumber(candidate.zone or candidate.mapID)
+          local mapX, mapY = tonumber(candidate.mx), tonumber(candidate.my)
+          local projected = mapID and mapX and mapY
+            and projectMap(mapID, mapX * 100, mapY * 100)
+          if projected then
+            local sourceKind, entityKind, sourceID
+            if row.sourceCategory == "vendor" then
+              sourceKind, entityKind = "vendor", "npc"
+              sourceID = tonumber(candidate.recordID)
+            elseif row.sourceCategory == "NPC drop" then
+              sourceKind, entityKind = "NPC drop", "npc"
+              sourceID = tonumber(candidate.dropNPCID or candidate.recordID)
+            elseif row.sourceCategory == "object drop" then
+              sourceKind, entityKind = "object drop", "object"
+              sourceID = tonumber(candidate.recordID)
+            elseif goalKind == "event" then
+              sourceKind, entityKind = "event coordinates", "event"
+            else
+              local locationKind = candidate.locationEntityType
+              if locationKind == "enemy" then locationKind = "npc" end
+              if locationKind ~= "npc" and locationKind ~= "object" then
+                locationKind = goalKind == "npc" and "npc"
+                  or goalKind == "object" and "object" or nil
+              end
+              entityKind = locationKind
+              sourceKind = locationKind == "npc" and "NPC"
+                or locationKind == "object" and "object" or "location"
+              sourceID = tonumber(candidate.recordID or row.fallbackID)
+            end
+
+            local metadata = entityMetadata(entityKind, sourceID)
+            local source
+            if itemID and (sourceKind == "NPC drop" or sourceKind == "object drop"
+              or sourceKind == "vendor") then
+              local name = itemName(itemID) or label or ("item #" .. tostring(itemID))
+              local origin = sourceKind .. (sourceID and (" (#" .. sourceID .. ")")
+                or (sourceKind == "vendor" and candidate.targetName
+                  and (" (" .. candidate.targetName .. ")") or ""))
+              source = string.format("QuestieDB: item %s (#%d) from %s",
+                name, itemID, origin)
+            elseif sourceKind == "event coordinates" then
+              source = "QuestieDB: event coordinates"
+            else
+              local entityLabel = sourceKind == "NPC" and "NPC"
+                or sourceKind == "object" and "object" or "location"
+              source = string.format("QuestieDB: %s (#%s)", entityLabel,
+                tostring(sourceID or "?"))
+            end
+
+            local key = table.concat({ source, tostring(sourceID or "") }, "|")
+            local record = byKey[key]
+            if not record then
+              record = {
+                name = candidate.targetName or candidate.name or metadata.name or label,
+                points = {},
+                battlegroundOnly = true,
+                source = source,
+                sourceKind = sourceKind,
+                sourceID = sourceID,
+                entityKind = entityKind,
+                items = itemID and { { id = itemID, name = itemName(itemID) } } or nil,
+                minLevel = metadata.minLevel,
+                maxLevel = metadata.maxLevel,
+                subName = metadata.subName,
+                friendlyToFaction = metadata.friendlyToFaction
+                  or candidate.friendlyToFaction,
+              }
+              byKey[key] = record
+              records[#records + 1] = record
+            end
+            if not battlegroundMaps[mapID] then record.battlegroundOnly = false end
+            local pointKey = table.concat({
+              source, tostring(projected[1]), tostring(projected[4]),
+              tostring(projected[5]), tostring(projected[6]),
+            }, "|")
+            if not seenPoints[pointKey] then
+              seenPoints[pointKey] = true
+              projected[7] = candidate.questieDungeonID or candidate.dungeonID
+              projected[8] = candidate.questieDungeonName or candidate.dungeonName
+              record.points[#record.points + 1] = projected
+            end
+          end
+        end
+      end
+      return records
+    end
+    local function addSharedQuestPlan(id, quest)
+      local catalog = addon.MasterDataCatalog
+      assert(type(catalog) == "table"
+        and type(catalog.GetQuestTaskData) == "function",
+        "The shared master quest-task catalog is unavailable.")
+      local plan, planError = catalog.GetQuestTaskData(id)
+      assert(type(plan) == "table", planError or
+        ("The shared quest-task plan is unavailable for quest #" .. tostring(id) .. "."))
+
+      local startTask = #tasks + 1
+      local startRows = {}
+      for _, record in ipairs(plan.starts or {}) do
+        for _, candidate in ipairs(record.positions or record.points or {}) do
+          startRows[#startRows + 1] = {
+            candidate = candidate,
+            fallbackID = record.id,
+          }
+        end
+      end
+      if #startRows > 0 then
+        local rows = sharedPlanRecords(startRows, nil, nil, "Quest start")
+        add(quest, "pickup", "pickup", rows, "pickup")
+      elseif plan.startReason then
+        missing = missing + 1
+      end
+
+      local turnInRows = {}
+      for _, record in ipairs(plan.turnIns or {}) do
+        for _, candidate in ipairs(record.positions or record.points or {}) do
+          turnInRows[#turnInRows + 1] = {
+            candidate = candidate,
+            fallbackID = record.id,
+          }
+        end
+      end
+      if #turnInRows > 0 then
+        local rows = sharedPlanRecords(turnInRows, nil, nil, "Quest hand-in")
+        add(quest, "turnin", "turnin", rows, "turnin")
+      elseif plan.turnInReason then
+        missing = missing + 1
+      end
+
+      local allObjectivesBattlegroundOnly = #(plan.goals or {}) > 0
+      local missingBefore = missing
+      for index, goal in ipairs(plan.goals or {}) do
+        local itemID = goal.kind == "item" and tonumber(goal.id)
+          or goal.kind == "spell" and tonumber(goal.itemID)
+        local rows = {}
+        if itemID then
+          local itemSources, itemSourceError = sources.ItemObjectiveSources(
+            nil, itemID, nil, { "farming", "vendor" })
+          assert(type(itemSources) == "table", itemSourceError
+            or ("Could not resolve item sources for #" .. tostring(itemID) .. "."))
+          for _, point in ipairs(itemSources.questieMobDropPoints or {}) do
+            rows[#rows + 1] = { candidate = point, sourceCategory = "NPC drop" }
+          end
+          for _, point in ipairs(itemSources.questieObjectDropPoints or {}) do
+            rows[#rows + 1] = { candidate = point, sourceCategory = "object drop" }
+          end
+          for _, point in ipairs(itemSources.vendorPoints or {}) do
+            rows[#rows + 1] = { candidate = point, sourceCategory = "vendor" }
+          end
+        else
+          for _, point in ipairs(goal.points or {}) do
+            rows[#rows + 1] = {
+              candidate = point,
+              goalKind = goal.kind,
+              fallbackID = goal.id,
+            }
+          end
+        end
+        for _, point in ipairs(goal.extraObjectivePoints or {}) do
+          rows[#rows + 1] = { candidate = point, goalKind = "event" }
+        end
+        if itemID then
+          for _, point in ipairs(plan.extraObjectivePoints or {}) do
+            rows[#rows + 1] = { candidate = point, goalKind = "event" }
+          end
+        end
+        local records = sharedPlanRecords(rows, goal.kind, itemID,
+          goal.label or "Quest objective")
+        local objectiveTask = #tasks + 1
+        local actionKey = "objective:" .. tostring(goal.objectiveIndex or index)
+        add(quest, "objective", goal.label or "Quest objective", records, actionKey)
+        if #tasks >= objectiveTask then
+          local activityKind = goal.kind == "item" and "collect"
+            or goal.kind == "npc" and "kill"
+          if activityKind then
+            activityByTask[tasks[#tasks]] = {
+              kind = activityKind,
+              itemID = activityKind == "collect" and tonumber(goal.id) or nil,
+              count = tonumber(goal.count),
+              playerLevel = tonumber(quest.level),
+            }
+          end
+        end
+        local battlegroundOnly = #records > 0
+        for _, record in ipairs(records) do
+          if not record.battlegroundOnly then battlegroundOnly = false; break end
+        end
+        if not battlegroundOnly then allObjectivesBattlegroundOnly = false end
+        if #tasks < objectiveTask then missingObjectives[quest.Id] = true end
+      end
+      if not includePvP and allObjectivesBattlegroundOnly
+        and #(plan.goals or {}) > 0 then
+        for index = #tasks, startTask, -1 do
+          activityByTask[tasks[index]] = nil
+          tasks[index] = nil
+        end
+        missing = missingBefore
+        missingObjectives[id] = nil
+        exclude(id, "pvp")
+      end
+    end
     local function addQuest(id, quest)
+      if state ~= nil then
+        addSharedQuestPlan(id, quest)
+        return
+      end
       local start, missingBefore, battlegroundObjectives = #tasks, missing, {}
       local mobObjectives
       local function activityFor(objective)
@@ -637,7 +913,8 @@ return function(addon, mapwise)
         if record and not sourceInfo[description] then
           local info = { entityKind = record.entityKind, entityID = record.sourceID,
             relation = record.sourceKind, items = record.items,
-            minLevel = record.minLevel, maxLevel = record.maxLevel, subName = record.subName }
+            minLevel = record.minLevel, maxLevel = record.maxLevel, subName = record.subName,
+            friendlyToFaction = record.friendlyToFaction }
           if record.sourceKind == "NPC drop" and record.items and #record.items == 1 then
             local targets, reason = sources.MobExperienceInfo({ record.sourceID }, record.sourceItemID)
             assert(targets, reason)
@@ -666,8 +943,32 @@ return function(addon, mapwise)
         end
       end
     end
+    local eligibleQuestIDs
+    if state ~= nil then
+      assert(type(state) == "table", "World catalog eligibility requires a character state.")
+      local identityMasks = assert(addon.GoalQuestDiscovery
+        and addon.GoalQuestDiscovery.IdentityMasks,
+        "Character identity mask normalization is unavailable.")
+      local identityOK, identityError = identityMasks(state, nil, lib)
+      assert(identityOK, identityError)
+      local availability = assert(addon.QuestAvailability
+        and addon.QuestAvailability.FromPorts,
+        "Quest availability is unavailable.")
+      local result = availability():EvaluatePotential(state)
+      eligibleQuestIDs = {}
+      local seen = {}
+      for _, task in ipairs(tasks) do
+        local id = tonumber(task.questID)
+        if id and result.potential[id] == true and not seen[id] then
+          eligibleQuestIDs[#eligibleQuestIDs + 1] = id
+          seen[id] = true
+        end
+      end
+      table.sort(eligibleQuestIDs)
+    end
     return { maps = maps, tasks = tasks, missing = missing, travelPaths = travelPaths,
       sourceInfo = sourceInfo, excluded = excluded, questChains = questChains,
-      chains = chains, questLogCapacity = questLogCapacity, zoneNames = zoneNames }
+      chains = chains, questLogCapacity = questLogCapacity, zoneNames = zoneNames,
+      eligibleQuestIDs = eligibleQuestIDs }
   end
 end

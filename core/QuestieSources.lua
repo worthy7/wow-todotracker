@@ -1681,14 +1681,13 @@ local function objectLootOnly(record)
     and not TRADE_CLASSES[tonumber(record[1])]
 end
 
--- Quest drops that cannot be bought or collected before the quest: party-loot
--- drops, dropped weapons/armor (quest-bound or bind-on-pickup; crafted
--- objective gear has no drop source), and object-only loot. Vendor-sold items
--- are excluded.
+-- Quest drops that cannot be collected before the quest: party-loot drops and
+-- dropped weapons/armor (quest-bound or bind-on-pickup; crafted objective gear
+-- has no drop source). Object-only sources are classified by item class and
+-- quest flags below, since ordinary items can be collected from them beforehand.
 local function questOnlyDrop(record)
   if hasEntries(record[3]) then return false end
   if hasFlag(record[2], MULTI_DROP_FLAG) then return true end
-  if objectLootOnly(record) then return true end
   return GEAR_CLASSES[tonumber(record[1])] == true
     and (hasEntries(record[4]) or hasEntries(record[5]))
 end
@@ -1735,7 +1734,12 @@ local function itemVendorPoints(lib, areaMap, itemID)
   for _, vendorID in ipairs(vendors) do
     local npc = npcInfo(lib, vendorID)
     for _, point in ipairs(npc and npcPoints(lib, areaMap, npc) or {}) do
-      addUniquePoint(points, seen, point)
+      point.vendorNPCID = tonumber(vendorID)
+      local key = pointKey(point) .. ":" .. tostring(point.vendorNPCID)
+      if not seen[key] then
+        seen[key] = true
+        points[#points + 1] = point
+      end
     end
   end
   return points
@@ -2770,6 +2774,52 @@ Q.QuestTaskPlan = questTaskPlan
 Q.CollectClassSkillStops = collectClassSkillStops
 Q.CurrentProfessionStates = currentProfessionStates
 Q.ItemObjectiveSources = itemObjectiveSources
+Q.EventUnavailableNPCs = function()
+  local questie = port("questie")
+  if type(questie) ~= "table" or type(questie.ImportModule) ~= "function" then
+    return nil, "Questie module loader is unavailable."
+  end
+
+  local function importModule(name)
+    local ok, module = pcall(questie.ImportModule, questie, name)
+    if not ok then
+      return nil, "Could not import Questie " .. name .. ": " .. tostring(module)
+    end
+    if type(module) ~= "table" then
+      return nil, "Questie " .. name .. " is unavailable."
+    end
+    return module
+  end
+
+  local corrections, correctionsError = importModule("QuestieCorrections")
+  if not corrections then return nil, correctionsError end
+  local staticBlacklist, blacklistError = importModule("QuestieNPCBlacklist")
+  if not staticBlacklist then return nil, blacklistError end
+  if type(corrections.questNPCBlacklist) ~= "table" then
+    return nil, "Questie's runtime NPC blacklist is not initialized."
+  end
+  if type(staticBlacklist.Load) ~= "function" then
+    return nil, "Questie's static NPC blacklist cannot be loaded."
+  end
+
+  local ok, baseline = pcall(staticBlacklist.Load, staticBlacklist)
+  if not ok then
+    return nil, "Could not load Questie's static NPC blacklist: " .. tostring(baseline)
+  end
+  if type(baseline) ~= "table" then
+    return nil, "Questie's static NPC blacklist is unavailable."
+  end
+
+  local eventUnavailable = {}
+  for npcID, hidden in pairs(corrections.questNPCBlacklist) do
+    npcID = tonumber(npcID)
+    if npcID and hidden == true
+      and baseline[npcID] ~= true and baseline[tostring(npcID)] ~= true then
+      eventUnavailable[npcID] = true
+    end
+  end
+  return eventUnavailable
+end
 Q.IsPrecollectableItem = function(itemID)
   itemID = tonumber(itemID)
   if not number(itemID) then return false end

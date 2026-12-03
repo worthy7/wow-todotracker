@@ -10,7 +10,7 @@ return function(Harness, loadAddonChunk, fixtures)
   end
 
   local policy = ToDo.RouteEventPolicy
-  Harness.test("planner event bindings do not subscribe to QUEST_REMOVED", function()
+  Harness.test("planner event bindings subscribe to recipe learning, not QUEST_REMOVED", function()
     local registeredEvents
     local wow = { SlashCmdList = {} }
     local bindingNamespace = {
@@ -26,11 +26,13 @@ return function(Harness, loadAddonChunk, fixtures)
 
     loadAddonChunk("PlannerBindings.lua", bindingNamespace)
 
-    local subscribed = false
+    local questRemovedSubscribed, recipeLearnedSubscribed = false, false
     for _, eventName in ipairs(registeredEvents or {}) do
-      if eventName == "QUEST_REMOVED" then subscribed = true end
+      if eventName == "QUEST_REMOVED" then questRemovedSubscribed = true end
+      if eventName == "NEW_RECIPE_LEARNED" then recipeLearnedSubscribed = true end
     end
-    Harness.assertFalse(subscribed)
+    Harness.assertFalse(questRemovedSubscribed)
+    Harness.assertTrue(recipeLearnedSubscribed)
   end)
 
   local confirmationLoaded, confirmationError =
@@ -54,7 +56,7 @@ return function(Harness, loadAddonChunk, fixtures)
     return policy.ShouldRefresh(eventName, enabled, eventStateChanged, diff)
   end
 
-  Harness.test("quest-log source evaluation is limited to readiness changes", function()
+  Harness.test("quest-log changes never schedule source evaluation", function()
     local disabled = {
       questObjectives = false, pvpQuests = false, availableQuests = false,
     }
@@ -77,7 +79,7 @@ return function(Harness, loadAddonChunk, fixtures)
       } },
       objectives = {},
     }
-    Harness.assertTrue(should("QUEST_LOG_UPDATE", quests, true, readinessChange))
+    Harness.assertFalse(should("QUEST_LOG_UPDATE", quests, true, readinessChange))
     Harness.assertFalse(policy.ShouldRefresh(
       "QUEST_LOG_UPDATE", quests, true, readinessChange, true),
       "already-reconciled route actions do not schedule a second evaluation")
@@ -114,41 +116,6 @@ return function(Harness, loadAddonChunk, fixtures)
       questDiff("QUEST_TURNED_IN")), "event and snapshot action mismatch")
     Harness.assertFalse(should("TAXIMAP_OPENED", { flightPaths = true }, true))
     Harness.assertFalse(should("TAXI_NODE_STATUS_CHANGED", { flightPaths = true }, true))
-  end)
-
-  Harness.test("partial nearest-task progress updates rows without requesting a reorder", function()
-    local partial = {
-      addedQuestIDs = {}, removedQuestIDs = {}, quests = {},
-      objectives = { {
-        questID = 101, objectiveID = 1,
-        current = { numFulfilled = 1, numRequired = 3, finished = false },
-      } },
-    }
-    Harness.assertFalse(policy.QuestDiffRequiresTaskListReordering(partial, "nearest"))
-    Harness.assertFalse(policy.QuestDiffRequiresTaskListReordering(partial, "travel"))
-    Harness.assertTrue(policy.QuestDiffRequiresTaskListReordering(partial, "time"))
-    partial.quests[101] = {
-      previous = { complete = false },
-      current = { complete = false },
-    }
-    Harness.assertFalse(policy.QuestDiffRequiresTaskListReordering(partial, "nearest"),
-      "an objective count change must not reorder the entire nearest task list")
-
-    partial.objectives[1].current = {
-      numFulfilled = 3, numRequired = 3, finished = true,
-    }
-    Harness.assertTrue(policy.QuestDiffRequiresTaskListReordering(partial, "nearest"))
-    Harness.assertTrue(policy.QuestDiffRequiresTaskListReordering(partial, "travel"))
-    partial.objectives = {}
-    partial.quests[101] = {
-      previous = { complete = false },
-      current = { complete = true },
-    }
-    Harness.assertTrue(policy.QuestDiffRequiresTaskListReordering(partial, "nearest"),
-      "quest completion may change the next actionable task")
-    partial.objectives = {}
-    partial.addedQuestIDs[202] = true
-    Harness.assertTrue(policy.QuestDiffRequiresTaskListReordering(partial, "nearest"))
   end)
 
   Harness.test("quest log snapshots ignore UI changes and detect quest progress", function()
@@ -206,8 +173,8 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertTrue(changed, "a timed quest failing is a quest-log change")
     Harness.assertTrue(diff.changedQuestIDs[101])
     local refresh = policy.SourcesToRefresh("QUEST_LOG_UPDATE", {}, diff, true)
-    Harness.assertTrue(refresh.questObjectives,
-      "a failed quest refreshes quest sources so its steps leave the route")
+    Harness.assertNil(next(refresh),
+      "a failed quest is reconciled from loaded tasks without source collection")
   end)
 
   Harness.test("quest-log objective updates inspect known quests before a full scan", function()
@@ -863,7 +830,7 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertEqual(2, policy.ReadQuestLogEntryCount(api))
   end)
 
-  Harness.test("quest 577 partial progress stays local and readiness refreshes sources", function()
+  Harness.test("quest 577 progress and readiness stay local", function()
     local entries = { { questID = 577, isComplete = false } }
     local objectives = {
       {
@@ -938,25 +905,21 @@ return function(Harness, loadAddonChunk, fixtures)
     local progressSources = policy.SourcesToRefresh(
       "QUEST_LOG_UPDATE", { questSources = true }, diff, changed)
     Harness.assertNil(next(progressSources))
-    Harness.assertFalse(policy.QuestDiffRequiresTaskSourceRefresh(diff),
-      "partial progress must keep the loaded Task List source")
-
     complete = true
     objectives[1].numFulfilled = 6
     objectives[1].finished = true
     changed, diff = tracker:Observe(api)
     Harness.assertTrue(changed)
-    Harness.assertTrue(coordinator:OnEvent(
+    Harness.assertFalse(coordinator:OnEvent(
       "QUEST_LOG_UPDATE", false, "quest 577 complete", changed, diff))
-    Harness.assertEqual(1, buildCount, "a ready quest refreshes affected task sources")
-    Harness.assertEqual(1, sortCount, "the evaluator compares the refreshed route inputs")
+    Harness.assertEqual(0, buildCount, "a ready quest is reconciled in place")
+    Harness.assertEqual(0, sortCount, "quest readiness does not reorder the route")
     Harness.assertEqual(originalTaskCount, #routeTasks)
-    Harness.assertEqual("turnin", routeTasks[2].kind)
-    Harness.assertTrue(policy.QuestDiffRequiresTaskSourceRefresh(diff))
+    Harness.assertEqual("objective", routeTasks[1].kind)
     local completionSources = policy.SourcesToRefresh(
       "QUEST_LOG_UPDATE", { questSources = true }, diff, changed)
-    Harness.assertTrue(completionSources.questObjectives)
-    Harness.assertTrue(completionSources.availableQuests)
+    Harness.assertNil(next(completionSources),
+      "quest readiness does not recollect task sources")
   end)
 
   Harness.test("route coordinator ignores quest-log changes after initial planning", function()
@@ -1091,7 +1054,7 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertNil(next(unchangedBags))
 
     local questLogUpdate = policy.SourcesToRefresh("QUEST_LOG_UPDATE")
-    Harness.assertFalse(questLogUpdate.availableQuests == true)
+    Harness.assertNil(next(questLogUpdate))
     local objectiveProgress = policy.SourcesToRefresh("QUEST_LOG_UPDATE", {},
       {
         quests = {},
@@ -1104,7 +1067,7 @@ return function(Harness, loadAddonChunk, fixtures)
         changedQuestIDs = { [101] = true },
         objectives = {},
       }, true)
-    Harness.assertFalse(objectiveProgress.availableQuests == true)
+    Harness.assertNil(next(objectiveProgress))
     local completion = policy.SourcesToRefresh("QUEST_LOG_UPDATE", {},
       {
         quests = {
@@ -1118,14 +1081,16 @@ return function(Harness, loadAddonChunk, fixtures)
         changedQuestIDs = { [101] = true },
         objectives = {},
       }, true)
-    Harness.assertTrue(completion.availableQuests)
+    Harness.assertNil(next(completion),
+      "a quest becoming ready to hand in does not recollect task sources")
     local questTurnIn = policy.SourcesToRefresh("QUEST_TURNED_IN", {},
       questDiff("QUEST_TURNED_IN"), true)
-    Harness.assertTrue(questTurnIn.availableQuests)
+    Harness.assertNil(next(questTurnIn))
     Harness.assertNil(next(policy.SourcesToRefresh("QUEST_TURNED_IN", {
       questObjectives = true,
       availableQuests = true,
-    })), "an unconfirmed turn-in must not refresh sources")
+    }, questDiff("QUEST_TURNED_IN"), true)),
+      "a confirmed turn-in is reconciled from the event state")
 
     local turnInDecision = policy.Decide("QUEST_TURNED_IN", {
       questObjectives = false,
@@ -1147,9 +1112,8 @@ return function(Harness, loadAddonChunk, fixtures)
       pvpQuests = false,
       availableQuests = false,
     }, questDiff("QUEST_ACCEPTED"), true)
-    Harness.assertTrue(onlyQuestObjectives.questObjectives)
-    Harness.assertFalse(onlyQuestObjectives.pvpQuests == true)
-    Harness.assertFalse(onlyQuestObjectives.availableQuests == true)
+    Harness.assertNil(next(onlyQuestObjectives),
+      "quest acceptance updates loaded tasks instead of recollecting sources")
 
     local fallbackChange = policy.SourcesToRefresh("Quest objective fallback changed", {
       questObjectives = true,
@@ -1501,6 +1465,58 @@ return function(Harness, loadAddonChunk, fixtures)
     Harness.assertTrue(completed.taskListSeedTasks[1].futureTurnIn,
       "Task List progress is owned by its live source store")
     Harness.assertTrue(completed.planningContext.goalState.questReadyToTurnIn[401])
+  end)
+
+  Harness.test("confirmed objective row changes reconcile without staling planner inputs", function()
+    local priorObjective = {
+      type = "monster", numFulfilled = 0, numRequired = 2,
+      finished = false, text = "Defeat two guards",
+    }
+    local currentObjective = {
+      type = "item", numFulfilled = 1, numRequired = 2,
+      finished = false, text = "Collect two sigils: 1/2",
+    }
+    local quest = { complete = false, objectives = { currentObjective } }
+    local snapshot = {
+      tasks = {
+        { kind = "objective", questID = 402, questObjectiveIndex = 1,
+          routeKey = "objective:402:1", objectiveCurrent = 0,
+          objectiveRequired = 2 },
+        { kind = "turnin", questID = 402, routeKey = "turnin:402",
+          requiredStopKeys = { "objective:402:1", "other-required" } },
+      },
+      planningContext = { goalState = {
+        activeQuests = { [402] = { active = true } },
+        questObjectives = {}, questReadyToTurnIn = {},
+      }, conditionalTasks = {} },
+    }
+    local updated, reason = confirmation.ApplyQuestProgressToPlannerInputs(snapshot, {
+      addedQuestIDs = {}, removedQuestIDs = {}, changedQuestIDs = { [402] = true },
+      quests = { [402] = { previous = { complete = false }, current = quest } },
+      objectives = { {
+        questID = 402, objectiveID = 1,
+        previous = priorObjective, current = currentObjective,
+      } },
+    }, { [402] = quest })
+    Harness.assertNotNil(updated, reason)
+    Harness.assertEqual(1, updated.tasks[1].objectiveCurrent)
+
+    local objectiveRemoved = { complete = false, objectives = {} }
+    local afterRemoval, removalReason =
+      confirmation.ApplyQuestProgressToPlannerInputs(updated, {
+        addedQuestIDs = {}, removedQuestIDs = {}, changedQuestIDs = { [402] = true },
+        quests = { [402] = { previous = quest, current = objectiveRemoved } },
+        objectives = { {
+          questID = 402, objectiveID = 1,
+          previous = currentObjective, current = nil,
+        } },
+      }, { [402] = objectiveRemoved })
+    Harness.assertNotNil(afterRemoval, removalReason)
+    Harness.assertEqual(1, #afterRemoval.tasks,
+      "a vanished objective row is removed from the planner snapshot")
+    Harness.assertEqual("other-required",
+      afterRemoval.tasks[1].requiredStopKeys[1],
+      "removing the objective also clears only its dependent prerequisite")
   end)
 
   Harness.test("accepting a quest activates its planned route stages in place", function()

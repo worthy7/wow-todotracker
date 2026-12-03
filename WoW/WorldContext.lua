@@ -120,8 +120,11 @@ local function dungeonEntranceAnchor(game)
   end
 
   local inInstanceOK, inInstance = pcall(game.IsInInstance)
-  if not inInstanceOK or inInstance ~= true then
-    return nil, "The player is not in a detected instance."
+  if not inInstanceOK then
+    return nil, "Could not read the current instance state: " .. tostring(inInstance)
+  end
+  if inInstance ~= true then
+    return nil
   end
   local info = { pcall(game.GetInstanceInfo) }
   if not info[1] then

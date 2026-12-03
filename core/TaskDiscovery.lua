@@ -252,6 +252,8 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
           if itemID then
             current = tonumber(lookup(playerState.bagItems, itemID)) or current
           end
+          local progressID = "quest:" .. tostring(questID) .. ":objective:"
+            .. tostring(objectiveID)
           local task = {
             kind = "objective",
             questID = questID,
@@ -259,11 +261,27 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
             questObjectiveIndex = objectiveID,
             objectiveCurrent = current,
             objectiveRequired = required,
+            workBreakdown = {
+              kind = "quantity",
+              progressID = progressID,
+              required = required,
+              current = current,
+            },
             objectiveText = objective.label or ("Objective " .. tostring(objectiveID)),
             objectiveItemID = itemID,
             inventoryTracked = itemID ~= nil,
             isEliteQuest = isEliteQuest,
           }
+          local workBreakdown = ToDo.TaskWorkBreakdown
+          if type(workBreakdown) ~= "table"
+            or type(workBreakdown.ApplyTaskProgress) ~= "function" then
+            return nil, "Task work-breakdown resolution is unavailable."
+          end
+          local resolvedTask, progressError = workBreakdown.ApplyTaskProgress(task, {
+            progress = { [progressID] = current },
+          })
+          if not resolvedTask then return nil, progressError end
+          task = resolvedTask
           task.enemyDetails = objective.kind == "item"
             and type(QuestObjectiveRules) == "table"
             and QuestObjectiveRules.ItemMobDetails(objective.itemSources) or nil

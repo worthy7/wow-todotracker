@@ -1106,6 +1106,12 @@ end
 function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options)
   plan = ToDo.GoalModel.NormalizePlan(plan)
   options = type(options) == "table" and options or {}
+  if options.objectiveLocationPolicy ~= nil
+    and options.objectiveLocationPolicy ~= "questStart"
+    and options.objectiveLocationPolicy ~= "dynamic" then
+    return nil, { status = "invalidInput" },
+      "Objective location policy must be questStart or dynamic."
+  end
   local requireAllTasks = options.requireAllTasks == true
   if requireAllTasks and options.questPickupLevelGates == true
     and options.questPickupWindowLevels ~= nil
@@ -1133,9 +1139,9 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       "The quest-level resolver must be a function."
   end
   if initialIncumbent ~= nil then
-    if not requireAllTasks or type(initialIncumbent) ~= "table" then
+    if type(initialIncumbent) ~= "table" then
       return nil, { status = "invalidInput" },
-        "An initial incumbent must be an all-task route."
+        "An initial incumbent must be a route satisfying the selected plan."
     end
     for index, choice in ipairs(initialIncumbent) do
       if type(choice) ~= "table" or type(choice.routeKey) ~= "string"
@@ -1395,6 +1401,22 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     regionGate.mapBatch = mapBatchSummary(route, potentialStops)
   end
   local requiredTaskCount = #route
+  if options.objectiveLocationPolicy ~= "dynamic" then
+    route, preparationError =
+      ToDo.GoalActionCost.PrepareQuestStartObjectivePoints(route, travelTime)
+    if not route then
+      return nil, { status = "invalidInput", candidateCount = requiredTaskCount },
+        preparationError
+    end
+    if type(potentialStops) == "table" then
+      potentialStops, preparationError =
+        ToDo.GoalActionCost.PrepareQuestStartObjectivePoints(potentialStops, travelTime)
+      if not potentialStops then
+        return nil, { status = "invalidInput", candidateCount = requiredTaskCount },
+          preparationError
+      end
+    end
+  end
   if not number(origin.c) or not number(origin.x) or not number(origin.y) then
     return nil, { status = "invalidInput", candidateCount = #route },
       "Goal-directed search received an invalid route origin."
@@ -2808,7 +2830,7 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     if valid then
       local validated, validationError = GoalPlanner.ValidateRoute(
         candidate, plan, state, origin, travelTime, {
-          requireAllTasks = true,
+          requireAllTasks = requireAllTasks,
           tasks = route,
           conditionalTasks = potentialStops,
           initialXPState = xpState,
@@ -3101,6 +3123,8 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
       maxDepth = maxDepth,
       searchOrder = searchOrder,
       candidateOrder = options.candidateOrder or "nearest",
+      objectiveLocationPolicy = options.objectiveLocationPolicy == "dynamic"
+        and "dynamic" or "questStart",
       seedWithGreedy = seedWithGreedy,
       minimumImprovementSeconds = interruption.minimumImprovementSeconds,
       readyQuestDelayPenaltyWeight = readyQuestDelayPenaltyWeight,
@@ -3239,6 +3263,11 @@ function GoalPlanner.SearchRoute(route, plan, state, origin, travelTime, options
     local preparationError
     stops, preparationError = ToDo.DungeonTravel.Prepare(stops, regions)
     if not stops then return nil, preparationError end
+    if options.objectiveLocationPolicy ~= "dynamic" then
+      stops, preparationError =
+        ToDo.GoalActionCost.PrepareQuestStartObjectivePoints(stops, travelTime)
+      if not stops then return nil, preparationError end
+    end
     if not candidatePreview and #stops > 0 then
       local verified, travelError, missing = ToDo.TravelTimeModel.ValidateStops(
         stops, node.point, travelTime, {

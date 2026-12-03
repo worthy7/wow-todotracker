@@ -165,6 +165,27 @@ return function(Harness, options)
       end,
     },
     {
+      name = "Quest 81951 requires pre-quest objectives before pickup",
+      state = "lvl50",
+      questIDs = { 81951 },
+      run = function(result)
+        local tasks = questTasks(result, 81951)
+        Harness.assertNotNil(tasks.pickup)
+        local objectiveItem
+        for _, objective in ipairs(tasks.objectives) do
+          if tonumber(objective.objectiveItemID) == 220347 then
+            objectiveItem = objective
+            break
+          end
+        end
+        Harness.assertNotNil(objectiveItem,
+          "Quest 81951 should expose its book item objective")
+        Harness.assertTrue(objectiveItem.preQuestCollectible)
+        Harness.assertTrue(contains(tasks.pickup.requiredStopKeys, objectiveItem.routeKey),
+          "pickup must require the pre-quest objective")
+      end,
+    },
+    {
       name = "bookgiver filter matches only QuestieDB NPC starter IDs",
       state = "lvl1human",
       questIDs = { 78127, 249 },
@@ -339,6 +360,42 @@ return function(Harness, options)
       local withOre = collectActive(true, 1)
       Harness.assertNil(withOre.craftReagent, "held ore needs no gathering step")
       Harness.assertNotNil(withOre.craft)
+    end,
+  }
+
+  cases[#cases + 1] = {
+    name = "quest 5283 craft chains remain available before quest acceptance",
+    state = "97536",
+    questIDs = { 5283 },
+    run = function(result)
+      local tasks = questTasks(result, 5283)
+      Harness.assertNotNil(tasks.pickup)
+      local preQuestObjectives = {}
+      for _, objective in ipairs(tasks.objectives) do
+        if objective.preQuestCollectible then
+          preQuestObjectives[objective.routeKey] = true
+        end
+      end
+      Harness.assertTrue(next(preQuestObjectives) ~= nil,
+        "quest 5283 should have at least one pre-collectible item objective")
+
+      local craftCount = 0
+      for _, stop in ipairs(result.stops) do
+        if tonumber(stop.questID) == 5283
+          and (stop.kind == "craft" or stop.kind == "craftReagent") then
+          craftCount = craftCount + 1
+          Harness.assertTrue(stop.preQuestCollectible,
+            "craft-chain tasks for a pre-collectible objective must also be pre-collectible")
+          Harness.assertNil(stop.futureUntilAccepted,
+            "craft-chain tasks must not wait for quest acceptance")
+          Harness.assertFalse(contains(stop.requiredStopKeys, tasks.pickup.routeKey),
+            "craft-chain tasks must not depend on quest acceptance")
+          Harness.assertTrue(preQuestObjectives[stop.craftObjectiveKey],
+            "craft-chain tasks must point to a pre-collectible objective")
+        end
+      end
+      Harness.assertTrue(craftCount > 0,
+        "the fixture should expose the craft chain involved in the reported dead end")
     end,
   }
 

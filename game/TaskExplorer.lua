@@ -11,11 +11,15 @@ local questCatalogProvider
 local questCatalogQuestie, questCatalogDB
 local getQuestCatalogProvider
 
-local TAB_ORDER = { "flight", "quests", "skills", "nav", "route", "general", "debug" }
+local TAB_ORDER = {
+  "flight", "quests", "skills", "recipes", "shopping", "nav", "route", "general", "debug",
+}
 local TAB_LABELS = {
   flight = "Flight",
   quests = "Quests",
   skills = "Skills",
+  recipes = "Recipes",
+  shopping = "Shopping",
   nav = "Nav",
   route = "Route",
   general = "General",
@@ -25,10 +29,14 @@ local TAB_EMPTY_LABELS = {
   flight = "captured flight-path state",
   quests = "quest planner steps",
   skills = "class-skill planner steps",
+  recipes = "available recipe goals",
+  shopping = "recipe items available from the Auction House",
 }
 local TAB_SOURCE_NOTES = {
   flight = "Captured flight-master snapshots for this character",
   skills = "Location-resolved steps from the current route-planner input snapshot",
+  recipes = "Choose recipe goals; early acquisition is off by default",
+  shopping = "Recipe items to buy separately; Auction House sources are not route stops",
 }
 local FLIGHT_CONTINENTS = {
   { id = 1414, name = "Kalimdor" },
@@ -1587,6 +1595,20 @@ local TAB_COLUMNS = {
     { key = "requirements", label = "Requires", width = 140 },
     { key = "plannerDetails", label = "Notes", width = 240 },
   },
+  shopping = {
+    { key = "itemName", label = "Recipe item", width = 270 },
+    { key = "progress", label = "Needed", width = 85 },
+    { key = "requirements", label = "For recipe", width = 300 },
+    { key = "location", label = "Source", width = 150 },
+    { key = "plannerDetails", label = "Notes", width = 300 },
+  },
+  recipes = {
+    { key = "recipeName", label = "Recipe", width = 250 },
+    { key = "professionName", label = "Profession", width = 150 },
+    { key = "skillText", label = "Skill / required", width = 155 },
+    { key = "statusText", label = "Goal", width = 150 },
+    { action = "toggleRecipeGoal", label = "Selection", width = 100 },
+  },
 }
 
 local function filterQuestRows(rows, query)
@@ -1616,9 +1638,6 @@ end
 Explorer.FilterQuestRows = filterQuestRows
 
 local activeTab = "quests"
-local zonePrepDropdownModes = {
-  { id = "all", label = "All zones" },
-}
 local rowFrames = {}
 local auxiliaryWindows = {}
 local renderAuxiliaryWindows
@@ -1633,6 +1652,10 @@ local showBlacklist
 local ROW_HEIGHT = 42
 local ZONE_PREP_CARD_HEIGHT = 82
 local ZONE_PREP_CARD_GAP = 8
+local ZONE_PREP_ZONE_HEADER_HEIGHT = 36
+local ZONE_PREP_ZONE_GAP = 10
+local ZONE_PREP_SECTION_HEIGHT = 30
+local ZONE_PREP_SECTION_GAP = 8
 -- Only ten rows are bound to pooled frames at a time.
 local MAX_VISIBLE_ROWS = 10
 local FALLBACK_VIEW_HEIGHT = 800
@@ -1648,12 +1671,263 @@ local plannerSnapshotLoadProgress
 local plannerSnapshotLoadGeneration = 0
 local lastFlightError, lastFlightErrorLogged
 local questSearchText = ""
+local staticZoneQuestLevelCatalog
 local render, loadPlannerTasks, createWindow, startRoutePlan
 
 local function logLoadError(source, detail)
   if type(ToDo.LogDiagnostic) ~= "function" then return false end
   return ToDo.LogDiagnostic(source, tostring(detail)) ~= false
 end
+
+local function hasVisibleZoneGuide()
+  local frame = auxiliaryWindows.zonePrep
+  return frame ~= nil and frame:IsShown()
+end
+
+function Explorer.AddQuestPlanToZoneLevelIndex(
+    index, questID, questLevel, plan, itemSourcePoints)
+  questID, questLevel = tonumber(questID), tonumber(questLevel)
+  if type(index) ~= "table" or not questID or questID <= 0
+    or questID ~= math.floor(questID) or not finiteNumber(questLevel)
+    or questLevel <= 0 or type(plan) ~= "table" then
+    return 0
+  end
+
+  local addedZones = {}
+  local function addPoint(point)
+    if type(point) ~= "table" then return end
+    if type(point.point) == "table" then point = point.point end
+    local rawZone = point.mapID or point.zone
+    local numericZone = tonumber(rawZone)
+    local zoneID
+    if finiteNumber(numericZone) and numericZone >= 0
+      and numericZone == math.floor(numericZone) then
+      zoneID = tostring(numericZone)
+    elseif type(rawZone) == "string" and rawZone ~= "" then
+      zoneID = "name:" .. rawZone
+    end
+    if not zoneID then return end
+
+    local zoneLevels = index[zoneID]
+    if not zoneLevels then
+      zoneLevels = {}
+      index[zoneID] = zoneLevels
+    end
+    if zoneLevels[questID] == nil then
+      zoneLevels[questID] = questLevel
+      addedZones[zoneID] = true
+    end
+  end
+  local function addPoints(points)
+    for _, point in ipairs(type(points) == "table" and points or {}) do
+      addPoint(point)
+    end
+  end
+  local function addLocations(locations)
+    for _, location in ipairs(type(locations) == "table" and locations or {}) do
+      if type(location) == "table" then
+        addPoints(location.positions)
+        addPoints(location.points)
+        addPoint(location.point)
+      end
+    end
+  end
+
+  addLocations(plan.starts)
+  addLocations(plan.turnIns)
+  for _, goal in ipairs(type(plan.goals) == "table" and plan.goals or {}) do
+    if type(goal) == "table" then
+      addPoints(goal.points)
+      addPoints(goal.extraObjectivePoints)
+    end
+  end
+  addPoints(plan.extraObjectivePoints)
+  addPoints(itemSourcePoints)
+  for _, locations in pairs(
+      type(plan.extraObjectiveLocationsByIndex) == "table"
+        and plan.extraObjectiveLocationsByIndex or {}) do
+    addPoints(locations)
+  end
+
+  local count = 0
+  for _ in pairs(addedZones) do count = count + 1 end
+  return count
+end
+
+local function staticZoneQuestLevelData()
+  local catalog = ToDo.MasterDataCatalog
+  if type(catalog) ~= "table"
+    or type(catalog.GetQuestAvailabilityProvider) ~= "function"
+    or type(catalog.GetQuestTaskData) ~= "function" then
+    return nil, "unavailable", "Static Questie quest data is unavailable."
+  end
+
+  local providerOK, provider = pcall(catalog.GetQuestAvailabilityProvider)
+  if not providerOK or type(provider) ~= "table"
+    or type(provider.GetQuestIDs) ~= "function"
+    or type(provider.GetQuest) ~= "function" then
+    local reason = providerOK and "The Questie quest provider is incomplete."
+      or tostring(provider)
+    return nil, "unavailable", "Static Questie quest data unavailable: " .. reason
+  end
+
+  local polestarReady = type(ToDo.PolestarSources) == "table"
+    and type(ToDo.PolestarSources.IsReady) == "function"
+    and ToDo.PolestarSources.IsReady() == true
+  local state = staticZoneQuestLevelCatalog
+  if not state or state.provider ~= provider
+    or state.polestarReady ~= polestarReady then
+    if state and state.job then state.job.completed = true end
+    state = {
+      provider = provider,
+      polestarReady = polestarReady,
+    }
+    staticZoneQuestLevelCatalog = state
+  end
+
+  if state.index then
+    return state.index, "ready", state.detail
+  end
+  if state.error then
+    return nil, "unavailable", state.error
+  end
+  if state.job then
+    local progress = state.processed and state.total and state.total > 0
+      and string.format(" (%d/%d quests)", state.processed, state.total) or ""
+    return nil, "loading", "Loading static Questie levels" .. progress .. "."
+  end
+
+  local idsOK, questIDs = pcall(provider.GetQuestIDs, provider)
+  if not idsOK or type(questIDs) ~= "table" then
+    local reason = idsOK and "The Questie quest ID list is unavailable."
+      or tostring(questIDs)
+    state.error = "Static Questie quest data unavailable: " .. reason
+    logLoadError("Zone Guide static quest-level catalog", state.error)
+    return nil, "unavailable", state.error
+  end
+
+  local workerJob = { processed = 0, total = #questIDs }
+  state.job = workerJob
+  local worker = coroutine.create(function()
+    local index = {}
+    local counts = { mapped = 0, skipped = 0, sourceErrors = 0 }
+    local itemSourceCache = {}
+    for questIndex, questID in ipairs(questIDs) do
+      local recordOK, quest = pcall(provider.GetQuest, provider, questID)
+      local questLevel = recordOK and type(quest) == "table"
+        and (tonumber(quest.questLevel) or tonumber(quest.level))
+      if not recordOK or type(quest) ~= "table" then
+        counts.skipped = counts.skipped + 1
+      elseif finiteNumber(questLevel) and questLevel > 0 then
+        local planOK, plan = pcall(catalog.GetQuestTaskData, questID)
+        if planOK and type(plan) == "table" then
+          local itemSourcePoints = {}
+          for _, goal in ipairs(type(plan.goals) == "table" and plan.goals or {}) do
+            local itemID = type(goal) == "table"
+              and (goal.kind == "item" and tonumber(goal.id)
+                or goal.kind == "spell" and tonumber(goal.itemID))
+            if itemID then
+              local itemSources = itemSourceCache[itemID]
+              if itemSources == nil then
+                local sources = ToDo.QuestieSources
+                if type(sources) == "table"
+                  and type(sources.ItemObjectiveSources) == "function" then
+                  local sourceOK, resolved, sourceError =
+                    pcall(sources.ItemObjectiveSources, nil, itemID, nil,
+                      { "farming", "vendor" })
+                  if sourceOK and type(resolved) == "table" then
+                    itemSources = resolved
+                  else
+                    itemSources = false
+                    counts.sourceErrors = counts.sourceErrors + 1
+                    counts.sourceErrorDetail = counts.sourceErrorDetail
+                      or tostring(sourceOK and sourceError or resolved
+                        or "Questie item-source data was unavailable.")
+                  end
+                else
+                  itemSources = false
+                  counts.sourceErrors = counts.sourceErrors + 1
+                  counts.sourceErrorDetail = counts.sourceErrorDetail
+                    or "Questie item-source resolver is unavailable."
+                end
+                itemSourceCache[itemID] = itemSources
+              end
+              if type(itemSources) == "table" then
+                for _, field in ipairs({
+                    "farmingPoints", "questieMobDropPoints",
+                    "questieObjectDropPoints", "vendorPoints",
+                  }) do
+                  for _, point in ipairs(itemSources[field] or {}) do
+                    itemSourcePoints[#itemSourcePoints + 1] = point
+                  end
+                end
+              end
+            end
+          end
+          if Explorer.AddQuestPlanToZoneLevelIndex(
+              index, questID, questLevel, plan, itemSourcePoints) > 0 then
+            counts.mapped = counts.mapped + 1
+          else
+            counts.skipped = counts.skipped + 1
+          end
+        else
+          counts.skipped = counts.skipped + 1
+        end
+      else
+        counts.skipped = counts.skipped + 1
+      end
+      workerJob.processed = questIndex
+      if questIndex % 20 == 0 then coroutine.yield() end
+    end
+    return index, counts
+  end)
+
+  local runner = ToDo.TaskListEstimates
+  if type(runner) ~= "table" or type(runner.Run) ~= "function" then
+    state.job = nil
+    state.error = "Static Questie quest data cannot be built asynchronously."
+    logLoadError("Zone Guide static quest-level catalog", state.error)
+    return nil, "unavailable", state.error
+  end
+  local started, startError = runner.Run(workerJob, worker, function(index, counts)
+    if staticZoneQuestLevelCatalog ~= state then return end
+    state.job = nil
+    state.index = type(index) == "table" and index or {}
+    counts = type(counts) == "table" and counts or {}
+    state.detail = string.format(
+      "Static Questie levels (all identities): %d mapped, %d skipped; %d item-source errors.",
+      tonumber(counts.mapped) or 0, tonumber(counts.skipped) or 0,
+      tonumber(counts.sourceErrors) or 0)
+    if tonumber(counts.sourceErrors) and counts.sourceErrors > 0 then
+      logLoadError("Zone Guide static item sources",
+        tostring(counts.sourceErrorDetail or "Some item-source lookups failed.")
+          .. " Failed lookups: " .. tostring(counts.sourceErrors))
+    end
+    if hasVisibleZoneGuide() and plannerInputSnapshot then
+      Explorer.UsePlannerInputSnapshot(plannerInputSnapshot)
+    end
+  end, function(reason)
+    if staticZoneQuestLevelCatalog ~= state then return end
+    state.job = nil
+    state.error = "Static Questie quest-level catalog failed: " .. tostring(reason)
+    logLoadError("Zone Guide static quest-level catalog", state.error)
+    if hasVisibleZoneGuide() and plannerInputSnapshot then
+      Explorer.UsePlannerInputSnapshot(plannerInputSnapshot)
+    elseif renderAuxiliaryWindows then
+      renderAuxiliaryWindows()
+    end
+  end, "Zone Guide static quest levels")
+  if started ~= true then
+    state.job = nil
+    state.error = "Static Questie quest-level catalog could not start: "
+      .. tostring(startError or "unknown error")
+    logLoadError("Zone Guide static quest-level catalog", state.error)
+    return nil, "unavailable", state.error
+  end
+  return nil, "loading", "Loading static Questie levels."
+end
+
+Explorer.GetStaticZoneQuestLevelData = staticZoneQuestLevelData
 
 local function loadErrorStatus(subject, logged)
   if logged then
@@ -1992,7 +2266,8 @@ local function updateGoalFilters()
     or activeTab == "debug"
   local taskPage = not isRouteTab() and not settingsPage
   local flightPage = activeTab == "flight"
-  local options = taskPage and ToDo.GoalFilters.GetExplorerOptions(activeTab) or {}
+  local options = taskPage
+    and (ToDo.GoalFilters.GetExplorerOptions(activeTab) or {}) or {}
   local perRow = activeTab == "quests" and 2 or 4
   window.filterPanel:ClearAllPoints()
   window.filterPanel:SetPoint(
@@ -2259,6 +2534,12 @@ local function isUIElement(value)
   return valueType == "table" or valueType == "userdata"
 end
 
+local function userFacingZoneText(value)
+  if type(value) ~= "string" then return "" end
+  local text = value:gsub("%s*%[[^%]]+%]", "")
+  return text:gsub("%s+", " "):match("^%s*(.-)%s*$")
+end
+
 local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffset, height,
     targetWindow, isZonePrepCard)
   targetWindow = targetWindow or window
@@ -2271,6 +2552,87 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
     - (isZonePrepCard and 8 or 0)), height or ROW_HEIGHT)
   rowFrame:Show()
 
+  if isZonePrepCard and row.isZonePrepZoneHeader then
+    rowFrame.bg:SetColorTexture(0.055, 0.075, 0.105, 0.98)
+    if not isUIElement(rowFrame.zonePrepAccent) then
+      rowFrame.zonePrepAccent = rowFrame:CreateTexture(nil, "ARTWORK")
+      rowFrame.zonePrepAccent:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", 0, 0)
+      rowFrame.zonePrepAccent:SetPoint("BOTTOMLEFT", rowFrame, "BOTTOMLEFT", 0, 0)
+      rowFrame.zonePrepAccent:SetWidth(4)
+    end
+    rowFrame.zonePrepAccent:SetColorTexture(0.35, 0.8, 0.55, 0.95)
+    rowFrame.zonePrepAccent:Show()
+    if not rowFrame.zonePrepZoneTitle then
+      rowFrame.zonePrepZoneTitle = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontNormal")
+      rowFrame.zonePrepZoneTitle:SetPoint("LEFT", rowFrame, "LEFT", 14, 0)
+      rowFrame.zonePrepZoneStatus = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontHighlightSmall")
+      rowFrame.zonePrepZoneStatus:SetPoint("RIGHT", rowFrame, "RIGHT", -12, 0)
+      rowFrame.zonePrepZoneStatus:SetJustifyH("RIGHT")
+    end
+    rowFrame.zonePrepZoneTitle:Show()
+    rowFrame.zonePrepZoneStatus:Show()
+    rowFrame.zonePrepZoneTitle:SetText(row.zoneTitle or "Unknown zone")
+    rowFrame.zonePrepZoneStatus:SetText(
+      (row.zoneStatusColor or "") .. tostring(row.zoneStatusText or "") .. "|r")
+    rowFrame.zonePrepZoneTitle:SetTextColor(0.92, 0.95, 0.98)
+    for _, key in ipairs({
+      "zonePrepSectionTitle", "zonePrepSectionToggle",
+      "zonePrepMeta", "zonePrepStatus", "zonePrepTitle", "zonePrepDetails",
+    }) do
+      if isUIElement(rowFrame[key]) then rowFrame[key]:Hide() end
+    end
+    for _, cell in ipairs(rowFrame.cells) do cell:Hide() end
+    if isUIElement(rowFrame.mapButton) then rowFrame.mapButton:Hide() end
+    if isUIElement(rowFrame.abandonQuestButton) then rowFrame.abandonQuestButton:Hide() end
+    if isUIElement(rowFrame.recipeGoalButton) then rowFrame.recipeGoalButton:Hide() end
+    return
+  end
+
+  if isUIElement(rowFrame.zonePrepZoneTitle) then
+    rowFrame.zonePrepZoneTitle:Hide()
+    rowFrame.zonePrepZoneStatus:Hide()
+  end
+  if isZonePrepCard and row.isZonePrepHeader then
+    rowFrame.bg:SetColorTexture(0.055, 0.075, 0.105, 0.96)
+    if not isUIElement(rowFrame.zonePrepAccent) then
+      rowFrame.zonePrepAccent = rowFrame:CreateTexture(nil, "ARTWORK")
+      rowFrame.zonePrepAccent:SetPoint("TOPLEFT", rowFrame, "TOPLEFT", 0, 0)
+      rowFrame.zonePrepAccent:SetPoint("BOTTOMLEFT", rowFrame, "BOTTOMLEFT", 0, 0)
+      rowFrame.zonePrepAccent:SetWidth(3)
+    end
+    rowFrame.zonePrepAccent:SetColorTexture(unpack(row.sectionAccent))
+    rowFrame.zonePrepAccent:Show()
+    if not rowFrame.zonePrepSectionTitle then
+      rowFrame.zonePrepSectionTitle = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontNormal")
+      rowFrame.zonePrepSectionTitle:SetPoint("LEFT", rowFrame, "LEFT", 12, 0)
+      rowFrame.zonePrepSectionToggle = rowFrame:CreateFontString(
+        nil, "OVERLAY", "GameFontNormal")
+      rowFrame.zonePrepSectionToggle:SetPoint("RIGHT", rowFrame, "RIGHT", -12, 0)
+    end
+    rowFrame.zonePrepSectionTitle:Show()
+    rowFrame.zonePrepSectionTitle:SetText(row.sectionTitle)
+    rowFrame.zonePrepSectionTitle:SetTextColor(unpack(row.sectionAccent))
+    rowFrame.zonePrepSectionToggle:Show()
+    rowFrame.zonePrepSectionToggle:SetText(row.collapsed and "[+]" or "[-]")
+    rowFrame.zonePrepSectionToggle:SetTextColor(0.75, 0.8, 0.84)
+    for _, key in ipairs({
+      "zonePrepMeta", "zonePrepStatus", "zonePrepTitle", "zonePrepDetails",
+    }) do
+      if isUIElement(rowFrame[key]) then rowFrame[key]:Hide() end
+    end
+    for _, cell in ipairs(rowFrame.cells) do cell:Hide() end
+    if isUIElement(rowFrame.mapButton) then rowFrame.mapButton:Hide() end
+    if isUIElement(rowFrame.abandonQuestButton) then rowFrame.abandonQuestButton:Hide() end
+    return
+  end
+
+  if isUIElement(rowFrame.zonePrepSectionTitle) then
+    rowFrame.zonePrepSectionTitle:Hide()
+    rowFrame.zonePrepSectionToggle:Hide()
+  end
   if isZonePrepCard then
     rowFrame.bg:SetColorTexture(0.055, 0.075, 0.105, 0.96)
     if not isUIElement(rowFrame.zonePrepAccent) then
@@ -2327,10 +2689,19 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
     rowFrame.zonePrepStatus:SetTextColor(0.78, 0.83, 0.88)
     rowFrame.zonePrepTitle:SetText(tostring(row.quest or "Quest task"))
     rowFrame.zonePrepTitle:SetTextColor(0.95, 0.95, 0.95)
-    local details = { tostring(row.location or "Location unavailable") }
-    if type(row.requirements) == "string" and row.requirements ~= ""
-      and row.requirements ~= "None" then
-      details[#details + 1] = "Requires " .. row.requirements
+    local location = userFacingZoneText(row.location)
+    if not row.hasLocation or location == "" then location = "Location unavailable" end
+    local details
+    if row.phase == "Pick up before arrival" then
+      details = { "Quest giver: " .. location }
+      if type(row.pickupZones) == "string" and row.pickupZones ~= "" then
+        details[#details + 1] = "Quest giver zone: " .. row.pickupZones
+      end
+    else
+      details = { "Location: " .. location }
+    end
+    if type(row.level) == "string" and row.level ~= "" then
+      details[#details + 1] = row.level
     end
     if type(row.plannerDetails) == "string" and row.plannerDetails ~= "" then
       details[#details + 1] = row.plannerDetails
@@ -2349,10 +2720,35 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
   end
   rowFrame.bg:SetColorTexture(0.1, 0.12, 0.15, rowIndex % 2 == 0 and 0.72 or 0.42)
 
-  local hasMapButton = false
+  local hasMapButton, hasRecipeGoalButton = false, false
   for columnIndex, column in ipairs(columns) do
     local placement = layout[columnIndex]
-    if column.action == "showMap" then
+    if column.action == "toggleRecipeGoal" then
+      hasRecipeGoalButton = true
+      if not isUIElement(rowFrame.recipeGoalButton) then
+        rowFrame.recipeGoalButton =
+          CreateFrame("Button", nil, rowFrame, "UIPanelButtonTemplate")
+        rowFrame.recipeGoalButton:SetScript("OnClick", function()
+          local current = rowFrame.row
+          local changed, reason
+          if current then
+            changed, reason = changeRecipeGoalSelection(
+              current.recipeID, current.recipeGoalAction)
+          else
+            reason = "The selected recipe row is unavailable."
+          end
+          if changed ~= true and window.status then
+            window.status:SetText(tostring(reason or "Could not update recipe goals."))
+          end
+        end)
+      end
+      rowFrame.recipeGoalButton:ClearAllPoints()
+      rowFrame.recipeGoalButton:SetPoint(
+        "TOPLEFT", rowFrame, "TOPLEFT", placement.offset, -9)
+      rowFrame.recipeGoalButton:SetSize(placement.width, 24)
+      rowFrame.recipeGoalButton:SetText(tostring(row.recipeGoalActionLabel or "Select"))
+      rowFrame.recipeGoalButton:Show()
+    elseif column.action == "showMap" then
       hasMapButton = true
       if not isUIElement(rowFrame.mapButton) then
         rowFrame.mapButton = CreateFrame("Button", nil, rowFrame, "UIPanelButtonTemplate")
@@ -2412,6 +2808,9 @@ local function updateRowFrame(rowFrame, rowIndex, row, columns, layout, topOffse
     rowFrame.cells[columnIndex]:Hide()
   end
   if not hasMapButton and isUIElement(rowFrame.mapButton) then rowFrame.mapButton:Hide() end
+  if not hasRecipeGoalButton and isUIElement(rowFrame.recipeGoalButton) then
+    rowFrame.recipeGoalButton:Hide()
+  end
 end
 
 local function updatePlanStatus()
@@ -2444,8 +2843,16 @@ local function updatePlanStatus()
     if plannerSnapshotLoading then check:Disable() else check:Enable() end
   end
   if window.refreshButton then
-    window.refreshButton:SetText(plannerSnapshotLoading and "Loading..."
-      or hasRows and "Reload tasks" or "Load tasks")
+    local refreshLabel
+    if plannerSnapshotLoading then
+      refreshLabel = "Loading..."
+    elseif hasRows and activeTab == "recipes" then
+      refreshLabel = "All unlearned"
+    else
+      refreshLabel = hasRows and "Reload tasks" or "Load tasks"
+    end
+    window.refreshButton:SetText(refreshLabel)
+    window.refreshButton:SetWidth(activeTab == "recipes" and 112 or 92)
     if buildState.active and not buildState.paused or plannerSnapshotLoading
       or buildState.pauseRequested or buildState.cancelRequested then
       window.refreshButton:Disable()
@@ -2848,7 +3255,1026 @@ function Explorer.PreSearchExclusionRows(snapshot)
   return rows
 end
 
-function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
+local function normalizeRecipeName(name)
+  return type(name) == "string" and name:match("^%s*(.-)%s*$"):lower() or nil
+end
+
+local function recipeNameFromItemName(name)
+  if type(name) ~= "string" then return nil end
+  local colon, separatorLength = name:find(": ", 1, true), 2
+  if not colon then
+    colon, separatorLength = name:find("：", 1, true), 3
+  end
+  if not colon then return nil end
+  local suffix = name:sub(colon + separatorLength):match("^%s*(.-)%s*$")
+  return suffix ~= "" and suffix or nil
+end
+
+local function professionForRecipe(professions, recipe)
+  local professionID = tonumber(recipe.professionID)
+  if not professionID then return nil end
+  local professionName = normalizeRecipeName(recipe.professionName)
+  for key, profession in pairs(professions) do
+    if type(profession) == "table" then
+      if tonumber(key) == professionID or tonumber(profession.skillLine) == professionID
+        or professionName and normalizeRecipeName(profession.name) == professionName then
+        return profession
+      end
+    elseif tonumber(key) == professionID then
+      return {}
+    end
+  end
+end
+
+local function professionIsAvailable(professions, recipe)
+  return professionForRecipe(professions, recipe) ~= nil
+end
+
+local function normalizeRecipeGoalSelection(value)
+  if value == nil then return nil end
+  if type(value) ~= "table" then
+    return nil, "Recipe goal selection must be a table of recipe IDs."
+  end
+  local selected = {}
+  for key, valueOrSelected in pairs(value) do
+    local recipeID
+    if valueOrSelected == true then
+      recipeID = tonumber(key)
+    elseif valueOrSelected == false then
+      recipeID = nil
+    else
+      recipeID = tonumber(valueOrSelected)
+    end
+    if recipeID ~= nil then
+      if not finiteNumber(recipeID) or recipeID <= 0 or recipeID ~= math.floor(recipeID) then
+        return nil, "Recipe goal selection contains an invalid recipe ID."
+      end
+      selected[recipeID] = true
+    elseif valueOrSelected ~= false then
+      return nil, "Recipe goal selection contains an invalid recipe ID."
+    end
+  end
+  return selected
+end
+
+local function selectedRecipe(selected, recipeID)
+  return selected == nil or selected[recipeID] == true
+    or selected[tostring(recipeID)] == true
+end
+
+local function recipeWorkBreakdown(
+    itemID, acquisitionRouteKey, learnRouteKey, itemInBags, itemInBank,
+    routeCandidates, blockedBy)
+  local acquisition
+  if itemInBags then
+    acquisition = {
+      kind = "any",
+      children = {
+        {
+          kind = "quantity",
+          itemID = itemID,
+          required = 1,
+          sources = { "bags" },
+        },
+        { kind = "action", actionID = learnRouteKey },
+      },
+    }
+  elseif itemInBank then
+    acquisition = {
+      kind = "any",
+      children = {
+        { kind = "action", actionID = acquisitionRouteKey, source = "bank" },
+        { kind = "action", actionID = learnRouteKey },
+      },
+    }
+  else
+    local alternatives = {}
+    for index, candidate in ipairs(routeCandidates) do
+      alternatives[index] = {
+        kind = "action",
+        actionID = acquisitionRouteKey,
+        source = candidate.itemSourceCategory or "vendor",
+        location = candidate,
+      }
+    end
+    alternatives[#alternatives + 1] = {
+      kind = "action",
+      actionID = learnRouteKey,
+    }
+    acquisition = { kind = "any", children = alternatives }
+  end
+  acquisition.blockedBy = blockedBy
+  return {
+    kind = "all",
+    children = {
+      acquisition,
+      { kind = "action", actionID = learnRouteKey },
+    },
+  }
+end
+
+local function itemVendorPrice(data, item, itemID, candidates)
+  local prices = type(data.vendorPricesByItem) == "table" and data.vendorPricesByItem
+  local price = prices and (prices[itemID] or prices[tostring(itemID)])
+  price = finiteNumber(price) and price or tonumber(item.vendorPriceCopper)
+  if finiteNumber(price) and price >= 0 then return price end
+  local minimum, allKnown
+  allKnown = #candidates > 0
+  for _, candidate in ipairs(candidates) do
+    local candidatePrice = tonumber(candidate.vendorPriceCopper or candidate.priceCopper)
+    if not finiteNumber(candidatePrice) or candidatePrice < 0 then
+      allKnown = false
+    elseif minimum == nil or candidatePrice < minimum then
+      minimum = candidatePrice
+    end
+  end
+  return allKnown and minimum or nil
+end
+
+local function eventVendorUnavailable(data, point)
+  local npcID = type(point) == "table" and tonumber(point.vendorNPCID)
+  local unavailable = type(data) == "table"
+    and data.eventUnavailableVendorNPCIDs
+  return npcID ~= nil and type(unavailable) == "table"
+    and (unavailable[npcID] == true or unavailable[tostring(npcID)] == true)
+end
+
+local function availableVendorPoints(data, points)
+  local available, excludedCount = {}, 0
+  for _, point in ipairs(type(points) == "table" and points or {}) do
+    if eventVendorUnavailable(data, point) then
+      excludedCount = excludedCount + 1
+    else
+      available[#available + 1] = point
+    end
+  end
+  return available, excludedCount
+end
+
+local function allItemVendorsEventUnavailable(data, item)
+  local npcIDs = type(item) == "table" and item.vendorNPCIDs
+  local unavailable = type(data) == "table"
+    and data.eventUnavailableVendorNPCIDs
+  if type(npcIDs) ~= "table" or #npcIDs == 0 or type(unavailable) ~= "table" then
+    return false
+  end
+  for _, rawNPCID in ipairs(npcIDs) do
+    local npcID = tonumber(rawNPCID)
+    if not npcID or (unavailable[npcID] ~= true
+      and unavailable[tostring(npcID)] ~= true) then
+      return false
+    end
+  end
+  return true
+end
+
+function Explorer.BuildRecipeVendorRows(data, taskZoneName)
+  local rows, zones = {}, {}
+  if type(data) ~= "table" then return rows, zones end
+  local selectedRecipeIDs, selectionError =
+    normalizeRecipeGoalSelection(data.selectedRecipeIDs)
+  if selectionError then return rows, zones, selectionError end
+  local recipes = type(data.recipes) == "table" and data.recipes or {}
+  local known = type(data.knownRecipes) == "table" and data.knownRecipes or {}
+  local professions = type(data.professions) == "table" and data.professions or {}
+  local recipesByName = {}
+  for key, recipe in pairs(recipes) do
+    if type(recipe) == "table" then
+      local recipeID = tonumber(recipe.recipeID or key)
+      local name = normalizeRecipeName(recipe.name)
+      if recipeID and name and known[recipeID] ~= true and known[tostring(recipeID)] ~= true
+        and selectedRecipe(selectedRecipeIDs, recipeID)
+        and professionIsAvailable(professions, recipe) then
+        local matches = recipesByName[name] or {}
+        recipesByName[name] = matches
+        matches[#matches + 1] = { recipeID = recipeID, recipe = recipe }
+      end
+    end
+  end
+
+  local seen, seenRoutePoints = {}, {}
+  for _, item in ipairs(type(data.items) == "table" and data.items or {}) do
+    local itemID = type(item) == "table" and tonumber(item.itemID or item.id)
+    local recipeName = type(item) == "table" and recipeNameFromItemName(item.name)
+    local matches = recipeName and recipesByName[normalizeRecipeName(recipeName)]
+    if itemID and type(matches) == "table" then
+      local vendorPoints = type(data.vendorPointsForItem) == "function"
+        and data.vendorPointsForItem(itemID)
+        or type(data.vendorPointsByItem) == "table" and data.vendorPointsByItem[itemID]
+        or {}
+      local availablePoints = availableVendorPoints(data, vendorPoints)
+      for _, point in ipairs(availablePoints) do
+        if type(point) == "table" then
+          local rawZone = point.mapID or point.zone
+          local numericZone = tonumber(rawZone)
+          local zoneID, zoneName
+          if finiteNumber(numericZone) and numericZone >= 0
+            and numericZone == math.floor(numericZone) then
+            zoneID = tostring(numericZone)
+            zoneName = type(taskZoneName) == "function"
+              and taskZoneName({ zone = numericZone }) or nil
+            zoneName = type(zoneName) == "string" and zoneName ~= ""
+              and zoneName or "Unknown zone"
+          elseif type(rawZone) == "string" and rawZone ~= "" then
+            zoneID, zoneName = "name:" .. rawZone, rawZone
+          end
+          if zoneID then
+            zones[zoneID] = zoneName
+            local vendorName = point.targetName or point.name or "Vendor"
+            for _, match in ipairs(matches) do
+              local uniqueKey = table.concat({
+                zoneID, tostring(match.recipeID), tostring(itemID), tostring(vendorName),
+              }, "|")
+              local row = seen[uniqueKey]
+              if not row then
+                local professionName = match.recipe.professionName or "profession"
+                row = {
+                  taskID = uniqueKey,
+                  zoneID = zoneID,
+                  zone = zoneName,
+                  phase = "Buy recipe",
+                  quest = item.name,
+                  taskKind = "recipeVendorReminder",
+                  statusText = "Not learned",
+                  location = vendorName,
+                  hasLocation = true,
+                  requirements = professionName,
+                  plannerDetails = "Learn this recipe to craft " .. tostring(match.recipe.name) .. ".",
+                  recipeID = match.recipeID,
+                  recipeName = match.recipe.name,
+                  recipeItemID = itemID,
+                  vendorName = vendorName,
+                  routeCandidates = {},
+                }
+                seen[uniqueKey] = row
+                seenRoutePoints[uniqueKey] = {}
+                rows[#rows + 1] = row
+              end
+              if finiteNumber(point.c) and finiteNumber(point.x) and finiteNumber(point.y) then
+                local pointKey = table.concat({
+                  tostring(point.c), tostring(point.x), tostring(point.y),
+                  tostring(point.mapID or point.zone or ""),
+                }, "|")
+                if not seenRoutePoints[uniqueKey][pointKey] then
+                  seenRoutePoints[uniqueKey][pointKey] = true
+                  row.routeCandidates[#row.routeCandidates + 1] = point
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return rows, zones
+end
+
+function Explorer.BuildRecipeGoalRows(data)
+  local rows = {}
+  if type(data) ~= "table" then return rows end
+  local selectedRecipeIDs, selectionError =
+    normalizeRecipeGoalSelection(data.selectedRecipeIDs)
+  if selectionError then return nil, selectionError end
+  local recipes = type(data.recipes) == "table" and data.recipes or {}
+  local known = type(data.knownRecipes) == "table" and data.knownRecipes or {}
+  local professions = type(data.professions) == "table" and data.professions or {}
+  local allowEarlyAcquisition = data.allowEarlyRecipeAcquisition == true
+  rows[#rows + 1] = {
+    taskID = "recipe-goal-setting:early-acquisition",
+    recipeName = "Early acquisition",
+    professionName = "All recipes",
+    skillText = "Before skill requirement",
+    statusText = allowEarlyAcquisition and "On" or "Off",
+    recipeGoalAction = "early",
+    recipeGoalActionLabel = allowEarlyAcquisition and "Disable" or "Allow",
+    selected = allowEarlyAcquisition,
+    plannerDetails = "Allow recipe acquisition before the profession skill requirement is met.",
+  }
+  local recipesByName = {}
+  for key, recipe in pairs(recipes) do
+    if type(recipe) == "table" then
+      local recipeID = tonumber(recipe.recipeID or key)
+      local name = normalizeRecipeName(recipe.name)
+      if recipeID and name and known[recipeID] ~= true and known[tostring(recipeID)] ~= true
+        and professionIsAvailable(professions, recipe) then
+        local matches = recipesByName[name] or {}
+        recipesByName[name] = matches
+        matches[#matches + 1] = { recipeID = recipeID, recipe = recipe }
+      end
+    end
+  end
+
+  local seen = {}
+  for _, item in ipairs(type(data.items) == "table" and data.items or {}) do
+    local itemID = type(item) == "table" and tonumber(item.itemID or item.id)
+    local recipeName = type(item) == "table" and recipeNameFromItemName(item.name)
+    local matches = recipeName and recipesByName[normalizeRecipeName(recipeName)]
+    if itemID and type(matches) == "table" then
+      for _, match in ipairs(matches) do
+        local key = tostring(match.recipeID) .. ":" .. tostring(itemID)
+        if not seen[key] then
+          seen[key] = true
+          local recipe = match.recipe
+          local profession = professionForRecipe(professions, recipe) or {}
+          local requiredSkill = tonumber(recipe.requiredSkill)
+          local currentSkill = tonumber(profession.skill or profession.value)
+          local included = selectedRecipe(selectedRecipeIDs, match.recipeID)
+          local skillText = requiredSkill
+            and (tostring(currentSkill or "Unknown") .. " / " .. tostring(requiredSkill))
+            or "Requirement unavailable"
+          rows[#rows + 1] = {
+            taskID = "recipe-goal:" .. key,
+            recipeID = match.recipeID,
+            recipeName = recipe.name,
+            itemID = itemID,
+            itemName = item.name,
+            professionName = recipe.professionName or "Profession",
+            skillText = skillText,
+            statusText = selectedRecipeIDs == nil and "Included · all"
+              or included and "Selected" or "Not selected",
+            recipeGoalAction = selectedRecipeIDs == nil and "only" or "toggle",
+            recipeGoalActionLabel = selectedRecipeIDs == nil and "Select only"
+              or included and "Remove" or "Add",
+            selected = included,
+            plannerDetails = "Choose whether this unlearned vendor recipe is a Task List goal.",
+          }
+        end
+      end
+    end
+  end
+  table.sort(rows, function(first, second)
+    if (first.recipeGoalAction == "early") ~= (second.recipeGoalAction == "early") then
+      return first.recipeGoalAction == "early"
+    end
+    local firstName = tostring(first.recipeName or ""):lower()
+    local secondName = tostring(second.recipeName or ""):lower()
+    if firstName == secondName then return first.recipeID < second.recipeID end
+    return firstName < secondName
+  end)
+  return rows
+end
+
+local function changeRecipeGoalSelection(recipeID, action)
+  local routeAnalysis = ToDo.RouteAnalysis
+  local settings = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetSettings) == "function"
+    and routeAnalysis.GetSettings() or nil
+  if type(settings) ~= "table" then
+    return false, "Saved recipe goal settings are unavailable."
+  end
+
+  if action == "all" then
+    settings.recipeGoalMode = "all"
+    settings.selectedRecipeIDs = {}
+  elseif action == "early" then
+    settings.allowEarlyRecipeAcquisition = settings.allowEarlyRecipeAcquisition ~= true
+  else
+    recipeID = tonumber(recipeID)
+    if not recipeID or recipeID <= 0 or recipeID ~= math.floor(recipeID) then
+      return false, "The selected recipe ID is invalid."
+    end
+    local selected = {}
+    for id, enabled in pairs(type(settings.selectedRecipeIDs) == "table"
+        and settings.selectedRecipeIDs or {}) do
+      if enabled == true then selected[tonumber(id) or id] = true end
+    end
+    if action == "only" or settings.recipeGoalMode ~= "selected" then
+      selected = { [recipeID] = true }
+    elseif selected[recipeID] then
+      selected[recipeID] = nil
+    else
+      selected[recipeID] = true
+    end
+    settings.recipeGoalMode = "selected"
+    settings.selectedRecipeIDs = selected
+  end
+
+  if type(ToDo.RouteSettings) ~= "table"
+    or type(ToDo.RouteSettings.NormalizeInPlace) ~= "function" then
+    return false, "Recipe goal settings cannot be normalized."
+  end
+  local _, warning = ToDo.RouteSettings.NormalizeInPlace(settings)
+  if warning and type(ToDo.LogDiagnostic) == "function" then
+    ToDo.LogDiagnostic("Recipe goal selection", warning)
+  end
+  if type(ToDo.RefreshRecipeTaskListWorkflows) == "function" then
+    ToDo.RefreshRecipeTaskListWorkflows(nil, nil, nil, true)
+  end
+  if type(Explorer.Refresh) == "function" then Explorer.Refresh() end
+  return true
+end
+
+Explorer.ChangeRecipeGoalSelection = changeRecipeGoalSelection
+
+function Explorer.BuildRecipeVendorTasks(data, taskZoneName, bagItems, bankItems)
+  local tasks, workflows, unrouteableCount = {}, {}, 0
+  if type(data) ~= "table" then return tasks end
+  local selectedRecipeIDs, selectionError =
+    normalizeRecipeGoalSelection(data.selectedRecipeIDs)
+  if selectionError then return tasks, selectionError end
+  local locationModel = ToDo.TaskLocation
+  if type(locationModel) ~= "table" then
+    return tasks, "Shared task location support is unavailable."
+  end
+  local currentLocation = locationModel.Current()
+  local currentRouteFields, currentRouteError =
+    locationModel.RouteFields(currentLocation)
+  if not currentRouteFields then return tasks, currentRouteError end
+  local recipeDefinitions = type(data.recipes) == "table" and data.recipes or {}
+  local knownRecipes = type(data.knownRecipes) == "table" and data.knownRecipes or {}
+  local professions = type(data.professions) == "table" and data.professions or {}
+  local recipesByName = {}
+  for key, recipe in pairs(recipeDefinitions) do
+    if type(recipe) == "table" then
+      local recipeID = tonumber(recipe.recipeID or key)
+      local normalizedName = normalizeRecipeName(recipe.name)
+      if recipeID and normalizedName
+        and knownRecipes[recipeID] ~= true and knownRecipes[tostring(recipeID)] ~= true
+        and selectedRecipe(selectedRecipeIDs, recipeID)
+        and professionIsAvailable(professions, recipe) then
+        local matches = recipesByName[normalizedName] or {}
+        recipesByName[normalizedName] = matches
+        matches[#matches + 1] = { recipeID = recipeID, recipe = recipe }
+      end
+    end
+  end
+
+  local function sourceCandidates(itemID)
+    local sourceData = type(data.itemSourcesForItem) == "function"
+      and data.itemSourcesForItem(itemID)
+      or type(data.itemSourcesByItem) == "table" and data.itemSourcesByItem[itemID]
+    local rules = ToDo.QuestObjectiveRules
+    if type(sourceData) == "table" and type(rules) == "table"
+      and type(rules.ItemSourceCandidates) == "function" then
+      local candidates, details = rules.ItemSourceCandidates(
+        sourceData, { "auctionHouse", "vendor" })
+      if type(candidates) == "table" then
+        local routeCandidates, shoppingCandidates = {}, {}
+        local routeDetails, shoppingDetails = {}, {}
+        for _, point in ipairs(candidates) do
+          local target = point.itemSourceCategory == "auctionHouse"
+            and shoppingCandidates or routeCandidates
+          target[#target + 1] = point
+        end
+        for category, rows in pairs(type(details) == "table" and details or {}) do
+          local target = category == "auctionHouse" and shoppingDetails or routeDetails
+          target[category] = rows
+        end
+        return routeCandidates, shoppingCandidates, routeDetails, shoppingDetails
+      end
+    end
+
+    local vendorPoints = type(data.vendorPointsForItem) == "function"
+      and data.vendorPointsForItem(itemID)
+      or type(data.vendorPointsByItem) == "table" and data.vendorPointsByItem[itemID]
+      or {}
+    local candidates = {}
+    for _, point in ipairs(type(vendorPoints) == "table" and vendorPoints or {}) do
+      if type(point) == "table" and finiteNumber(point.c)
+        and finiteNumber(point.x) and finiteNumber(point.y) then
+        local candidate = {}
+        for field, value in pairs(point) do candidate[field] = value end
+        candidate.itemSourceCategory = "vendor"
+        candidates[#candidates + 1] = candidate
+      end
+    end
+    return candidates, {}, { vendor = {} }, {}
+  end
+
+  for _, item in ipairs(type(data.items) == "table" and data.items or {}) do
+    local itemID = type(item) == "table" and tonumber(item.itemID or item.id)
+    local recipeName = type(item) == "table" and recipeNameFromItemName(item.name)
+    local matches = recipeName and recipesByName[normalizeRecipeName(recipeName)]
+    if itemID and type(matches) == "table" then
+      for _, match in ipairs(matches) do
+        local recipe = match.recipe
+        local profession = professionForRecipe(professions, recipe) or {}
+        local requiredSkill = tonumber(recipe.requiredSkill)
+        if requiredSkill ~= nil
+          and (not finiteNumber(requiredSkill) or requiredSkill <= 0
+            or requiredSkill ~= math.floor(requiredSkill)) then
+          return nil, "Recipe " .. tostring(match.recipeID)
+            .. " has an invalid profession skill requirement."
+        end
+        local currentSkill = tonumber(profession.skill or profession.value)
+        local skillBlocked = requiredSkill ~= nil
+          and (not finiteNumber(currentSkill) or currentSkill < requiredSkill)
+        local allowEarlyAcquisition = data.allowEarlyRecipeAcquisition == true
+        local acquisitionSkillBlocked = skillBlocked and not allowEarlyAcquisition
+        local workflowKey = tostring(match.recipeID) .. ":" .. tostring(itemID)
+        if not workflows[workflowKey] then
+          local itemName = tostring(item.name or "Recipe")
+          local recipeTitle = tostring(recipe.name or recipeName)
+          local professionName = tostring(recipe.professionName
+            or recipe.profession or recipe.skillName or "Profession")
+          local parentRouteKey = "recipe-learn:" .. workflowKey
+          local itemCount = type(bagItems) == "table"
+            and tonumber(bagItems[itemID] or bagItems[tostring(itemID)]) or nil
+          local itemInBags = itemCount ~= nil and itemCount > 0 or false
+          local bankCount
+          if type(bankItems) == "table" then
+            bankCount = tonumber(bankItems[itemID] or bankItems[tostring(itemID)]) or 0
+          elseif type(ToDo.BankItemCount) == "function" then
+            bankCount = tonumber(ToDo.BankItemCount(itemID)) or 0
+          else
+            bankCount = 0
+          end
+          local itemInBank = not itemInBags and bankCount > 0
+          local resolution = itemInBags and "bags"
+            or itemInBank and "bank" or "external"
+          local learningObjectiveText = itemInBags
+            and ("Use " .. itemName .. " from your bags to learn " .. recipeTitle .. ".")
+            or itemInBank
+              and ("Take " .. itemName .. " from your bank and use it to learn "
+                .. recipeTitle .. ".")
+              or ("Get " .. itemName .. " to learn " .. recipeTitle .. ".")
+          local learningProgressText = itemInBags
+            and "Use the item from your bags."
+            or itemInBank and "Take the recipe item from your bank to continue."
+            or "Get the recipe item to continue."
+          local routeCandidates, shoppingCandidates = {}, {}
+          local sourceDetails, shoppingDetails = {}, {}
+          local bankPoint
+          if resolution == "external" then
+            routeCandidates, shoppingCandidates, sourceDetails, shoppingDetails =
+              sourceCandidates(itemID)
+            local excludedVendorCount
+            routeCandidates, excludedVendorCount =
+              availableVendorPoints(data, routeCandidates)
+            if excludedVendorCount > 0 then sourceDetails.vendor = nil end
+          elseif resolution == "bank" then
+            local routeOrdering = ToDo.RouteOrdering
+            if type(routeOrdering) == "table"
+              and type(routeOrdering.BankSourceOption) == "function" then
+              local origin
+              local worldContext = ToDo.WorldContext
+              if type(worldContext) == "table"
+                and type(worldContext.Player) == "function" then
+                local playerOK, playerPoint = pcall(worldContext.Player)
+                if playerOK then origin = playerPoint end
+              end
+              local option = routeOrdering.BankSourceOption(
+                itemID, origin, ToDo._taskListTravelTime)
+              local point = type(option) == "table" and option.point
+              if type(point) == "table" and finiteNumber(point.c)
+                and finiteNumber(point.x) and finiteNumber(point.y) then
+                bankPoint = {}
+                for field, value in pairs(point) do bankPoint[field] = value end
+                bankPoint.itemSourceCategory = "bank"
+              end
+            end
+            if bankPoint then routeCandidates = { bankPoint } end
+          end
+          local eventAvailabilityBlocked = resolution == "external"
+            and allItemVendorsEventUnavailable(data, item)
+            and #routeCandidates == 0
+            and #shoppingCandidates == 0
+          local workCandidates = routeCandidates
+          local vendorPriceCopper = not itemInBags and not itemInBank
+            and itemVendorPrice(data, item, itemID, routeCandidates) or nil
+          local playerMoneyCopper = tonumber(data.playerMoneyCopper)
+          local moneyBlocked = vendorPriceCopper ~= nil and vendorPriceCopper > 0
+            and #routeCandidates > 0
+            and (not finiteNumber(playerMoneyCopper)
+              or playerMoneyCopper < vendorPriceCopper)
+          local acquisitionBlockedBy = acquisitionSkillBlocked and "skill"
+            or moneyBlocked and "money"
+            or eventAvailabilityBlocked and "event" or nil
+          if acquisitionBlockedBy then routeCandidates = {} end
+          local taskLocation = currentLocation
+          if not itemInBags or acquisitionBlockedBy then
+            local locationError
+            taskLocation, locationError =
+              locationModel.FromCandidates(routeCandidates)
+            if not taskLocation then return nil, locationError end
+          end
+          local routeFields, routeError = locationModel.RouteFields(taskLocation)
+          if not routeFields then return nil, routeError end
+          local acquisitionRouteKey = "recipe-acquire:" .. workflowKey
+          local progressResolver = ToDo.TaskWorkBreakdown
+          if type(progressResolver) ~= "table"
+            or type(progressResolver.ApplyTaskProgress) ~= "function" then
+            return nil, "Task work-breakdown resolution is unavailable."
+          end
+          local workBreakdown = recipeWorkBreakdown(
+            itemID, acquisitionRouteKey, parentRouteKey, itemInBags, itemInBank,
+            workCandidates, acquisitionBlockedBy)
+          local parent = {
+            routeKey = parentRouteKey,
+            kind = "recipeLearn",
+            questTitle = "Learn " .. professionName .. ": " .. recipeTitle,
+            title = "Learn " .. professionName .. ": " .. recipeTitle,
+            name = "Learn " .. professionName .. ": " .. recipeTitle,
+            objectiveText = learningObjectiveText,
+            progressText = learningProgressText,
+            recipeID = match.recipeID,
+            recipeName = recipeTitle,
+            recipeItemID = itemID,
+            recipeItemInBags = itemInBags,
+            recipeItemInBank = itemInBank,
+            recipeResolution = resolution,
+            professionName = professionName,
+            requiredSkill = requiredSkill,
+            currentSkill = currentSkill,
+            status = (not itemInBags or acquisitionSkillBlocked
+              or eventAvailabilityBlocked or skillBlocked) and "future"
+              or moneyBlocked and "blocked" or "available",
+            blockedBy = acquisitionBlockedBy or (skillBlocked and "skill" or nil),
+            blockReason = acquisitionSkillBlocked
+              and ("Requires " .. professionName .. " skill " .. tostring(requiredSkill)
+                .. "; current skill is " .. tostring(currentSkill or "unknown") .. ".")
+              or moneyBlocked and ("Requires " .. tostring(vendorPriceCopper)
+                .. " copper; current money is " .. tostring(playerMoneyCopper or "unknown") .. ".")
+                or eventAvailabilityBlocked
+                  and "These vendors are available only during their event."
+              or nil,
+            objectiveSatisfied = false,
+            location = taskLocation,
+            noLocation = routeFields.noLocation,
+            point = routeFields.point,
+            points = routeFields.points,
+            routeCandidates = routeFields.routeCandidates,
+            workBreakdown = workBreakdown,
+            recipeAcquisitionRouteKey = acquisitionRouteKey,
+          }
+          local resolvedParent, progressError = progressResolver.ApplyTaskProgress(
+            parent, {
+              inventory = { bags = bagItems },
+              completedActions = {
+                [acquisitionRouteKey] = itemInBags,
+                [parentRouteKey] = false,
+              },
+            })
+          if not resolvedParent then return nil, progressError end
+          parent = resolvedParent
+          local acquisition
+          if not itemInBags and not acquisitionSkillBlocked then
+            local fromBank = itemInBank
+            local acquisitionLocation, acquisitionRouteFields =
+              taskLocation, routeFields
+            if moneyBlocked then
+              acquisitionLocation =
+                locationModel.FromCandidates({})
+              acquisitionRouteFields, routeError =
+                locationModel.RouteFields(acquisitionLocation)
+              if not acquisitionRouteFields then return nil, routeError end
+            end
+            acquisition = {
+              routeKey = acquisitionRouteKey,
+              parentRouteKey = parentRouteKey,
+              kind = fromBank and "recipeBankRetrieve" or "recipeAcquisition",
+              questTitle = parent.questTitle,
+              title = fromBank and ("Take from bank: " .. itemName)
+                or ("Get recipe: " .. itemName),
+              name = fromBank and ("Take from bank: " .. itemName)
+                or ("Get recipe: " .. itemName),
+              objectiveText = fromBank and ("Take " .. itemName .. " out of your bank.")
+                or ("Have " .. itemName .. " in your bags."),
+              progressText = fromBank and "Stored in your bank."
+                or "Find the recipe item.",
+              status = moneyBlocked and "blocked"
+                or eventAvailabilityBlocked and "future" or "available",
+              blockedBy = moneyBlocked and "money"
+                or eventAvailabilityBlocked and "event" or nil,
+              blockReason = (moneyBlocked or eventAvailabilityBlocked)
+                and parent.blockReason or nil,
+              vendorPriceCopper = vendorPriceCopper,
+              playerMoneyCopper = playerMoneyCopper,
+              objectiveSatisfied = false,
+              objectiveCurrent = itemCount or 0,
+              objectiveCurrentKnown = itemCount ~= nil,
+              objectiveRequired = 1,
+              inventoryCurrent = itemCount or 0,
+              inventoryRequired = 1,
+              inventoryTracked = true,
+              objectiveItemID = itemID,
+              itemSourceItemID = itemID,
+              itemSourceDisplayCandidates = fromBank and {} or workCandidates,
+              itemSourceDetailsByCategory = fromBank and {} or sourceDetails,
+              itemSourceCategory = "recipe",
+              shoppingCandidates = fromBank and {} or shoppingCandidates,
+              shoppingDetailsByCategory = fromBank and {} or shoppingDetails,
+              recipeAcquisition = true,
+              recipeAcquireFromBank = fromBank,
+              recipeSourceCandidates = workCandidates,
+              recipeID = match.recipeID,
+              recipeName = recipeTitle,
+              recipeItemID = itemID,
+              recipeItemName = itemName,
+              recipeItemInBags = false,
+              recipeItemInBank = itemInBank,
+              recipeResolution = resolution,
+              professionName = professionName,
+              recipeLearnRouteKey = parentRouteKey,
+              workBreakdown = {
+                kind = "any",
+                children = {
+                  {
+                    kind = "quantity",
+                    itemID = itemID,
+                    required = 1,
+                    sources = { "bags" },
+                  },
+                  { kind = "action", actionID = parentRouteKey },
+                },
+              },
+              location = acquisitionLocation,
+              point = acquisitionRouteFields.point,
+              points = acquisitionRouteFields.points,
+              routeCandidates = acquisitionRouteFields.routeCandidates,
+              noLocation = acquisitionRouteFields.noLocation,
+            }
+            local resolvedAcquisition, acquisitionProgressError =
+              progressResolver.ApplyTaskProgress(acquisition, {
+                inventory = { bags = bagItems },
+                completedActions = { [parentRouteKey] = false },
+              })
+            if not resolvedAcquisition then return nil, acquisitionProgressError end
+            acquisition = resolvedAcquisition
+          end
+          workflows[workflowKey] = true
+          tasks[#tasks + 1] = parent
+          if acquisition then tasks[#tasks + 1] = acquisition end
+          if not acquisitionBlockedBy
+            and (resolution == "external" and #routeCandidates == 0
+              or resolution == "bank" and not bankPoint) then
+            unrouteableCount = unrouteableCount + 1
+          end
+        end
+      end
+    end
+  end
+  local warning = unrouteableCount > 0
+    and (tostring(unrouteableCount)
+      .. " recipe acquisition steps have no mapped source location; they remain listed without a waypoint.")
+    or nil
+  return tasks, warning
+end
+
+function Explorer.BuildRecipeShoppingRows(tasks)
+  local rows, byItem = {}, {}
+  for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+    local itemID = type(task) == "table" and tonumber(task.recipeItemID)
+    if type(task) == "table" and task.kind == "recipeAcquisition"
+      and task.recipeResolution == "external"
+      and itemID and type(task.shoppingCandidates) == "table"
+      and #task.shoppingCandidates > 0 then
+      local row = byItem[itemID]
+      if not row then
+        row = {
+          taskID = "recipe-shopping:" .. tostring(itemID),
+          itemID = itemID,
+          itemName = tostring(task.recipeItemName or task.title or "Recipe item"),
+          taskKind = "Recipe item",
+          statusText = "To buy",
+          location = "Auction House",
+          progress = "1 needed",
+          recipes = {},
+          shoppingCandidates = {},
+          _recipeNames = {},
+          _candidateKeys = {},
+        }
+        byItem[itemID] = row
+        rows[#rows + 1] = row
+      end
+      local recipeName = type(task.recipeName) == "string" and task.recipeName
+        or type(task.questTitle) == "string" and task.questTitle
+      if recipeName and not row._recipeNames[recipeName] then
+        row._recipeNames[recipeName] = true
+        row.recipes[#row.recipes + 1] = recipeName
+      end
+      for _, point in ipairs(task.shoppingCandidates) do
+        if type(point) == "table" and point.itemSourceCategory == "auctionHouse" then
+          local key = table.concat({
+            tostring(point.c), tostring(point.x), tostring(point.y),
+            tostring(point.targetID or point.targetName or ""),
+          }, ":")
+          if not row._candidateKeys[key] then
+            row._candidateKeys[key] = true
+            row.shoppingCandidates[#row.shoppingCandidates + 1] = point
+          end
+        end
+      end
+    end
+  end
+  for _, row in ipairs(rows) do
+    row._recipeNames, row._candidateKeys = nil, nil
+    table.sort(row.recipes, function(first, second)
+      return first:lower() < second:lower()
+    end)
+    row.requirements = table.concat(row.recipes, ", ")
+    row.plannerDetails =
+      "Check current stock and price at the Auction House; this item is not auto-routed."
+  end
+  table.sort(rows, function(first, second)
+    local firstName, secondName = first.itemName:lower(), second.itemName:lower()
+    if firstName == secondName then return first.itemID < second.itemID end
+    return firstName < secondName
+  end)
+  return rows
+end
+
+local recipeItemSourceCache = {}
+
+local function liveRecipeVendorData()
+  local recipes = ToDo.RecipeCatalog
+  if type(recipes) ~= "table" or type(recipes.Get) ~= "function"
+    or type(recipes.IsKnown) ~= "function" then
+    return nil, "Recipe catalog is unavailable."
+  end
+  local sources = ToDo.QuestieSources
+  if type(sources) ~= "table" or type(sources.CurrentProfessionStates) ~= "function"
+    or type(sources.ItemObjectiveSources) ~= "function" then
+    return nil, "Questie recipe source data is unavailable."
+  end
+  local professions = sources.CurrentProfessionStates()
+  if type(professions) ~= "table" or next(professions) == nil then
+    return { recipes = {}, professions = {}, knownRecipes = {}, items = {} }
+  end
+  local recipeDefinitions = recipes.Get()
+  if type(recipeDefinitions) ~= "table" or next(recipeDefinitions) == nil then
+    return nil, "Open a profession window to record its recipe names."
+  end
+  local knownRecipes, hasProfessionRecipes, hasUnlearnedRecipes = {}, false, false
+  for key, recipe in pairs(recipeDefinitions) do
+    if type(recipe) == "table" and professionIsAvailable(professions, recipe) then
+      hasProfessionRecipes = true
+      local recipeID = tonumber(recipe.recipeID or key)
+      if recipeID then
+        if recipes.IsKnown(recipeID) then
+          knownRecipes[recipeID] = true
+        else
+          hasUnlearnedRecipes = true
+        end
+      end
+    end
+  end
+  if not hasProfessionRecipes then
+    return nil, "Open each profession window once to record its recipes."
+  end
+  if not hasUnlearnedRecipes then
+    return {
+      recipes = recipeDefinitions,
+      knownRecipes = knownRecipes,
+      professions = professions,
+      items = {},
+    }
+  end
+
+  local questieData = ToDo.QuestieData
+  if type(questieData) ~= "table" or type(questieData.Database) ~= "function" then
+    return nil, "Questie item data is unavailable."
+  end
+  local database, databaseError = questieData.Database()
+  if type(database) ~= "table" then
+    return nil, tostring(databaseError or "Questie item data is unavailable.")
+  end
+  if type(database.GetVendorRecipeItems) ~= "function" then
+    return nil, "Questie cannot enumerate vendor recipe items."
+  end
+  local items, itemError = database:GetVendorRecipeItems()
+  if type(items) ~= "table" then
+    return nil, tostring(itemError or "Questie vendor recipe items are unavailable.")
+  end
+  local ports = ToDo.Ports
+  local game = type(ports) == "table" and type(ports.Get) == "function"
+    and ports.Get("wow") or nil
+  local routeAnalysis = ToDo.RouteAnalysis
+  local settings = type(routeAnalysis) == "table"
+    and type(routeAnalysis.GetSettings) == "function"
+    and routeAnalysis.GetSettings() or nil
+  local selectedRecipeIDs = type(settings) == "table"
+    and settings.recipeGoalMode == "selected"
+    and settings.selectedRecipeIDs or nil
+  local playerMoneyCopper = type(game) == "table"
+    and type(game.GetMoney) == "function" and game.GetMoney() or nil
+  local eventUnavailableVendorNPCIDs, eventAvailabilityError
+  if type(sources.EventUnavailableNPCs) == "function" then
+    eventUnavailableVendorNPCIDs, eventAvailabilityError =
+      sources.EventUnavailableNPCs()
+  else
+    eventAvailabilityError = "Questie event NPC policy is unavailable."
+  end
+  local eventAvailabilityWarning
+  if type(eventUnavailableVendorNPCIDs) ~= "table" then
+    eventUnavailableVendorNPCIDs = nil
+    eventAvailabilityWarning =
+      "Recipe vendor event availability could not be verified; catalog vendor "
+      .. "locations remain possible. " .. tostring(eventAvailabilityError)
+  end
+  return {
+    recipes = recipeDefinitions,
+    knownRecipes = knownRecipes,
+    professions = professions,
+    items = items,
+    eventUnavailableVendorNPCIDs = eventUnavailableVendorNPCIDs,
+    eventAvailabilityWarning = eventAvailabilityWarning,
+    selectedRecipeIDs = selectedRecipeIDs,
+    allowEarlyRecipeAcquisition =
+      type(settings) == "table" and settings.allowEarlyRecipeAcquisition == true,
+    playerMoneyCopper = playerMoneyCopper,
+    itemSourcesForItem = function(itemID)
+      local cached = recipeItemSourceCache[itemID]
+      if cached then return cached end
+      local itemSources = sources.ItemObjectiveSources(
+        game, itemID, nil, { "auctionHouse", "vendor" })
+      if type(itemSources) == "table" then
+        recipeItemSourceCache[itemID] = itemSources
+      end
+      return itemSources
+    end,
+    vendorPointsForItem = function(itemID)
+      local itemSources = recipeItemSourceCache[itemID]
+        or sources.ItemObjectiveSources(game, itemID, nil, { "auctionHouse", "vendor" })
+      local points = type(itemSources) == "table"
+        and type(itemSources.vendorPoints) == "table" and itemSources.vendorPoints or {}
+      return points
+    end,
+  }
+end
+
+function Explorer.GetRecipeVendorTasks(snapshot, bagItemsOverride)
+  local recipeData, warning = liveRecipeVendorData()
+  if type(recipeData) ~= "table" then return {}, warning, nil end
+  local routeAnalysis = ToDo.RouteAnalysis
+  local taskZoneName = type(routeAnalysis) == "table"
+    and routeAnalysis.TaskZoneName or nil
+  local context = type(snapshot) == "table" and snapshot.planningContext
+  local goalState = type(context) == "table" and context.goalState
+  local bagItems = type(bagItemsOverride) == "table" and bagItemsOverride
+    or type(goalState) == "table" and goalState.bagItems or nil
+  local bankSnapshot = type(ToDo.BankSnapshot) == "function"
+    and ToDo.BankSnapshot() or nil
+  local bankItems = type(bankSnapshot) == "table" and bankSnapshot.items
+    or type(goalState) == "table" and goalState.bankItems or nil
+  local tasks, locationWarning =
+    Explorer.BuildRecipeVendorTasks(recipeData, taskZoneName, bagItems, bankItems)
+  local taskWarning = locationWarning or warning
+  if recipeData.eventAvailabilityWarning then
+    taskWarning = taskWarning and (taskWarning .. " "
+      .. recipeData.eventAvailabilityWarning)
+      or recipeData.eventAvailabilityWarning
+  end
+  return tasks, taskWarning, recipeData
+end
+
+local function zoneNotReadyStatus(zone)
+  local pendingCount = tonumber(zone.pendingCount) or 0
+  local firstPickup = type(zone.pendingPickups) == "table"
+    and zone.pendingPickups[1] or nil
+  local pickupZones = firstPickup and firstPickup.pickupZones
+  if type(pickupZones) == "string" and pickupZones ~= "" then
+    local remaining = math.max(0, pendingCount - 1)
+    local suffix = remaining > 0 and string.format(" (+%d more)", remaining) or ""
+    return "NOT READY · Pick up in " .. pickupZones .. suffix
+  end
+  local noun = pendingCount == 1 and "quest pickup" or "quest pickups"
+  return string.format("NOT READY · %d %s before arrival", pendingCount, noun)
+end
+
+local function plannerTaskZones(task, taskZoneName)
+  local taskZones = {}
+  local function addCandidates(candidates)
+    for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+      local point = type(candidate) == "table" and candidate.point or candidate
+      if type(point) == "table" then
+        local rawZone = point.mapID or point.zone
+        local numericZone = tonumber(rawZone)
+        local zoneID, zoneName
+        if finiteNumber(numericZone) and numericZone >= 0
+          and numericZone == math.floor(numericZone) then
+          zoneID = tostring(numericZone)
+          zoneName = type(taskZoneName) == "function"
+            and taskZoneName({ zone = numericZone }) or nil
+          zoneName = type(zoneName) == "string" and zoneName ~= ""
+            and zoneName or tostring(rawZone)
+        elseif type(rawZone) == "string" and rawZone ~= "" then
+          zoneID, zoneName = "name:" .. rawZone, rawZone
+        end
+        if zoneID and not taskZones[zoneID] then
+          taskZones[zoneID] = zoneName
+        end
+      end
+    end
+  end
+  if type(task) == "table" then
+    addCandidates(task.routeCandidates)
+    if next(taskZones) == nil then addCandidates(task.points) end
+    if next(taskZones) == nil and task.point then
+      addCandidates({ task.point })
+    end
+  end
+  return taskZones
+end
+
+function Explorer.GetPlannerTaskZones(task, taskZoneName)
+  return plannerTaskZones(task, taskZoneName)
+end
+
+function Explorer.BuildZonePrepRows(
+    snapshot, taskZoneName, recipeData)
+  local recipeWarning
+  if recipeData == nil then recipeData, recipeWarning = liveRecipeVendorData() end
   local context = type(snapshot) == "table" and snapshot.planningContext
   local projection = type(context) == "table" and context.availableQuestProjection
   local availability = type(projection) == "table" and projection.availability
@@ -2863,49 +4289,47 @@ function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
     end
   end
 
-  local quests, zones, taskIDs = {}, {}, {}
+  local quests, zones, taskIDs, questLevelsByZone = {}, {}, {}, {}
+  local function taskQuestLevel(task)
+    local level = tonumber(task.questLevel)
+    if (not finiteNumber(level) or level <= 0) and type(task.details) == "table" then
+      level = tonumber(task.details.questLevel)
+    end
+    return finiteNumber(level) and level > 0 and level or 1
+  end
   local function addTasks(tasks)
     for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
       if type(task) == "table" and type(task.kind) == "string" then
         local taskID = task.routeKey
-        if type(taskID) ~= "string" or not taskIDs[taskID] then
-          if type(taskID) == "string" then taskIDs[taskID] = true end
-          local questID = tonumber(task.questID)
-          if questID and (task.kind == "availableQuest" or task.kind == "objective") then
+        local includeRows = type(taskID) ~= "string" or not taskIDs[taskID]
+        if type(taskID) == "string" then taskIDs[taskID] = true end
+        local questID = tonumber(task.questID)
+        if questID and (task.kind == "availableQuest" or task.kind == "objective"
+          or task.kind == "turnin") then
+          local taskZones = plannerTaskZones(task, taskZoneName)
+          for zoneID, zoneName in pairs(taskZones) do
+            zones[zoneID] = zoneName
+          end
+          if task.kind == "availableQuest" then
+            local level = taskQuestLevel(task)
+            for zoneID in pairs(taskZones) do
+              local zoneLevels = questLevelsByZone[zoneID]
+              if not zoneLevels then
+                zoneLevels = {}
+                questLevelsByZone[zoneID] = zoneLevels
+              end
+              local existingLevel = zoneLevels[questID]
+              if existingLevel == nil or (existingLevel == 1 and level > 1) then
+                zoneLevels[questID] = level
+              end
+            end
+          end
+
+          if includeRows and (task.kind == "availableQuest" or task.kind == "objective") then
             local quest = quests[questID]
             if not quest then
               quest = { questID = questID, tasks = {}, pickupZones = {}, objectiveZones = {} }
               quests[questID] = quest
-            end
-            local taskZones = {}
-            local function addCandidates(candidates)
-              for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
-                local point = type(candidate) == "table" and candidate.point or candidate
-                if type(point) == "table" then
-                  local rawZone = point.mapID or point.zone
-                  local numericZone = tonumber(rawZone)
-                  local zoneID, zoneName
-                  if finiteNumber(numericZone) and numericZone >= 0
-                    and numericZone == math.floor(numericZone) then
-                    zoneID = tostring(numericZone)
-                    zoneName = type(taskZoneName) == "function"
-                      and taskZoneName({ zone = numericZone }) or nil
-                    zoneName = type(zoneName) == "string" and zoneName ~= ""
-                      and zoneName or tostring(rawZone)
-                  elseif type(rawZone) == "string" and rawZone ~= "" then
-                    zoneID, zoneName = "name:" .. rawZone, rawZone
-                  end
-                  if zoneID and not taskZones[zoneID] then
-                    taskZones[zoneID] = true
-                    zones[zoneID] = zoneName
-                  end
-                end
-              end
-            end
-            addCandidates(task.routeCandidates)
-            if next(taskZones) == nil then addCandidates(task.points) end
-            if next(taskZones) == nil and task.point then
-              addCandidates({ task.point })
             end
             quest.tasks[#quest.tasks + 1] = { task = task, zones = taskZones }
             if task.kind == "availableQuest" then
@@ -2927,9 +4351,10 @@ function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
   local phaseOrder = {
     ["Pick up before arrival"] = 1,
     ["Do here"] = 2,
+    ["Buy recipe"] = 3,
   }
   local prepZones = {}
-  local function addRow(quest, task, zoneID, phase)
+  local function addRow(quest, task, zoneID, phase, pickupZones)
     local routeAnalysis = ToDo.RouteAnalysis
     local location, hasLocation
     if type(routeAnalysis) == "table"
@@ -2966,6 +4391,7 @@ function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
       zoneID = zoneID,
       zone = zones[zoneID],
       phase = phase,
+      pickupZones = pickupZones,
       questID = quest.questID,
       quest = title,
       taskKind = task.kind,
@@ -2995,11 +4421,19 @@ function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
       local task = entry.task
       if task.kind == "availableQuest" then
         for workZoneID in pairs(incomingWorkZones) do
+          local pickupZoneNames = {}
           for pickupZoneID in pairs(entry.zones) do
             if pickupZoneID ~= workZoneID then
-              addRow(quest, task, workZoneID, "Pick up before arrival")
-              break
+              pickupZoneNames[#pickupZoneNames + 1] =
+                zones[pickupZoneID] or "Unknown zone"
             end
+          end
+          if #pickupZoneNames > 0 then
+            table.sort(pickupZoneNames, function(first, second)
+              return first:lower() < second:lower()
+            end)
+            addRow(quest, task, workZoneID, "Pick up before arrival",
+              table.concat(pickupZoneNames, ", "))
           end
         end
       elseif task.kind == "objective" then
@@ -3010,37 +4444,287 @@ function Explorer.BuildZonePrepRows(snapshot, taskZoneName)
     end
   end
 
-  local zoneOptions = { { id = "all", label = "All zones" } }
+  local recipeRows, recipeZones, rowWarning =
+    Explorer.BuildRecipeVendorRows(recipeData, taskZoneName)
+  recipeWarning = rowWarning or recipeWarning
+  for zoneID, zoneName in pairs(recipeZones) do prepZones[zoneID] = zoneName end
+  for _, row in ipairs(recipeRows) do rows[#rows + 1] = row end
+
+  local zoneOptions = {}
+  local zoneStats = {}
+  for _, row in ipairs(rows) do
+    local stats = zoneStats[row.zoneID]
+    if not stats then
+      stats = {
+        pendingCount = 0,
+        pendingPickups = {},
+        questLevels = questLevelsByZone[row.zoneID] or {},
+      }
+      zoneStats[row.zoneID] = stats
+    end
+    if row.phase == "Pick up before arrival" then
+      stats.pendingCount = stats.pendingCount + 1
+      local seen = stats.seenPendingPickups or {}
+      stats.seenPendingPickups = seen
+      local pendingKey = tostring(row.questID)
+      if not seen[pendingKey] then
+        seen[pendingKey] = true
+        stats.pendingPickups[#stats.pendingPickups + 1] = {
+          questTitle = tostring(row.quest or "Quest"):gsub("^Accept:%s*", ""),
+          pickupLocation = row.location,
+          pickupZones = row.pickupZones,
+        }
+      end
+    end
+  end
+  local easiestLevel, hardestLevel
+  for zoneID in pairs(prepZones) do
+    local stats = zoneStats[zoneID]
+    if not stats then
+      stats = {
+        pendingCount = 0,
+        pendingPickups = {},
+        questLevels = questLevelsByZone[zoneID] or {},
+      }
+      zoneStats[zoneID] = stats
+    end
+  end
+  for _, stats in pairs(zoneStats) do
+    local total, count = 0, 0
+    for _, level in pairs(stats.questLevels) do
+      total, count = total + level, count + 1
+    end
+    stats.averageQuestLevel = count > 0 and total / count or 1
+    if stats.pendingCount == 0 and stats.averageQuestLevel then
+      easiestLevel = math.min(easiestLevel or stats.averageQuestLevel,
+        stats.averageQuestLevel)
+      hardestLevel = math.max(hardestLevel or stats.averageQuestLevel,
+        stats.averageQuestLevel)
+    end
+  end
   local zoneIDs = {}
   for zoneID in pairs(prepZones) do zoneIDs[#zoneIDs + 1] = zoneID end
-  table.sort(zoneIDs, function(first, second)
-    local firstName, secondName =
-      tostring(prepZones[first]):lower(), tostring(prepZones[second]):lower()
-    if firstName == secondName then return first < second end
+  for _, zoneID in ipairs(zoneIDs) do
+    local stats = zoneStats[zoneID] or { pendingCount = 0 }
+    local status = stats.pendingCount > 0 and "notReady" or "ready"
+    local greenStrength
+    if status == "ready" then
+      if not stats.averageQuestLevel or not easiestLevel
+        or easiestLevel == hardestLevel then
+        greenStrength = 0.5
+      else
+        greenStrength = (hardestLevel - stats.averageQuestLevel)
+          / (hardestLevel - easiestLevel)
+      end
+    end
+    local label
+    if status == "notReady" then
+      label = string.format("%s - %s", prepZones[zoneID],
+        zoneNotReadyStatus(stats))
+    else
+      local level = string.format("avg. level %.1f", stats.averageQuestLevel)
+      label = string.format("%s - Ready - %s", prepZones[zoneID], level)
+    end
+    local colorCode
+    if status == "notReady" then
+      colorCode = "|cffff7777"
+    else
+      local strength = greenStrength or 0.5
+      local red = math.floor(30 + (1 - strength) * 55)
+      local green = math.floor(92 + strength * 126)
+      local blue = math.floor(48 + strength * 20)
+      colorCode = string.format("|cff%02x%02x%02x", red, green, blue)
+    end
+    zoneOptions[#zoneOptions + 1] = {
+      id = zoneID,
+      label = label,
+      colorCode = colorCode,
+      name = prepZones[zoneID],
+      status = status,
+      pendingCount = stats.pendingCount,
+      pendingPickups = stats.pendingPickups,
+      averageQuestLevel = stats.averageQuestLevel,
+      greenStrength = greenStrength,
+    }
+  end
+  local statusOrder = { ready = 1, notReady = 2, complete = 3 }
+  table.sort(zoneOptions, function(first, second)
+    local firstStatus = statusOrder[first.status] or 99
+    local secondStatus = statusOrder[second.status] or 99
+    if firstStatus ~= secondStatus then return firstStatus < secondStatus end
+    if first.status == "ready" then
+      local firstLevel = first.averageQuestLevel or math.huge
+      local secondLevel = second.averageQuestLevel or math.huge
+      if firstLevel ~= secondLevel then return firstLevel < secondLevel end
+    end
+    local firstName, secondName = tostring(first.name):lower(), tostring(second.name):lower()
+    if firstName == secondName then return first.id < second.id end
     return firstName < secondName
   end)
-  for _, zoneID in ipairs(zoneIDs) do
-    zoneOptions[#zoneOptions + 1] = { id = zoneID, label = prepZones[zoneID] }
-  end
   table.sort(rows, function(first, second)
     if first.zone:lower() ~= second.zone:lower() then
       return first.zone:lower() < second.zone:lower()
     end
-    if phaseOrder[first.phase] ~= phaseOrder[second.phase] then
-      return phaseOrder[first.phase] < phaseOrder[second.phase]
+    local firstPhase, secondPhase = phaseOrder[first.phase] or 99, phaseOrder[second.phase] or 99
+    if firstPhase ~= secondPhase then
+      return firstPhase < secondPhase
     end
     local firstQuest, secondQuest = first.quest:lower(), second.quest:lower()
     if firstQuest ~= secondQuest then return firstQuest < secondQuest end
     return first.taskID < second.taskID
   end)
-  return rows, zoneOptions
+  return rows, zoneOptions, recipeWarning
+end
+
+function Explorer.ReadyZoneIDsFromZones(zones)
+  local readyZones = {}
+  for _, zone in ipairs(type(zones) == "table" and zones or {}) do
+    if type(zone) == "table" and zone.status == "ready" then
+      readyZones[tostring(zone.id)] = true
+    end
+  end
+  return readyZones
+end
+
+local readyZoneCacheSnapshot, readyZoneCache
+function Explorer.GetReadyZoneIDs(snapshot)
+  if type(snapshot) ~= "table" then
+    return nil, "Planner task data is unavailable."
+  end
+  if readyZoneCacheSnapshot == snapshot and readyZoneCache then
+    return readyZoneCache
+  end
+  local routeAnalysis = ToDo.RouteAnalysis
+  local taskZoneName = type(routeAnalysis) == "table"
+    and routeAnalysis.TaskZoneName or nil
+  local _, zones = Explorer.BuildZonePrepRows(snapshot, taskZoneName)
+  local readyZones = Explorer.ReadyZoneIDsFromZones(zones)
+  readyZoneCacheSnapshot, readyZoneCache = snapshot, readyZones
+  return readyZones
+end
+
+function Explorer.IsPlannerTaskInReadyZone(task, readyZones, taskZoneName)
+  if type(readyZones) ~= "table" then return false end
+  if type(taskZoneName) ~= "function" then
+    local routeAnalysis = ToDo.RouteAnalysis
+    taskZoneName = type(routeAnalysis) == "table"
+      and routeAnalysis.TaskZoneName or nil
+  end
+  for zoneID in pairs(plannerTaskZones(task, taskZoneName)) do
+    if readyZones[zoneID] == true then return true end
+  end
+  return false
+end
+
+local ZONE_PREP_SECTIONS = {
+  {
+    id = "Pick up before arrival",
+    label = "Pick up before arriving",
+    accent = { 0.95, 0.38, 0.34, 0.95 },
+  },
+  {
+    id = "Do here",
+    label = "Objectives to do here",
+    accent = { 0.3, 0.75, 0.65, 0.95 },
+  },
+  {
+    id = "Buy recipe",
+    label = "Vendor recipe reminders",
+    accent = { 0.75, 0.58, 0.9, 0.95 },
+  },
+}
+
+local function buildZonePrepSectionRows(rows, collapsedSections, zoneID, top)
+  local rowsBySection = {}
+  for _, section in ipairs(ZONE_PREP_SECTIONS) do
+    rowsBySection[section.id] = {}
+  end
+  for _, row in ipairs(rows) do
+    local sectionRows = rowsBySection[row.phase]
+    if sectionRows then sectionRows[#sectionRows + 1] = row end
+  end
+
+  local displayRows = {}
+  top = top or 0
+  for _, section in ipairs(ZONE_PREP_SECTIONS) do
+    local entries = rowsBySection[section.id]
+    if #entries > 0 then
+      local sectionKey = tostring(zoneID) .. ":" .. section.id
+      displayRows[#displayRows + 1] = {
+        isZonePrepHeader = true,
+        sectionID = sectionKey,
+        sectionTitle = section.label .. " (" .. tostring(#entries) .. ")",
+        sectionCount = #entries,
+        sectionAccent = section.accent,
+        collapsed = type(collapsedSections) == "table"
+          and collapsedSections[sectionKey] == true,
+        layoutTop = top,
+        layoutHeight = ZONE_PREP_SECTION_HEIGHT,
+      }
+      top = top + ZONE_PREP_SECTION_HEIGHT + ZONE_PREP_SECTION_GAP
+      if not (type(collapsedSections) == "table"
+        and collapsedSections[sectionKey] == true) then
+        for _, row in ipairs(entries) do
+          local displayRow = {}
+          for key, value in pairs(row) do displayRow[key] = value end
+          displayRow.layoutTop = top
+          displayRow.layoutHeight = ZONE_PREP_CARD_HEIGHT
+          displayRows[#displayRows + 1] = displayRow
+          top = top + ZONE_PREP_CARD_HEIGHT + ZONE_PREP_CARD_GAP
+        end
+      end
+    end
+  end
+  return displayRows, top
+end
+
+local function buildZonePrepDisplayRows(rows, collapsedSections, zoneOptions)
+  local rowsByZone = {}
+  for _, row in ipairs(rows) do
+    local zoneID = tostring(row.zoneID)
+    rowsByZone[zoneID] = rowsByZone[zoneID] or {}
+    rowsByZone[zoneID][#rowsByZone[zoneID] + 1] = row
+  end
+
+  local displayRows, zoneOffsets, top = {}, {}, 0
+  for _, zone in ipairs(type(zoneOptions) == "table" and zoneOptions or {}) do
+    local zoneID = tostring(zone.id)
+    zoneOffsets[zoneID] = top
+    local levelText = zone.averageQuestLevel
+      and string.format("avg. level %.1f", zone.averageQuestLevel)
+      or "level unknown"
+    local statusText = zone.status == "notReady"
+      and zoneNotReadyStatus(zone)
+      or zone.status == "complete" and "Complete"
+      or ("Ready · " .. levelText)
+    displayRows[#displayRows + 1] = {
+      isZonePrepZoneHeader = true,
+      zoneID = zoneID,
+      zoneTitle = zone.name,
+      zoneStatusText = statusText,
+      zoneStatusColor = zone.colorCode,
+      layoutTop = top,
+      layoutHeight = ZONE_PREP_ZONE_HEADER_HEIGHT,
+    }
+    top = top + ZONE_PREP_ZONE_HEADER_HEIGHT + ZONE_PREP_ZONE_GAP
+    local sectionRows, sectionTop = buildZonePrepSectionRows(
+      rowsByZone[zoneID] or {}, collapsedSections, zoneID, top)
+    for _, row in ipairs(sectionRows) do
+      displayRows[#displayRows + 1] = row
+    end
+    top = sectionTop
+  end
+  return displayRows, math.max(1, top - ZONE_PREP_ZONE_GAP), zoneOffsets
 end
 
 local function plannerRowsByTab(snapshot)
   if type(snapshot) ~= "table" or type(snapshot.tasks) ~= "table" then
     return nil, "The planner task snapshot is unavailable."
   end
-  local rows = { flight = {}, quests = {}, zonePrep = {}, abandon = {}, skills = {} }
+  local rows = {
+    flight = {}, quests = {}, zonePrep = {}, abandon = {}, skills = {}, recipes = {},
+    shopping = {},
+  }
   local seenTaskIDs, sourceOrder = {}, 0
   local function addTasks(tasks, conditional)
     for _, task in ipairs(tasks or {}) do
@@ -3113,9 +4797,22 @@ local function plannerRowsByTab(snapshot)
   if not added then return nil, addError end
   added, addError = addTasks(snapshot.conditionalTasks, true)
   if not added then return nil, addError end
+  local recipeTasks, shoppingWarning, recipeData =
+    Explorer.GetRecipeVendorTasks(snapshot)
+  if type(recipeTasks) ~= "table" then
+    return nil, shoppingWarning or "Recipe shopping data could not be loaded."
+  end
+  rows.recipes, rows.recipeGoalWarning =
+    Explorer.BuildRecipeGoalRows(recipeData or {})
+  if type(rows.recipes) ~= "table" then
+    return nil, rows.recipeGoalWarning or "Recipe goal data could not be loaded."
+  end
+  rows.shopping = Explorer.BuildRecipeShoppingRows(recipeTasks)
+  rows.shoppingWarning = shoppingWarning
   local routeAnalysis = ToDo.RouteAnalysis
-  rows.zonePrep, rows.zonePrepZones = Explorer.BuildZonePrepRows(snapshot,
-    type(routeAnalysis) == "table" and routeAnalysis.TaskZoneName)
+  rows.zonePrep, rows.zonePrepZones, rows.zonePrepWarning =
+    Explorer.BuildZonePrepRows(snapshot,
+      type(routeAnalysis) == "table" and routeAnalysis.TaskZoneName, recipeData or {})
   for _, tabID in ipairs({ "flight", "quests", "skills" }) do
     local tabRows = rows[tabID]
     table.sort(tabRows, function(first, second)
@@ -3242,6 +4939,12 @@ local function acquireRowFrame(slot, targetWindow, framePool)
   end)
   rowFrame:SetScript("OnLeave", function() GameTooltip:Hide() end)
   rowFrame:SetScript("OnMouseUp", function(self, button)
+    if button == "LeftButton" and self.row and self.row.isZonePrepHeader then
+      if type(targetWindow.onZonePrepSectionToggle) == "function" then
+        targetWindow.onZonePrepSectionToggle(self.row.sectionID)
+      end
+      return
+    end
     if button ~= "RightButton" then return end
     local menu = ToDo.TaskContextMenu
     if type(menu) ~= "table" or type(menu.Open) ~= "function" then
@@ -3258,23 +4961,36 @@ end
 
 local function layoutRows(targetWindow, rows, columns, layout, framePool, isZonePrepCard)
   if not targetWindow then return end
-  local rowHeight = isZonePrepCard and ZONE_PREP_CARD_HEIGHT or ROW_HEIGHT
-  local rowStride = isZonePrepCard
-    and ZONE_PREP_CARD_HEIGHT + ZONE_PREP_CARD_GAP or ROW_HEIGHT
   local offset = tonumber((targetWindow.scroll.GetVerticalScroll
     and targetWindow.scroll:GetVerticalScroll())) or 0
   local viewHeight = tonumber((targetWindow.scroll:GetHeight()))
   if not viewHeight or viewHeight <= 0 then viewHeight = FALLBACK_VIEW_HEIGHT end
-  local first = math.max(1, math.floor(offset / rowStride) + 1)
-  local last = math.min(#rows, first + MAX_VISIBLE_ROWS - 1,
-    math.ceil((offset + viewHeight) / rowStride))
+  local first, last
+  if isZonePrepCard then
+    first, last = #rows + 1, 0
+    for index, row in ipairs(rows) do
+      local rowTop = row.layoutTop or 0
+      local rowHeight = row.layoutHeight or ZONE_PREP_CARD_HEIGHT
+      if rowTop + rowHeight >= offset and rowTop <= offset + viewHeight then
+        first = math.min(first, index)
+        last = index
+      end
+    end
+    if first <= last then last = math.min(last, first + MAX_VISIBLE_ROWS - 1) end
+  else
+    first = math.max(1, math.floor(offset / ROW_HEIGHT) + 1)
+    last = math.min(#rows, first + MAX_VISIBLE_ROWS - 1,
+      math.ceil((offset + viewHeight) / ROW_HEIGHT))
+  end
   local slot = 0
   for index = first, last do
     slot = slot + 1
     local rowFrame = acquireRowFrame(slot, targetWindow, framePool)
     local row = rows[index]
     updateRowFrame(rowFrame, index, row, columns, layout,
-      (index - 1) * rowStride, rowHeight, targetWindow, isZonePrepCard)
+      isZonePrepCard and row.layoutTop or (index - 1) * ROW_HEIGHT,
+      isZonePrepCard and row.layoutHeight or ROW_HEIGHT,
+      targetWindow, isZonePrepCard)
     rowFrame.plannerTask = row.plannerTask
   end
   for index = slot + 1, #framePool do framePool[index]:Hide() end
@@ -3808,6 +5524,10 @@ render = function()
     or (tostring(#displayRows) .. " " .. entryLabel)
   window.entryStatusText = entryCount
     .. (lastWarning and ("; " .. lastWarning) or "")
+    .. (activeTab == "shopping" and plannerRows.shoppingWarning
+      and ("; " .. plannerRows.shoppingWarning) or "")
+    .. (activeTab == "recipes" and plannerRows.recipeGoalWarning
+      and ("; " .. plannerRows.recipeGoalWarning) or "")
     .. (plannerRows.recommendationWarning
       and ("; " .. plannerRows.recommendationWarning) or "")
     .. (type(lastRefreshedAt) == "string" and lastRefreshedAt ~= ""
@@ -4248,6 +5968,12 @@ end
 
 local function createSelectionDropdown(parent, modes, width, onSelect)
   local dropdown = CreateFrame("Frame", nil, parent, "UIDropDownMenuTemplate")
+  local function modeText(mode)
+    if type(mode.colorCode) == "string" then
+      return mode.colorCode .. tostring(mode.label or "") .. "|r"
+    end
+    return mode.label
+  end
   if type(UIDropDownMenu_SetWidth) == "function" then
     UIDropDownMenu_SetWidth(dropdown, width)
   end
@@ -4256,7 +5982,7 @@ local function createSelectionDropdown(parent, modes, width, onSelect)
       for _, mode in ipairs(modes) do
         local info = UIDropDownMenu_CreateInfo()
         local value = mode.id or mode.seconds
-        info.text = mode.label
+        info.text = modeText(mode)
         info.value = value
         info.func = function()
           dropdown:SetSelection(value)
@@ -4272,7 +5998,7 @@ local function createSelectionDropdown(parent, modes, width, onSelect)
     self.selectedLabel = nil
     for _, mode in ipairs(modes) do
       if (mode.id or mode.seconds) == value then
-        self.selectedLabel = mode.label
+        self.selectedLabel = modeText(mode)
         break
       end
     end
@@ -4323,27 +6049,121 @@ local function auxiliarySnapshotStale()
     or type(inputs) == "table" and inputs.staleReason
 end
 
+local function zoneNavigationStatus(zone)
+  if zone.status == "notReady" then
+    return zoneNotReadyStatus(zone)
+  end
+  if zone.status == "complete" then return "Complete" end
+  return zone.averageQuestLevel
+    and string.format("Ready · avg. level %.1f", zone.averageQuestLevel)
+    or "Ready · level unknown"
+end
+
+local function renderZoneGuideNavigation(frame, zones)
+  if not frame.zoneNavScroll or not frame.zoneNavContent then return end
+  local scrollWidth = tonumber(frame.zoneNavScroll:GetWidth())
+  local contentWidth = math.max(1, (scrollWidth and scrollWidth > 0
+    and scrollWidth or 205) - 18)
+  local buttonHeight = 48
+  frame.zoneNavContent:SetWidth(contentWidth)
+  frame.zoneNavContent:SetHeight(math.max(1, #zones * buttonHeight))
+
+  for index, zone in ipairs(zones) do
+    local button = frame.zoneNavButtons[index]
+    if not button then
+      button = CreateFrame("Button", nil, frame.zoneNavContent)
+      button.background = button:CreateTexture(nil, "BACKGROUND")
+      button.background:SetAllPoints()
+      button.name = button:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      button.name:SetPoint("TOPLEFT", button, "TOPLEFT", 8, -4)
+      button.name:SetPoint("RIGHT", button, "RIGHT", -8, 0)
+      button.name:SetHeight(26)
+      button.name:SetJustifyH("LEFT")
+      button.name:SetWordWrap(true)
+      button.status = button:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+      button.status:SetPoint("BOTTOMLEFT", button, "BOTTOMLEFT", 8, 4)
+      button.status:SetPoint("RIGHT", button, "RIGHT", -8, 0)
+      button.status:SetJustifyH("LEFT")
+      button:SetScript("OnClick", function(self)
+        frame.selectedZone = self.zoneID
+        local offset = frame.zoneOffsets and frame.zoneOffsets[self.zoneID]
+        if offset and frame.scroll then frame.scroll:SetVerticalScroll(offset) end
+        if renderAuxiliaryWindows then renderAuxiliaryWindows() end
+      end)
+      frame.zoneNavButtons[index] = button
+    end
+    button.zoneID = tostring(zone.id)
+    button:ClearAllPoints()
+    button:SetPoint("TOPLEFT", frame.zoneNavContent, "TOPLEFT", 0,
+      -(index - 1) * buttonHeight)
+    button:SetSize(contentWidth, buttonHeight - 3)
+    button.name:SetText(zone.name or "Unknown zone")
+    button.status:SetText(zoneNavigationStatus(zone))
+    if zone.status == "notReady" then
+      button.background:SetColorTexture(0.27, 0.10, 0.11, 0.9)
+      button.status:SetTextColor(1, 0.55, 0.5)
+    elseif zone.status == "complete" then
+      button.background:SetColorTexture(0.18, 0.19, 0.21, 0.9)
+      button.status:SetTextColor(0.68, 0.72, 0.76)
+    else
+      local strength = zone.greenStrength or 0.5
+      button.background:SetColorTexture(
+        0.045 + strength * 0.025, 0.13 + strength * 0.26, 0.08 + strength * 0.04, 0.9)
+      button.status:SetTextColor(0.65, 0.95, 0.72)
+    end
+    if button.zoneID == frame.selectedZone then
+      button.background:SetColorTexture(0.12, 0.24, 0.32, 1)
+      button.name:SetTextColor(0.72, 0.9, 1)
+    else
+      button.name:SetTextColor(0.9, 0.92, 0.95)
+    end
+    button:Show()
+  end
+  for index = #zones + 1, #frame.zoneNavButtons do
+    frame.zoneNavButtons[index]:Hide()
+  end
+  if frame.zoneNavScroll.UpdateScrollChildRect then
+    frame.zoneNavScroll:UpdateScrollChildRect()
+  end
+end
+
 local function renderAuxiliaryWindow(frame)
   if not frame or not frame:IsShown() or not frame.content then return end
   local zonePrep = frame.viewKind == "zonePrep"
   local plannerInputs = ToDo.RoutePlannerInputSnapshot
   local staleReason = type(plannerInputs) == "table" and plannerInputs.staleReason
-  if zonePrep then
-    local zoneOptions = plannerRows and plannerRows.zonePrepZones or zonePrepDropdownModes
-    frame.zoneDropdown:SetModes(zoneOptions)
-    frame.selectedZone = frame.zoneDropdown.selectedValue or "all"
-    frame.zoneDropdown:SetSelection(frame.selectedZone)
-    frame.zoneDropdown:SetSelectionEnabled(not plannerSnapshotLoading)
-  end
+  local zoneOptions = zonePrep and plannerRows
+    and plannerRows.zonePrepZones or {}
   local allRows = plannerRows and plannerRows[frame.viewKind] or {}
   local rows = {}
   if not (frame.viewKind == "abandon" and auxiliarySnapshotStale()) then
     for _, row in ipairs(allRows) do
-      if not zonePrep or frame.selectedZone == "all"
-        or row.zoneID == frame.selectedZone then
-        rows[#rows + 1] = row
+      rows[#rows + 1] = row
+    end
+  end
+  local zonePrepItemCount = #rows
+  local zonePrepContentHeight, zoneOffsets
+  if zonePrep then
+    frame.onZonePrepSectionToggle = function(sectionID)
+      frame.collapsedSections = frame.collapsedSections or {}
+      frame.collapsedSections[sectionID] = not frame.collapsedSections[sectionID]
+      renderAuxiliaryWindow(frame)
+    end
+    rows, zonePrepContentHeight, zoneOffsets = buildZonePrepDisplayRows(
+      rows, frame.collapsedSections, zoneOptions)
+    frame.zoneOffsets = zoneOffsets
+    local currentOffset = frame.scroll.GetVerticalScroll
+      and tonumber(frame.scroll:GetVerticalScroll()) or 0
+    local activeZone = zoneOptions[1]
+    for _, zone in ipairs(zoneOptions) do
+      if (zoneOffsets[tostring(zone.id)] or math.huge) <= currentOffset + 1 then
+        activeZone = zone
+      else
+        break
       end
     end
+    frame.selectedZone = activeZone and tostring(activeZone.id) or nil
+    renderZoneGuideNavigation(frame, zoneOptions)
   end
 
   frame.refreshButton:SetText(plannerSnapshotLoading and "Loading..." or "Reload tasks")
@@ -4357,8 +6177,11 @@ local function renderAuxiliaryWindow(frame)
     frame.status:SetText(plannerSnapshotDirtyReason or staleReason
       or "Planner tasks are stale. Reload tasks to refresh this window.")
   else
-    local label = zonePrep and "incoming zone-prep cards" or "abandon suggestions"
-    local detail = tostring(#rows) .. " " .. label
+    local detail = zonePrep and (tostring(zonePrepItemCount) .. " zone info items")
+      or (tostring(#rows) .. " abandon suggestions")
+    if zonePrep and plannerRows.zonePrepWarning then
+      detail = detail .. "; " .. plannerRows.zonePrepWarning
+    end
     if lastWarning then detail = detail .. "; " .. lastWarning end
     if frame.viewKind == "abandon" and plannerRows.recommendationWarning then
       detail = detail .. "; " .. plannerRows.recommendationWarning
@@ -4371,19 +6194,24 @@ local function renderAuxiliaryWindow(frame)
   if zonePrep then
     frame.columnHeader:Hide()
     frame.zoneLabel:Show()
-    frame.zoneDropdown:Show()
     frame.zoneLabel:ClearAllPoints()
     frame.zoneLabel:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -54)
-    frame.zoneDropdown:ClearAllPoints()
-    frame.zoneDropdown:SetPoint("LEFT", frame.zoneLabel, "RIGHT", 4, 0)
+    frame.zoneLabel:SetText("Zones")
     frame.status:ClearAllPoints()
-    frame.status:SetPoint("LEFT", frame.zoneDropdown, "RIGHT", 10, 0)
+    frame.status:SetPoint("LEFT", frame.zoneLabel, "RIGHT", 12, 0)
     frame.status:SetPoint("RIGHT", frame, "RIGHT", -18, 0)
-    scrollTop = frame.status
+    frame.zoneNavScroll:ClearAllPoints()
+    frame.zoneNavScroll:SetPoint("TOPLEFT", frame.zoneLabel, "BOTTOMLEFT", 0, -8)
+    frame.zoneNavScroll:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 16, 44)
+    frame.zoneNavScroll:SetWidth(214)
+    frame.zoneNavScroll:Show()
+    frame.scroll:ClearAllPoints()
+    frame.scroll:SetPoint("TOPLEFT", frame.zoneNavScroll, "TOPRIGHT", 8, 0)
+    frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -28, 44)
     columns, layout = {}, {}
   else
     frame.zoneLabel:Hide()
-    frame.zoneDropdown:Hide()
+    frame.zoneNavScroll:Hide()
     frame.status:ClearAllPoints()
     frame.status:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -56)
     frame.status:SetPoint("RIGHT", frame, "RIGHT", -18, 0)
@@ -4398,15 +6226,16 @@ local function renderAuxiliaryWindow(frame)
     scrollTop = frame.columnHeader
   end
 
-  frame.scroll:ClearAllPoints()
-  frame.scroll:SetPoint("TOPLEFT", scrollTop, "BOTTOMLEFT", 0, zonePrep and -8 or -4)
-  frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -28, 44)
+  if not zonePrep then
+    frame.scroll:ClearAllPoints()
+    frame.scroll:SetPoint("TOPLEFT", scrollTop, "BOTTOMLEFT", 0, -4)
+    frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -28, 44)
+  end
   local scrollWidth = tonumber(frame.scroll:GetWidth())
   frame.content:SetWidth(scrollWidth and scrollWidth > 0
     and scrollWidth or math.max(1, frame:GetWidth() - 48))
-  local rowStride = zonePrep and ZONE_PREP_CARD_HEIGHT + ZONE_PREP_CARD_GAP
-    or ROW_HEIGHT
-  frame.content:SetHeight(math.max(1, #rows * rowStride))
+  local contentHeight = zonePrep and zonePrepContentHeight or #rows * ROW_HEIGHT
+  frame.content:SetHeight(math.max(1, contentHeight or 0))
   if frame.scroll.UpdateScrollChildRect then frame.scroll:UpdateScrollChildRect() end
   local scrollRange = frame.scroll.GetVerticalScrollRange
     and tonumber(frame.scroll:GetVerticalScrollRange())
@@ -4423,7 +6252,7 @@ local function renderAuxiliaryWindow(frame)
       frame.empty:SetText("Load planner tasks to view this window.")
     else
       frame.empty:SetText(zonePrep
-        and "No incoming quests with objectives in this zone."
+        and "No zones with planner tasks or recipe reminders."
         or "No eligible nearby quests found.")
     end
     frame.empty:Show()
@@ -4444,7 +6273,8 @@ local function createAuxiliaryWindow(viewKind)
   frame.viewKind = viewKind
   frame.rowFrames = {}
   frame.columnLabels = {}
-  frame.selectedZone = "all"
+  frame.selectedZone = nil
+  frame.collapsedSections = {}
   frame:SetSize(viewKind == "zonePrep" and 900 or 1060, 700)
   frame:SetFrameStrata("DIALOG")
   frame:SetClampedToScreen(true)
@@ -4464,20 +6294,19 @@ local function createAuxiliaryWindow(viewKind)
   frame.header:SetScript("OnDragStop", function() frame:StopMovingOrSizing() end)
   frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
   frame.title:SetPoint("LEFT", frame.header, "LEFT", 10, 0)
-  frame.title:SetText(viewKind == "zonePrep" and "Zone Prep" or "Abandon Quests")
+  frame.title:SetText(viewKind == "zonePrep" and "Zone Guide" or "Abandon Quests")
   colorText(frame.title, { 0.45, 0.9, 0.8 })
   frame.close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
   frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -3, -3)
 
   frame.zoneLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-  frame.zoneLabel:SetText("Zone")
+  frame.zoneLabel:SetText("Zones")
   colorText(frame.zoneLabel, { 0.45, 0.9, 0.8 })
-  frame.zoneDropdown = createSelectionDropdown(
-    frame, zonePrepDropdownModes, 210, function(value)
-      frame.selectedZone = value or "all"
-      renderAuxiliaryWindow(frame)
-    end)
-  frame.zoneDropdown:SetSelection("all")
+  frame.zoneNavScroll = CreateFrame(
+    "ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+  frame.zoneNavContent = CreateFrame("Frame", nil, frame.zoneNavScroll)
+  frame.zoneNavScroll:SetScrollChild(frame.zoneNavContent)
+  frame.zoneNavButtons = {}
 
   frame.status = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   frame.status:SetJustifyH("LEFT")
@@ -4775,8 +6604,8 @@ createWindow = function()
   window.taskListOrderingTimingNote:SetJustifyH("LEFT")
   window.taskListOrderingTimingNote:SetWordWrap(true)
   window.taskListOrderingTimingNote:SetText(
-    "Task List ordering and route builds yield after the work budget, then wait "
-      .. "for the configured delay; changes apply to active jobs. "
+    "Task List loading, ordering, and route builds yield after the work budget, "
+      .. "then wait for the configured delay; changes apply to active jobs. "
       .. "Budget: 1-100 ms (default 30). Delay: 0-1000 ms (default 0).")
   colorText(window.taskListOrderingTimingNote, { 0.7, 0.75, 0.8 })
   window.allTasksRadio = CreateFrame("CheckButton", nil, window, "UICheckButtonTemplate")
@@ -4907,6 +6736,13 @@ createWindow = function()
   window.refreshButton:SetSize(92, 24)
   window.refreshButton:SetText("Load tasks")
   window.refreshButton:SetScript("OnClick", function()
+    if activeTab == "recipes" and plannerRows then
+      local changed, reason = changeRecipeGoalSelection(nil, "all")
+      if changed ~= true and window.status then
+        window.status:SetText(tostring(reason or "Could not include all unlearned recipes."))
+      end
+      return
+    end
     loadPlannerTasks(false)
   end)
   window.buildRouteButton = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
@@ -5391,6 +7227,7 @@ createWindow = function()
     if width > 0 then window.content:SetWidth(width) end
     render()
   end)
+  window:Hide()
   windowBuilding = false
 end
 

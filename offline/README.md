@@ -32,7 +32,7 @@ Core ideas:
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/states` | GET | Named state exports from [states.json](states.json) |
-| `/api/world` | POST | Character-independent quest locations and MapWise outlines for a quest-level range |
+| `/api/world` | POST | Quest locations and MapWise outlines for a quest-level range; optionally projects quest eligibility for a character state |
 | `/api/state` | POST | Seed a state (optionally replay raw simulation actions); returns the snapshot |
 | `/api/goals` | POST | Goal candidates for the supplied state |
 | `/api/objectives` | POST | Goal breakdowns for selected goal IDs |
@@ -110,17 +110,56 @@ lua offline\quest_route.lua reset
 present, otherwise it creates the fresh seed. `stop` writes a cooperative
 signal for the running process; issue it from another terminal. `resume`
 restarts search from the saved incumbent rather than serializing the DFS
-frontier. `reset` removes the saved job so the next run starts fresh. Every
-improved route is written to `quest_route_job.json`; while the local web server
-is running, read it at `/quest_route.html` (also linked from the scenario
-explorer). A budget-limited or stopped route is explicitly labeled as best
+frontier. `reset` removes the saved job so the next run starts fresh. The
+default route viewer at `/quest_route.html` reads `quest_route_job.json`.
+While the local web server is running, the Human starter route is available at
+`/quest_route.html?profile=human-starter-1-5`; it reads
+`human_starter_1_5_job.json`. Both viewers are linked from the scenario
+explorer. A budget-limited or stopped route is explicitly labeled as best
 found, not proven optimal. Transient Windows file-sharing locks while the
 viewer reads the job are retried briefly; persistent write errors still fail
 explicitly.
 
+The route viewer's **Choose JSON from offline folder...** button opens a local
+file picker. Select any saved quest-route job JSON to inspect it; the browser
+reads the file locally and does not upload it. The selected file must use the
+saved route-job format.
+
 The profile uses Hunter for class-specific quest eligibility and disables
 class-skill tasks. Class restrictions are applied when the Questie-backed
 planner data exposes them.
+
+## Human starter levels 1-5 baked order
+
+This separate profile builds a route from the same `lvl1human` Northshire
+position, targets level 5, and uses a generic class identity: all
+class-gated quests and class-skill tasks are excluded. It starts with no
+professions or learned recipes and excludes crafting. When an item has a
+vendor or Auction House source, farming sources estimated at 50 or more
+expected kills are removed; farming remains available if there is no such
+alternative. Search still optimizes travel time, and assumes all baked taxi
+hubs are usable. The resulting order is a generic starting profile, not a
+character-specific route or a proven optimum.
+
+It uses its own job and stop files, so it does not overwrite the existing
+Human Hunter route:
+
+```powershell
+lua offline\quest_route.lua run human-starter-1-5
+lua offline\quest_route.lua status human-starter-1-5
+lua offline\quest_route.lua stop human-starter-1-5
+lua offline\quest_route.lua resume human-starter-1-5
+lua offline\quest_route.lua export human-starter-1-5
+lua offline\quest_route.lua reset human-starter-1-5
+```
+
+`export` requires a saved best route with an XP trace reaching level 5. It
+writes the data-only `TDT-ORDER-V1` profile to
+`human_starter_1_5_order.txt`. In WoW, open the Task List's
+**Options > Import baked order...**, paste that file, then choose the
+new **Baked: Human starter (levels 1-5)** sort. The baked route supplies only
+task IDs and their order; only matching tasks from the current live Task List
+are shown, with live progress and locations unchanged.
 
 Plan jobs also accept `searchAlgorithm` (`depthFirst`, `aStar`, or `dijkstra`),
 `searchOrder` (`nearest` or `input`), `seedWithGreedy`,
@@ -159,6 +198,37 @@ server binds only to `127.0.0.1`.
 
 Route search optimizes the complete selected task pool. Search controls change
 the route search without reloading task sources.
+
+The Scenario Explorer also contains a read-only **Zone Guide prototype**.
+Choose a saved state (the latest state is selected by default when present)
+and load the guide; its first zone is the saved player map when available. The
+zone selector then allows browsing elsewhere. It separates tasks available in
+that character snapshot from all-level Questie location hints, including quest
+starters linked to objectives in another zone. Catalog hints are filtered by
+the shared quest-availability evaluator for the selected character, while
+retaining quests outside the character's current level range. Character-scoped
+location hints come from the cached `MasterDataCatalog` quest-task plans and
+the shared `QuestieSources` resolver used by live quest-stop collection. Direct
+NPC quest givers that are friendly only to the opposing faction are also
+excluded.
+Catalog associations do not prove a required quest chain or that a quest is
+currently actionable. If the state has no player map position, choose a zone
+manually after loading.
+The zone dropdown marks a zone **Not ready** when its “Pick up before
+arriving” section has any catalog hints, and **Ready** when it has none.
+Ready zones sort by average known quest level (easiest first, shown with the
+strongest green); not-ready zones follow, and zones with no guide entries are
+shown as complete at the bottom. This is a strict guide-hint status, not proof
+that a suggested quest is currently available or required.
+Item source points (NPC drops, object drops, and vendors) are not treated as
+zone-exclusive preparation hints when QuestieDB maps the required item to
+more than one zone. A source found only in one catalogued zone remains a
+location hint.
+QuestieDB objectives inside a dungeon are grouped under that dungeon rather
+than the parent outdoor map. Any displayed map point is the known dungeon
+entrance; it does not claim to be an interior objective coordinate.
+Profession skill levels come from the state; vendor recipes, trainers, and
+skill-up locations are not yet exposed by this offline guide.
 
 The **offline world quest map** link opens a separate map without requiring a
 character export. It defaults to quest levels 1–62 and uses QuestieDB's quest
@@ -336,6 +406,72 @@ from live character state; completion-time totals describe only the computed
 prefix or selected chunk, not unbuilt future stops.
 The grouping, capacity, chunk-boundary and completion-time accounting cases
 can be run with `python -m unittest offline.test_rolling_route_solver`.
+
+## All-task OR-Tools rolling route
+
+The optional RoutingModel runner builds a complete character-independent seed
+from the catalog export, then repeatedly optimizes contiguous segments without
+crossing their assigned rolling-level stages. The default stage window is five
+levels. Lower-level actions deferred behind a higher-level prerequisite are
+carried forward and become eligible when their prerequisite completes. Task
+activity estimates are displayed but do not contribute to the travel objective.
+Each segment search has a short time limit; the runner writes the current best
+route to a saved route-job JSON and continues until stopped.
+
+```powershell
+$catalog = Join-Path $env:TEMP "tdt_rolling_catalog_1_60.json"
+$output = "offline\ortools_rolling_route_job.json"
+python offline\rolling_route_ortools.py $catalog $output --window-levels 5 --segment-size 100 --segment-seconds 2
+# Resume a saved job after it has stopped:
+python offline\rolling_route_ortools.py $catalog $output --resume --window-levels 5 --segment-size 100 --segment-seconds 2
+```
+
+Open `/quest_route.html?profile=ortools-rolling` to select this job directly.
+Restart the local web server after changing its Lua route-profile handler; then
+refreshing that page reloads the same saved job.
+
+The saved output lives at `offline\ortools_rolling_route_job.json` (ignored by
+Git because it is a generated incumbent). The route viewer has an **All-task
+OR-Tools route** link that reads this same file, so browser refreshes reload the
+latest published incumbent without opening the file picker. While the seed is
+being constructed, the file is atomically
+updated with its current valid route prefix; after seed completion it contains
+the full feasible route, then only strictly better segment incumbents replace
+it. The route is a catalog-based candidate, not an in-game-ready plan: it is
+not reconciled against a character snapshot, and each action keeps the single
+location selected by the seed builder. Optimality is not proven.
+The viewer prefers the exported quest title, shows the selected point's target
+name and uses its source metadata when a target name is unavailable. It resolves
+locations to named zones from the available map geometry and uses local map
+coordinates when the route has them; the geometry does not identify smaller
+places such as Northshire Abbey.
+The viewer also has a quest-level range filter. It selects quests by quest
+level and keeps every route action for each matching quest together, including
+pickup and hand-in; if the player-level window is also narrowed, that window
+selects matching quests without clipping their action chains. Use **Focus
+filtered area** to center the map on the most common continent among the
+filtered locations. The map can also be zoomed with the mouse wheel or buttons
+and panned by dragging.
+If the process exits, restart with the same input, output, and window options
+plus `--resume`; the runner verifies the saved complete route matches the
+catalog action keys before continuing from its incumbent. Existing output jobs
+are not overwritten unless `--resume` is provided.
+
+The default keeps cycling through all segments indefinitely. To run one full
+pass instead, add `--cycles 1`. With `--resume --cycles 1`, it runs one
+additional full pass from the saved cycle. To stop an unlimited run after its current
+segment, create the output's `.stop` signal file from another PowerShell
+window:
+
+```powershell
+New-Item -ItemType File -Path "offline\ortools_rolling_route_job.json.stop"
+```
+
+The focused route tests run with:
+
+```powershell
+python -m unittest offline.test_rolling_route_solver offline.test_rolling_route_ortools
+```
 
 The optional **Walking network** overlay shows the baked quest-location
 clusters and their baked walking-cost connections for Eastern Kingdoms and

@@ -73,7 +73,9 @@ function FakeWoWClient.new(options)
     level = options.level or 1,
     faction = options.faction or "Alliance",
     class = options.class,
+    classMask = options.classMask,
     race = options.race,
+    raceMask = options.raceMask,
     quests = copyMap(options.quests),
     completedQuests = copyMap(options.completedQuests),
     position = position,
@@ -95,6 +97,8 @@ function FakeWoWClient.new(options)
   client.actionState = FakeWoWClient.ActionState.Create({
     level = client.level,
     faction = client.faction,
+    classMask = client.classMask,
+    raceMask = client.raceMask,
     inCombat = client.inCombat,
     activeQuests = client.quests,
     completedQuests = client.completedQuests,
@@ -114,6 +118,8 @@ function FakeWoWClient.new(options)
   })
   client.level = client.actionState.level
   client.faction = client.actionState.faction
+  client.classMask = client.actionState.classMask
+  client.raceMask = client.actionState.raceMask
   client.inCombat = client.actionState.inCombat
   client.quests = client.actionState.activeQuests
   client.completedQuests = client.actionState.completedQuests
@@ -465,6 +471,8 @@ function FakeWoWClient:ApplyAction(action)
   self.actionState = nextState
   self.level = nextState.level
   self.faction = nextState.faction
+  self.classMask = nextState.classMask
+  self.raceMask = nextState.raceMask
   self.inCombat = nextState.inCombat
   self.quests = nextState.activeQuests
   self.completedQuests = nextState.completedQuests

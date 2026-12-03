@@ -313,7 +313,11 @@ local function execute(path, payload, runtime)
     if payload.includePvP ~= nil and type(payload.includePvP) ~= "boolean" then
       badRequest("includePvP must be a boolean.")
     end
-    return runtime:get_world_catalog(minLevel, maxLevel, payload.includeUnknown, payload.includePvP == true)
+    if payload.state ~= nil and not isObject(payload.state) then
+      badRequest("state must be a JSON object.")
+    end
+    return runtime:get_world_catalog(minLevel, maxLevel, payload.includeUnknown,
+      payload.includePvP == true, payload.state)
   end
 
   if path == "/api/plan/cancel" then

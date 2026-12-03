@@ -1,5 +1,5 @@
 -- Compare search heuristics on fixed quest-state fixtures.
--- Usage: lua tests\benchmark_search_heuristics.lua first|budget|prune|penalty|ttc|lookahead|hotspot|same-map|map-batch|quest-range|pickup-window|travel|memo|frames|suffix-cache|suffix-cache-lvl50-log|actions|branches|region|long [run-limit] [history.jsonl] [expansion-budget] [mode-specific-option] [travel-or-pickup-level-range]
+-- Usage: lua tests\benchmark_search_heuristics.lua first|budget|prune|penalty|ttc|lookahead|hotspot|same-map|map-batch|quest-range|pickup-window|incremental-window|travel|memo|frames|suffix-cache|suffix-cache-lvl50-log|actions|branches|region|objective-location|long [run-limit] [history.jsonl] [expansion-budget] [mode-specific-option] [travel-or-pickup-level-range]
 local mode, limit = arg[1], tonumber(arg[2])
 local suffixCacheLvl50Log = mode == "suffix-cache-lvl50-log"
 local suffixCacheBenchmark = mode == "suffix-cache" or suffixCacheLvl50Log
@@ -7,11 +7,13 @@ if mode ~= "first" and mode ~= "budget" and mode ~= "prune" and mode ~= "penalty
   and mode ~= "ttc" and mode ~= "lookahead" and mode ~= "hotspot"
   and mode ~= "same-map" and mode ~= "map-batch"
   and mode ~= "quest-range" and mode ~= "pickup-window"
+  and mode ~= "incremental-window"
   and mode ~= "travel" and mode ~= "memo" and mode ~= "frames"
   and not suffixCacheBenchmark
   and mode ~= "actions" and mode ~= "branches" and mode ~= "region"
+  and mode ~= "objective-location"
   and mode ~= "long" then
-  error("Usage: lua tests\\benchmark_search_heuristics.lua first|budget|prune|penalty|ttc|lookahead|hotspot|same-map|map-batch|quest-range|pickup-window|travel|memo|frames|suffix-cache|suffix-cache-lvl50-log|actions|branches|region|long [run-limit] [history.jsonl] [expansion-budget] [mode-specific-option] [travel-or-pickup-level-range]", 0)
+  error("Usage: lua tests\\benchmark_search_heuristics.lua first|budget|prune|penalty|ttc|lookahead|hotspot|same-map|map-batch|quest-range|pickup-window|incremental-window|travel|memo|frames|suffix-cache|suffix-cache-lvl50-log|actions|branches|region|objective-location|long [run-limit] [history.jsonl] [expansion-budget] [mode-specific-option] [travel-or-pickup-level-range]", 0)
 end
 if limit and (limit ~= math.floor(limit) or limit < 1) then
   error("The run limit must be a positive whole number.", 0)
@@ -40,6 +42,8 @@ local suffixCacheModes = suffixCacheBenchmark
   and { false, true, true, false } or { false }
 local pickupGateModes = mode == "pickup-window"
   and { false, true, true, false } or { false }
+local objectiveLocationPolicies = mode == "objective-location"
+  and { "dynamic", "questStart", "questStart", "dynamic" } or { false }
 if mode == "penalty" or mode == "hotspot" then
   penaltyWeights = {}
   local penaltyText = arg[5]
@@ -101,6 +105,8 @@ elseif mode == "pickup-window" then
     or questPickupWindowLevels < 1 or questPickupWindowLevels > 10 then
     error("The quest-pickup window must be a whole number from 1 to 10.", 0)
   end
+elseif mode == "incremental-window" then
+  questLevelMin, questLevelMax = 1, 10
 elseif arg[5] then
   error("Unexpected benchmark argument: " .. tostring(arg[5]), 0)
 end
@@ -353,7 +359,8 @@ local settings = {
     flightPathsUndiscovered = false,
   },
 }
-if mode == "quest-range" or mode == "map-batch" or mode == "pickup-window" then
+if mode == "quest-range" or mode == "map-batch" or mode == "pickup-window"
+  or mode == "incremental-window" then
   settings.constraints = {
     planningHorizonLevels = questLevelMax - 1,
     minimumQuestXPPercent = 0,
@@ -364,8 +371,10 @@ end
 local algorithms = (mode == "prune" or mode == "penalty" or mode == "ttc" or mode == "lookahead"
     or mode == "hotspot" or mode == "same-map" or mode == "map-batch"
     or mode == "quest-range" or mode == "pickup-window"
+    or mode == "incremental-window"
     or mode == "travel"
     or mode == "memo" or mode == "frames" or suffixCacheBenchmark
+    or mode == "objective-location"
     or mode == "actions"
     or mode == "branches" or mode == "region" or mode == "long")
   and { "depthFirst" }
@@ -373,8 +382,10 @@ local algorithms = (mode == "prune" or mode == "penalty" or mode == "ttc" or mod
 local searchOrders = (mode == "prune" or mode == "penalty" or mode == "ttc" or mode == "lookahead"
     or mode == "hotspot" or mode == "same-map" or mode == "map-batch"
     or mode == "quest-range" or mode == "pickup-window"
+    or mode == "incremental-window"
     or mode == "travel"
     or mode == "memo" or mode == "frames" or suffixCacheBenchmark
+    or mode == "objective-location"
     or mode == "actions"
     or mode == "branches" or mode == "region" or mode == "long")
   and { "nearest" }
@@ -404,6 +415,7 @@ for _, memoLimit in ipairs(memoLimits) do
               for _, reuseDFSNodeFrames in ipairs(frameReuseModes) do
                 for _, reuseSolvedStateSuffixes in ipairs(suffixCacheModes) do
                 for _, questPickupLevelGates in ipairs(pickupGateModes) do
+                for _, objectiveLocationPolicy in ipairs(objectiveLocationPolicies) do
                 configurations[#configurations + 1] = {
                   searchAlgorithm = algorithm,
                   searchOrder = searchOrder,
@@ -414,16 +426,17 @@ for _, memoLimit in ipairs(memoLimits) do
                   mapBatchPreferenceSeconds = candidateOrder == "mapBatchFirst"
                     and mapBatchPreferenceSeconds or nil,
                   questLevelMin = (mode == "quest-range" or mode == "map-batch"
-                    or mode == "pickup-window")
+                    or mode == "pickup-window" or mode == "incremental-window")
                     and questLevelMin or nil,
                   questLevelMax = (mode == "quest-range" or mode == "map-batch"
-                    or mode == "pickup-window")
+                    or mode == "pickup-window" or mode == "incremental-window")
                     and questLevelMax or nil,
                   planningHorizonLevels = (mode == "quest-range" or mode == "map-batch"
-                    or mode == "pickup-window")
+                    or mode == "pickup-window" or mode == "incremental-window")
                     and questLevelMax - 1 or nil,
                   questPickupLevelGates = questPickupLevelGates,
                   questPickupWindowLevels = questPickupWindowLevels,
+                  objectiveLocationPolicy = objectiveLocationPolicy or nil,
                   seedWithGreedy = seedWithGreedy,
                   readyQuestDelayPenaltyWeight = mode == "penalty" and delayWeight or 0,
                   minimumImprovementSeconds = minimumImprovementSeconds,
@@ -432,10 +445,12 @@ for _, memoLimit in ipairs(memoLimits) do
                       or mode == "ttc" or mode == "lookahead" or mode == "hotspot"
                       or mode == "travel" or mode == "memo" or mode == "frames"
                       or suffixCacheBenchmark
+                      or mode == "objective-location"
                       or mode == "actions" or mode == "branches"
                       or mode == "region" or mode == "same-map"
                       or mode == "map-batch" or mode == "quest-range"
-                      or mode == "pickup-window" or mode == "long")
+                      or mode == "pickup-window"
+                      or mode == "incremental-window" or mode == "long")
                     and expansionBudget or nil,
                   maxMemoizedStates = memoLimit or nil,
                   reuseDFSNodeFrames = reuseDFSNodeFrames,
@@ -445,12 +460,23 @@ for _, memoLimit in ipairs(memoLimits) do
                 }
                 end
                 end
+                end
               end
             end
           end
         end
       end
     end
+  end
+end
+if mode == "incremental-window" then
+  local template = configurations[1]
+  configurations = {}
+  for _, strategy in ipairs({ "single", "staged", "staged", "single" }) do
+    local configuration = {}
+    for key, value in pairs(template) do configuration[key] = value end
+    configuration.incrementalStrategy = strategy
+    configurations[#configurations + 1] = configuration
   end
 end
 if limit and #configurations > limit then
@@ -491,6 +517,30 @@ local function keepQuestIDsInRange(stops, eligible)
     end
   end
   return filtered
+end
+local function IncrementalIncumbent(previousRoute, currentRoute)
+  if type(previousRoute) ~= "table" or #previousRoute == 0 then return nil end
+  local currentByKey, choices, seen = {}, {}, {}
+  for _, stop in ipairs(currentRoute or {}) do
+    if type(stop) == "table" and type(stop.routeKey) == "string" then
+      currentByKey[stop.routeKey] = stop
+    end
+  end
+  local function add(stop)
+    local routeKey = type(stop) == "table" and stop.routeKey
+    if type(routeKey) == "string" and currentByKey[routeKey] and not seen[routeKey] then
+      seen[routeKey] = true
+      choices[#choices + 1] = {
+        routeKey = routeKey,
+        hearthstone = stop.hearthstoneBefore == true,
+        estimatedTravelSeconds = tonumber(stop.estimatedTravelSeconds),
+        estimatedTaskSeconds = tonumber(stop.estimatedTaskSeconds),
+      }
+    end
+  end
+  for _, stop in ipairs(previousRoute) do add(stop) end
+  for _, stop in ipairs(currentRoute or {}) do add(stop) end
+  return #choices > 0 and choices or nil
 end
 if travelOnly then
   addon.GoalActionCost.Estimate = function(...)
@@ -561,6 +611,11 @@ addon.GoalPlanner.SearchRoute = function(route, plan, player, origin, travel, op
       options.potentialStops =
         keepQuestIDsInRange(options.potentialStops, eligibleQuestIDs)
     end
+    if mode == "incremental-window" then
+      options.initialIncumbent = IncrementalIncumbent(
+        activeRun.previousRoute, route)
+      activeRun.initialIncumbentProvided = options.initialIncumbent ~= nil
+    end
     activeRun.questRangeStats = {
       minimumLevel = minimumLevel,
       maximumLevel = maximumLevel,
@@ -615,6 +670,10 @@ addon.GoalPlanner.SearchRoute = function(route, plan, player, origin, travel, op
   end
   if activeRun.configuration.regionGateMode then
     options.regionGateMode = activeRun.configuration.regionGateMode
+  end
+  if activeRun.configuration.objectiveLocationPolicy then
+    options.objectiveLocationPolicy =
+      activeRun.configuration.objectiveLocationPolicy
   end
   options.reuseDFSNodeFrames =
     activeRun.configuration.reuseDFSNodeFrames == true
@@ -815,6 +874,9 @@ local runDescription = mode == "budget"
   or mode == "region"
     and string.format("%d stay-within-region gate configuration on lvl1human with a %d-expansion budget.",
       #configurations, expansionBudget)
+  or mode == "incremental-window"
+    and string.format("%d A-B-B-A single-versus-incremental quest-level 1-10 searches; staged windows start at 1-5 and add one level per search, with a %d-expansion budget per window.",
+      #configurations, expansionBudget)
   or mode == "long"
     and string.format("%d durable-incumbent run on lvl1human with a %d-expansion budget.",
       #configurations, expansionBudget)
@@ -828,6 +890,186 @@ local runDescription = mode == "budget"
 print("Running " .. runDescription)
 io.stdout:flush()
 for index, configuration in ipairs(configurations) do
+  if mode == "incremental-window" then
+    local stageMaxLevels = configuration.incrementalStrategy == "single"
+      and { 10 } or { 5, 6, 7, 8, 9, 10 }
+    local stages, previousRoute = {}, nil
+    local runWallStartedAt, runCpuStartedAt = os.time(), os.clock()
+    print(string.format("incremental-window run %d/%d: strategy=%s",
+      index, #configurations, configuration.incrementalStrategy))
+    io.stdout:flush()
+    for stageIndex, maximumLevel in ipairs(stageMaxLevels) do
+      collectgarbage("collect")
+      configuration.questLevelMin = 1
+      configuration.questLevelMax = maximumLevel
+      configuration.planningHorizonLevels = maximumLevel - 1
+      local stageSettings = {}
+      for key, value in pairs(settings) do stageSettings[key] = value end
+      stageSettings.constraints = {}
+      for key, value in pairs(settings.constraints or {}) do
+        stageSettings.constraints[key] = value
+      end
+      stageSettings.constraints.planningHorizonLevels = maximumLevel - 1
+      stageSettings.constraints.minimumQuestXPPercent = 0
+
+      activeRun = {
+        configuration = configuration,
+        runID = os.date("!%Y%m%dT%H%M%SZ") .. "-" .. tostring(os.time()),
+        incumbents = {},
+        previousRoute = previousRoute,
+        stageIndex = stageIndex,
+      }
+      local stageWallStartedAt, stageCpuStartedAt = os.time(), os.clock()
+      local stageWallTimestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+      print(string.format(
+        "  window %d: quest levels 1-%d, budget=%d expansions%s",
+        stageIndex, maximumLevel, configuration.maxExpansions,
+        previousRoute and ", prior route supplied as incumbent seed" or ""))
+      io.stdout:flush()
+      local buildStartedAt = os.clock()
+      local ok, snapshot = pcall(runtime.build_plan, runtime, state, {
+        settings = stageSettings,
+        searchAlgorithm = configuration.searchAlgorithm,
+        searchOrder = configuration.searchOrder,
+        seedWithGreedy = configuration.seedWithGreedy,
+        readyQuestDelayPenaltyWeight =
+          configuration.readyQuestDelayPenaltyWeight,
+        minimumImprovementSeconds = configuration.minimumImprovementSeconds,
+        firstSolutionOnly = false,
+        captureSearchTree = true,
+        maxExpansions = configuration.maxExpansions,
+      })
+      local buildElapsedSeconds = os.clock() - buildStartedAt
+      local stageWallElapsedSeconds = os.difftime(os.time(), stageWallStartedAt)
+      local failedSearchError = not ok and tostring(snapshot) or nil
+      if not ok and (type(activeRun.info) ~= "table"
+        or not activeRun.metrics or not activeRun.startedAt
+        or not activeRun.finishedAt) then
+        history:write(json.Encode({
+          mode = mode, run = index, stage = stageIndex,
+          parameters = configuration, error = tostring(snapshot),
+        }), "\n")
+        history:flush()
+        history:close()
+        error(snapshot, 0)
+      end
+      local info = failedSearchError and activeRun.info
+        or type(snapshot.summary) == "table"
+        and snapshot.summary.goalSearch or activeRun.info
+      if type(info) ~= "table" or not activeRun.metrics
+        or not activeRun.finishedAt then
+        history:close()
+        error("The incremental-window stage did not produce search metrics.", 0)
+      end
+      local searchElapsedSeconds = activeRun.finishedAt - activeRun.startedAt
+      local route = not failedSearchError and type(snapshot.route) == "table"
+        and snapshot.route or {}
+      if not activeRun.metrics.best and #route > 0
+        and tonumber(info.bestEstimatedSeconds) then
+        activeRun.metrics:Observe(info, searchElapsedSeconds)
+      end
+      local stageOutcome = activeRun.metrics:Finish(info, searchElapsedSeconds)
+      local routeKeys = {}
+      for _, stop in ipairs(route) do
+        if type(stop) == "table" and type(stop.routeKey) == "string" then
+          routeKeys[#routeKeys + 1] = stop.routeKey
+        end
+      end
+      local routePartial = info.partial == true
+        or (type(route.goalSearch) == "table"
+          and route.goalSearch.partial == true)
+      local hasCompleteRoute = #route > 0 and not routePartial
+      local stage = {
+        questLevelMin = 1,
+        questLevelMax = maximumLevel,
+        planningHorizonLevels = maximumLevel - 1,
+        buildElapsedSeconds = buildElapsedSeconds,
+        searchElapsedSeconds = searchElapsedSeconds,
+        wallStartedAtUtc = stageWallTimestamp,
+        wallElapsedSeconds = stageWallElapsedSeconds,
+        expandedStates = stageOutcome.searchedExpandedStates,
+        exact = stageOutcome.exact,
+        status = stageOutcome.status,
+        error = failedSearchError,
+        bestCostSeconds = stageOutcome.best
+          and stageOutcome.best.costSeconds or tonumber(info.bestEstimatedSeconds),
+        bestRouteStopCount = #route,
+        bestExpandedStates = stageOutcome.best
+          and stageOutcome.best.expandedStates or nil,
+        improvements = stageOutcome.improvements,
+        partialRoute = routePartial,
+        partialRouteEligibleForPublication = stageIndex == 1
+          and stageOutcome.exact and hasCompleteRoute,
+        initialIncumbentProvided = activeRun.initialIncumbentProvided == true,
+        initialIncumbentUsed = info.initialIncumbentUsed == true,
+        initialIncumbentError = info.initialIncumbentError,
+        routeKeys = routeKeys,
+        questLevelRange = activeRun.questRangeStats,
+      }
+      stages[#stages + 1] = stage
+      previousRoute = hasCompleteRoute and route or nil
+      print(string.format(
+        "  result: status=%s exact=%s expanded=%d search=%.3fs wall=%ds cost=%s stops=%d incumbent=%s%s",
+        tostring(stage.status), tostring(stage.exact),
+        tonumber(stage.expandedStates) or 0, stage.searchElapsedSeconds,
+        stage.wallElapsedSeconds,
+        stage.bestCostSeconds and string.format("%.3f", stage.bestCostSeconds)
+          or "none",
+        stage.bestRouteStopCount,
+        tostring(stage.initialIncumbentUsed),
+        failedSearchError and "; error="
+          .. string.sub(string.gsub(failedSearchError, "%s+", " "), 1, 180)
+          or ""))
+      io.stdout:flush()
+      activeRun = nil
+    end
+    configuration.questLevelMin = 1
+    configuration.questLevelMax = 10
+    configuration.planningHorizonLevels = 9
+    local finalStage = stages[#stages]
+    local totalExpandedStates, totalSearchElapsedSeconds = 0, 0
+    local totalBuildElapsedSeconds = 0
+    for _, stage in ipairs(stages) do
+      totalExpandedStates = totalExpandedStates + (stage.expandedStates or 0)
+      totalSearchElapsedSeconds =
+        totalSearchElapsedSeconds + (stage.searchElapsedSeconds or 0)
+      totalBuildElapsedSeconds =
+        totalBuildElapsedSeconds + (stage.buildElapsedSeconds or 0)
+    end
+    local result = {
+      strategy = configuration.incrementalStrategy,
+      measure = "incrementalQuestLevelWindowSearch",
+      fixture = "lvl1human",
+      questLevelRange = { minimum = 1, maximum = 10 },
+      windowLevels = configuration.incrementalStrategy == "staged" and 5 or nil,
+      expansionBudgetPerWindow = configuration.maxExpansions,
+      maximumTotalExpansionBudget =
+        configuration.maxExpansions * #stageMaxLevels,
+      stages = stages,
+      totalExpandedStates = totalExpandedStates,
+      totalSearchElapsedSeconds = totalSearchElapsedSeconds,
+      totalBuildElapsedSeconds = totalBuildElapsedSeconds,
+      totalWallElapsedSeconds = os.difftime(os.time(), runWallStartedAt),
+      exactForLevels1To10 = finalStage and finalStage.exact or false,
+      finalBestCostSeconds = finalStage and finalStage.bestCostSeconds or nil,
+      finalBestRouteStopCount = finalStage and finalStage.bestRouteStopCount or 0,
+      finalRouteKeys = finalStage and finalStage.routeKeys or {},
+      firstWindowPartialRouteEligibleForPublication =
+        stages[1] and stages[1].partialRouteEligibleForPublication or false,
+      costModel = "taskAndTravel",
+      searchAlgorithm = configuration.searchAlgorithm,
+      searchOrder = configuration.searchOrder,
+      seedWithGreedy = configuration.seedWithGreedy,
+      firstSolutionOnly = false,
+      runCpuElapsedSeconds = os.clock() - runCpuStartedAt,
+      parameters = configuration,
+    }
+    local record = json.Encode({ mode = mode, run = index, result = result })
+    assert(history:write(record, "\n"))
+    assert(history:flush())
+    print(record)
+    io.stdout:flush()
+  else
   collectgarbage("collect")
   activeRun = {
     configuration = configuration,
@@ -843,6 +1085,10 @@ for index, configuration in ipairs(configurations) do
       "pickup-window run %d/%d: enabled=%s window=%d",
       index, #configurations, tostring(configuration.questPickupLevelGates),
       configuration.questPickupWindowLevels))
+    io.stdout:flush()
+  elseif mode == "objective-location" then
+    print(string.format("objective-location run %d/%d: policy=%s",
+      index, #configurations, configuration.objectiveLocationPolicy))
     io.stdout:flush()
   end
   local buildStartedAt = os.clock()
@@ -883,6 +1129,7 @@ for index, configuration in ipairs(configurations) do
   outcome.expansionBudget = configuration.maxExpansions
   outcome.questPickupLevelGates = configuration.questPickupLevelGates
   outcome.questPickupWindowLevels = configuration.questPickupWindowLevels
+  outcome.objectiveLocationPolicy = configuration.objectiveLocationPolicy
   outcome.seedExpandedStates = tonumber(info.seedExpandedStates) or 0
   outcome.reuseDFSNodeFrames = info.reuseDFSNodeFrames
   outcome.dfsNodeFrameCount = info.dfsNodeFrameCount
@@ -924,7 +1171,8 @@ for index, configuration in ipairs(configurations) do
     or mode == "quest-range" or mode == "pickup-window"
     or mode == "memo" or mode == "frames" or suffixCacheBenchmark
     or mode == "actions"
-    or mode == "branches" or mode == "region" or mode == "long" then
+    or mode == "branches" or mode == "region"
+    or mode == "objective-location" or mode == "long" then
     if not outcome.best then
       history:close()
       error("The benchmark did not find a complete route.", 0)
@@ -950,6 +1198,8 @@ for index, configuration in ipairs(configurations) do
     outcome.measure = "questLevelRangeBestWithinBudget"
   elseif mode == "pickup-window" then
     outcome.measure = "rollingPickupWindowBestWithinBudget"
+  elseif mode == "objective-location" then
+    outcome.measure = "objectiveLocationSelectionBestWithinBudget"
   elseif suffixCacheBenchmark then
     outcome.measure = "solvedStateSuffixCacheBestWithinBudget"
   elseif mode == "long" then
@@ -961,6 +1211,7 @@ for index, configuration in ipairs(configurations) do
   print(record)
   io.stdout:flush()
   activeRun = nil
+  end
 end
 
 history:close()

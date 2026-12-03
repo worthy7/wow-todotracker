@@ -39,7 +39,7 @@
     const visibleMaps = selected === "all" ? maps
       : maps.filter(map => String(map.continent) === selected);
     if (!visibleMaps.length) return null;
-    const displayZoom = selected === "all" ? 1 : zoom;
+    const displayZoom = zoom;
     let panels;
     if (selected === "all" && visibleMaps.some(map => String(map.id) === "2991")
       && visibleMaps.some(map => String(map.id) === "Azeroth")
@@ -155,7 +155,12 @@
           context.fillStyle = typeof options.markerColor === "function"
             ? options.markerColor(step) : options.markerColor || color;
           context.fill();
-          markers.push({ ...point, step, index: (options.indexOffset || 0) + index });
+          markers.push({
+            ...point,
+            step,
+            index: Number.isInteger(step.routeIndex)
+              ? step.routeIndex : (options.indexOffset || 0) + index,
+          });
         }
         previous = step.point;
       }

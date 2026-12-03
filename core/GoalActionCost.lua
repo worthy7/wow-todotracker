@@ -54,6 +54,67 @@ function GoalActionCost.HeldItemCompletes(stop, state)
   return (tonumber(bags[itemID]) or 0) >= target
 end
 
+function GoalActionCost.PrepareQuestStartObjectivePoints(route, travelTime)
+  if type(route) ~= "table" then
+    return nil, "A route is required to select objective locations."
+  end
+  local prepared = {}
+  for key, value in pairs(route) do
+    if type(key) ~= "number" then prepared[key] = value end
+  end
+  for index, stop in ipairs(route) do
+    if type(stop) == "table" and stop.kind == "objective"
+      and stop.noLocation ~= true
+      and type(stop.questStartPoints) == "table"
+      and #stop.questStartPoints > 0 then
+      local points = type(stop.points) == "table" and stop.points or {}
+      if #points == 0 and type(stop.routeCandidates) == "table" then
+        points = stop.routeCandidates
+      end
+      local bestPoint, bestSeconds
+      local startPoints = stop.questStartPoints
+      if type(startPoints) == "table" and type(travelTime) == "function" then
+        for _, candidate in ipairs(points) do
+          if hasWorldPoint(candidate) then
+            for _, startPoint in ipairs(startPoints) do
+              if hasWorldPoint(startPoint) then
+                local seconds = travelTime(startPoint, candidate)
+                if number(seconds) and seconds >= 0
+                  and seconds < UNREACHABLE_TRAVEL_TIME
+                  and (bestSeconds == nil or seconds < bestSeconds) then
+                  bestPoint, bestSeconds = candidate, seconds
+                end
+              end
+            end
+          end
+        end
+      end
+      local selectedPoint = bestPoint
+      if not selectedPoint then
+        for _, candidate in ipairs(points) do
+          if hasWorldPoint(candidate) then
+            selectedPoint = candidate
+            break
+          end
+        end
+      end
+      selectedPoint = selectedPoint or
+        (hasWorldPoint(stop.point) and stop.point or nil)
+      if selectedPoint and selectedPoint ~= stop.point then
+        local copy = {}
+        for key, value in pairs(stop) do copy[key] = value end
+        copy.point = selectedPoint
+        prepared[index] = copy
+      else
+        prepared[index] = stop
+      end
+    else
+      prepared[index] = stop
+    end
+  end
+  return prepared
+end
+
 function GoalActionCost.Estimate(stop, fromPoint, travelTime, options)
   options = type(options) == "table" and options or {}
   if type(stop) ~= "table" then

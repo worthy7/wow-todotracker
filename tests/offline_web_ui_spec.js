@@ -928,14 +928,370 @@ async function runningPlanControlsRegression() {
   console.log("PASS running plans leave independent controls available and cancel on setting changes");
 }
 
+function zoneGuideRegression() {
+  const world = {
+    zoneNames: { "1": "Zone One", "2": "Zone Two" },
+    eligibleQuestIDs: [10, 11, 12, 13, 14],
+    tasks: [
+      { kind: "pickup", questID: 10, title: "Future Hunt", questLevel: 8,
+        points: [["Kalimdor", 0.4, 0.4, 2, 0.4, 0.4, "Remote Guide", "Quest giver"]] },
+      { kind: "objective", questID: 10, title: "Future Hunt", questLevel: 8,
+        points: [["Kalimdor", 0.5, 0.5, 1, 0.5, 0.5, "Forest Wolf", "Drops: Wolf Pelt"]] },
+      { kind: "pickup", questID: 11, title: "Another Zone", questLevel: 9,
+        points: [["Kalimdor", 0.5, 0.5, 1, 0.5, 0.5, "Local Guide", "Quest giver"]] },
+      { kind: "objective", questID: 11, title: "Another Zone", questLevel: 9,
+        points: [["Kalimdor", 0.4, 0.4, 2, 0.4, 0.4, "Far Wolf", "NPC"]] },
+      { kind: "pickup", questID: 12, title: "Already Done", questLevel: 10,
+        points: [["Kalimdor", 0.4, 0.4, 2, 0.4, 0.4, "Old Guide", "Quest giver"]] },
+      { kind: "objective", questID: 12, title: "Already Done", questLevel: 10,
+        points: [["Kalimdor", 0.5, 0.5, 1, 0.5, 0.5, "Old Wolf", "NPC"]] },
+      { kind: "objective", questID: 13, title: "Active Hunt", questLevel: 11,
+        points: [["Kalimdor", 0.5, 0.5, 1, 0.5, 0.5, "Current Wolf", "NPC"]] },
+      { kind: "turnin", questID: 13, title: "Active Hunt", questLevel: 11,
+        points: [["Kalimdor", 0.5, 0.5, 1, 0.5, 0.5, "Local Questgiver", "NPC"]] },
+      { kind: "pickup", questID: 14, title: "Available Here", questLevel: 12,
+        points: [["Kalimdor", 0.5, 0.5, 1, 0.5, 0.5, "Available Guide", "NPC"]] }
+    ]
+  };
+  const taskSnapshot = {
+    state: {
+      quests: { 13: { active: true } },
+      completedQuests: { 12: true }
+    },
+    tasks: [
+      { kind: "availableQuest", questID: 14, questTitle: "Available Here",
+        locationName: "Available Guide", status: "available" },
+      { kind: "objective", questID: 13, locationName: "Current Wolf" },
+      { kind: "turnin", questID: 13, locationName: "Local Questgiver" }
+    ]
+  };
+  const sections = JSON.parse(run(
+    `JSON.stringify(buildZoneGuideSections(${JSON.stringify(world)}, `
+    + `${JSON.stringify(taskSnapshot)}, "1"))`
+  ));
+  assert.deepEqual(sections.availableHere.map((entry) => entry.task.questID), [14]);
+  assert.deepEqual(sections.activeHere.map((entry) => entry.task.questID), [13]);
+  assert.deepEqual(sections.turnInsHere.map((entry) => entry.task.questID), [13]);
+  assert.deepEqual(sections.pickupsForOtherZones.map((entry) => entry.task.questID), [11]);
+  assert.deepEqual(sections.pickUpBeforeArriving.map((entry) => entry.task.questID), [10]);
+  assert.deepEqual(sections.gatherForLater.map((entry) => entry.task.questID), [10]);
+  assert.match(sections.gatherForLater[0].context, /Remote Guide in Zone Two/);
+  assert.ok(Object.values(sections).flat().every((entry) => entry.task.questID !== 12),
+    "completed quests are excluded from future-zone preparation hints");
+  console.log("PASS zone guide separates current tasks from cross-zone catalog hints");
+}
+
+function zoneGuideZoneStatusRegression() {
+  const world = {
+    zoneNames: {
+      "1": "Easy Zone",
+      "2": "Pending Zone",
+      "3": "Empty Zone",
+      "4": "Harder Zone"
+    },
+    eligibleQuestIDs: [10, 20, 30],
+    tasks: [
+      { kind: "pickup", questID: 10, questLevel: 5, title: "Easy Quest",
+        points: [["Kalimdor", 0.1, 0.1, 1, 0.1, 0.1, "Easy Guide", "Quest giver"]] },
+      { kind: "objective", questID: 10, questLevel: 5, title: "Easy Quest",
+        points: [["Kalimdor", 0.1, 0.1, 1, 0.1, 0.1, "Easy Mob", "NPC"]] },
+      { kind: "pickup", questID: 20, questLevel: 20, title: "Hard Quest",
+        points: [["Kalimdor", 0.2, 0.2, 4, 0.2, 0.2, "Hard Guide", "Quest giver"]] },
+      { kind: "objective", questID: 20, questLevel: 20, title: "Hard Quest",
+        points: [["Kalimdor", 0.2, 0.2, 4, 0.2, 0.2, "Hard Mob", "NPC"]] },
+      { kind: "pickup", questID: 30, questLevel: 10, title: "Future Quest",
+        points: [["Kalimdor", 0.3, 0.3, 4, 0.3, 0.3, "Remote Guide", "Quest giver"]] },
+      { kind: "objective", questID: 30, questLevel: 10, title: "Future Quest",
+        points: [["Kalimdor", 0.4, 0.4, 2, 0.4, 0.4, "Pending Mob", "NPC"]] }
+    ]
+  };
+  const taskSnapshot = {
+    state: { quests: { 10: { active: true }, 20: { active: true } } },
+    tasks: [
+      { kind: "objective", questID: 10, locationName: "Easy Mob" },
+      { kind: "objective", questID: 20, locationName: "Hard Mob" },
+      { kind: "availableQuest", questID: 10, locationName: "Easy Guide" },
+      { kind: "availableQuest", questID: 20, locationName: "Hard Guide" }
+    ]
+  };
+  const zones = JSON.parse(run(
+    `JSON.stringify(zoneGuideZoneOptions(${JSON.stringify(world)}, `
+    + `${JSON.stringify(taskSnapshot)}))`
+  ));
+  assert.deepEqual(zones.map((zone) => zone.id), ["1", "4", "2", "3"],
+    "ready zones sort by average quest level, then not-ready zones, then complete zones");
+  assert.deepEqual(zones.map((zone) => zone.status),
+    ["ready", "ready", "notReady", "complete"]);
+  assert.ok(zones[0].greenStrength > zones[1].greenStrength,
+    "lower-level ready zones receive a stronger green");
+  assert.equal(zones.find((zone) => zone.id === "1").averageQuestLevel, 5,
+    "difficulty uses only quests represented in the planner snapshot");
+  assert.equal(zones.find((zone) => zone.id === "4").averageQuestLevel, 20);
+  assert.equal(zones.find((zone) => zone.id === "2").averageQuestLevel, 1,
+    "a catalog-only future quest does not raise the zone level");
+  assert.deepEqual(zones.find((zone) => zone.id === "2").pendingPickups, [{
+    questTitle: "Future Quest",
+    pickupLocation: "Remote Guide",
+    pickupZone: "Harder Zone",
+    objectiveLocation: "Pending Mob"
+  }], "not-ready zones retain friendly pickup and objective details");
+  assert.equal(zones.find((zone) => zone.id === "3").averageQuestLevel, 1,
+    "zones without a usable planner quest level default to level 1");
+  const objectiveOnlySnapshot = {
+    ...taskSnapshot,
+    tasks: taskSnapshot.tasks.filter((task) => task.kind === "objective")
+  };
+  const objectiveOnlyZones = JSON.parse(run(
+    `JSON.stringify(zoneGuideZoneOptions(${JSON.stringify(world)}, `
+    + `${JSON.stringify(objectiveOnlySnapshot)}))`
+  ));
+  assert.equal(objectiveOnlyZones.find((zone) => zone.id === "1").averageQuestLevel, 1,
+    "objective levels do not contribute when no pickup is currently available");
+  const unknownLevelWorld = {
+    ...world,
+    tasks: world.tasks.map((task) => task.questID === 30
+      ? { ...task, questLevel: null }
+      : task)
+  };
+  const unknownLevelSnapshot = {
+    ...taskSnapshot,
+    tasks: [...taskSnapshot.tasks, { kind: "availableQuest", questID: 30 }]
+  };
+  const unknownLevelZones = JSON.parse(run(
+    `JSON.stringify(zoneGuideZoneOptions(${JSON.stringify(unknownLevelWorld)}, `
+    + `${JSON.stringify(unknownLevelSnapshot)}))`
+  ));
+  assert.equal(unknownLevelZones.find((zone) => zone.id === "4").averageQuestLevel, 10.5,
+    "an available quest with no usable level contributes the level-1 fallback");
+  assert.equal(zones[2].pendingCount, 1,
+    "a pending pickup before arrival makes a zone not ready");
+  assert.match(run(`zoneGuideOptionLabel(${JSON.stringify(zones[3])})`), /^✓ Empty Zone/);
+  const sectionComparisons = JSON.parse(run(`JSON.stringify((() => {
+    const allRows = zoneGuideCatalogRows(${JSON.stringify(world)},
+      ${JSON.stringify(taskSnapshot.state)});
+    const itemSourceZones = zoneGuideSharedItemSourceZones(allRows);
+    const index = zoneGuideCatalogIndex(allRows);
+    return [...index.rowsByZone].map(([zoneID, rows]) => ({
+      scanned: buildZoneGuideSections(${JSON.stringify(world)},
+        ${JSON.stringify(taskSnapshot)}, zoneID, allRows, rows, itemSourceZones),
+      indexed: buildZoneGuideSections(${JSON.stringify(world)},
+        ${JSON.stringify(taskSnapshot)}, zoneID, allRows, rows, itemSourceZones, index)
+    }));
+  })())`));
+  sectionComparisons.forEach(({ scanned, indexed }) =>
+    assert.deepEqual(indexed, scanned,
+      "the shared zone index preserves the full section projection"));
+  console.log("PASS zone guide readiness, difficulty ordering, and completion status");
+}
+
+function zoneGuideEligibilityFilterRegression() {
+  const world = {
+    zoneNames: {
+      "1": "Eligible Zone One",
+      "2": "Alliance Zone",
+      "3": "Ineligible Zone"
+    },
+    eligibleQuestIDs: [60, 61],
+    tasks: [
+      { kind: "objective", questID: 60, title: "Unrestricted",
+        points: [["Azeroth", 0.1, 0.1, 1, 0.1, 0.1, "Neutral Mob", "NPC"]] },
+      { kind: "objective", questID: 61, title: "Eligible",
+        points: [["Azeroth", 0.2, 0.2, 2, 0.2, 0.2, "Alliance Mob", "NPC"]] },
+      { kind: "objective", questID: 62, title: "Filtered by shared evaluator",
+        points: [["Kalimdor", 0.3, 0.3, 3, 0.3, 0.3, "Horde Mob", "NPC"]] },
+    ]
+  };
+  const state = { faction: "Alliance" };
+  const rows = JSON.parse(run(
+    `JSON.stringify(zoneGuideCatalogRows(${JSON.stringify(world)}, `
+    + `${JSON.stringify(state)}))`
+  ));
+  assert.deepEqual(rows.map((row) => row.task.questID), [60, 61],
+    "the server's shared eligibility projection filters all-level catalog hints");
+  const taskSnapshot = { state, tasks: [] };
+  const zones = JSON.parse(run(
+    `JSON.stringify(zoneGuideZoneOptions(${JSON.stringify(world)}, `
+    + `${JSON.stringify(taskSnapshot)}, "3"))`
+  ));
+  assert.deepEqual(zones.map((zone) => zone.id).sort(), ["1", "2", "3"],
+    "zones remain selectable even when their catalog hints are ineligible");
+  assert.equal(zones.find((zone) => zone.id === "3").status, "complete",
+    "a zone with no character-eligible guide entries is treated as empty");
+  const withoutProjection = { ...world };
+  delete withoutProjection.eligibleQuestIDs;
+  assert.throws(() => run(
+    `JSON.stringify(zoneGuideCatalogRows(${JSON.stringify(withoutProjection)}, {}))`
+  ), /character-specific quest eligibility/,
+  "missing eligibility data must fail clearly instead of exposing every catalog hint");
+  console.log("PASS zone guide uses shared quest-availability projection");
+}
+
+function zoneGuideStarterFactionRegression() {
+  const giverSource = "QuestieDB: NPC (#5810)";
+  const itemSource = "QuestieDB: item Singed Scale (#6486) from NPC drop (#3130)";
+  const world = {
+    zoneNames: { "10": "The Barrens", "20": "Objective Zone" },
+    eligibleQuestIDs: [1498],
+    tasks: [
+      { kind: "pickup", questID: 1498, title: "Path of Defense",
+        points: [["Kalimdor", 0.1, 0.1, 10, 0.1, 0.1, "Uzzek", giverSource]] },
+      { kind: "objective", questID: 1498, title: "Path of Defense",
+        points: [["Kalimdor", 0.2, 0.2, 20, 0.2, 0.2, "Thunder Lizard", itemSource]] }
+    ],
+    sourceInfo: {
+      [giverSource]: {
+        entityKind: "npc", entityID: 5810, relation: "NPC",
+        friendlyToFaction: "H"
+      },
+      [itemSource]: {
+        entityKind: "npc", entityID: 3130, relation: "NPC drop",
+        items: [{ id: 6486, name: "Singed Scale" }]
+      }
+    }
+  };
+  const alliance = { faction: "Alliance" };
+  const allianceSections = JSON.parse(run(
+    `JSON.stringify(buildZoneGuideSections(${JSON.stringify(world)}, `
+    + `${JSON.stringify({ state: alliance, tasks: [] })}, "20"))`
+  ));
+  assert.deepEqual(allianceSections.pickUpBeforeArriving, [],
+    "Horde-friendly direct quest givers cannot create Alliance preparation hints");
+  assert.deepEqual(allianceSections.gatherForLater, [],
+    "objectives without a faction-eligible pickup are not shown as future gathering");
+  const hordeSections = JSON.parse(run(
+    `JSON.stringify(buildZoneGuideSections(${JSON.stringify(world)}, `
+    + `${JSON.stringify({ state: { faction: "Horde" }, tasks: [] })}, "20"))`
+  ));
+  assert.deepEqual(hordeSections.pickUpBeforeArriving
+    .map((entry) => entry.task.questID), [1498]);
+  console.log("PASS zone guide excludes opposing-faction direct quest givers");
+}
+
+function zoneGuideSharedItemSourceRegression() {
+  const world = {
+    zoneNames: {
+      "1": "Quest Starter",
+      "2": "Shared Vendor One",
+      "3": "Shared Vendor Two",
+      "4": "Single Vendor"
+    },
+    eligibleQuestIDs: [50, 51, 52, 54, 55, 56],
+    tasks: [
+      { kind: "pickup", questID: 50, title: "Shared Item Quest",
+        points: [["Azeroth", 0.1, 0.1, 1, 0.1, 0.1, "Starter", "QuestieDB: NPC (#1)"]] },
+      { kind: "objective", questID: 50, title: "Shared Item Quest",
+        points: [["Azeroth", 0.2, 0.2, 2, 0.2, 0.2, "Vendor One",
+          "QuestieDB: item Coarse Thread (#2320) from vendor (#2)"]] },
+      { kind: "objective", questID: 51, title: "Another Shared Item Quest",
+        points: [["Azeroth", 0.3, 0.3, 3, 0.3, 0.3, "Vendor Two",
+          "QuestieDB: item Coarse Thread (#2320) from vendor (#3)"]] },
+      { kind: "pickup", questID: 52, title: "Single Vendor Quest",
+        points: [["Azeroth", 0.1, 0.1, 1, 0.1, 0.1, "Starter", "QuestieDB: NPC (#1)"]] },
+      { kind: "objective", questID: 52, title: "Single Vendor Quest",
+        points: [["Azeroth", 0.4, 0.4, 4, 0.4, 0.4, "Only Vendor",
+          "QuestieDB: item Rare Part (#999) from vendor (#4)"]] },
+      { kind: "pickup", questID: 54, title: "Shared Potion Quest",
+        points: [["Azeroth", 0.1, 0.1, 1, 0.1, 0.1, "Starter", "QuestieDB: NPC (#1)"]] },
+      { kind: "objective", questID: 54, title: "Shared Potion Quest",
+        points: [["Azeroth", 0.5, 0.5, 2, 0.5, 0.5, "Potion Dropper One",
+          "QuestieDB: item Minor Mana Potion (#2455) from NPC drop (#5)"]] },
+      { kind: "objective", questID: 55, title: "Another Potion Quest",
+        points: [["Azeroth", 0.6, 0.6, 3, 0.6, 0.6, "Potion Dropper Two",
+          "QuestieDB: item Minor Mana Potion (#2455) from NPC drop (#6)"]] },
+      { kind: "pickup", questID: 56, title: "Single Mob Drop Quest",
+        points: [["Azeroth", 0.1, 0.1, 1, 0.1, 0.1, "Starter", "QuestieDB: NPC (#1)"]] },
+      { kind: "objective", questID: 56, title: "Single Mob Drop Quest",
+        points: [["Azeroth", 0.7, 0.7, 4, 0.7, 0.7, "Only Dropper",
+          "QuestieDB: item Rare Claw (#1000) from NPC drop (#7)"]] }
+    ],
+    sourceInfo: {
+      "QuestieDB: item Coarse Thread (#2320) from vendor (#2)": {
+        relation: "vendor", items: [{ id: 2320, name: "Coarse Thread" }]
+      },
+      "QuestieDB: item Coarse Thread (#2320) from vendor (#3)": {
+        relation: "vendor", items: [{ id: 2320, name: "Coarse Thread" }]
+      },
+      "QuestieDB: item Rare Part (#999) from vendor (#4)": {
+        relation: "vendor", items: [{ id: 999, name: "Rare Part" }]
+      },
+      "QuestieDB: item Minor Mana Potion (#2455) from NPC drop (#5)": {
+        relation: "NPC drop", items: [{ id: 2455, name: "Minor Mana Potion" }]
+      },
+      "QuestieDB: item Minor Mana Potion (#2455) from NPC drop (#6)": {
+        relation: "NPC drop", items: [{ id: 2455, name: "Minor Mana Potion" }]
+      },
+      "QuestieDB: item Rare Claw (#1000) from NPC drop (#7)": {
+        relation: "NPC drop", items: [{ id: 1000, name: "Rare Claw" }]
+      }
+    }
+  };
+  const taskSnapshot = { state: {}, tasks: [] };
+  const result = JSON.parse(run(
+    `JSON.stringify(["2", "3", "4"].map(zoneID => `
+    + `buildZoneGuideSections(${JSON.stringify(world)}, `
+    + `${JSON.stringify(taskSnapshot)}, zoneID)))`
+  ));
+  assert.deepEqual(result[0].pickUpBeforeArriving, [],
+    "an item sold in multiple zones must not imply a required trip to one seller's zone");
+  assert.deepEqual(result[0].gatherForLater, []);
+  assert.deepEqual(result[1].pickUpBeforeArriving, []);
+  assert.deepEqual(result[2].pickUpBeforeArriving
+    .map((entry) => entry.task.questID).sort((left, right) => left - right), [52, 56],
+  "item sources found in only one catalogued zone remain zone-specific hints");
+  console.log("PASS zone guide ignores shared item sources as zone-exclusive objectives");
+}
+
+function zoneGuideDungeonZoneRegression() {
+  const world = {
+    zoneNames: { "10": "Parent Zone", "20": "Quest Starter Zone" },
+    eligibleQuestIDs: [77],
+    tasks: [
+      { kind: "pickup", questID: 77, title: "Dungeon Quest", questLevel: 20,
+        points: [["Azeroth", 0.1, 0.1, 20, 0.1, 0.1, "Starter", "QuestieDB: NPC (#1)"]] },
+      { kind: "objective", questID: 77, title: "Dungeon Quest", questLevel: 20,
+        points: [["Azeroth", 0.2, 0.2, 10, 0.2, 0.2, "Uldaman Mob",
+          "QuestieDB: NPC (#16)", 1337, "Uldaman"]] }
+    ]
+  };
+  const taskSnapshot = { state: {}, tasks: [] };
+  const rows = JSON.parse(run(
+    `JSON.stringify(zoneGuideCatalogRows(${JSON.stringify(world)}))`
+  ));
+  assert.equal(rows[1].zoneID, "dungeon:1337");
+  assert.equal(rows[1].zoneName, "Uldaman (Dungeon)");
+  const sections = JSON.parse(run(
+    `JSON.stringify(buildZoneGuideSections(${JSON.stringify(world)}, `
+    + `${JSON.stringify(taskSnapshot)}, "dungeon:1337"))`
+  ));
+  assert.deepEqual(sections.pickUpBeforeArriving
+    .map((entry) => entry.task.questID), [77]);
+  const zones = JSON.parse(run(
+    `JSON.stringify(zoneGuideZoneOptions(${JSON.stringify(world)}, `
+    + `${JSON.stringify(taskSnapshot)}))`
+  ));
+  assert.ok(zones.some((zone) =>
+    zone.id === "dungeon:1337" && zone.name === "Uldaman (Dungeon)"));
+  assert.ok(zones.some((zone) => zone.id === "10" && zone.status === "complete"),
+    "the objective is not attributed to the dungeon entrance's parent zone");
+  console.log("PASS zone guide separates dungeon objectives from parent zones");
+}
+
 assert.equal(html.includes('id="quest-level-gap"'), false);
 assert.match(html, /<input id="capture-search-tree" type="checkbox">/,
   "detailed diagnostic capture is off by default");
+assert.equal(html.includes('id="near-term-focus-hours"'), false,
+  "stale controls must not break page initialization");
 assert.ok(html.indexOf('id="target-all-tasks"') < html.indexOf('id="get-goals"'));
 assert.ok(html.indexOf('id="planning-horizon-levels"') < html.indexOf('id="get-goals"'));
 assert.ok(html.indexOf('id="get-goals"') < html.indexOf('id="goal-data-section"'));
 assert.ok(html.indexOf('id="goal-data-section"') < html.indexOf('id="build-plan"'));
 Promise.resolve().then(targetModeRegression).then(sourceFilterRegression).then(inputReloadRegression)
+  .then(zoneGuideRegression)
+  .then(zoneGuideZoneStatusRegression)
+  .then(zoneGuideEligibilityFilterRegression)
+  .then(zoneGuideStarterFactionRegression)
+  .then(zoneGuideSharedItemSourceRegression)
+  .then(zoneGuideDungeonZoneRegression)
   .then(planPauseRegression).then(pausedPlanSettingsRegression)
   .then(pausedPlanReloadRegression)
   .then(runningPlanControlsRegression)

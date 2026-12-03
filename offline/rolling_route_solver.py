@@ -17,7 +17,7 @@ import math
 import sys
 import heapq
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 START_MAP_ID = 1429
@@ -270,6 +270,7 @@ class TravelNetwork:
                     if candidate < self.transit[source][target]:
                         self.transit[source][target] = candidate
         self.access_cache: dict[tuple[float, float, int], list[float]] = {}
+        self.transport_from_cache: dict[tuple[float, float, int], list[float]] = {}
         self.transport_access_fallback_count = 0
         self.fallback_count = 0
         self.fallback_reasons: dict[str, int] = {}
@@ -465,18 +466,16 @@ class TravelNetwork:
 
     def distance(self, left: dict[str, Any], right: dict[str, Any]) -> float:
         best = self.walking_seconds(left, right)
-        left_access = self._transport_access(left)
+        left_to_transit = self._transport_from(left)
         right_access = self._transport_access(right)
-        transport_route = False
-        for source, source_cost in enumerate(left_access):
-            if math.isinf(source_cost):
-                continue
-            for target, target_cost in enumerate(right_access):
-                candidate = source_cost + self.transit[source][target] + target_cost
-                if not math.isinf(candidate):
-                    transport_route = True
-                if candidate < best if best is not None else not math.isinf(candidate):
-                    best = candidate
+        transport_best = min(
+            (source_cost + target_cost
+             for source_cost, target_cost in zip(left_to_transit, right_access)),
+            default=math.inf,
+        )
+        transport_route = not math.isinf(transport_best)
+        if transport_best < best if best is not None else transport_route:
+            best = transport_best
         if best is None:
             self.fallback_count += 1
             reason = self.walking_failure_reason(left, right)
@@ -485,6 +484,25 @@ class TravelNetwork:
             self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
             return math.hypot(left["x"] - right["x"], left["y"] - right["y"]) / 7.0
         return best
+
+    def _transport_from(self, point: dict[str, Any]) -> list[float]:
+        key = (point["x"], point["y"], int(point["c"]))
+        cached = self.transport_from_cache.get(key)
+        if cached is not None:
+            return cached
+        access = self._transport_access(point)
+        result = []
+        for target in range(len(self.transit_nodes)):
+            best = math.inf
+            for source, source_cost in enumerate(access):
+                if math.isinf(source_cost):
+                    continue
+                candidate = source_cost + self.transit[source][target]
+                if candidate < best:
+                    best = candidate
+            result.append(best)
+        self.transport_from_cache[key] = result
+        return result
 
     def _transport_access(self, point: dict[str, Any]) -> list[float]:
         key = (point["x"], point["y"], int(point["c"]))
@@ -607,6 +625,14 @@ def optimize_route_chunk(
 
 def build_route(
     data: dict[str, Any], chunk_index: int = 0, chunk_size: int = 100,
+    window_levels: int = 2,
+    progress_callback: Callable[
+        [list[dict[str, Any]], dict[str, Any]], None
+    ] | None = None,
+    progress_interval: int = 250,
+    optimize_seed: bool = True,
+    allow_partial: bool = False,
+    network: TravelNetwork | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     maps = data.get("maps")
     tasks = data.get("tasks")
@@ -620,7 +646,11 @@ def build_route(
         fail("Route data questLogCapacity must be a positive whole number.")
     if chunk_index < 0 or chunk_size < 1:
         fail("chunk-index must be nonnegative and chunk-size must be positive.")
-    network = TravelNetwork(data)
+    if window_levels < 1 or window_levels > 10:
+        fail("window-levels must be a whole number from 1 to 10.")
+    if progress_interval < 1:
+        fail("progress-interval must be positive.")
+    network = network or TravelNetwork(data)
 
     maps_by_id = {str(item.get("id")): item for item in maps if isinstance(item, dict)}
     all_tasks: list[dict[str, Any]] = []
@@ -750,9 +780,20 @@ def build_route(
     def allowed_indices(levels: set[int]) -> set[int]:
         allowed: set[int] = set()
         pending: list[int] = []
+        earliest_level = min(levels) if levels else current_level
         for level in levels:
             for index in tasks_by_level.get(level, []):
                 if remaining.get(index):
+                    allowed.add(index)
+                    pending.append(index)
+        # A higher-level prerequisite can force the rolling stage to advance
+        # before this older action is available; keep deferred actions eligible
+        # after their gates clear instead of dropping them outside the window.
+        for level, indices in tasks_by_level.items():
+            if level >= earliest_level:
+                continue
+            for index in indices:
+                if remaining.get(index) and index not in allowed:
                     allowed.add(index)
                     pending.append(index)
         for index in tasks_by_level.get(0, []):
@@ -884,7 +925,7 @@ def build_route(
                 all_tasks[index]["_activitySeconds"] = per_action
 
     while remaining_count and len(route) < route_limit:
-        allowed = {current_level, current_level + 1}
+        allowed = set(range(current_level, current_level + window_levels))
         selected_candidate = nearest_candidate(current, allowed, active_quests)
         if selected_candidate is None:
             blocked_pickups = sorted({
@@ -955,6 +996,15 @@ def build_route(
         if remaining_by_level.get(current_level, 0) == 0:
             current_level += 1
             stage_count += 1
+        if progress_callback is not None and len(route) % progress_interval == 0:
+            progress_callback(route, {
+                "completedActionCount": len(route),
+                "plannedActionCount": len(all_tasks),
+                "remainingActionCount": remaining_count,
+                "rollingLevel": current_level,
+                "activeQuestCount": len(active_quests),
+                "peakActiveQuests": peak_active_quests,
+            })
 
     route_complete = remaining_count == 0
     if route_complete:
@@ -973,21 +1023,22 @@ def build_route(
         if remaining.get(index)
     ] if stop_reason in {"questLogCapacity", "dependenciesOrLocations"} else []
     requested_start = chunk_index * chunk_size
-    if requested_start >= len(route):
+    if requested_start >= len(route) and not allow_partial:
         fail(
             f"Chunk {chunk_index} starts beyond the available route "
             f"({len(route)} stops)."
         )
     optimizations = []
-    for index in range(chunk_index + 1):
-        start = index * chunk_size
-        if start >= len(route):
-            break
-        chunk_origin = origin if start == 0 else route[start - 1]["point"]
-        optimizations.append(optimize_route_chunk(
-            route, network, chunk_origin, quest_log_capacity, start,
-            chunk_size, dependencies,
-        ))
+    if optimize_seed:
+        for index in range(chunk_index + 1):
+            start = index * chunk_size
+            if start >= len(route):
+                break
+            chunk_origin = origin if start == 0 else route[start - 1]["point"]
+            optimizations.append(optimize_route_chunk(
+                route, network, chunk_origin, quest_log_capacity, start,
+                chunk_size, dependencies,
+            ))
     active_quests.clear()
     peak_active_quests = 0
     for step in route:
@@ -1051,6 +1102,7 @@ def build_route(
         "originDescription": "Elwynn Forest (42,66)",
         "firstLevel": levels[0] if levels else None,
         "lastLevel": levels[-1] if levels else None,
+        "windowLevels": window_levels,
         "dependencyCount": sum(len(values) for values in dependencies.values()),
         "questCountByLevel": {
             str(level): len(quest_ids)

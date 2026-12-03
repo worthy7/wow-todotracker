@@ -140,4 +140,5 @@ return function(Harness, ToDo)
     Harness.assertFalse(updated)
     Harness.assertStringContains(reason, "No existing macro named")
   end)
+
 end

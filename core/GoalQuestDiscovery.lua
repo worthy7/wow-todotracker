@@ -7,6 +7,63 @@ local function Number(value)
   return type(value) == "number" and value - value == 0
 end
 
+function Discovery.IdentityMasks(state, game, libQuestieDB)
+  local enum = type(libQuestieDB) == "table" and libQuestieDB.Enum
+  local classKeys = type(enum) == "table" and enum.classKeys
+  if type(state.classMask) ~= "number" then
+    local classToken = type(state.class) == "string" and state.class
+    if type(game) == "table" and type(game.UnitClass) == "function" then
+      local ok, _, token = pcall(game.UnitClass, "player")
+      if ok and type(token) == "string" then classToken = token end
+    end
+    local normalized = type(classToken) == "string"
+      and classToken:upper():gsub("[^A-Z0-9]", "")
+    for key, mask in pairs(type(classKeys) == "table" and classKeys or {}) do
+      if type(key) == "string"
+        and key:upper():gsub("[^A-Z0-9]", "") == normalized
+        and Number(mask) then
+        state.classMask = mask
+        break
+      end
+    end
+  end
+
+  if type(state.raceMask) ~= "number" then
+    local raceMaskByID = type(enum) == "table" and enum.raceMaskById
+    local raceToken = type(state.race) == "string" and state.race
+    local raceID
+    if type(game) == "table" and type(game.UnitRace) == "function" then
+      local ok, _, englishRace, id = pcall(game.UnitRace, "player")
+      if ok and type(englishRace) == "string" then raceToken = englishRace end
+      if ok then raceID = tonumber(id) end
+    end
+    if raceID then
+      local mask = type(raceMaskByID) == "table"
+        and raceMaskByID[raceID]
+      if Number(mask) then state.raceMask = mask end
+    end
+    if type(state.raceMask) ~= "number" and type(raceToken) == "string"
+      and type(enum) == "table" and type(enum.byExpansion) == "table"
+      and type(libQuestieDB.flavor) == "table" then
+      local expansion = enum.byExpansion[libQuestieDB.flavor.expansion]
+      local raceKeys = type(expansion) == "table" and expansion.raceKeys
+      local normalized = raceToken:upper():gsub("[^A-Z0-9]", "")
+      for key, mask in pairs(type(raceKeys) == "table" and raceKeys or {}) do
+        if type(key) == "string"
+          and key:upper():gsub("[^A-Z0-9]", "") == normalized
+          and Number(mask) then
+          state.raceMask = mask
+          break
+        end
+      end
+    end
+  end
+  if type(state.classMask) ~= "number" or type(state.raceMask) ~= "number" then
+    return nil, "The player's class or race mask is unavailable for projected quest eligibility."
+  end
+  return true
+end
+
 local function lookup(values, id)
   if type(values) ~= "table" then return nil end
   local value = values[id]

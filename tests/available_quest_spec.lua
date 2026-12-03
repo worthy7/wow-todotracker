@@ -1201,6 +1201,35 @@ return function(Harness, fixtures, loadAddonChunk)
   }
 
   specs[#specs + 1] = {
+    name = "generic quest plans exclude class-gated quests from availability and potential",
+    callback = function()
+      local ToDo = {}
+      loadAddonChunk("QuestAvailability.lua", ToDo)
+      local quests = {
+        [100] = { id = 100, requiredClasses = 1 },
+        [101] = { id = 101 },
+      }
+      local provider = ToDo.QuestAvailability.New({
+        GetQuestIDs = function() return { 100, 101 } end,
+        GetQuest = function(_, questID) return quests[questID] end,
+      }, { excludeClassGatedQuests = true })
+      local state = {
+        level = 10,
+        faction = "Alliance",
+        classMask = 0,
+        activeQuests = {},
+        completedQuests = {},
+      }
+      local available = provider:Evaluate(state)
+      local potential = provider:EvaluatePotential(state)
+      Harness.assertEqual("class", available.excluded[100])
+      Harness.assertEqual("class", potential.excluded[100])
+      Harness.assertTrue(available.available[101])
+      Harness.assertTrue(potential.potential[101])
+    end,
+  }
+
+  specs[#specs + 1] = {
     name = "future quest candidates relax only prerequisite eligibility",
     callback = function()
       local context = makeContext()
@@ -1218,16 +1247,18 @@ return function(Harness, fixtures, loadAddonChunk)
           id = 904, requiredLevel = 1, preQuestGroup = { 1001 },
           requiredSpell = 7001,
         },
+        [905] = { id = 905, requiredLevel = 1, preQuestSingle = { 1002 } },
+        [1002] = { id = 1002, exclusiveTo = { 1003 } },
       }
       local provider = context.ToDo.QuestAvailability.New({
-        GetQuestIDs = function() return { 901, 902, 903, 904 } end,
+        GetQuestIDs = function() return { 901, 902, 903, 904, 905 } end,
         GetQuest = function(_, questID) return rows[questID] end,
       })
       local state = {
         level = 20,
         faction = "Alliance",
         activeQuests = {},
-        completedQuests = {},
+        completedQuests = { [1003] = true },
         professions = {},
         knownSpells = {},
       }
@@ -1236,9 +1267,19 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual("pre_quest_single", availability.excluded[902])
       Harness.assertEqual("pre_quest_single", availability.excluded[903])
       Harness.assertEqual("pre_quest_group", availability.excluded[904])
+      Harness.assertEqual("pre_quest_exclusive", availability.excluded[905])
+      local potential = provider:EvaluatePotential(state)
+      Harness.assertFalse(potential.potential[905],
+        "a completed exclusive alternative makes its only prerequisite impossible")
+      Harness.assertEqual("pre_quest_exclusive", potential.excluded[905])
       local futureIDs = provider:PrerequisiteBlockedQuestIDs(state, availability)
       Harness.assertEqual("901", table.concat(futureIDs, ","),
         "skill, level, and spell blockers must not be relaxed")
+      local stateInputs = {}
+      for _, questID in ipairs(provider:StateInputIDs(905)) do stateInputs[questID] = true end
+      Harness.assertTrue(stateInputs[1002])
+      Harness.assertTrue(stateInputs[1003],
+        "the exclusive alternative status must invalidate future eligibility")
     end,
   }
 

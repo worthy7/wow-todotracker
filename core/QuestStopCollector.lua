@@ -11,6 +11,32 @@ local function Number(value)
   return type(value) == "number" and value - value == 0
 end
 
+local function QuestStartPointsFromPlan(plan, sources)
+  local points, seen = {}, {}
+  if type(plan) ~= "table" or type(sources) ~= "table" then return points end
+  for _, record in ipairs(type(plan.starts) == "table" and plan.starts or {}) do
+    local label = type(record.name) == "string" and record.name or "Quest start"
+    for _, candidate in ipairs(record.positions or record.points or {}) do
+      local point
+      if type(sources.candidatePoint) == "function" then
+        point = sources.candidatePoint(candidate, label)
+      else
+        point = candidate
+      end
+      if type(point) == "table" and Number(tonumber(point.c))
+        and Number(tonumber(point.x)) and Number(tonumber(point.y)) then
+        local key = tostring(point.c) .. ":" .. tostring(point.x)
+          .. ":" .. tostring(point.y)
+        if not seen[key] then
+          seen[key] = true
+          points[#points + 1] = point
+        end
+      end
+    end
+  end
+  return points
+end
+
 local function AddUnmapped(rows, source, title, reason, task)
   rows[#rows + 1] = {
     source = source,
@@ -284,8 +310,20 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     return false
   end
   local itemProgress = sources.itemProgress or QuestObjectiveRules.ItemProgress
+  local workSinceYield = 0
+  local checkpointWorkInterval = 2048
+  local function checkpoint(detail)
+    workSinceYield = workSinceYield + 1
+    if workSinceYield >= checkpointWorkInterval then
+      workSinceYield = 0
+      progress(detail)
+    end
+  end
   local function cluster(points)
-    return QuestObjectiveRules.ClusterPoints(points, sources.clusterRadius)
+    return QuestObjectiveRules.ClusterPoints(points, sources.clusterRadius, checkpoint)
+  end
+  local function itemCandidates(itemSources, categories, extraFarmingPoints)
+    return sources.itemCandidates(itemSources, categories, extraFarmingPoints, checkpoint)
   end
   local function craftStationPoints(crafts)
     local points, seen = {}, {}
@@ -476,7 +514,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 if point then pageGoalPoints[#pageGoalPoints + 1] = point end
               end
               local points, itemSourceDetailsByCategory =
-                sources.itemCandidates(
+                itemCandidates(
                   itemSources, itemSourceCategories, pageGoalPoints)
 
               if #points > 0 then
@@ -529,6 +567,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
   local objectiveRouteKeysByQuest, objectiveRouteKeyCounts = {}, {}
   local unmappedObjectivesByQuest = {}
   local routeableTurnInByQuestID = {}
+  local objectiveStartPointsByQuestID = {}
   local function AddObjectiveStop(stop, prerequisiteQuestID, goalIndex)
     local ownerQuestID = tonumber(prerequisiteQuestID) or tonumber(stop.questID)
     local stopQuestID = tonumber(stop.questID) or ownerQuestID
@@ -547,7 +586,33 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
       local keys = objectiveRouteKeysByQuest[ownerQuestID]
       keys[#keys + 1] = stop.routeKey
     end
+    if stop.kind == "objective" and stopQuestID then
+      local startPoints = objectiveStartPointsByQuestID[stopQuestID]
+      if startPoints == nil then
+        local startPlan = type(getTaskData) == "function"
+          and getTaskData(stopQuestID) or nil
+        startPoints = QuestStartPointsFromPlan(startPlan, sources)
+        objectiveStartPointsByQuestID[stopQuestID] = startPoints
+      end
+      if #startPoints > 0 then stop.questStartPoints = startPoints end
+    end
     stops[#stops + 1] = stop
+  end
+  local function appendQuestHandInPoints(plan, points)
+    local turnInRecords = type(plan) == "table"
+      and type(plan.turnIns) == "table" and plan.turnIns or {}
+    for _, record in ipairs(turnInRecords) do
+      local recordName = type(record.name) == "string" and record.name or nil
+      for _, candidate in ipairs(record.positions or record.points or {}) do
+        local point = sources.candidatePoint(
+          candidate, recordName or "Quest hand-in")
+        if point then
+          point.targetName = point.targetName or recordName
+          points[#points + 1] = point
+        end
+      end
+    end
+    return #points > 0
   end
   local function AddCompletedObjectiveStop(questID, questTitle, objective,
       objectiveIndex, identity)
@@ -580,6 +645,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     local missingCount = math.max(0, (required or 1) - (current or 0))
     if missingCount <= 0 or not objectiveStop.routeKey then return 0 end
     local added = 0
+    local preQuestCollectible = objectiveStop.preQuestCollectible or nil
     for _, craft in ipairs(crafts) do
       local recipe = craft.recipe
       local craftCount = math.ceil(missingCount / recipe.outputQuantity)
@@ -604,7 +670,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
         if owned < total then
           local reagentSources = sources.itemSources and sources.itemSources(
             reagent.itemID, progress, itemSourceCategories, false)
-          local points = reagentSources and sources.itemCandidates(
+          local points = reagentSources and itemCandidates(
               reagentSources, itemSourceCategories, {}) or {}
           if #points == 0 then
             obtainable = false
@@ -628,6 +694,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             questID = objectiveStop.questID,
             questTitle = objectiveStop.questTitle,
             questLevel = objectiveStop.questLevel,
+            preQuestCollectible = preQuestCollectible,
             goalOptional = true,
             objectiveText = string.format("Gather %s x%d for %s", reagentName, total,
               tostring(recipe.name)),
@@ -661,6 +728,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
           questID = objectiveStop.questID,
           questTitle = objectiveStop.questTitle,
           questLevel = objectiveStop.questLevel,
+          preQuestCollectible = preQuestCollectible,
           goalOptional = true,
           objectiveText = string.format("Craft %s x%d%s", tostring(recipe.name), craftCount,
             #recipe.tools > 0 and (" at a " .. table.concat(recipe.tools, " or ")) or ""),
@@ -775,6 +843,8 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     end
     local snapshot, snapshotError = sources.getQuestSnapshot(questID, plan)
     plan = type(plan) == "table" and plan or { questID = questID, goals = {} }
+    objectiveStartPointsByQuestID[questID] =
+      QuestStartPointsFromPlan(plan, sources)
     local questTitle = sources.displayTitle(questID, snapshot, plan)
     if futureQuest then
       local plannedObjectives = {}
@@ -1002,7 +1072,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               and plan.extraObjectivePoints or {}) do
               extraFarmingPoints[#extraFarmingPoints + 1] = point
             end
-            points, itemSourceDetailsByCategory = sources.itemCandidates(
+            points, itemSourceDetailsByCategory = itemCandidates(
               itemSources, itemSourceCategories, extraFarmingPoints)
             if itemSourceEnabled("crafting")
               and itemSources and type(itemSources.crafts) == "table"
@@ -1053,11 +1123,6 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
           if not objectiveDungeonRegion and HasDungeonPoint(points) then
             objectiveDungeonRegion = ResolveDungeonRegion(questID, points)
           end
-          if #points > 0 and objectiveDungeonRegion then
-            objectiveDetails[#objectiveDetails + 1] = "This objective is inside "
-              .. tostring(objectiveDungeonRegion.dungeonName)
-              .. "; travel via the dungeon entrance."
-          end
           local craftOnly = #points == 0 and #crafts > 0
           local stations = craftOnly and craftStationPoints(crafts) or nil
           local hasCraftStation = stations and #stations > 0
@@ -1068,34 +1133,30 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               childRewardObjectiveStops(questID, tonumber(goal.id),
                 questTitle, progress, goalIndex)
           end
+          local heldOnly = not childPageHandled and #points == 0 and not craftOnly
+            and heldCoversFutureItem
           local assumedQuestHandIn
-          if goal.kind ~= "item" and not childPageHandled
-            and #points == 0 and not craftOnly
+          if not childPageHandled and #points == 0 and not craftOnly and not heldOnly
             and not objectiveDungeonRegion then
-            local turnInRecords = type(plan) == "table"
-              and type(plan.turnIns) == "table" and plan.turnIns or {}
-            for _, record in ipairs(turnInRecords) do
-              local recordName = type(record.name) == "string" and record.name or nil
-              for _, candidate in ipairs(record.positions or record.points or {}) do
-                local point = sources.candidatePoint(
-                  candidate, recordName or "Quest hand-in")
-                if point then
-                  point.targetName = point.targetName or recordName
-                  points[#points + 1] = point
-                end
-              end
-            end
-            if #points > 0 then
+            if appendQuestHandInPoints(plan, points) then
               assumedQuestHandIn = true
               objectiveDetails[#objectiveDetails + 1] =
-                "Objective location unavailable; assuming the quest hand-in location."
+                goal.kind == "item"
+                  and "Item source unavailable; route location assumed at the quest hand-in."
+                  or "Objective location unavailable; assuming the quest hand-in location."
             else
               objectiveDetails[#objectiveDetails + 1] =
                 "Objective location unavailable, and no quest hand-in location is available to assume."
             end
           end
-          local heldOnly = not childPageHandled and #points == 0 and not craftOnly
-            and heldCoversFutureItem
+          if not objectiveDungeonRegion and HasDungeonPoint(points) then
+            objectiveDungeonRegion = ResolveDungeonRegion(questID, points)
+          end
+          if #points > 0 and objectiveDungeonRegion then
+            objectiveDetails[#objectiveDetails + 1] = "This objective is inside "
+              .. tostring(objectiveDungeonRegion.dungeonName)
+              .. "; travel via the dungeon entrance."
+          end
           if heldOnly then
             objectiveDetails[#objectiveDetails + 1] =
               "No source location is known; this uses the item already in your bags."
@@ -1146,7 +1207,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               routeCandidates = points,
               points = craftOnly and stations or cluster(points),
               objectiveRouteIdentity = "goal:" .. tostring(goalIndex),
-              assumedQuestHandIn = assumedQuestHandIn,
+              assumedQuestHandIn = assumedQuestHandIn or nil,
               noLocation = ((craftOnly and not hasCraftStation) or heldOnly) or nil,
             }
             ApplyDungeonRegion(objectiveStop, objectiveDungeonRegion)
@@ -1404,6 +1465,13 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 "Using the WoW client quest-map marker as a final location fallback."
             end
           end
+          local assumedQuestHandIn
+          if #(trackerPoints or {}) == 0
+            and QuestObjectiveRules.NormalizeLabel(objective.kind) == "item"
+            and not dungeonRegion then
+            trackerPoints = {}
+            assumedQuestHandIn = appendQuestHandInPoints(plan, trackerPoints)
+          end
           local objectiveDungeonRegion = dungeonRegion
           if not objectiveDungeonRegion and HasDungeonPoint(trackerPoints) then
             objectiveDungeonRegion = ResolveDungeonRegion(questID, trackerPoints)
@@ -1420,10 +1488,12 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               mobTargetNames = extraObjectiveNames,
               progressText = progressText,
               details = {
-                extraObjectiveNames and
-                  "Using QuestieDB extra-objective mob references and NPC spawn locations."
-                  or trackerReason
-                  or                   "Using Questie's tracker map markers; no matching QuestieDB source goal was identified.",
+                assumedQuestHandIn
+                  and "Item source unavailable; route location assumed at the quest hand-in."
+                  or extraObjectiveNames
+                    and "Using QuestieDB extra-objective mob references and NPC spawn locations."
+                    or trackerReason
+                    or "Using Questie's tracker map markers; no matching QuestieDB source goal was identified.",
                 objectiveDungeonRegion and ("This objective is inside "
                   .. tostring(objectiveDungeonRegion.dungeonName)
                   .. "; travel via the dungeon entrance.") or nil,
@@ -1431,6 +1501,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               dungeonRegion = objectiveDungeonRegion,
               routeCandidates = trackerPoints,
               points = cluster(trackerPoints),
+              assumedQuestHandIn = assumedQuestHandIn or nil,
             }
             ApplyDungeonRegion(objectiveStop, objectiveDungeonRegion)
             applyTaskMetadata(objectiveStop, nil,
@@ -1786,53 +1857,60 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
   end
   local questLevelByID = {}
   local questLevelProvider = sources.getQuestLevelProvider and sources.getQuestLevelProvider()
-  for _, stop in ipairs(stops) do
-    local questID = tonumber(stop.questID)
-    if questID and stop.questLevel == nil then
-      local questLevel = questLevelByID[questID]
-      if questLevel == nil then
-        if questLevelProvider then
-          local questOK, quest = pcall(
-            questLevelProvider.GetQuest, questLevelProvider, questID)
-          if questOK and type(quest) == "table" then
-            local level = tonumber(quest.questLevel or quest.level)
-            if Number(level) and level >= 0 then questLevel = level end
-          end
+  local function applyQuestLevel(task)
+    if type(task) ~= "table" then return end
+    local questID = tonumber(task.questID)
+    if not questID or task.questLevel ~= nil then return end
+    local questLevel = questLevelByID[questID]
+    if questLevel == nil then
+      if questLevelProvider then
+        local questOK, quest = pcall(
+          questLevelProvider.GetQuest, questLevelProvider, questID)
+        if questOK and type(quest) == "table" then
+          local level = tonumber(quest.questLevel or quest.level)
+          if Number(level) and level >= 0 then questLevel = level end
         end
-        if not Number(questLevel) and sources.questXPReward then
-          local rewardOK, _, level = pcall(sources.questXPReward, questID)
-          if rewardOK and Number(tonumber(level)) then
-            questLevel = tonumber(level)
-          end
-        end
-        questLevelByID[questID] = Number(questLevel) and questLevel or false
       end
-      if questLevel ~= false then stop.questLevel = questLevel end
+      if not Number(questLevel) and sources.questXPReward then
+        local rewardOK, _, level = pcall(sources.questXPReward, questID)
+        if rewardOK and Number(tonumber(level)) then
+          questLevel = tonumber(level)
+        end
+      end
+      questLevelByID[questID] = Number(questLevel) and questLevel or false
     end
+    if questLevel ~= false then task.questLevel = questLevel end
+  end
+  for _, stop in ipairs(stops) do applyQuestLevel(stop) end
+  for _, row in ipairs(unmapped) do
+    applyQuestLevel(type(row) == "table" and row.task)
   end
   -- A pickup whose starter is inside a dungeon carries its region directly.
   for _, pickup in ipairs(options.dungeonStarterPickups or {}) do
     local region = ResolveDungeonRegion(tonumber(pickup.questID), pickup.points)
     ApplyDungeonRegion(pickup, region)
   end
-  if type(sources.isEliteQuest) == "function" then
-    local eliteStatusByQuestID = {}
+  local function applyQuestStatus(fieldName, getStatus)
+    if type(getStatus) ~= "function" then return end
+    local statusByQuestID = {}
     for _, stop in ipairs(stops) do
       local questID = tonumber(stop.questID)
-      if questID and stop.isEliteQuest == nil then
-        local isEliteQuest = eliteStatusByQuestID[questID]
-        if isEliteQuest == nil then
-          isEliteQuest = sources.isEliteQuest(questID)
-          if type(isEliteQuest) == "boolean" then
-            eliteStatusByQuestID[questID] = isEliteQuest
+      if questID and stop[fieldName] == nil then
+        local status = statusByQuestID[questID]
+        if status == nil then
+          status = getStatus(questID)
+          if type(status) == "boolean" then
+            statusByQuestID[questID] = status
           end
         end
-        if type(isEliteQuest) == "boolean" then
-          stop.isEliteQuest = isEliteQuest
+        if type(status) == "boolean" then
+          stop[fieldName] = status
         end
       end
     end
   end
+  applyQuestStatus("isEliteQuest", sources.isEliteQuest)
+  applyQuestStatus("isDungeonQuest", sources.isDungeonQuest)
   return stops, missing, nil, unmapped
 end
 

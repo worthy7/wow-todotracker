@@ -877,6 +877,322 @@ and budget-limited incumbent quality is not a general guarantee.
 The four raw JSONL records were appended to
 [`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
 
+## 2026-12-02 Deadmines first-solution baseline
+
+Ran during the 11:31–11:42 JST session on base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was already dirty.
+This is a real QuestieDB/MapWise route diagnostic, not a comparable performance
+benchmark. The reproducible harness is
+[`audit_deadmines_first_solution.lua`](./audit_deadmines_first_solution.lua).
+
+The harness starts from the `lvl1human` Alliance/Human Warrior fixture, sets
+level 60, moves to the resolved Deadmines entrance, and clears active and
+completed quest progress. It retains the fixture's other travel and inventory
+state. The default pool is the seven Deadmines-related quests
+166, 167, 168, 214, 373, 2040, and 92753, plus their Questie-declared
+`preQuestSingle`/`preQuestGroup` closure; other Questie quest pickups are
+blacklisted. Search is depth-first/nearest, no greedy seed, zero ready-quest
+delay penalty, first-solution-only, with a 50,000-expansion cap.
+
+Default command:
+
+```powershell
+lua tests\audit_deadmines_first_solution.lua
+```
+
+The filtered input contained 11 initial and 15 conditional stops. Search
+expanded 9 states in 0.015 seconds but found no complete route. Its deepest
+partial had 8 actions, estimated at 8,601.7 seconds, and entered the
+`dungeon:deadmines` region once. The dead end left three actions for
+`Underground Assault` (2040); its acceptance was unavailable after the route
+turned in quest 373. This is a task-pool/availability issue to resolve before
+using this full set to compare route heuristics.
+
+**Correction:** the original restricted pool was incomplete, so the no-route
+result above is invalid. The closure included explicit `preQuestSingle` and
+`preQuestGroup` fields but omitted reverse `nextQuestInChain` predecessors.
+Quest 2041 (“Speak with Shoni”) points to 2040 in `nextQuestInChain`; strict
+all-task availability therefore correctly blocks 2040 until 2041 is turned in.
+The issue was the audit's candidate pool, not production quest availability.
+The harness now includes chain predecessors recursively and evaluates its
+initial availability with the same strict chain-order policy.
+
+With the corrected pool, the default 50,000-expansion audit found a complete
+60-action route after 60 expansions (0.078 seconds): accept and turn in 2041
+before accepting 2040, complete all seven requested Deadmines-related quests,
+and enter the Deadmines region once. The estimated route cost was 14,235.1
+seconds. This confirms feasibility and chain ordering; it is still only the
+first nearest-first solution, not an optimality result.
+
+### First-route versus optimal-route attempt
+
+The depth-first nearest search was run without an expansion cap or greedy seed
+to try to prove the minimum-cost route. After 1,693.3 seconds and 5,062,500
+expansions (243,250 visited states; 41 active search frames), the best
+incumbent was 12,882 seconds, 1,353.1 seconds below the first route's
+14,235.1-second cost. The search had not proved optimality and was stopped;
+the live incumbent route was not persisted, so its action order is unavailable.
+This is best-so-far evidence only, not the actual optimum.
+
+An A* attempt was also stopped by the planner service's 50,000-state queue
+limit after 36,179 expansions. Greedy seeding produced the same 14,235.1-second
+complete route as the nearest-first pass, but did not prove it optimal. The
+candidate set is 37 initial plus 25 conditional stops, not merely seven
+independent quests, which explains why this restricted real-data search is
+still expensive.
+
+Feasible-subset command:
+
+```powershell
+lua tests\audit_deadmines_first_solution.lua 50000 167 168 373
+```
+
+This found its first complete route at expansion 9 (0.012 seconds): accept
+167/168, do both objectives, turn them in, then accept quest 373 in the
+Deadmines region and turn it in. The route has 8 actions, an estimated cost of
+8,601.7 seconds, and one Deadmines-region entry. It is a first solution, not
+an optimality proof. Quest 373 has no separate objective stop in this route,
+so the result should not be read as evidence that the dungeon's interior
+objective work is complete.
+
+These runs establish a route-order baseline only; they do not compare a new
+heuristic against nearest-first or provide matched timing samples.
+
+### CP-SAT Deadmines exact-model attempt
+
+Ran on 2026-12-02 around 15:14–15:27 JST, base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty. The new
+`offline/deadmines_cp_sat.py` encodes a single route with all selected actions,
+the exported directed travel costs, exported precedence/alternative
+prerequisites, and quest-log capacity. Costs are rounded to microseconds for
+CP-SAT's integer objective. This is exact only for that static model and does
+not simulate inventory or all game-state availability.
+
+The full 61-action export was solved with a 120-second limit. CP-SAT returned
+`FEASIBLE`, not `OPTIMAL`: its route's exported travel cost was 9,279.640 s
+(estimated total 11,012.113 s), versus the RoutingModel candidate's
+9,375.271 s travel (11,107.744 s total). The best bound was 5,695.180 s, so
+the 95.631-second incumbent improvement is not an optimality proof.
+
+The separate temporary `tdt_deadmines_ortools_baseline.json` contains 59 route
+keys; it is not the logged 60-action first-route result, and its provenance is
+not pinned to the same export/run. It must not be presented as a matched
+comparison to that logged Lua route. Re-costing this separate 59-key order
+against the current export gives 10,751.573 s travel plus 1,132.473 s task
+activity, or 11,884.046 s total. CP-SAT on those same 59 keys returned a
+feasible route at 8,974.076 s travel (10,106.550 s total) after 120 s; an
+independent 300-second run found 9,455.008 s with a 5,769.240 s bound. Across
+the two runs, the best feasible route is 1,777.497 s below that saved order
+under the *exported model*, but the strongest bound still leaves a
+3,204.837-second gap. Neither run proved optimality, and the route has not
+been replayed through Lua task/state transitions.
+
+The saved order's 11,884.046-second re-cost does not reproduce the Lua audit's
+14,235.1-second estimate. The export and Lua travel-cost models are therefore
+not matched (the previously noted dungeon-entry cost discrepancy remains
+unresolved); do not compare those absolute totals as if they were the same
+objective. Reports were written to
+`%TEMP%\tdt_deadmines_cp_sat_full.json`,
+`%TEMP%\tdt_deadmines_cp_sat_baseline_set.json`, and
+`%TEMP%\tdt_deadmines_cp_sat_baseline_set_300s.json`.
+
+### Matched 61-action CP-SAT time-limit reruns
+
+Ran sequentially on 2026-12-02 around 16:45–16:48 JST, base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty (54
+modified/untracked paths at 16:48 JST). Both runs used the same
+`%TEMP%\deadmines_frozen_benchmark.json` export (`TDT-DEADMINES-ORTOOLS-V2`,
+61 actions, created at 16:37 JST), all actions required, fixed locations and
+travel matrix, and exported precedence constraints. This is the updated static
+model: quest-log capacity is not constrained, inventory is not simulated,
+travel is rounded to microseconds for CP-SAT's integer objective, and the
+solver uses eight workers with random seed 1.
+
+Commands:
+
+```powershell
+python offline\deadmines_cp_sat.py $input (Join-Path $env:TEMP "deadmines_frozen_cp_sat_60s.json") --time-limit 60
+python offline\deadmines_cp_sat.py $input (Join-Path $env:TEMP "deadmines_frozen_cp_sat_120s.json") --time-limit 120
+```
+
+| Limit | Status | Travel incumbent | Best bound | Gap | Actual elapsed |
+|---:|---|---:|---:|---:|---:|
+| 60 s | `FEASIBLE` | 9,012.720 s | 5,697.513 s | 3,315.207 s | 60.139 s |
+| 120 s | `FEASIBLE` | 9,249.727 s | 5,734.514 s | 3,515.213 s | 120.177 s |
+
+Each route contains the same 61 unique action keys, but the order differs.
+The independent 120-second run's incumbent is 237.007 s worse, while its bound
+is 37.001 s higher (stronger). Neither run proves optimality. These are
+independent parallel-search runs, not a continuation: eight-worker CP-SAT can
+produce different incumbents despite the same seed, so the longer run's worse
+incumbent is not evidence that added search worsened a single search trajectory.
+Reports are `%TEMP%\deadmines_frozen_cp_sat_60s.json` and
+`%TEMP%\deadmines_frozen_cp_sat_120s.json`.
+
+### Equal-time Lua GoalPlanner BnB comparison
+
+Ran sequentially on 2026-12-02 around 16:56–17:00 JST, base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty (54
+modified/untracked paths at 17:01 JST). Each Lua run freshly exported the
+QuestieDB inputs, and the action nodes, origin, travel matrix, and precedence
+data were verified equal to the CP-SAT export. Both solvers required all 61
+actions. Lua's `--lua-bnb-seconds` cancels GoalPlanner using `os.clock`
+(process CPU time); CP-SAT's `--time-limit` is wall time and uses eight
+workers, so equal seconds do not mean equal CPU resources.
+
+| Budget | Solver | Status | Travel incumbent | Bound | Expansions | Search elapsed |
+|---:|---|---|---:|---:|---:|---:|
+| 60 s | CP-SAT | `FEASIBLE` | 9,012.720 s | 5,697.513 s | 30,138 | 60.139 s |
+| 60 s | Lua BnB | `bestFound` | 11,187.299 s | — | 174,240 | 60.000 s |
+| 120 s | CP-SAT | `FEASIBLE` | 9,249.727 s | 5,734.514 s | 27,039 | 120.177 s |
+| 120 s | Lua BnB | `bestFound` | 10,865.869 s | — | 355,397 | 120.000 s |
+
+Both searches stopped without proving optimality. CP-SAT's incumbent was
+2,174.578 s cheaper than Lua BnB at 60 s and 1,616.142 s cheaper at 120 s.
+Lua improved its own incumbent by 321.429 s when given the longer budget.
+The CP-SAT runs were independent, so its 120-second incumbent remained
+237.007 s worse than its 60-second incumbent despite the slightly stronger
+bound. Route jobs and matching exports are in `%TEMP%\deadmines_frozen_*`.
+
+### Five-minute Lua GoalPlanner BnB and CP-SAT comparison
+
+Ran sequentially on 2026-12-02 around 17:03–17:13 JST, base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty (54
+modified/untracked paths at 17:14 JST). CP-SAT ran first on
+`%TEMP%\deadmines_frozen_benchmark.json`; Lua BnB then freshly exported its
+input to `%TEMP%\deadmines_frozen_bnb_300s.json`. The action nodes, origin,
+travel matrix, and precedence data were verified equal. Both routes contained
+the same 61 required actions.
+
+Commands:
+
+```powershell
+$cpInput = Join-Path $env:TEMP "deadmines_frozen_benchmark.json"
+$bnbInput = Join-Path $env:TEMP "deadmines_frozen_bnb_300s.json"
+python offline\deadmines_cp_sat.py $cpInput (Join-Path $env:TEMP "deadmines_frozen_cp_sat_300s.json") --time-limit 300
+lua tests\audit_deadmines_first_solution.lua "--export-ortools=$bnbInput" --run-lua-bnb --lua-bnb-seconds=300
+```
+
+| Solver | Status | Travel incumbent | Best bound | Gap | Expansions | Search elapsed |
+|---|---|---:|---:|---:|---:|---:|
+| CP-SAT, 8 workers | `FEASIBLE` | 8,855.702 s | 5,751.783 s | 3,103.919 s | 26,624 | 300.176 s wall |
+| Lua GoalPlanner BnB | `bestFound` | 10,127.137 s | — | — | 862,681 | 300.000 s CPU |
+
+Neither solver proved optimality. CP-SAT's incumbent was 1,271.435 s cheaper
+than BnB's at five minutes. Against the independent 120-second runs, CP-SAT
+improved by 394.025 s and BnB improved by 738.732 s. The time limits measure
+different resources: CP-SAT is wall time with eight workers, while Lua's
+`--lua-bnb-seconds` measures process CPU time in its single-threaded search.
+Reports are `%TEMP%\deadmines_frozen_cp_sat_300s.json` and
+`%TEMP%\deadmines_frozen_bnb_300s.json.lua-bnb.json`.
+
+### Five-minute OR-Tools RoutingModel vs CP-SAT
+
+Ran sequentially around 17:47–17:52 JST on 2026-12-02, base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty. The run
+used the same frozen 61-action input and five-minute CP-SAT result above. The
+RoutingModel objective scale was raised from tenths of a second to microseconds
+to match CP-SAT. Its quest-log capacity dimension remains in the model, but
+cannot bind for this fixture: its 23 pickup actions are fewer than the capacity
+of 40. Both resulting routes contained all 61 unique actions and passed the
+exported prerequisite checks.
+
+```powershell
+$input = Join-Path $env:TEMP "deadmines_frozen_benchmark.json"
+$job = Join-Path $env:TEMP "deadmines_routing_model_300s.json"
+python offline\deadmines_ortools.py $input $job --time-limit 300
+```
+
+| Solver | Status | Travel incumbent | Best bound | Gap | Actions | Search elapsed |
+|---|---|---:|---:|---:|---:|---:|
+| RoutingModel, Guided Local Search | `success` | 8,732.315 s | — | — | 61 | 300.000 s wall |
+| CP-SAT, 8 workers | `FEASIBLE` | 8,855.702 s | 5,751.783 s | 3,103.919 s | 61 | 300.176 s wall |
+
+RoutingModel found an incumbent 123.387 s (1.393%) shorter than CP-SAT's
+incumbent. Neither proved optimality; RoutingModel does not provide a
+comparable lower bound here. Both optimize the same frozen travel-time model,
+not task durations or live character-state effects. The equal wall-time limits
+do not imply equal CPU resources: CP-SAT used eight workers, while the
+RoutingModel used the single-vehicle search without a configured worker pool.
+The route job is
+`%TEMP%\deadmines_routing_model_300s.json`.
+
+## 2026-12-01 cumulative quest-level window A/B attempt
+
+Ran from approximately 12:07 to 12:24 JST on base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty. The
+requested fixed dataset was quest levels 1–10, source horizon 9, zero
+near-term focus, `taskAndTravel`, depth-first/nearest ordering, no greedy seed,
+no DFS-frame reuse, and a 200,000-expansion budget per search. The command was:
+
+```powershell
+lua tests\benchmark_search_heuristics.lua incremental-window 4 "" 200000
+```
+
+The A-B-B-A experiment did not finish. Its first single-search arm reached the
+budget after 434.297 s of search (438 s wall), with a 534-stop route costing
+62,122.890 s; it was `bestFound`, not exact. The first staged window (levels
+1–5) reached its budget after 119.022 s of search (120 s wall), with a
+158-stop route costing 22,152.537 s; it was also `bestFound`, not exact. It
+was therefore **not eligible** to be surfaced as an optimal partial route.
+
+The next staged window (levels 1–6) dead-ended after 252 expansions in 1.847 s:
+at simulated level 9, after turn-in 93552, quest 33 (`Wolves Across the
+Border`) was unavailable and its objective and turn-in remained blocked. The
+original harness aborted at this point, so there are no matched second staged
+or final single samples and no completed A/B conclusion.
+
+As a diagnostic control, an unseeded quest-range 1–6 search on the same fixture
+and 200,000-expansion budget reached `bestFound` after 352.547 s, with a
+202-stop route costing 25,033.155 s that included quest 33. It was not exact.
+This shows the expanded task set can produce a route within budget without the
+prior-window seed, but does not by itself establish why the seeded stage
+dead-ended or prove that cumulative windowing is faster or better.
+
+After this attempt, the benchmark harness was changed to record a stage-level
+search failure and continue later windows without an incumbent, rather than
+aborting the whole experiment. Syntax validation and a 5-expansion smoke run
+confirmed the A-B-B-A record shape and exactness gate; the smoke run did not
+exercise the dead-end recovery branch. A complete rerun is still needed before
+drawing an A/B conclusion. The raw first-arm and failed-stage records remain
+append-only in
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
+## 2026-12-01 quest-start objective-location A-B-B-A
+
+Ran from 11:13:43 to 11:18:09 JST on base revision
+`e066abf88a84e8ffe4d435934ce8a200fadbef99`; the worktree was dirty. The
+quest-start implementation was uncommitted on that base; there is no separate
+changed commit to identify.
+benchmark alternated dynamic objective-point selection with fixed selection
+from each quest's own start locations. Both used the same `lvl1human` fixture,
+one-level all-task window, zero near-term focus, `taskAndTravel`, depth-first
+and nearest-first ordering, no greedy seed, no DFS-frame reuse, and 200,000
+expansions. Quest-start positions were present in both arms; only the
+objective-location policy differed.
+
+```powershell
+lua tests\benchmark_search_heuristics.lua objective-location 4 "" 200000
+```
+
+| Run | Policy | Search / build | Best cost | Stops | Best expansion | Improvements | Result |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | Dynamic | 67.837 / 68.030 s | 9,289.081 s | 44 | 197,807 | 43 | `bestFound`, not exact |
+| 2 | Quest start | 70.706 / 70.882 s | 9,584.092 s | 44 | 44,375 | 14 | `bestFound`, not exact |
+| 3 | Quest start | 71.230 / 71.389 s | 9,584.092 s | 44 | 44,375 | 14 | `bestFound`, not exact |
+| 4 | Dynamic | 67.314 / 67.470 s | 9,289.081 s | 44 | 197,807 | 43 | `bestFound`, not exact |
+
+Mean search time was 67.576 s dynamic versus 70.968 s quest-start, about 5.0%
+slower; mean build time was 67.750 s versus 71.136 s, also about 5.0% slower.
+The best quest-start route cost 295.011 s (3.2%) more than the dynamic route;
+both contained 44 stops, but the selected objective points and route ordering
+differed. This is a route-quality tradeoff as well as a timing comparison, not
+a like-for-like speed-only result. All runs used the full 200,000-expansion
+budget and remain non-exact; neither result proves optimality.
+
+The raw records were appended to
+[`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
+
 ## 2026-11-30 rolling quest-pickup window A-B-B-A
 
 Ran from 18:15 to 18:46 JST on base revision `fa8f277`; the worktree was dirty.
