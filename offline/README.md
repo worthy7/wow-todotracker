@@ -459,8 +459,10 @@ not walking paths.
 
 The local web app's **Best-found zone plan routes** link opens `/zone_plans.html`.
 The page presents the static site data and retains its index, task breakdowns,
-and map display. It does not read character state, solver progress, or job
-files.
+and map display. Its single combined area list sorts zones by the precomputed
+median Questie quest level; areas without that zone statistic, including
+dungeons, follow. Capital hubs get a separate **Hub** badge alongside their
+**Zone** badge. It does not read character state, solver progress, or job files.
 
 Build or refresh the static site after generating zone-plan profiles:
 

@@ -1,12 +1,21 @@
 local json = require("json")
 
-local function build(profiles)
+local function build(profiles, zoneQuestLevelData)
   if type(profiles) ~= "table"
     or type(profiles.byMapID) ~= "table"
     or type(profiles.byDungeonName) ~= "table"
     or type(profiles.assumptions) ~= "table"
   then
     error("Generated zone-plan profiles have an invalid structure.", 0)
+  end
+  if type(zoneQuestLevelData) ~= "table"
+    or type(zoneQuestLevelData.zones) ~= "table"
+    or type(zoneQuestLevelData.hubThresholds) ~= "table"
+    or type(zoneQuestLevelData.hubThresholds.medianLevel) ~= "number"
+    or type(zoneQuestLevelData.hubThresholds.populationStandardDeviation)
+      ~= "number"
+  then
+    error("Generated zone quest-level data has an invalid structure.", 0)
   end
 
   local result = {
@@ -37,6 +46,22 @@ local function build(profiles)
       estimatedWalkingSeconds = profile.estimatedWalkingSeconds,
       steps = {},
     }
+    if plan.mapID then
+      local zoneStats = zoneQuestLevelData.zones[plan.mapID]
+      if zoneStats then
+        if type(zoneStats.medianLevel) ~= "number"
+          or type(zoneStats.populationStandardDeviation) ~= "number"
+        then
+          error("Generated zone quest-level data is incomplete: "
+            .. tostring(plan.mapID), 0)
+        end
+        plan.medianLevel = zoneStats.medianLevel
+        plan.isHub = zoneStats.medianLevel
+            >= zoneQuestLevelData.hubThresholds.medianLevel
+          and zoneStats.populationStandardDeviation
+            >= zoneQuestLevelData.hubThresholds.populationStandardDeviation
+      end
+    end
     for rank, step in ipairs(profile.planSteps) do
       if type(step) ~= "table" or type(step[1]) ~= "string"
         or type(step[2]) ~= "string" or type(step[3]) ~= "number"
@@ -68,6 +93,11 @@ local function build(profiles)
     addPlan("dungeon", name, profile)
   end
   table.sort(result.zones, function(left, right)
+    if left.medianLevel ~= right.medianLevel then
+      if left.medianLevel == nil then return false end
+      if right.medianLevel == nil then return true end
+      return left.medianLevel < right.medianLevel
+    end
     if left.areaType ~= right.areaType then
       return left.areaType == "zone"
     end
@@ -79,7 +109,7 @@ local function build(profiles)
   return result
 end
 
-local function load(path)
+local function load(path, zoneQuestLevelDataPath)
   local chunk, loadError = loadfile(path)
   if not chunk then
     error("Could not load generated zone-plan profiles: "
@@ -91,7 +121,20 @@ local function load(path)
     error("Could not evaluate generated zone-plan profiles: "
       .. tostring(loadResult), 0)
   end
-  return build(addonData.ZonePlanProfiles)
+
+  local zoneDataChunk, zoneDataLoadError = loadfile(zoneQuestLevelDataPath)
+  if not zoneDataChunk then
+    error("Could not load generated zone quest-level data: "
+      .. tostring(zoneDataLoadError), 0)
+  end
+  local zoneData = {}
+  local zoneDataLoaded, zoneDataResult =
+    pcall(zoneDataChunk, nil, zoneData)
+  if not zoneDataLoaded then
+    error("Could not evaluate generated zone quest-level data: "
+      .. tostring(zoneDataResult), 0)
+  end
+  return build(addonData.ZonePlanProfiles, zoneData.ZoneQuestLevelData)
 end
 
 return {

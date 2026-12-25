@@ -5,8 +5,12 @@ param(
 $ErrorActionPreference = "Stop"
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $profilesPath = Join-Path $repositoryRoot "game\ZonePlanProfiles.lua"
+$zoneQuestLevelDataPath = Join-Path $repositoryRoot "game\ZoneQuestLevelData.lua"
 if (!(Test-Path -LiteralPath $profilesPath)) {
   throw "Zone-plan profiles are missing. Run offline\build_zone_plans.ps1 first."
+}
+if (!(Test-Path -LiteralPath $zoneQuestLevelDataPath)) {
+  throw "Zone quest-level data is missing. Run offline\generate_zone_quest_level_data.lua first."
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -23,7 +27,7 @@ $geometryPath = Join-Path $dataDirectory "world-geometry.json"
 $plansStagingPath = "$($plansPath).tmp"
 $geometryStagingPath = "$($geometryPath).tmp"
 & lua (Join-Path $PSScriptRoot "export_zone_plan_site.lua") `
-  $profilesPath $plansStagingPath $geometryStagingPath
+  $profilesPath $zoneQuestLevelDataPath $plansStagingPath $geometryStagingPath
 if ($LASTEXITCODE -ne 0) {
   throw "The static zone-plan data export failed."
 }

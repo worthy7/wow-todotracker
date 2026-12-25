@@ -54,7 +54,6 @@
       padding: 9px 10px;
       width: 100%;
     }
-    .plan-groups { display: grid; gap: 20px; }
     .plan-grid {
       display: grid;
       gap: 10px;
@@ -75,6 +74,7 @@
     }
     .plan-card-heading { justify-content: space-between; }
     .plan-card h3 { margin: 0; }
+    .plan-tags { display: flex; flex-wrap: wrap; gap: 6px; }
     .area-tag, .action-tag {
       border: 1px solid #536474;
       border-radius: 999px;
@@ -83,6 +83,7 @@
       font-size: .82rem;
       padding: 2px 8px;
     }
+    .hub-tag { border-color: #e6b450; color: #f0d99f; }
     .plan-card p { margin: 8px 0 0; }
     .summary-grid {
       display: grid;
@@ -206,7 +207,8 @@
           <input id="plan-search" type="search" autocomplete="off">
         </label>
       </div>
-      <div id="plan-groups" class="plan-groups"></div>
+      <p class="muted">Zones are ordered by median quest level; plans without a zone median, including dungeons, follow.</p>
+      <div id="plan-list" class="plan-grid"></div>
     </section>
 
     <section id="detail" hidden>
@@ -253,9 +255,12 @@
     const app = document.getElementById("app");
     const overview = document.getElementById("overview");
     const detail = document.getElementById("detail");
-    const planGroups = document.getElementById("plan-groups");
+    const planList = document.getElementById("plan-list");
     const search = document.getElementById("plan-search");
     const numberFormat = new Intl.NumberFormat();
+    const levelFormat = new Intl.NumberFormat(undefined, {
+      maximumFractionDigits: 1,
+    });
     const zoneMapCanvas = document.getElementById("zone-map-canvas");
     const zoneMapContext = zoneMapCanvas.getContext("2d");
     const zoneMapStatus = document.getElementById("zone-map-status");
@@ -299,16 +304,21 @@
       const link = element("a", undefined, "plan-card");
       link.href = `./zone_plans.html?plan=${encodeURIComponent(plan.id)}`;
       const heading = element("div", undefined, "plan-card-heading");
-      heading.append(
-        element("h3", plan.name),
-        element("span", plan.areaType === "zone" ? "Zone" : "Dungeon", "area-tag"),
-      );
-      link.append(heading);
-      link.append(element(
-        "p",
-        `${numberFormat.format(plan.steps.length)} actions · `
-          + `${formatDuration(plan.estimatedWalkingSeconds)} estimated walking`,
+      const tags = element("div", undefined, "plan-tags");
+      tags.append(element(
+        "span",
+        plan.areaType === "zone" ? "Zone" : "Dungeon",
+        "area-tag",
       ));
+      if (plan.isHub) tags.append(element("span", "Hub", "area-tag hub-tag"));
+      heading.append(element("h3", plan.name), tags);
+      link.append(heading);
+      const details = [`${numberFormat.format(plan.steps.length)} actions`];
+      if (Number.isFinite(plan.medianLevel)) {
+        details.push(`Median level ${levelFormat.format(plan.medianLevel)}`);
+      }
+      details.push(formatDuration(plan.estimatedWalkingSeconds));
+      link.append(element("p", details.join(" · ")));
       return link;
     }
 
@@ -321,31 +331,23 @@
       document.getElementById("overview-summary").textContent =
         `${numberFormat.format(plans.length)} area plans · `
         + `${numberFormat.format(plans.reduce((sum, plan) => sum + plan.steps.length, 0))} ordered actions`;
-      const drawGroups = () => {
-        planGroups.replaceChildren();
+      const drawPlans = () => {
+        planList.replaceChildren();
         const query = search.value.trim().toLocaleLowerCase();
-        const groups = [
-          ["Zones", plans.filter(plan => plan.areaType === "zone")],
-          ["Dungeons", plans.filter(plan => plan.areaType === "dungeon")],
-        ];
-        let visibleCount = 0;
-        for (const [title, members] of groups) {
-          const visible = members.filter(plan => plan.name.toLocaleLowerCase().includes(query));
-          if (!visible.length) continue;
-          visibleCount += visible.length;
-          const section = element("section", undefined, "plan-group");
-          section.append(element("h3", title));
-          const grid = element("div", undefined, "plan-grid");
-          for (const plan of visible) grid.append(renderPlanCard(plan));
-          section.append(grid);
-          planGroups.append(section);
+        const visible = plans.filter(plan =>
+          plan.name.toLocaleLowerCase().includes(query));
+        if (!visible.length) {
+          planList.append(element(
+            "p",
+            "No zone or dungeon plans match that search.",
+            "muted",
+          ));
+          return;
         }
-        if (!visibleCount) {
-          planGroups.append(element("p", "No zone or dungeon plans match that search.", "muted"));
-        }
+        for (const plan of visible) planList.append(renderPlanCard(plan));
       };
-      search.addEventListener("input", drawGroups);
-      drawGroups();
+      search.addEventListener("input", drawPlans);
+      drawPlans();
       app.hidden = false;
       status.textContent = "Choose an area to open its ordered task breakdown.";
       status.className = "status success";

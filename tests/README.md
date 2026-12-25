@@ -104,12 +104,14 @@ Also manually verify that MAP switches appear only in Zone plan mode, toggle
 independently per zone, show the full static action order with arrows on the
 MapWise map, and remove only the selected zone's overlay when switched off.
 After generating profiles, run `offline\build_zone_plan_site.ps1`. In the
-offline web app, open `/zone_plans.html`, check that the index separates zones
-from dungeons, and open a detail page to verify the numbered pickup, objective,
-and turn-in breakdown and best-found (not proven optimal) label. Hover an
-overlapping map marker and confirm its tooltip lists every action shown at that
-location. The static page should load its plan and map JSON without calling the
-planner API.
+offline web app, open `/zone_plans.html`, check that the combined area list is
+sorted by median quest level, labels areas as Zone, Hub, or Dungeon, and shows
+the median in each zone card. Areas without a zone median, including dungeons,
+should follow the median-ranked zones. Open a detail page to verify the
+numbered pickup, objective, and turn-in breakdown and best-found (not proven
+optimal) label. Hover an overlapping map marker and confirm its tooltip lists
+every action shown at that location. The static page should load its plan and
+map JSON without calling the planner API.
 While `offline\build_zone_plans.ps1` is running, open
 `/zone_plan_progress.html` and verify that area search times and recent
 improvement costs update from `/api/zone-plan-progress`; the heartbeat should

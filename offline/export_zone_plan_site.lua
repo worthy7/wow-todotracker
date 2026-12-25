@@ -5,8 +5,10 @@ local zonePlanData = dofile(offlineDir .. "\\zone_plan_data.lua")
 local jsonOutput = dofile(offlineDir .. "\\json_output.lua")
 
 local profilesPath = assert(arg[1], "Zone-plan profile Lua path is required.")
-local plansPath = assert(arg[2], "Zone-plan JSON output path is required.")
-local geometryPath = assert(arg[3], "World-geometry JSON output path is required.")
+local zoneQuestLevelDataPath =
+  assert(arg[2], "Zone quest-level data Lua path is required.")
+local plansPath = assert(arg[3], "Zone-plan JSON output path is required.")
+local geometryPath = assert(arg[4], "World-geometry JSON output path is required.")
 
 local function writeJson(path, value)
   local output, openError = io.open(path, "wb")
@@ -16,7 +18,7 @@ local function writeJson(path, value)
   output:close()
 end
 
-local plans = zonePlanData.Load(profilesPath)
+local plans = zonePlanData.Load(profilesPath, zoneQuestLevelDataPath)
 local maps = service.NewRuntime():get_world_geometry()
 if type(maps) ~= "table" then
   error("World map geometry is unavailable.", 0)
