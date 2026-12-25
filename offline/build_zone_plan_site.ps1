@@ -10,7 +10,7 @@ if (!(Test-Path -LiteralPath $profilesPath)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-  $OutputDirectory = Join-Path $repositoryRoot "site"
+  $OutputDirectory = Join-Path $repositoryRoot "docs"
 } else {
   $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 }

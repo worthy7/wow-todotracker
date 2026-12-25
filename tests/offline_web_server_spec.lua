@@ -15,14 +15,14 @@ return function(Harness)
     }
     local progressPath = ADDON_DIR .. "\\offline\\zone_plan_progress.json"
     local staticDataBodies = {
-      [ADDON_DIR .. "\\site\\data\\zone-plans.json"] =
+      [ADDON_DIR .. "\\docs\\data\\zone-plans.json"] =
         '{"schemaVersion":1,"profile":"independent-zone-plan-v3",'
         .. '"assumptions":{"optimality":"Best incumbent; optimality not proven.",'
         .. '"dungeonLocations":"Dungeon coordinates are entrance proxies."},'
         .. '"zones":[{"id":"map:13","areaType":"zone","name":"Durotar",'
         .. '"steps":[{"rank":1,"actionKind":"pickup","questID":100,'
         .. '"questTitle":"Break Their Will","point":{"c":1,"x":123,"y":456}}]}]}',
-      [ADDON_DIR .. "\\site\\data\\world-geometry.json"] =
+      [ADDON_DIR .. "\\docs\\data\\world-geometry.json"] =
         '{"schemaVersion":1,"status":"ready","maps":[]}',
     }
     local progressBody = '{"status":"RUNNING","zones":{},'

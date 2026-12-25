@@ -470,13 +470,15 @@ powershell -ExecutionPolicy Bypass -File offline\build_zone_plan_site.ps1
 
 This command does not run the optimizer. It reads the published
 `game\ZonePlanProfiles.lua` bundle, exports the reduced plan data and
-character-independent world geometry, and writes `site\index.html`,
-`site\zone_plans.html`, `site\route_map.js`, and `site\data\*.json`. Geometry
+character-independent world geometry, and writes `docs\index.html`,
+`docs\zone_plans.html`, `docs\route_map.js`, and `docs\data\*.json`. Geometry
 export uses the locally installed QuestieDB and MapWise catalogs; the resulting
 site contains only plan results, map geometry, and viewer assets—not saved
-states, solver progress, or route-job files. Commit the generated `site`
-directory to publish it. The GitHub Pages workflow deploys only that directory
-and does not need QuestieDB, MapWise, Lua, or an optimizer run.
+states, solver progress, or route-job files. Commit the generated `docs`
+directory and configure GitHub Pages to publish from the `main` branch's
+`/docs` folder. This branch-based publishing requires no repository deployment
+workflow and does not need QuestieDB, MapWise, Lua, or an optimizer run on
+GitHub.
 
 Open `/zone_plan_progress.html` from the local web app to watch a running
 builder. Its progress feed is intentionally not included in the static site.

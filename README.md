@@ -12,8 +12,9 @@ in-game task list and route.
 The viewer presents generated, character-independent route orders for
 individual zones and dungeons, with ordered actions and maps. These are
 best-found area plans—not a character-specific schedule or a guaranteed
-optimal route. GitHub Pages must be enabled for this repository and its
-deployment workflow must complete before the link is available.
+optimal route. To publish it without a repository workflow, configure GitHub
+Pages in the repository settings to deploy from the `main` branch's `/docs`
+folder. The link becomes available after Pages publishes the branch.
 
 To rebuild the static site from the existing generated profiles:
 
@@ -21,7 +22,7 @@ To rebuild the static site from the existing generated profiles:
 powershell -ExecutionPolicy Bypass -File offline\build_zone_plan_site.ps1
 ```
 
-This exports the plans and world-map geometry to `site/`; it does not run the
+This exports the plans and world-map geometry to `docs/`; it does not run the
 optimizer. To regenerate the plans themselves, see
 [offline/README.md](offline/README.md).
 
@@ -66,7 +67,7 @@ see the documentation below.
 | `WoW/` | Live WoW client adapter and FakeWoW client |
 | `Taxi/` | Flight-path knowledge and taxi integration |
 | `offline/` | Planner service, local web tools, and data exporters |
-| `site/` | Generated static Zone Plans website |
+| `docs/` | Generated static Zone Plans website for GitHub Pages |
 | `tests/` | Lua regression and integration tests |
 
 ## Project documentation

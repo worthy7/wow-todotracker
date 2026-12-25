@@ -17,7 +17,7 @@ local ZONE_PLANS_PATH = offlineDir .. "\\zone_plans.html"
 local ZONE_PLAN_PROGRESS_PAGE_PATH =
   offlineDir .. "\\zone_plan_progress.html"
 local ZONE_PLAN_PROGRESS_PATH = offlineDir .. "\\zone_plan_progress.json"
-local SITE_DATA_DIR = repositoryRoot .. "\\site\\data"
+local SITE_DATA_DIR = repositoryRoot .. "\\docs\\data"
 local QUEST_ROUTE_JOB_PATH = offlineDir .. "\\quest_route_job.json"
 local HUMAN_STARTER_ROUTE_JOB_PATH =
   offlineDir .. "\\human_starter_1_5_job.json"
