@@ -4,3 +4,7 @@ offline/quest_route.stop
 offline/ortools_rolling_route_job.json
 offline/ortools_rolling_route_job.json.tmp
 offline/ortools_rolling_route_job.json.stop
+offline/zone_plan_incumbents.json
+offline/zone_plan_incumbents.json.tmp
+offline/zone_plan_progress.json
+offline/zone_plan_progress.json.tmp

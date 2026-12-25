@@ -36,9 +36,9 @@ function Selection.Select(rows, options)
     elseif type(quest) == "table" and type(quest.id) == "number"
       and (quest.complete == false or quest.complete == true)
       and not seenQuestIDs[quest.id]
-      and (includeQuestLogRegardless or not (type(options.questBlacklist) == "table"
+      and not (type(options.questBlacklist) == "table"
         and (options.questBlacklist[quest.id] ~= nil
-          or options.questBlacklist[tostring(quest.id)] ~= nil))) then
+          or options.questBlacklist[tostring(quest.id)] ~= nil)) then
       seenQuestIDs[quest.id] = true
       local isPvP
       if type(options.pvpStatus) == "function" then

@@ -365,11 +365,21 @@ loadChunk(ADDON_DIR .. "\\core\\GoalQuestDiscovery.lua", "ToDoTracker", ToDo,
 loadChunk(ADDON_DIR .. "\\WoW\\CharacterSnapshot.lua", "ToDoTracker", ToDo,
   ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\core\\RouteSettings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\PlannerTaskListControls.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerWindows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\Taxi\\FlightPathKnowledge.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\QuestItemKeep.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\TaskListEstimates.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\TaskListOrdering.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\RouteTaskPresentation.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\RouteBuildRunner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\FlowUpPlanner.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\PlannerBindings.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\TaskExplorerRecipes.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\ZoneQuestLevelData.lua", "ToDoTracker", ToDo,
+  ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\TaskExplorerPlannerRows.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
+loadChunk(ADDON_DIR .. "\\game\\TaskExplorerFlight.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 loadChunk(ADDON_DIR .. "\\game\\TaskExplorer.lua", "ToDoTracker", ToDo, ToDo.Ports.Environment())
 local testStates = dofile(TESTS_DIR .. "\\test_state_fixtures.lua")(ToDo, fixtures)
 ToDo.RealQuestFixture = {

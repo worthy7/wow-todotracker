@@ -877,6 +877,106 @@ and budget-limited incumbent quality is not a general guarantee.
 The four raw JSONL records were appended to
 [`benchmark_search_heuristics_history.jsonl`](./benchmark_search_heuristics_history.jsonl).
 
+## 2026-12-18 Zone-plan BnB pickup-first action ordering A-B-B-A
+
+Ran approximately 02:43–02:56 JST on base revision
+`b3da71e2a692d0671419cc1d1d5906b2cdd5ce95`; the worktree was dirty (65
+changed/untracked paths). The experiment freezes one catalog export and
+compares the old travel-first BnB candidate ordering with the new
+pickup/objective/turn-in priority, plus CP-SAT and RoutingModel. The changed
+worktree is not a committed revision.
+
+The shared catalog was exported once with:
+
+```powershell
+$catalogPath = Join-Path $env:TEMP "tdt-pickup-phase-catalog-20261218.json"
+lua offline\dump_route_data.lua $catalogPath 1 60 true false true
+```
+
+It contained 13,145 tasks, three maps, and 3,676 travel paths. The selected
+areas were Blasted Lands (`map:1419`, 123 actions: 25 pickups, 71 objectives,
+27 turn-ins) and Searing Gorge (`map:1427`, 140 actions: 32 pickups, 82
+objectives, 26 turn-ins). All runs used the same exported input, selected
+locations, prerequisite model, free-start/open-end walking objective, 30
+seconds per solver, one zone at a time, and no saved checkpoint or prior
+profile. The direct Python harness called
+`build_zone_profiles(data, seconds_per_zone=30.0, parallel_zones=1,
+only_area=area, solver_mode=solver)` to avoid writing the live progress file
+or in-game profile bundle.
+
+For the repeated BnB comparison, each area ran baseline, prioritized,
+prioritized, baseline. The baseline adapter omitted `action_kinds`, exactly
+preserving the pre-change travel-first ordering; prioritized runs supplied the
+action kinds from the frozen zone actions. The baseline repeated the initial
+pre-change sample. Raw reports were temporarily saved to
+`%TEMP%\tdt-pickup-phase-baseline-20261218.json` and
+`%TEMP%\tdt-pickup-phase-abba-20261218.json`; the shared input is
+`%TEMP%\tdt-pickup-phase-catalog-20261218.json`. These temporary files were
+removed after this summary was recorded.
+
+| Zone | Actions | BnB travel-first (both A runs) | BnB phase-priority (both B runs) | Change | RoutingModel | CP-SAT |
+|---|---:|---:|---:|---:|---:|---:|
+| Blasted Lands | 123 | 2,126.202 s; `FEASIBLE`; bound 264.001 s | 2,200.545 s; `FEASIBLE`; 0 improvements | +74.343 s (+3.5%) | 1,710.082 s; `ROUTING_SUCCESS` | `UNKNOWN`; no feasible incumbent |
+| Searing Gorge | 140 | 3,756.870 s; `FEASIBLE`; bound 408.771 s | 4,046.720 s; `FEASIBLE`; 0 improvements | +289.851 s (+7.7%) | 3,252.272 s; `ROUTING_SUCCESS` | `UNKNOWN`; no feasible incumbent |
+
+Every BnB run hit its 30-second budget without proving optimality. Each
+travel-first run found seven improvements in Blasted Lands and 38 in Searing
+Gorge; neither phase-priority run improved the greedy seed. The two
+travel-first repetitions returned the same costs in both zones. RoutingModel
+was 416.120 s below travel-first BnB in Blasted Lands and 504.598 s below it
+in Searing Gorge. RoutingModel has no comparable optimality bound here. The
+CP-SAT implementation used one worker with random seed 1; `UNKNOWN` means it
+found no feasible solver incumbent before the limit, so its reported fallback
+cost is the greedy seed, not a CP-SAT solution.
+
+The results do not support strict phase-first candidate ordering as a useful
+30-second BnB heuristic on these zones. With 25 and 32 pickup actions, the
+depth-first search spends early branches permuting ready pickups before it
+considers objectives, and the measured incumbent quality regressed in both
+zones. This is only a bounded-search result: BnB remains complete and can still
+prove the same optimum if allowed to finish, but these runs provide no evidence
+that strict phase priority speeds that proof. A pickup-first seed or a weaker
+phase bias would be a different experiment, not evidence from this A-B-B-A.
+
+## 2026-12-18 to 2026-12-19 all-zone RoutingModel run (complete)
+
+Launched around 03:05 JST on base revision
+`b3da71e2a692d0671419cc1d1d5906b2cdd5ce95`; the worktree remained dirty.
+Progress recorded the run from 03:13 JST on Dec 18 to 15:15 JST on Dec 19
+(about 36 hours). The goal was to refresh all 52 outdoor-map and 35 dungeon
+profiles with RoutingModel, starting from the existing checkpoint's best
+saved routes.
+
+The first attempt stopped during preflight: the installed QuestieDB export
+listed quest 8254 as its own `nextQuestInChain` predecessor, creating cycles in
+Stormwind City and Ironforge. `offline/world_catalog.lua` now omits that
+self-edge. The focused world-catalog regression passed, and a fresh export
+preflighted all 87 areas without errors. The source fixture and live export
+both confirmed that a quest cannot be its own predecessor.
+
+The active command is:
+
+```powershell
+& .\offline\build_zone_plans.ps1 -Solver routing -ParallelZones 10 -SecondsPerZone 21600
+```
+
+Each zone has a six-hour search limit; ten independent zones run concurrently
+on the machine's 12 logical processors, leaving two logical processors
+unallocated. If every zone uses its full limit, one pass is bounded at roughly
+52 hours, excluding catalog setup and short jobs that finish early. The
+builder reuses `offline\zone_plan_incumbents.json` and publishes updated
+incumbents to `game\ZonePlanProfiles.lua` and `offline\zone_plan_progress.json`.
+
+The run finished with all 87 profiles populated: 52 maps, 35 dungeons, and
+15,470 route steps. All profiles report `OR-Tools RoutingModel` and
+`BEST_FOUND`; none proves optimality. RoutingModel recorded 12,046 incumbent
+improvements across 51 profiles. The sum of per-profile estimated walking
+costs improved by 94,912.3 seconds (about 26.4 hours) from the starting saved
+routes; this is an aggregate objective delta, not actual player travel time.
+The run used about 1,144,575 solver-seconds (318 solver-hours) over roughly
+36 hours wall time. The generated Lua bundle was loaded and checked: all
+87 profiles and their action-rank mappings were valid.
+
 ## 2026-12-02 Deadmines first-solution baseline
 
 Ran during the 11:31–11:42 JST session on base revision

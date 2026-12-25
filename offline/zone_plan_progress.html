@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zone Plan Builder Progress</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px/1.45 "Segoe UI", sans-serif;
+      background: #10151b;
+      color: #e6edf3;
+    }
+    body { margin: 0 auto; max-width: 1440px; padding: 24px; }
+    h1, h2, h3 { line-height: 1.2; }
+    h1 { margin: 6px 0; }
+    h2 { margin-top: 0; }
+    a { color: #9ecbff; }
+    p { color: #b7c3cf; }
+    section {
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      margin: 16px 0;
+      padding: 16px;
+    }
+    .page-nav { display: flex; flex-wrap: wrap; gap: 18px; }
+    .muted, .status { color: #b7c3cf; }
+    .status { margin: 14px 0; }
+    .status.error { color: #ff9a9a; }
+    .status.stale { color: #e6b450; }
+    .summary-grid {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      margin: 16px 0;
+    }
+    .summary-card, .progress-zone, .progress-event {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .summary-card span { color: #b7c3cf; display: block; }
+    .summary-card strong { display: block; font-size: 1.15rem; margin-top: 3px; }
+    .progress-columns {
+      display: grid;
+      gap: 18px;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    }
+    .progress-zone-list, .progress-events {
+      display: grid;
+      gap: 8px;
+      list-style: none;
+      margin: 10px 0 0;
+      max-height: 65vh;
+      overflow: auto;
+      padding: 0;
+    }
+    .progress-zone-heading {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: space-between;
+    }
+    .progress-zone p, .progress-event p { margin: 6px 0 0; }
+    .progress-zone-meta, .progress-event time {
+      color: #aab8c5;
+      font-size: .9rem;
+    }
+    .progress-tag {
+      border: 1px solid #536474;
+      border-radius: 999px;
+      color: #c9d6e2;
+      font-size: .82rem;
+      padding: 2px 8px;
+    }
+    .progress-tag.active { border-color: #e6b450; color: #f0d99f; }
+    .progress-tag.proven { border-color: #67b878; color: #a6e5b3; }
+    @media (max-width: 620px) { body { padding: 12px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <nav class="page-nav" aria-label="Local planner pages">
+      <a href="/">Scenario Explorer</a>
+      <a href="/zone_plans.html">Static zone plans</a>
+    </nav>
+    <h1>Zone Plan Builder Progress</h1>
+    <p class="muted">Local-only status from the active zone-plan builder. This is separate from the published route results.</p>
+    <p id="progress-status" class="status" role="status" aria-live="polite">Waiting for the progress feed...</p>
+    <div id="progress-summary" class="summary-grid"></div>
+  </header>
+  <main class="progress-columns">
+    <section aria-labelledby="areas-heading">
+      <h2 id="areas-heading">Area searches</h2>
+      <ul id="progress-zones" class="progress-zone-list"></ul>
+    </section>
+    <section aria-labelledby="events-heading">
+      <h2 id="events-heading">Recent solver events</h2>
+      <ol id="progress-events" class="progress-events"></ol>
+    </section>
+  </main>
+  <script>
+    const progressStatus = document.getElementById("progress-status");
+    const progressSummary = document.getElementById("progress-summary");
+    const progressZones = document.getElementById("progress-zones");
+    const progressEvents = document.getElementById("progress-events");
+    const numberFormat = new Intl.NumberFormat();
+    let progressReceivedAt = 0;
+    let progressRequestInFlight = false;
+
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function formatDuration(seconds) {
+      if (!Number.isFinite(seconds)) return "Not available";
+      const total = Math.max(0, Math.round(seconds));
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const remainingSeconds = total % 60;
+      if (hours) return `${hours}h ${minutes}m`;
+      if (minutes) return `${minutes}m ${remainingSeconds}s`;
+      return `${remainingSeconds}s`;
+    }
+
+    function formatSeconds(seconds) {
+      return Number.isFinite(seconds) ? `${seconds.toFixed(1)}s` : "Not available";
+    }
+
+    function metric(label, value) {
+      const card = element("div", undefined, "summary-card");
+      card.append(element("span", label), element("strong", value));
+      return card;
+    }
+
+    function formatEvent(event) {
+      if (event.type === "run-started") {
+        const mode = event.solverMode ? ` using ${event.solverMode}` : "";
+        return `Run started${mode} with ${event.parallelZones} concurrent area searches.`;
+      }
+      if (event.type === "zone-started") {
+        return `${event.areaName}: searching ${numberFormat.format(event.actionCount)} actions.`;
+      }
+      if (event.type === "improvement") {
+        const solver = event.solverName ? `${event.solverName} ` : "";
+        let text = `${event.areaName}: ${solver}improvement #${event.improvementNumber} after `
+          + `${formatDuration(event.solverElapsedSeconds)} solver time `
+          + `(+${formatDuration(event.delaySincePreviousSeconds)} since prior), `
+          + `${formatSeconds(event.previousWalkingSeconds)} → `
+          + `${formatSeconds(event.walkingSeconds)} walking`;
+        if (Number.isFinite(event.walkingSecondsSaved)) {
+          text += ` (saved ${formatSeconds(event.walkingSecondsSaved)})`;
+        }
+        if (Number.isFinite(event.bestBoundSeconds)) {
+          text += `; bound ${formatSeconds(event.bestBoundSeconds)}, `
+            + `gap ${formatSeconds(event.gapSeconds)}`;
+        }
+        return `${text}.`;
+      }
+      if (event.type === "zone-completed") {
+        const solver = event.solverName ? ` by ${event.solverName}` : "";
+        return `${event.areaName}: ${event.optimalityProven ? "proved optimal" : event.status}${solver}`
+          + ` after ${formatDuration(event.solverElapsedSeconds)} solver time.`;
+      }
+      if (event.type === "run-failed") return `Run failed: ${event.error || "unknown error"}`;
+      if (event.type === "run-stopped") return "Run stopped.";
+      if (event.type === "run-finished") {
+        return `Run finished: ${event.provenZones} of ${event.totalZones} areas proven optimal.`;
+      }
+      return `${event.type} · ${event.areaName || ""}`;
+    }
+
+    function render(data) {
+      progressReceivedAt = Date.now();
+      const heartbeatAt = Date.parse(data.heartbeatAt);
+      const heartbeatAge = Number.isFinite(heartbeatAt)
+        ? Math.max(0, (Date.now() - heartbeatAt) / 1000)
+        : null;
+      const stale = data.status === "RUNNING" && heartbeatAge !== null && heartbeatAge > 10;
+      const statusText = stale
+        ? `RUNNING · progress feed stale (${formatDuration(heartbeatAge)} since heartbeat)`
+        : `${data.status} · heartbeat ${heartbeatAge === null ? "unknown" : `${formatDuration(heartbeatAge)} ago`}`;
+      progressStatus.textContent = `${statusText} · elapsed ${formatDuration(data.elapsedSeconds)}`;
+      progressStatus.className = stale ? "status stale" : "status";
+
+      const areas = Object.values(data.zones);
+      const improvements = areas.reduce(
+        (sum, zone) => sum + (zone.improvementsThisRun || 0), 0
+      );
+      progressSummary.replaceChildren(
+        metric("Areas proven optimal", `${numberFormat.format(data.provenZones)} / ${numberFormat.format(data.totalZones)}`),
+        metric("Currently searching", numberFormat.format(data.activeZones)),
+        metric("Improvements this run", numberFormat.format(improvements)),
+        metric("Parallel searches", numberFormat.format(data.parallelZones)),
+      );
+
+      areas.sort((left, right) => {
+        const priority = zone => zone.status === "SEARCHING" ? 0
+          : zone.optimalityProven ? 2 : 1;
+        return priority(left) - priority(right) || left.name.localeCompare(right.name);
+      });
+      progressZones.replaceChildren();
+      for (const zone of areas) {
+        const row = element("li", undefined, "progress-zone");
+        const heading = element("div", undefined, "progress-zone-heading");
+        const tagClass = zone.status === "SEARCHING" ? "progress-tag active"
+          : zone.optimalityProven ? "progress-tag proven" : "progress-tag";
+        heading.append(element("strong", zone.name), element("span", zone.status, tagClass));
+        row.append(heading);
+        const elapsed = zone.elapsedSeconds
+          + (zone.status === "SEARCHING"
+            ? Math.max(0, (Date.now() - progressReceivedAt) / 1000)
+            : 0);
+        row.append(element(
+          "p",
+          `${numberFormat.format(zone.actionCount)} actions · `
+            + `${zone.status === "SEARCHING" ? "searching for" : "searched"} `
+            + `${formatDuration(elapsed)} this run`,
+          "progress-zone-meta",
+        ));
+        if (Number.isFinite(zone.bestWalkingSeconds)) {
+          let route = `Best walking ${formatSeconds(zone.bestWalkingSeconds)}`;
+          if (zone.bestSolver) route += ` · ${zone.bestSolver}`;
+          if (Number.isFinite(zone.bestBoundSeconds)) {
+            route += ` · bound ${formatSeconds(zone.bestBoundSeconds)}`
+              + ` · gap ${formatSeconds(zone.gapSeconds)}`;
+          }
+          row.append(element("p", route, "progress-zone-meta"));
+        }
+        if (zone.status === "SEARCHING" && Number.isFinite(zone.secondsSinceImprovement)) {
+          row.append(element(
+            "p",
+            `Last improvement ${formatDuration(zone.secondsSinceImprovement)} ago`,
+            "progress-zone-meta",
+          ));
+        } else if (zone.previousRunImprovements > 0) {
+          row.append(element(
+            "p",
+            `${numberFormat.format(zone.previousRunImprovements)} improvements in the saved prior run`,
+            "progress-zone-meta",
+          ));
+        }
+        progressZones.append(row);
+      }
+
+      progressEvents.replaceChildren();
+      const recent = [...data.events].reverse().slice(0, 30);
+      for (const event of recent) {
+        const row = element("li", undefined, "progress-event");
+        row.append(element("time", new Date(event.timestamp).toLocaleTimeString()));
+        row.append(element("p", formatEvent(event)));
+        progressEvents.append(row);
+      }
+      if (!recent.length) {
+        progressEvents.append(element("li", "No solver events have been recorded yet.", "muted"));
+      }
+    }
+
+    async function loadProgress() {
+      if (progressRequestInFlight) return;
+      progressRequestInFlight = true;
+      try {
+        const response = await fetch("/api/zone-plan-progress", { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!data.zones || !Array.isArray(data.events)) {
+          throw new Error("The optimizer progress response is incomplete.");
+        }
+        if (data.status === "IDLE") {
+          progressStatus.textContent =
+            `${data.message} Start offline\\build_zone_plans.ps1 to publish one.`;
+          progressStatus.className = "status";
+          progressSummary.replaceChildren();
+          progressZones.replaceChildren();
+          progressEvents.replaceChildren();
+          return;
+        }
+        render(data);
+      } catch (error) {
+        progressStatus.textContent = `Could not load optimizer progress: ${error.message}`;
+        progressStatus.className = "status error";
+      } finally {
+        progressRequestInFlight = false;
+      }
+    }
+
+    loadProgress();
+    setInterval(loadProgress, 2500);
+  </script>
+</body>
+</html>

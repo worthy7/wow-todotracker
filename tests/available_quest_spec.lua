@@ -491,7 +491,7 @@ return function(Harness, fixtures, loadAddonChunk)
         "a pre-quest collection task should be completed by bag progress, not quest-log credit")
       local planner = context.api.RoutePlanner
       local travelTime = function(first, second) return planner.Distance(first, second) end
-      local futureRows, futureError = context.ToDo.RouteOrdering.BuildNearestTaskList(
+      local futureRows, futureError = context.ToDo.TaskListOrdering.BuildNearestTaskList(
         plannedStops, planner:Player(), travelTime, "nearest", nil, {
           hideFuture = false,
           hideCompleted = true,
@@ -504,7 +504,7 @@ return function(Harness, fixtures, loadAddonChunk)
       end
       Harness.assertTrue(type(blockedPickup) == "table" and blockedPickup.nearestBlocked,
         "show-Future mode should mark the pickup blocked until collection")
-      local activeRows = context.ToDo.RouteOrdering.BuildNearestTaskList(
+      local activeRows = context.ToDo.TaskListOrdering.BuildNearestTaskList(
         plannedStops, planner:Player(), travelTime, "nearest", nil, {
           hideFuture = true,
           hideCompleted = true,
@@ -514,6 +514,66 @@ return function(Harness, fixtures, loadAddonChunk)
         Harness.assertFalse(row.routeKey == pickup.routeKey,
           "the pickup stays hidden until its pre-quest objective is collected")
       end
+
+      local levelRows, levelError = context.ToDo.TaskListOrdering.BuildNearestTaskList(
+        plannedStops, planner:Player(), travelTime, "level", nil, {
+          hideFuture = false,
+          hideCompleted = true,
+          includeActivityTime = false,
+        })
+      Harness.assertNotNil(levelRows, levelError)
+      local levelPickup
+      for _, row in ipairs(levelRows) do
+        if row.routeKey == pickup.routeKey then levelPickup = row end
+      end
+      Harness.assertTrue(type(levelPickup) == "table"
+        and levelPickup.nearestBlocked == true,
+        "By level must keep the pickup blocked while the pre-quest objective is missing")
+      local committedRows, commitError =
+        context.ToDo.TaskListOrdering.CommitTaskListOrder(levelRows, plannedStops)
+      Harness.assertNotNil(committedRows, commitError)
+      local canonicalPickup
+      for _, row in ipairs(plannedStops) do
+        if row.routeKey == pickup.routeKey then canonicalPickup = row end
+      end
+      Harness.assertNotNil(canonicalPickup)
+      local previousTaskListMode = context.ToDo._taskListMode
+      context.ToDo._taskListMode = true
+      Harness.assertTrue(context.ToDo.Navigation.IsTaskListStepFuture(canonicalPickup),
+        "the blocked pickup must be presented as Future")
+      context.ToDo._taskListMode = previousTaskListMode
+
+      context.player:SetBagCount(itemID, requiredCount)
+      local _, collectedStops = plannedRoute()
+      local collectedRows = context.ToDo.TaskListOrdering.BuildNearestTaskList(
+        collectedStops, planner:Player(), travelTime, "level", nil, {
+          hideFuture = false,
+          hideCompleted = true,
+          includeActivityTime = false,
+        })
+      local collectedPickup
+      for _, row in ipairs(collectedRows or {}) do
+        if row.routeKey == pickup.routeKey then collectedPickup = row end
+      end
+      Harness.assertTrue(type(collectedPickup) == "table"
+        and collectedPickup.nearestBlocked ~= true,
+        "the pickup should unblock after its pre-quest objective is collected")
+      local committedCollectedRows = context.ToDo.TaskListOrdering.CommitTaskListOrder(
+        collectedRows, collectedStops)
+      Harness.assertNotNil(committedCollectedRows)
+      local canonicalCollectedPickup
+      for _, row in ipairs(collectedStops) do
+        if row.routeKey == pickup.routeKey then
+          canonicalCollectedPickup = row
+        end
+      end
+      Harness.assertNotNil(canonicalCollectedPickup)
+      context.ToDo._taskListMode = true
+      Harness.assertFalse(context.ToDo.Navigation.IsTaskListStepFuture(
+        canonicalCollectedPickup),
+        "the pickup should no longer be Future after collection")
+      context.ToDo._taskListMode = previousTaskListMode
+      context.player:SetBagCount(itemID, 0)
 
       itemClass = 12
       route = plannedRoute()
@@ -1226,6 +1286,40 @@ return function(Harness, fixtures, loadAddonChunk)
       Harness.assertEqual("class", potential.excluded[100])
       Harness.assertTrue(available.available[101])
       Harness.assertTrue(potential.potential[101])
+    end,
+  }
+
+  specs[#specs + 1] = {
+    name = "potential catalog eligibility can enforce current required profession skills",
+    callback = function()
+      local ToDo = {}
+      loadAddonChunk("QuestAvailability.lua", ToDo)
+      local provider = ToDo.QuestAvailability.New({
+        GetQuestIDs = function() return { 100 } end,
+        GetQuest = function()
+          return { id = 100, requiredSkill = { 182, 1 } }
+        end,
+      })
+      local state = {
+        level = 10,
+        activeQuests = {},
+        completedQuests = {},
+        professions = {},
+      }
+
+      Harness.assertTrue(provider:EvaluatePotential(state).potential[100],
+        "general future-quest discovery may retain learnable skill gates")
+      local currentEligibility = provider:EvaluatePotential(state, {
+        enforceRequiredSkill = true,
+      })
+      Harness.assertFalse(currentEligibility.potential[100])
+      Harness.assertEqual("required_skill", currentEligibility.excluded[100])
+
+      state.professions[182] = { skillLine = 182, skill = 1 }
+      currentEligibility = provider:EvaluatePotential(state, {
+        enforceRequiredSkill = true,
+      })
+      Harness.assertTrue(currentEligibility.potential[100])
     end,
   }
 

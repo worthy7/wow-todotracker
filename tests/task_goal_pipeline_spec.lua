@@ -92,6 +92,15 @@ return function(Harness, ToDo, loadAddonChunk)
     Harness.assertEqual(702, selected[1].questID)
   end)
 
+  Harness.test("Quest goal filtering omits blacklisted goals without source filters", function()
+    local selected = ToDo.TaskGoalCatalog.FilterQuestGoals({
+      { questID = 703, blacklisted = true },
+      { questID = 704 },
+    }, {})
+    Harness.assertEqual(1, #selected)
+    Harness.assertEqual(704, selected[1].questID)
+  end)
+
   Harness.test("Elite quest classification uses Questie tag metadata", function()
     local oldQuestieDB = ToDo.Ports.Get("questieDB")
     local oldQuestie = ToDo.Ports.Get("questie")

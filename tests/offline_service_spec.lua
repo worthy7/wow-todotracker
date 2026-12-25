@@ -281,8 +281,10 @@ return function(Harness, sharedRuntime)
       } } },
     }
     local catalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(addon, mapwise)
+    quests[1].nextQuestInChain = 1
     local result = catalog(5, 5, false)
     Harness.assertEqual(4, #result.tasks)
+    Harness.assertEqual(0, #result.questPrerequisites["1"].chainPredecessors)
     Harness.assertEqual(40, result.questLogCapacity)
     Harness.assertEqual("pickup", result.tasks[1].actionKey)
     Harness.assertEqual("turnin", result.tasks[2].actionKey)
@@ -966,6 +968,17 @@ return function(Harness, sharedRuntime)
         "the selected character snapshot reaches the world catalog")
       local eligible = {}
       for _, questID in ipairs(result.eligibleQuestIDs) do eligible[questID] = true end
+      local hasHerbalismQuest = false
+      for _, task in ipairs(result.tasks or {}) do
+        if tonumber(task.questID) == 97968 then
+          hasHerbalismQuest = true
+          break
+        end
+      end
+      Harness.assertTrue(hasHerbalismQuest,
+        "the catalog fixture includes Camping 101: Herbalism")
+      Harness.assertFalse(eligible[97968] == true,
+        "world hints exclude quests requiring an unlearned profession")
       Harness.assertTrue(eligible[1498] ~= true,
         "shared character availability excludes Path of Defense for an Alliance Paladin")
       Harness.assertTrue(#result.tasks > 0,

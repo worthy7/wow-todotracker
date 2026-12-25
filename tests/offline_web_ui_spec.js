@@ -1123,7 +1123,7 @@ function zoneGuideEligibilityFilterRegression() {
     `JSON.stringify(zoneGuideCatalogRows(${JSON.stringify(withoutProjection)}, {}))`
   ), /character-specific quest eligibility/,
   "missing eligibility data must fail clearly instead of exposing every catalog hint");
-  console.log("PASS zone guide uses shared quest-availability projection");
+  console.log("PASS zone guide filters quest availability");
 }
 
 function zoneGuideStarterFactionRegression() {

@@ -250,6 +250,15 @@ local function professionSkill(state, skillID)
   end
 end
 
+local function requiredSkillUnavailable(state, quest)
+  local requiredSkill = type(quest) == "table" and quest.requiredSkill
+  if type(requiredSkill) ~= "table" then return false end
+  local skillID, value = tonumber(requiredSkill[1]), tonumber(requiredSkill[2])
+  if not skillID or not value then return false end
+  local currentSkill = professionSkill(state, skillID)
+  return not currentSkill or currentSkill < value
+end
+
 local function chainPredecessors(provider)
   if provider.chainPredecessors then return provider.chainPredecessors end
   local byQuest, seen = {}, {}
@@ -381,14 +390,7 @@ local function eligible(provider, state, quest, options)
     if requiredSpell < 0 and knows then return false, "forbidden_spell" end
   end
 
-  local requiredSkill = quest.requiredSkill
-  if type(requiredSkill) == "table" then
-    local skillID, value = tonumber(requiredSkill[1]), tonumber(requiredSkill[2])
-    if skillID and value then
-      local currentSkill = professionSkill(state, skillID)
-      if not currentSkill or currentSkill < value then return false, "required_skill" end
-    end
-  end
+  if requiredSkillUnavailable(state, quest) then return false, "required_skill" end
 
   local minimumRep = quest.requiredMinRep
   if type(minimumRep) == "table" then
@@ -700,6 +702,8 @@ end
 
 function QuestAvailability:EvaluatePotential(state, options)
   if type(state) ~= "table" then error("projected player state must be a table", 2) end
+  local enforceRequiredSkill = type(options) == "table"
+    and options.enforceRequiredSkill == true
   local rawIDs = self:GetQuestIDs()
   local ids, seen = {}, {}
   for _, rawID in ipairs(rawIDs) do
@@ -745,6 +749,9 @@ function QuestAvailability:EvaluatePotential(state, options)
       reason = "incomplete_pickup"
     else
       allowed, reason = identityAllowed(self, state, quest, true)
+      if allowed and enforceRequiredSkill and requiredSkillUnavailable(state, quest) then
+        allowed, reason = false, "required_skill"
+      end
     end
     if allowed then
       result.potential[questID] = true

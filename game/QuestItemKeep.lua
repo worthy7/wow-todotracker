@@ -14,7 +14,7 @@ local function itemIDFromLink(itemLink)
 end
 
 -- Returns { [itemID] = { { questID, title, future, required }, ... } }.
-function Keep.BuildIndex(snapshot, getQuestTaskData, yieldWork)
+function Keep.BuildIndex(snapshot, getQuestTaskData, yieldWork, isQuestBlacklisted)
   local index = {}
   local function continueWork()
     return type(yieldWork) ~= "function" or yieldWork() ~= false
@@ -37,6 +37,9 @@ function Keep.BuildIndex(snapshot, getQuestTaskData, yieldWork)
   local function noteQuest(task)
     local questID = tonumber(task.plannedForAvailableQuestID or task.questID)
     if not questID then return end
+    if type(isQuestBlacklisted) == "function" and isQuestBlacklisted(questID) == true then
+      return
+    end
     local quest = quests[questID]
     if not quest then
       quest = { questID = questID, future = true }

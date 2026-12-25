@@ -154,6 +154,18 @@ local function starterCategories(record, questID)
   return categories, unknown
 end
 
+local function isBlacklistedQuest(questID)
+  local availableQuest = ToDo.AvailableQuest
+  return type(availableQuest) == "table"
+    and type(availableQuest.IsBlacklisted) == "function"
+    and availableQuest.IsBlacklisted(questID) == true
+end
+
+local function isBlacklistedGoal(goal, questID)
+  if type(goal) ~= "table" then return false end
+  return goal.blacklisted == true or isBlacklistedQuest(questID)
+end
+
 function Catalog.DiscoverQuestGoals(provider, playerState)
   if type(provider) ~= "table" or type(provider.EvaluatePotential) ~= "function" then
     return nil, "Quest availability provider is unavailable."
@@ -169,7 +181,7 @@ function Catalog.DiscoverQuestGoals(provider, playerState)
   local goals = {}
   for _, rawQuestID in ipairs(evaluation.questIDs or {}) do
     local questID = tonumber(rawQuestID)
-    if questID then
+    if questID and not isBlacklistedQuest(questID) then
       local record = evaluation.records and evaluation.records[questID]
       goals[#goals + 1] = {
         id = questID,
@@ -178,9 +190,6 @@ function Catalog.DiscoverQuestGoals(provider, playerState)
         record = record,
         active = hasID(playerState.activeQuests, questID),
         turnIn = hasID(playerState.questReadyToTurnIn, questID),
-        blacklisted = type(ToDo.AvailableQuest) == "table"
-          and type(ToDo.AvailableQuest.IsBlacklisted) == "function"
-          and ToDo.AvailableQuest.IsBlacklisted(questID) == true or false,
       }
     end
   end
@@ -335,7 +344,17 @@ end
 function Catalog.FilterQuestGoals(goals, filters, maximumQuestLevel)
   if type(goals) ~= "table" then return nil, "Quest goals must be a table." end
   local applySourceFilters = hasQuestFilters(filters)
-  if not applySourceFilters and not maximumQuestLevel then return goals, {} end
+  if not applySourceFilters and not maximumQuestLevel then
+    local selected = {}
+    for _, goal in ipairs(goals) do
+      local questID = type(goal) == "table"
+        and tonumber(goal.questID or goal.id)
+      if not isBlacklistedGoal(goal, questID) then
+        selected[#selected + 1] = goal
+      end
+    end
+    return selected, {}
+  end
 
   local selected, metadata = {}, {
     unclassifiedDungeons = 0,
@@ -348,17 +367,19 @@ function Catalog.FilterQuestGoals(goals, filters, maximumQuestLevel)
     if type(goal) == "table" then
       local questID = tonumber(goal.questID or goal.id)
       local record = goal.record
-      if questID then
-        local eliteStatus = Catalog.IsEliteQuest(questID, database)
-        if type(eliteStatus) == "boolean" then
-          goal.isEliteQuest = eliteStatus
+      if not isBlacklistedGoal(goal, questID) then
+        if questID then
+          local eliteStatus = Catalog.IsEliteQuest(questID, database)
+          if type(eliteStatus) == "boolean" then
+            goal.isEliteQuest = eliteStatus
+          end
         end
-      end
-      local level = type(record) == "table" and (record.questLevel or record.level)
-      if (not maximumQuestLevel
-          or ToDo.RouteConstraints.WithinPlanningWindow(level, maximumQuestLevel) ~= false)
-        and (not applySourceFilters or goalAllowed(goal, filters, database, metadata)) then
-        selected[#selected + 1] = goal
+        local level = type(record) == "table" and (record.questLevel or record.level)
+        if (not maximumQuestLevel
+            or ToDo.RouteConstraints.WithinPlanningWindow(level, maximumQuestLevel) ~= false)
+          and (not applySourceFilters or goalAllowed(goal, filters, database, metadata)) then
+          selected[#selected + 1] = goal
+        end
       end
     end
   end

@@ -632,24 +632,13 @@
       const normalized = points.map(point => ToDoRouteMap.normalized(point, map))
         .filter(Boolean);
       if (!normalized.length) return;
-
-      const westMin = Math.min(...normalized.map(point => point.west));
-      const westMax = Math.max(...normalized.map(point => point.west));
-      const northMin = Math.min(...normalized.map(point => point.north));
-      const northMax = Math.max(...normalized.map(point => point.north));
-      const westSpan = Math.max(0.015, westMax - westMin);
-      const northSpan = Math.max(0.015, northMax - northMin);
       const width = Math.max(1, routeMapCanvas.clientWidth);
       const height = Math.max(1, routeMapCanvas.clientHeight);
-      const mapWidth = Math.max(1,
-        Math.min(width - 20, (height - 20) * map.aspect));
-      const mapHeight = mapWidth / map.aspect;
-      routeMapZoom = Math.min(100, Math.max(1, Math.min(
-        (width - 48) / (mapWidth * westSpan),
-        (height - 48) / (mapHeight * northSpan),
-      )));
-      routeMapPanX = (0.5 - (westMin + westMax) / 2) * mapWidth * routeMapZoom;
-      routeMapPanY = (0.5 - (northMin + northMax) / 2) * mapHeight * routeMapZoom;
+      const fit = ToDoRouteMap.fitNormalized(map, normalized, width, height);
+      if (!fit) return;
+      routeMapZoom = fit.zoom;
+      routeMapPanX = fit.panX;
+      routeMapPanY = fit.panY;
       $("route-map-world").value = continent;
       scheduleRouteMapDraw();
     }

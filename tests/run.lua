@@ -67,6 +67,10 @@ local function loadAddonChunk(fileName, ToDo)
   if fileName == "FlowUpPlanner.lua" and type(ToDo.RouteEventDiagnostics) ~= "table" then
     loadAddonChunk("RouteEventDiagnostics.lua", ToDo)
   end
+  if fileName == "PlannerWindows.lua"
+    and type(ToDo.CreatePlannerTaskListControls) ~= "function" then
+    loadAddonChunk("PlannerTaskListControls.lua", ToDo)
+  end
   if fileName == "FlowUpPlanner.lua" and type(ToDo.TravelTimeModel) ~= "table" then
     loadAddonChunk("TravelTimeModel.lua", ToDo)
   end
@@ -129,9 +133,42 @@ local function loadAddonChunk(fileName, ToDo)
   end
   if fileName == "FlowUpPlanner.lua" then
     loadAddonChunk("RouteSettings.lua", ToDo)
+    loadAddonChunk("PlannerTaskListControls.lua", ToDo)
     loadAddonChunk("PlannerWindows.lua", ToDo)
+    loadAddonChunk("Taxi\\FlightPathKnowledge.lua", ToDo)
     loadAddonChunk("QuestItemKeep.lua", ToDo)
     loadAddonChunk("TaskListEstimates.lua", ToDo)
+    loadAddonChunk("TaskListOrdering.lua", ToDo)
+    loadAddonChunk("RouteTaskPresentation.lua", ToDo)
+    loadAddonChunk("RouteBuildRunner.lua", ToDo)
+    loadAddonChunk("ManualObjectiveMap.lua", ToDo)
+  end
+  if fileName == "TaskExplorer.lua"
+    and type(ToDo.TaskExplorerRecipes) ~= "table" then
+    loadAddonChunk("TaskExplorerRecipes.lua", ToDo)
+  end
+  if fileName == "TaskExplorer.lua"
+    and type(ToDo.TaskListOrdering) ~= "table" then
+    if type(ToDo.TravelTimeModel) ~= "table" then
+      loadAddonChunk("TravelTimeModel.lua", ToDo)
+    end
+    loadAddonChunk("TaskListOrdering.lua", ToDo)
+  end
+  if fileName == "TaskExplorerPlannerRows.lua"
+    and type(ToDo.RouteInputs) ~= "table" then
+    loadAddonChunk("RouteInputs.lua", ToDo)
+  end
+  if fileName == "TaskExplorerPlannerRows.lua"
+    and type(ToDo.ZoneQuestLevelData) ~= "table" then
+    loadAddonChunk("ZoneQuestLevelData.lua", ToDo)
+  end
+  if fileName == "TaskExplorer.lua"
+    and type(ToDo.TaskExplorerPlannerRows) ~= "table" then
+    loadAddonChunk("TaskExplorerPlannerRows.lua", ToDo)
+  end
+  if fileName == "TaskExplorer.lua"
+    and type(ToDo.TaskExplorerFlight) ~= "table" then
+    loadAddonChunk("TaskExplorerFlight.lua", ToDo)
   end
   local path = resolveAddonPath(fileName)
   local chunk, loadError = loadfile(path)
@@ -1061,6 +1098,8 @@ local buildGoalActionComponentsSpecs =
 buildGoalActionComponentsSpecs(Harness, ToDo)
 local buildTaskExplorerSpecs = dofile(TESTS_DIR .. "\\task_explorer_spec.lua")
 buildTaskExplorerSpecs(Harness, fixtures, ToDo, loadAddonChunk)
+local buildMaterialAdvisorSpecs = dofile(TESTS_DIR .. "\\material_advisor_spec.lua")
+buildMaterialAdvisorSpecs(Harness, loadAddonChunk)
 local buildTaskGoalPipelineSpecs = dofile(TESTS_DIR .. "\\task_goal_pipeline_spec.lua")
 buildTaskGoalPipelineSpecs(Harness, ToDo, loadAddonChunk)
 
@@ -1095,6 +1134,10 @@ registerFakeQuestieTestSuite(Harness, fixtures)
 local registerOfflineServiceSpecs =
   dofile(TESTS_DIR .. "\\offline_service_spec.lua")
 registerOfflineServiceSpecs(Harness, plannerRuntime)
+
+local registerZonePlanDataSpecs =
+  dofile(TESTS_DIR .. "\\zone_plan_data_spec.lua")
+registerZonePlanDataSpecs(Harness)
 
 local registerOfflineWebServerSpecs =
   dofile(TESTS_DIR .. "\\offline_web_server_spec.lua")

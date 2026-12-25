@@ -44,22 +44,32 @@ an estimate, not proof that an NPC is present.
 The target macro independently selects nearby actionable NPC and enemy names
 from the loaded tasks, prioritizing the closest candidate as the player moves.
 Available quest starters, hand-ins, and mob objectives can all contribute
-targets; future and completed work is excluded. Clicking a task row does not
+targets; future and completed work is excluded. For mob objectives, it checks
+individual QuestieDB spawn locations for the unfinished objective rather than
+treating Questie's broader tracker-area markers as mob spawns. Objective targets
+are considered independently of route order and prerequisites, but must still
+be present in the loaded task set and within range. Clicking a task row does not
 change macro targeting. The quest icon still opens the quest log.
 
-The enabled Blizzard waypoint, MapWise route, and TomTom arrow follow the first
-visible task in the selected Task List ordering. Rows hidden by Task List
-filters, including craft/reagent rows hidden by **Other options**, are not
-automatic navigation targets; changing those filters updates navigation without
-reordering the task snapshot. Clicking a task pins navigation to it and
-highlights it orange; clicking that pinned task again restores automatic
-top-task tracking and removes the highlight. This manual/automatic mode only
-affects navigation, not macro targeting.
+The enabled Blizzard waypoint and TomTom arrow follow the immediate walking
+target for the first visible task in the selected Task List ordering: its next
+boarding point when transport is needed, otherwise the task location. MapWise
+uses mixed mode to route to the task's actual objective, including available
+transport legs. Rows hidden by Task List filters, including craft/reagent rows
+hidden by **Other options**, are not automatic navigation targets; changing
+those filters updates navigation without reordering the task snapshot. Clicking
+a task pins navigation to it and highlights it orange; clicking that pinned
+task again restores automatic top-task tracking and removes the highlight. This
+manual/automatic mode only affects navigation, not macro targeting.
 
 The secure macro has a 255-byte limit, so not every name will necessarily fit.
 It tries names in order with `/targetexact`, without relying on nameplates.
 Updates are deferred during combat and applied afterward. The existing `tar`
 macro is synchronized if it exists, but is not required for the binding.
+The draggable **Target Macro** HUD shows the exact names currently included in
+the bound macro, in nearest-first order, plus any names omitted by the 255-byte
+limit. Use `/todotracker targethud` to show or hide it; its visibility and
+position are saved.
 
 ## State simulation architecture
 
@@ -68,6 +78,26 @@ shared Lua library in `core/`. `WoW/` holds the live and fake client adapters.
 The game's windows and event bindings live in `game/`. The web runner skips
 those modules and the Task Explorer; it still uses the shared build entry
 point in `game/FlowUpPlanner.lua`. The browser is the current offline front end.
+`game/TaskListOrdering.lua` owns Task List dependency, travel-order, and
+completion-estimate algorithms; `FlowUpPlanner.lua` invokes them while
+orchestrating route builds and updates. `game/RouteTaskPresentation.lua`
+owns task labels, route-header text, and the search-status helper.
+`game/RouteBuildRunner.lua` owns sliced coroutine execution, pause/combat
+handling, and resume scheduling for route builds; `FlowUpPlanner.lua` owns
+route evaluation setup and finalization.
+`game/PlannerTaskListControls.lua` owns the Task List filtering and ordering
+controls used by `game/PlannerWindows.lua`.
+`game/ZonePlanProfiles.lua` contains generated, character-independent route
+orders for each mapped zone; `offline/zone_plan_ortools.py` and
+`offline/build_zone_plans.ps1` build those profiles without a character state.
+`Taxi/FlightPathKnowledge.lua` owns character flight-profile persistence,
+captured taxi snapshots, map-location reconciliation, and flight discovery
+tasks; `FlowUpPlanner.lua` supplies its route/source dependencies.
+`game/TaskExplorerRecipes.lua` owns recipe workflow snapshots and task/row
+projections; `game/TaskExplorerPlannerRows.lua` builds task-tab, Zone Prep,
+exclusion, and abandon-recommendation projections; `game/TaskExplorerFlight.lua`
+owns saved flight-profile projection and continent grouping. These modules
+provide data to `game/TaskExplorer.lua`, which owns the UI.
 
 Task collection combines cached master definitions with fresh character state.
 `core/MasterDataCatalog.lua` retains quest plans; `core/QuestieSources.lua`
@@ -129,37 +159,73 @@ The separate "Time to complete quest chain" ordering extends a quest's
 remaining completion estimate through its linked next quests, including travel
 from each hand-in to the next pickup. It reuses cached per-quest routes and
 refreshes the inter-quest travel legs when the player's position changes.
-The **By level** sort orders tasks lowest-level first, with current travel time
-as the tie-breaker for tasks at the same level; unknown or dynamic levels appear
-last. **Groups > Level** remains a separate display-only choice.
+The **By level** sort orders eligible tasks lowest-level first, with current
+travel time as the tie-breaker for tasks at the same level; required
+prerequisites always appear first, even when that means a higher-level task
+precedes its dependent. Unknown or dynamic levels appear last.
+A pickup waiting on a pre-quest objective is marked **Future** until that
+objective is satisfied.
 Outside Path mode, the Task List groups visible rows by quest for display while
 leaving the ordered task snapshot unchanged. A quest's position follows its
 first pending row in the selected ordering, with its hand-in displayed after
-its other rows. **Groups** optionally adds Zone, Level, and Status headers.
-When those headers are enabled, each quest appears once under the header path
-of its next pending row; its other rows stay with it even when their individual
-zones or statuses differ. Quest rows use their Questie quest level;
-flight-path tasks use the nearest hostile NPC level already resolved for that
-task. Zone groups follow the selected task order when using Nearest or Fastest
-Objective Completion, based on the first pending task in each zone; other
-grouping modes remain alphabetically/numerically ordered. Use the Up/Down
-controls to choose header nesting order. Path mode ignores these display groups
-and continues to show the planner's route order.
-Status groups classify available or future work as Available, unfinished
-accepted objectives as In progress, and satisfied objectives or ready hand-ins
-as Complete.
+its other rows. Optional Zone, Level, and Status grouping controls have been
+removed.
+Quest names in the Task List show their Questie chain position: for example,
+`3/4 · Next: Westfall` or `4/4 · Ends`; a standalone quest shows `1/1`.
+Next-quest zones come from its objective locations and can list multiple zones.
+If those locations are unavailable, the row says `location unknown`.
+With **Zone plan**, the current zone is first and other zones sort by the
+precomputed median quest level, then zone name; areas without median data follow
+known zones. Each section still shows its minimum pending quest level.
+Zone-plan sections are recalculated from visible tasks on every render.
+Within each zone, tasks follow that area's static optimized plan; unmatched
+tasks remain visible after the planned tasks in that zone. Task names show the
+profile action rank (for example, `[#257]`); unmatched tasks show `[unranked]`.
+Zone plan order retains an existing task location or resolves one from its
+candidate points so navigation can use the selected task.
+In Zone plan mode, each zone heading also has a MAP switch. Switches are
+independent, and each map shows that zone's complete static plan, including
+actions that are currently completed, filtered, or unavailable.
 For partially completed quests, enabling **Options > Filter > Task: Completed**
 or **Task: Future** keeps those steps alongside the quest's other steps;
 completed steps do not add time to the remaining-completion estimate.
 
 Choose **Options > Zone Guide** in the Task List to open a separate window.
 The left-side zone list links to every zone section in the guide, and clicking
-a zone scrolls to it. Each zone's counted, collapsible sections show incoming
-quests whose pickup is in another zone, objectives in that zone, and
-unlearned vendor-sold recipes for professions your character has. Local-only
-quests, pickups inside the zone, and hand-ins there are omitted from these task
-sections. Not-ready zones identify the quest pickup and its starter zone in
-plain language rather than exposing internal task keys. Recipe item names are
+a zone scrolls to it. The list shows concise readiness labels; readiness
+reasons, local-only quest counts, and (for ready zones) minimum quest levels
+appear beneath each zone name in the right pane. Each zone's counted,
+collapsible sections show incoming quests whose pickup is in another zone,
+objectives and hand-ins in that zone, and unlearned vendor-sold recipes for
+professions your character has. Local-only pickup/objective tasks and pickups
+inside the zone are omitted; pending hand-ins are listed in a separate section
+at their hand-in location. The zone navigation item and section header still
+show the count of distinct local-only quests represented by pickup, objective,
+or hand-in tasks in that zone; this count does not create sections for zones
+with no other guide entries. The six capital cities are marked as neutral
+**HUB** locations rather than outing-ready destinations. Their local pickups
+and turn-ins have a dedicated section, and outbound quest work is grouped by
+destination.
+The guide's **Recommended next** line uses the loaded Task List tasks and
+current time estimates to suggest one located, actionable stop, excluding
+future and prerequisite-blocked steps. It ranks by estimated travel plus work;
+when the Task List is sorted by **Nearest**, it ranks by travel time only.
+With **Current route plan**, it reports the route's next stop instead.
+Pickup tasks are grouped by giver/location, objectives are grouped by quest,
+and both are shown as compact indented lists rather than large task cards.
+Known quest and task levels appear in each task row's metadata; the zone header
+continues to show the minimum quest level. The minimum uses unfinished quest
+pickups in the zone, single-zone objectives, and hand-ins; quest level is
+preferred, with task level as a fallback. Multi-zone objective alternatives
+remain listed but do not set a zone's level. Recipe and skill tasks do not
+affect quest-zone levels, and zones with no known quest-work level show it as
+unknown rather than defaulting to level 1. Dungeon
+work is grouped under the dungeon's name rather than the outdoor map used for
+its entrance. A dungeon with relevant quest work in the planner snapshot gets a
+zone entry even when that work is local-only; the guide is not an all-dungeons
+catalog. Not-ready zones identify the quest pickup and its starter zone in
+plain language rather than exposing internal task keys.
+Recipe item names are
 matched to captured trade-skill recipe names
 after their prefix (for example, `Plans: `) is removed. Open each profession
 window to let ToDo Tracker capture its recipe catalog before loading or
@@ -184,7 +250,8 @@ stock and price in-game. Bag and bank inventory changes re-resolve these rows
 without reloading unrelated task sources. The
 steps participate in Task List ordering and navigation, but are not added to
 planner actions or goal search; in **Current route plan** ordering they follow
-the generated route. The observed `NEW_RECIPE_LEARNED` event confirms the
+the generated route. When Route has a zone scope selected, only recipe workflow
+steps located in that zone are appended. The observed `NEW_RECIPE_LEARNED` event confirms the
 recipe and saves its knowledge for that character. If no mapped vendor source
 is available, the workflow remains listed without a waypoint; this unknown
 location is not treated as self work or zero travel.
@@ -213,18 +280,33 @@ piece of data is unavailable.
 
 Prerequisite-blocked future quests are labeled **Blocked · prerequisites**.
 
-The zone list's **Ready** or **NOT READY** status still reflects pending
-cross-zone pickups in the loaded planner snapshot. Difficulty averages the
-levels of distinct quests currently available for pickup in each zone; local
-objectives and turn-ins do not contribute. A quest with multiple pickup
-locations in one zone counts once. When an available quest has no usable
-level, or a zone has only vendor reminders, its level defaults to 1. Ready
-zones sort by that average, then not-ready zones, with completed zones at the
-bottom. The guide is a display projection, not extra planner actions.
+For destinations, **Ready** or **NOT READY** describes the current planning
+window, not every quest ever associated with that zone. A red destination has
+an outstanding pickup required by its loaded quest-task chain; catalog-only
+cross-zone suggestions stay informational and do not make a destination red.
+The guide shows the pickup and the destination steps so the current chain is
+clear. Prerequisite-blocked future quest cards remain marked
+**Blocked · prerequisites**, but that alone does not make a destination not
+ready. Multi-zone objective candidates are alternatives and do not set any
+one zone's level or readiness. A pending hand-in alone does not block a zone.
+Tasks above the current planning ceiling are labeled **Later** and do not
+block the current outing; if a zone has only later work, its status is
+**LATER**. Dungeons use the same rule over the loaded in-window dungeon tasks:
+required preparation for the chosen outing blocks entry, while later-level
+quests do not. Completion means all loaded work in the current window is
+complete, not that the zone has no higher-level quests.
+**HUB** cities are neutral staging locations, not destinations, and are not
+included in **Only ready zones**. Ready destinations sort by minimum quest
+level, then blocked destinations, later-only locations, and completed zones.
+The guide is a display projection, not extra planner actions.
 **Options > Filter > Task: Only ready zones** applies the same readiness
-classification to the main Task List, showing tasks that map to a green Zone
-Guide zone and hiding tasks with no matching ready-zone location. It changes
-the displayed rows, not planner task discovery or route ordering.
+classification to the main Task List, showing tasks whose displayed location
+maps to a green Zone Guide zone. A ready alternate candidate does not keep a
+row displayed at a NOT READY location; tasks without a selected point use their
+known candidate locations. It changes the displayed rows, not planner task
+discovery or route ordering. Readiness is derived from the current planner
+snapshot and recalculated when a new snapshot is published after confirmed
+quest events or task-source refreshes; it is not a fixed zone list.
 Zone Prep, Abandon Quests, and Future task projections can still load when the
 player has no routeable world coordinate. Distance estimates and route
 ordering still need a usable origin; in an instance, the addon may use a
@@ -275,6 +357,27 @@ are no longer needed. Unlearned
 recipes are not offered; the objective details note them. Not yet modeled:
 reagents that must themselves be crafted, and faction restrictions on
 crafting stations.
+
+### Blacksmithing Materials window
+
+Open **Materials** from the Task List header or run `/todotracker materials`.
+The window lists stocked items used as reagents in the captured Blacksmithing
+recipe catalog, compares bag stock with the most recent bank snapshot, shows
+the best direct sale value (Auctionator AH estimate after a 5% cut versus the
+client's vendor sell price), and lists profitable crafts from recipes the
+character knows. It does not enumerate every item in the bags or bank. Craft
+gains compare the output's estimated sale value with
+the direct-sale value of the required inputs; they are estimates, not guaranteed
+sales or profit. Craft rows can compete for the same materials.
+
+Enter quantities in **Reserve** to protect the remaining materials shown by
+OneForAll's Skill-Up Helper. Reserves are saved per character but entered
+manually, so this window does not change or recompute OneForAll's plan. Bank
+recommendations stay disabled until a bank snapshot exists; open the bank to
+refresh that snapshot. Open Blacksmithing once to capture its recipe catalog.
+Bag, bank, recipe, item-info, and Auction House close events update the open
+window without rebuilding the route; use **Refresh** to request a fresh estimate
+at any time. The advisor does not craft, buy, or sell items.
 
 Items verified as non-unique that QuestieDB lists as sold by friendly vendors are offered as a
 vendor source, whatever item-source setting is selected, and buying them also
@@ -419,15 +522,15 @@ ToDoTracker Log reports cumulative goal-search timing at yields roughly every
 yield count, and the longest measured slice. Wait time includes pauses and
 combat suspension; these wall-clock measurements are not CPU profiling.
 
-The TomTom arrow, Blizzard waypoint, and optional MapWise route all target
-the place to walk to now: the boarding flight master, boat or zeppelin dock,
-or tram station when the planned travel to the task starts with transport
-(the first leg of `RouteOrdering.TravelPath`), otherwise the task location
-(or a dungeon entrance). No display follows a precomputed path. MapWise's
-path checkpoints are turned off, so while its route is active its waypoint
-marks the same destination. The target is re-evaluated on
-`PLAYER_CONTROL_GAINED` (landing), `ZONE_CHANGED_NEW_AREA`, and
-`PLAYER_ENTERING_WORLD`, and every display is retargeted when it changes.
+The Blizzard waypoint and TomTom arrow target the place to walk to now: the
+next flight master, boat or zeppelin dock, or tram station when the planned
+travel starts with transport (the first leg of `RouteOrdering.TravelPath`),
+otherwise the task location or dungeon entrance. MapWise instead uses mixed
+mode to route to the task's actual objective, so its route can include the
+flight, train, and other transport legs beyond the next boarding point. On
+`PLAYER_CONTROL_GAINED` (for example, after landing),
+`ZONE_CHANGED_NEW_AREA`, and `PLAYER_ENTERING_WORLD`, the walking targets are
+re-evaluated for the next leg while MapWise continues routing to the objective.
 
 With the task list or a route loaded, `/todotravel <questID>` prints the live
 origin, task destination, walking segments, transport legs, and model total
@@ -441,6 +544,10 @@ reports whether the current route preserved its saved-template incumbent. In
 Current route plan mode it notes that the travel model is not built for the
 ordering; use another ordering if a fresh travel comparison is needed.
 `/todotravel status` without an ID reports the first matching task row.
+
+Use `/todotracker sources <questID>` to compare a quest's membership in the
+Task List input, Zone Guide snapshot and conditional tasks, current Task List
+source, and currently displayed Task List steps.
 
 Hover a Task List quest row for the approximate remaining time through
 unfinished objectives and hand-in, including pickup when needed. When Questie
@@ -497,7 +604,8 @@ task sources. The Task List's **Options > Filter** menu combines available
 quest starter/type filters (NPC, mob drops, PvP, bookgiver, dungeon, or other)
 prefixed **Available:** with completed/future row filters prefixed **Task:**.
 These filters are display-only: changing them neither reloads nor reorders
-tasks. **Task: This zone only** keeps tasks with a location in the player's
+tasks. Blacklist exclusions still apply when future rows are shown.
+**Task: This zone only** keeps tasks with a location in the player's
 current zone and future tasks from other zones. It uses the client's current
 map/zone and does not change planning inputs. **Options > Sort** contains the
 task ordering choices. The gear button
@@ -523,8 +631,15 @@ depth-first search, nearest-first candidates, no greedy seed, no hand-in delay
 penalty, and exact improvement checks. It searches each task stop individually;
 source-point clustering remains a pre-search step. Individual heuristic
 controls remain available only to offline benchmark experiments.
-Changing Settings options marks the loaded snapshot dirty and requires tasks
-to be reloaded before another Path build.
+The Route tab's **Zone scope** defaults to **All zones**. Selecting a zone
+limits route search to unfinished pickups, objectives, hand-ins, prerequisite
+steps, and discovered future tasks located in that zone; tasks with candidate
+locations in multiple zones keep only candidates in the selected zone. The
+scope affects route search and the recipe workflow supplements shown after the
+optimized Path, not the shared planner snapshot, Task List, or Zone Guide.
+Task-source-affecting Settings changes mark the loaded snapshot dirty and
+require tasks to be reloaded. Route-only settings such as zone scope do not
+reload or narrow those shared inputs; rebuild the plan to apply them.
 Catalog and task-list load failures keep the UI status concise; their detailed
 error messages are written to the ToDoTracker Log. Use `/todotracker log` to
 open it and copy the diagnostic text.
@@ -575,14 +690,16 @@ needed), and the route is marked for rebuilding.
 
 The planner's find box searches the displayed planned task titles and details
 without filtering the route. Typing jumps to the first match; Find Next or
-Enter advances and wraps. The Map button toggles numbered route-task markers
-on the MapWise world map; use its normal zoom and pan controls to explore.
-Hover a marker for its task, or hover a planner task to highlight its marker.
-Markers sharing a location are offset for access and do not indicate exact
-coordinates. Tasks without world locations are reported when the overlay is
-enabled; locations that cannot be projected onto the current map are not
-shown. The overlay displays planned task locations, not the actual travel
-paths between them, and requires MapWise.
+Enter advances and wraps. In Zone plan mode, use the MAP switch beside a zone
+heading to add or remove that zone's numbered static plan on the MapWise world
+map. Switches are independent; use MapWise's normal zoom and pan controls to
+explore enabled zones. Numbers follow the optimizer's action order, with
+arrows connecting consecutive visible steps. The arrows indicate order, not
+actual walking paths. Hover a marker for its planned action, or hover a
+matching Task List row to highlight its marker. Markers sharing a location are
+offset for access and do not indicate exact coordinates. A map view shows only
+locations that can be projected into its current bounds. This feature requires
+MapWise.
 
 The search has no fixed action-depth cap. While looking for a goal-complete
 route, it shows the first simulated partial route immediately, then coalesces
@@ -709,6 +826,8 @@ not a confirmed location; the route and Settings identify it as approximate.
 Right-click any quest task panel in the route, Task List, or Settings and select
 **Blacklist quest** to exclude all its stages, including future or completed
 objectives and turn-ins for accepted quests. This does not abandon the quest.
+Blacklisted quests are omitted from quest selection and Task Explorer task rows,
+including accepted quest-log rows.
 Its steps, plus any steps that depend on them, are removed from the current
 route immediately. Only the location choices next to the gap are updated; the
 route is not rebuilt. The quest is also removed from the Task List and cached
@@ -716,7 +835,13 @@ planning inputs used downstream. If a build is running, it keeps the stripped ro
 search restarts without the quest, so the result never depends on it. An abandon
 outside the route assumptions marks the current route for rebuilding when
 cached stages can be reconciled.
-Use **View blacklist** on the Quests tab to remove an entry.
+Right-click a recipe task in the Task List or route and select **Blacklist
+recipe** to exclude that recipe's learn, acquisition, bank-retrieval, use, and
+vendor-reminder steps. Blacklisting is saved and recipe workflows stay excluded
+when tasks reload or inventory refreshes. Blacklisted recipes are omitted from
+generated recipe-goal rows, vendor reminders, and workflow tasks. Use
+**View blacklist** on the Quests tab to enter a quest ID and blacklist it even
+when no matching task is currently listed, or to remove a quest or recipe entry.
 
 Timed quests (escorts, timed deliveries) are pinned to the top of the route
 while their timer runs, with a `TIMED ~M:SS left` prefix. If the timer runs
@@ -985,13 +1110,19 @@ Item-objective progress shows saved bank stock separately; it is not counted as
 carried inventory until withdrawn. Bag items needed by loaded Task List,
 optional, and conditional quest tasks get
 a "Do not sell" tooltip section and a chat warning if sold to a merchant,
-regardless of Task List display filters (see `game/QuestItemKeep.lua`),
+regardless of Task List display filters (so a tooltip can name a quest not
+currently shown in the list; blacklisting a prerequisite also suppresses its
+downstream quest-item warnings; see `game/QuestItemKeep.lua`),
 level/class/XP and known-spell
 or profession APIs, position through `C_Map`, taxi data through `C_TaxiMap`,
 and the bind location through `GetBindLocation`. Other ports expose Questie
 and LibQuestieDB for quest data, MapWise for route data, OneForAll for
 class-trainer and reagent data, and (optionally) Auctionator for the Auction
 House and recorded vendor prices shown on item tasks' source option cards (each card is clickable to navigate to that source).
+When alternatives are available, the Task List keeps each task's source cards
+collapsed behind a per-task `+ N others` control. Non-recipe alternatives
+require enabling **Other options**; recipe-acquisition alternatives retain
+their existing exception to that global filter.
 
 Quest master data comes from `core/QuestieData.lua`, one adapter shared by the
 addon and the offline runner. It reads LibQuestieDB records plus Questie's
@@ -1018,6 +1149,14 @@ live-frame Polestar spawns are used, and its points and details are labelled
 The Task List's Available: Bookgiver filter is display-only and matches quests
 started by NPC 211022 or 211033. It does not create separate pickup or
 objective tasks; quest stages and locations come from the normal pipeline.
+In Task List **Options > Filter**, **Lowest 40 levels** counts current
+quest-log quests first (unless blacklisted), then fills any remaining slots
+with the lowest-level quests that pass the active Task List filters. Available,
+future, and unmapped quest rows can fill those remaining slots; hidden,
+blacklisted quests do not. Current quest-log quests still count toward 40 even
+when another display filter hides their rows. Quest levels not known to Questie
+rank last, non-quest tasks remain visible, and the filter works with the
+selected Task List ordering without reloading task sources.
 
 `RouteEventPolicy.ShouldRefresh` currently returns false for event-driven
 evaluations. A changed taxi capture, an enabled open-on-login build, catalog

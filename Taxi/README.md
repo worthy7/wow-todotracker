@@ -161,12 +161,19 @@ Keep these concepts separate:
 4. **Transit edges:** connections between taxi nodes; a map-to-node listing is
    not itself an edge list.
 
-Current code is still outside this folder:
+Flight-path ownership now lives in `FlightPathKnowledge.lua`. It receives the
+character-key, settings-database, enabled-source, and unmapped-task helpers
+from `FlowUpPlanner.lua`; it owns per-character profile persistence, captured
+master snapshots, status reconciliation, location validation, and discovery
+task creation. `FlowUpPlanner.lua` still owns the event policy that decides
+when a flight-master snapshot is captured.
+
+Other related code remains outside this folder:
 
 - [`../MasterDataCatalog.lua`](../MasterDataCatalog.lua) snapshots MapWise and
   book-provider data; it does not enumerate world maps for taxi nodes.
-- [`../FlowUpPlanner.lua`](../FlowUpPlanner.lua) contains flight-master
-  snapshots, per-character flight-path knowledge, and location resolution.
+- [`../FlowUpPlanner.lua`](../FlowUpPlanner.lua) coordinates source refreshes,
+  route builds, and taxi-capture events.
 - [`../TaskExplorer.lua`](../TaskExplorer.lua) contains the Flight API probe.
 - [`../WoW/FakeWoWClient.lua`](../WoW/FakeWoWClient.lua) supplies fake taxi-map
   API rows for tests.

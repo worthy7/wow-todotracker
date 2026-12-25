@@ -74,6 +74,34 @@ verified route found. The Task Planner also supports pausing and resuming a
 search; offline jobs remain unlimited unless a diagnostic expansion limit is
 explicitly supplied.
 
+## Zone Guide hub data
+
+The Zone Guide uses baked quest-level statistics to identify hub zones. To
+regenerate the data after updating QuestieDB or MapWise, run this from the
+repository root:
+
+```powershell
+lua offline\generate_zone_quest_level_data.lua
+```
+
+The generator reads Questie pickup tasks, deduplicates each quest per UI map
+ID, and records the median known quest level and population standard deviation.
+Unknown quest levels are counted but excluded from those calculations.
+QuestieDB supplies the quest locations and zone-to-map projection; MapWise is
+used only to label maps. Maps without a MapWise name are excluded rather than
+treated as zones. The current catalog has 49 named maps from 4,746 pickup
+quests; 24 starts projected to unnamed UI map 1415 and are retained in the
+generated exclusion counts.
+
+A map is considered a hub when its median quest level is at least 25 and its
+population standard deviation is at least 15. In the current data, this
+classifies the six capital maps (1453-1458) and none of the other 43 named
+maps. The median gate matters: a standard-deviation-only rule would also
+classify Tirisfal Glades, Dun Morogh, Moonglade, and Mulgore. Among maps with a
+median of at least 25, the lowest capital standard deviation is 16.83 and the
+highest non-capital value is 12.83. Reassess the thresholds if regenerated
+catalog data materially changes these distributions.
+
 ## Resumable Northshire quest route
 
 The separate CLI profile builds an all-quest route for a fresh level-1 Human
@@ -328,8 +356,132 @@ The dump uses the installed QuestieDB and MapWise catalogs through the shared
 Lua runtime; it does not use character availability or planner state. The
 versioned JSON contains mapped quest tasks and levels, projected points,
 precalculated per-quest travel paths, source metadata, quest-chain metadata,
-MapWise map geometry, and QuestieDB/MapWise TOC fingerprints. It can be
-cached by those fingerprints and used as input to a rolling offline solver.
+zone names, MapWise map geometry, and QuestieDB/MapWise TOC fingerprints. It
+can be cached by those fingerprints and used as input to an offline solver.
+
+## Independent static Zone plans
+
+Build the bundled in-game Zone plan profiles with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File offline\build_zone_plans.ps1
+```
+
+This exports quests from levels 1 through 60, includes unknown-level quests,
+and excludes PvP quests, then writes `game\ZonePlanProfiles.lua`. The export
+uses the shared `MasterDataCatalog` quest-task plans that the live addon uses
+for matching objective identities. It does not read `offline\states.json` or
+any character snapshot. QuestieDB and MapWise must be installed beside this
+addon; Python and OR-Tools are also required. Install the optional solver with
+`python -m pip install ortools`. By default, two independent zones are searched
+concurrently with CP-SAT. Set `-Solver cp-sat|bnb|routing|race` to choose a
+backend; `cp-sat` is the default. `race` runs CP-SAT, exact branch-and-bound,
+and OR-Tools RoutingModel concurrently on the same route objective and
+constraints for each selected zone. The searches cooperate through a shared
+best feasible route: RoutingModel publishes improvements as it finds them,
+branch-and-bound adopts them while searching, and CP-SAT can stop once its
+lower bound proves a shared route optimal. Use
+`-ParallelZones 1` for a single-zone-at-a-time run or `-SecondsPerZone 30` to
+cap each backend's search. Without a time limit, CP-SAT and branch-and-bound
+run until they prove optimal; RoutingModel has a 300-second limit by default
+and does not prove optimality. For example, use
+`-OnlyArea map:1444 -ParallelZones 1 -Solver race` to compare all three on
+Feralas. Use `-PriorityArea map:1446` to schedule Tanaris before other pending
+areas (repeat the option to prioritize more than one area). This only changes
+queue order; the saved route is replaced only when a strictly better one is
+found. `-OnlyArea` initializes and searches only the requested area, preserving
+existing profiles for other areas unchanged; areas without a saved profile
+remain unbaked until a later run.
+Branch-and-bound explores ready actions by phase—pickup, objective, then
+turn-in—and uses its travel heuristic to order actions within a phase. This
+changes search priority only; it does not forbid routes that interleave phases.
+
+Each map and dungeon gets its own walking route. Actions with a location in
+that area are included; outdoor zones and dungeons are kept separate. Local
+quest pickups precede their objectives, and local objectives precede hand-ins.
+Minimum-player-level gates are ignored for quests in the level 1-60 catalog
+range; quest prerequisites are retained. For each local pickup, mapped
+prerequisite quest completions in the same area must come first, including
+`nextQuestInChain` and Questie's single/group prerequisites. Alternative
+prerequisite branches remain alternatives. A prerequisite's local hand-in, or
+all its mapped local actions when no hand-in is mapped, must finish first.
+Self-referential Questie `nextQuestInChain` rows are excluded because a quest
+cannot be its own predecessor.
+Prerequisite alternatives with no mapped actions in the area are assumed
+satisfied, as are incoming pickups. Quest-log capacity is not modeled, so
+these profiles are action orders, not quest-acquisition schedules. The
+optimizer keeps one selected location per task fixed. A synthetic reference
+point is used only to choose each action's location; it contributes no route
+cost. The route has a free start and no return leg: cost is walking time only
+between consecutive actions. CP-SAT and branch-and-bound minimize that cost
+rounded to microseconds and can prove optimality; RoutingModel is a heuristic
+and cannot. CP-SAT cannot accept new hints mid-search, so it checks the shared
+feasible route against its lower bound instead. A race reports optimal only
+when an exact backend proves the same cost as the best feasible route.
+Questie dungeon coordinates are entrance
+proxies, so within-dungeon travel is not measured.
+
+The builder atomically publishes a complete `ZonePlanProfiles.lua` bundle
+whenever a zone finds a strictly better route, then publishes its proof status
+when that zone finishes. `offline\zone_plan_incumbents.json` is the restart
+checkpoint: completed zones with unchanged inputs are skipped, and unfinished
+zones restart from their saved best route (solver search frontiers themselves
+cannot be resumed). CP-SAT and branch-and-bound publish their own improving
+routes as they find them; RoutingModel streams its improving routes to the
+shared incumbent during search. Branch-and-bound refreshes that incumbent
+every 256 expanded states.
+Ctrl+C stops active searches and retains their incumbents.
+The builder also atomically writes `offline\zone_plan_progress.json`, including
+per-area status, elapsed search time, best cost, bound, optimality gap, and
+improvement events. It refreshes a heartbeat every two seconds, even while a
+search has not found a new incumbent. The local web server exposes that feed
+at `/api/zone-plan-progress`; `/zone_plan_progress.html` shows recent
+improvements, time between better routes, and whether a quiet feed has gone
+stale. This view is local-only and separate from the static route results.
+The builder's console logs include the same improvement timing and cost
+deltas. Run `python -m unittest offline.test_zone_plan_ortools` for the focused
+solver regressions.
+
+The addon reads the Lua bundle at startup; use `/reload` to adopt a newly
+published route. Then choose **Zone plan** from the Task List's
+**Options > Sort** menu. The current map (or dungeon name) selects the profile,
+and changing areas reorders the current live task rows automatically. The sort
+never creates or accepts tasks: matching live tasks follow the plan, while
+unmatched live tasks remain visible afterward. Live task prerequisites still
+take precedence over profile rank. If the current area has no profile, the
+selection reports that and leaves the prior ordering active.
+Generated profiles also include the ordered action locations. In Zone plan
+mode, the MAP switch on each zone heading independently adds or removes that
+zone's complete static plan, including actions unavailable to, filtered from, or
+already completed in the current character's Task List. Markers use optimizer
+step numbers, and arrows connect consecutive visible steps; they show order,
+not walking paths.
+
+The local web app's **Best-found zone plan routes** link opens `/zone_plans.html`.
+The page presents the static site data and retains its index, task breakdowns,
+and map display. It does not read character state, solver progress, or job
+files.
+
+Build or refresh the static site after generating zone-plan profiles:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File offline\build_zone_plan_site.ps1
+```
+
+This command does not run the optimizer. It reads the published
+`game\ZonePlanProfiles.lua` bundle, exports the reduced plan data and
+character-independent world geometry, and writes `site\index.html`,
+`site\zone_plans.html`, `site\route_map.js`, and `site\data\*.json`. Geometry
+export uses the locally installed QuestieDB and MapWise catalogs; the resulting
+site contains only plan results, map geometry, and viewer assets—not saved
+states, solver progress, or route-job files. Commit the generated `site`
+directory to publish it. The GitHub Pages workflow deploys only that directory
+and does not need QuestieDB, MapWise, Lua, or an optimizer run.
+
+Open `/zone_plan_progress.html` from the local web app to watch a running
+builder. Its progress feed is intentionally not included in the static site.
+Each published area profile records whether its route is still best-found or
+has been proven optimal.
 
 The offline route-template builder exports logical quest actions and produces
 the requested route chunk:

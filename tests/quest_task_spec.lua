@@ -186,6 +186,55 @@ return function(Harness, options)
       end,
     },
     {
+      name = "Quest 81955 collects its book before pickup",
+      state = "lvl50",
+      questIDs = { 81955 },
+      run = function(result)
+        local tasks = questTasks(result, 81955)
+        Harness.assertNotNil(tasks.pickup)
+        local bookObjective
+        for _, objective in ipairs(tasks.objectives) do
+          if tonumber(objective.objectiveItemID) == 220352 then
+            bookObjective = objective
+            break
+          end
+        end
+        Harness.assertNotNil(bookObjective,
+          "Quest 81955 should expose its A Mind of Metal book objective")
+        Harness.assertTrue(bookObjective.preQuestCollectible)
+        Harness.assertTrue(contains(tasks.pickup.requiredStopKeys,
+          bookObjective.routeKey),
+          "quest pickup must require collecting the book first")
+        Harness.assertFalse(contains(bookObjective.requiredStopKeys,
+          tasks.pickup.routeKey),
+          "the book objective must not wait for quest acceptance")
+      end,
+    },
+    {
+      name = "Quest 79095 collects the Apothecary Society Primer before pickup",
+      state = "lvl50",
+      questIDs = { 79095 },
+      run = function(result)
+        local tasks = questTasks(result, 79095)
+        Harness.assertNotNil(tasks.pickup)
+        local primer
+        for _, objective in ipairs(tasks.objectives) do
+          if tonumber(objective.objectiveItemID) == 208185 then
+            primer = objective
+            break
+          end
+        end
+        Harness.assertNotNil(primer,
+          "Quest 79095 should expose the Apothecary Society Primer objective")
+        Harness.assertTrue(primer.preQuestCollectible)
+        Harness.assertFalse(contains(primer.requiredStopKeys,
+          tasks.pickup.routeKey),
+          "the primer must not wait for quest acceptance")
+        Harness.assertTrue(contains(tasks.pickup.requiredStopKeys, primer.routeKey),
+          "quest acceptance must wait for the primer objective")
+      end,
+    },
+    {
       name = "bookgiver filter matches only QuestieDB NPC starter IDs",
       state = "lvl1human",
       questIDs = { 78127, 249 },

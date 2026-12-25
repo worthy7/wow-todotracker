@@ -1,6 +1,10 @@
 local _, ToDo = ...
 
 if type(setfenv) == "function" then setfenv(1, ToDo.Ports.Environment()) end
+local CreatePlannerTaskListControls = ToDo.CreatePlannerTaskListControls
+if type(CreatePlannerTaskListControls) ~= "function" then
+  error("PlannerTaskListControls must load before PlannerWindows.")
+end
 
 ToDo.AttachPlannerWindows = function(windows, read, actions)
   local Number = actions.Number
@@ -67,7 +71,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local sectionStates = {
     abandons = { expanded = true },
     unmapped = { expanded = false },
-    manualTracking = { expanded = true },
   }
 
   local routeStartGapElapsed = 0
@@ -96,584 +99,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local TaskListZoneContext
   local TaskListReadyZoneIDs
-
-  local function CreateTaskListOptionsDropdown(parent)
-    local function sortModes()
-      local settings = read.Settings()
-      return ToDo.RouteSettings.GetTaskListOrderingModes(
-        type(settings) == "table" and settings.taskOrderProfiles)
-    end
-    local availableFilters = ToDo.RouteSettings.TaskListAvailableFilterModes
-    local itemSourceModes = ToDo.RouteSettings.QuestObjectiveSourceModes
-    local taskFilters = {
-      { id = "nearestHideCompleted", label = "Completed" },
-      { id = "nearestHideFuture", label = "Future" },
-      { id = "nearestHideOtherOptions", label = "Other options" },
-      { id = "taskListThisZoneOnly", label = "This zone only" },
-      { id = "taskListOnlyReadyZones", label = "Only ready zones" },
-    }
-    local dropdown = CreateFrame("Frame", nil, parent, "UIDropDownMenuTemplate")
-    if type(UIDropDownMenu_SetWidth) == "function" then
-      UIDropDownMenu_SetWidth(dropdown, 96)
-    end
-    if type(UIDropDownMenu_SetText) == "function" then
-      UIDropDownMenu_SetText(dropdown, "Options")
-    end
-
-    local function refresh(level)
-      if type(UIDropDownMenu_Refresh) == "function" then
-        UIDropDownMenu_Refresh(dropdown, nil, level)
-      end
-    end
-    local function openTaskOrderImportDialog()
-      local dialog = windows.taskOrderImportDialog
-      if not dialog then
-        local template = type(BackdropTemplateMixin) == "table"
-          and "BackdropTemplate" or nil
-        dialog = CreateFrame(
-          "Frame", "ToDoTrackerTaskOrderImportDialog", UIParent, template)
-        dialog:SetSize(620, 500)
-        dialog:SetPoint("CENTER")
-        dialog:SetFrameStrata("DIALOG")
-        dialog:SetClampedToScreen(true)
-        dialog:SetMovable(true)
-        dialog:EnableMouse(true)
-        CreateBackdrop(dialog)
-        dialog.header = CreateFrame("Frame", nil, dialog)
-        dialog.header:SetPoint("TOPLEFT", dialog, "TOPLEFT", 8, -8)
-        dialog.header:SetPoint("TOPRIGHT", dialog, "TOPRIGHT", -8, -8)
-        dialog.header:SetHeight(38)
-        dialog.header:EnableMouse(true)
-        dialog.header:RegisterForDrag("LeftButton")
-        dialog.header:SetScript("OnDragStart", function() dialog:StartMoving() end)
-        dialog.header:SetScript("OnDragStop", function() dialog:StopMovingOrSizing() end)
-        dialog.title = dialog:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-        dialog.title:SetPoint("LEFT", dialog.header, "LEFT", 12, 0)
-        dialog.title:SetText("Import baked task order")
-        SetColor(dialog.title, ACCENT)
-        dialog.close = CreateFrame("Button", nil, dialog, "UIPanelCloseButton")
-        dialog.close:SetPoint("TOPRIGHT", dialog, "TOPRIGHT", -3, -3)
-        dialog.help = dialog:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        dialog.help:SetPoint("TOPLEFT", dialog, "TOPLEFT", 14, -54)
-        dialog.help:SetPoint("RIGHT", dialog, "RIGHT", -14, 0)
-        dialog.help:SetJustifyH("LEFT")
-        dialog.help:SetWordWrap(true)
-        dialog.help:SetText(
-          "Paste a TDT-ORDER-V1 profile. Imports are data only; the selected sort matches its task IDs against the live Task List.")
-        SetColor(dialog.help, MUTED)
-        dialog.scroll = CreateFrame(
-          "ScrollFrame", nil, dialog, "UIPanelScrollFrameTemplate")
-        dialog.scroll:SetPoint("TOPLEFT", dialog, "TOPLEFT", 12, -86)
-        dialog.scroll:SetPoint("BOTTOMRIGHT", dialog, "BOTTOMRIGHT", -30, 52)
-        dialog.content = CreateFrame("Frame", nil, dialog.scroll)
-        dialog.content:SetSize(560, 350)
-        dialog.scroll:SetScrollChild(dialog.content)
-        dialog.editBox = CreateFrame("EditBox", nil, dialog.content)
-        dialog.editBox:SetMultiLine(true)
-        dialog.editBox:SetAutoFocus(false)
-        dialog.editBox:SetFontObject(ChatFontNormal)
-        dialog.editBox:SetMaxLetters(600000)
-        dialog.editBox:SetJustifyH("LEFT")
-        dialog.editBox:SetJustifyV("TOP")
-        dialog.editBox:SetTextInsets(6, 6, 6, 6)
-        dialog.editBox:SetPoint("TOPLEFT", dialog.content, "TOPLEFT", 0, 0)
-        dialog.editBox:SetSize(560, 350)
-        dialog.editBox:SetScript("OnTextChanged", function(editBox)
-          local text = editBox:GetText() or ""
-          local width = math.max(200, dialog.scroll:GetWidth() - 12)
-          local charsPerLine = math.max(40, math.floor(width / 7))
-          local estimatedLines = 0
-          for line in (text .. "\n"):gmatch("(.-)\n") do
-            estimatedLines = estimatedLines
-              + math.max(1, math.ceil(#line / charsPerLine))
-          end
-          local measuredHeight = editBox.GetStringHeight
-            and editBox:GetStringHeight() or 0
-          local textHeight = math.max(estimatedLines * 16,
-            Number(measuredHeight) and measuredHeight or 0)
-          local height = math.max(dialog.scroll:GetHeight(), textHeight + 16)
-          editBox:SetWidth(width)
-          editBox:SetHeight(height)
-          dialog.content:SetWidth(width)
-          dialog.content:SetHeight(height)
-          if dialog.scroll.UpdateScrollChildRect then
-            dialog.scroll:UpdateScrollChildRect()
-          end
-        end)
-        dialog.editBox:SetScript("OnEscapePressed", function(editBox)
-          editBox:ClearFocus()
-          dialog:Hide()
-        end)
-        dialog.status = dialog:CreateFontString(
-          nil, "OVERLAY", "GameFontHighlightSmall")
-        dialog.status:SetPoint("BOTTOMLEFT", dialog, "BOTTOMLEFT", 14, 34)
-        dialog.status:SetPoint("RIGHT", dialog, "RIGHT", -14, 0)
-        dialog.status:SetJustifyH("LEFT")
-        dialog.status:SetWordWrap(true)
-        SetColor(dialog.status, MUTED)
-        dialog.importButton = CreateFrame(
-          "Button", nil, dialog, "UIPanelButtonTemplate")
-        dialog.importButton:SetSize(150, 24)
-        dialog.importButton:SetPoint("BOTTOMRIGHT", dialog, "BOTTOMRIGHT", -14, 8)
-        dialog.importButton:SetText("Import / replace")
-        dialog.cancelButton = CreateFrame(
-          "Button", nil, dialog, "UIPanelButtonTemplate")
-        dialog.cancelButton:SetSize(90, 24)
-        dialog.cancelButton:SetPoint(
-          "RIGHT", dialog.importButton, "LEFT", -8, 0)
-        dialog.cancelButton:SetText("Cancel")
-        dialog.cancelButton:SetScript("OnClick", function() dialog:Hide() end)
-        dialog.importButton:SetScript("OnClick", function()
-          local settings = read.Settings()
-          if type(settings) ~= "table" then
-            dialog.status:SetText("Saved settings are unavailable.")
-            return
-          end
-          local profiles, profile, replaced =
-            ToDo.RouteSettings.ImportTaskOrderProfile(
-              settings.taskOrderProfiles, dialog.editBox:GetText())
-          if not profiles then
-            dialog.status:SetText(tostring(profile))
-            return
-          end
-          settings.taskOrderProfiles = profiles
-          local ordering = ToDo.RouteSettings.TaskOrderOrderingID(profile.id)
-          refresh(2)
-          dialog:Hide()
-          local started, reason
-          if type(SetTaskListOrdering) == "function" then
-            started, reason = SetTaskListOrdering(ordering)
-          else
-            started, reason = false, "Task List ordering is unavailable."
-          end
-          if started == true then
-            dropdown:SetSelection(ordering)
-            SetStatus((replaced and "Replaced" or "Imported")
-              .. " and selected baked order: " .. profile.name .. ".")
-          else
-            SetStatus((replaced and "Replaced" or "Imported")
-              .. " baked order: " .. profile.name .. ". "
-              .. tostring(reason or "Select it from Sort when the Task List is ready."))
-          end
-        end)
-        windows.taskOrderImportDialog = dialog
-      end
-      dialog.status:SetText("")
-      dialog:Show()
-      dialog.editBox:SetFocus()
-    end
-    local function toggleTaskFilter(option, checked)
-      local settings = read.Settings()
-      if option.id == "taskListThisZoneOnly" then
-        if type(checked) ~= "boolean" then
-          checked = settings.taskListThisZoneOnly ~= true
-        end
-        settings.taskListThisZoneOnly = checked
-        if checked and not TaskListZoneContext() then
-          SetStatus("Could not determine the current zone; only future tasks can be shown.")
-        end
-        if windows.frame and type(windows.frame.Render) == "function" then
-          windows.frame.Render()
-        end
-        if ToDo._taskListMode == true
-          and type(ToDo.AutoTrackTaskListTop) == "function" then
-          ToDo.AutoTrackTaskListTop()
-        end
-        refresh(2)
-        SetStatus("This zone only filter " .. (checked and "enabled." or "disabled."))
-        return
-      end
-      if option.id == "taskListOnlyReadyZones" then
-        if type(checked) ~= "boolean" then
-          checked = settings.taskListOnlyReadyZones ~= true
-        end
-        settings.taskListOnlyReadyZones = checked
-        local warning
-        if checked then
-          local readyZones, reason = TaskListReadyZoneIDs()
-          if not readyZones then
-            warning = "Only ready zones filter unavailable: " .. tostring(reason)
-          end
-        end
-        taskListReadyZoneWarning = warning
-        if windows.frame and type(windows.frame.Render) == "function" then
-          windows.frame.Render()
-        end
-        if ToDo._taskListMode == true
-          and type(ToDo.AutoTrackTaskListTop) == "function" then
-          ToDo.AutoTrackTaskListTop()
-        end
-        refresh(2)
-        SetStatus(warning or ("Only ready zones filter "
-          .. (checked and "enabled." or "disabled.")))
-        return
-      end
-      if type(checked) ~= "boolean" then
-        checked = settings[option.id] ~= false
-      end
-      settings[option.id] = not checked
-      if windows.frame and type(windows.frame.Render) == "function" then
-        windows.frame.Render()
-      end
-      if ToDo._taskListMode == true
-        and type(ToDo.AutoTrackTaskListTop) == "function" then
-        ToDo.AutoTrackTaskListTop()
-      end
-      refresh(2)
-      SetStatus(option.id == "nearestHideOtherOptions"
-        and (option.label .. " " .. (checked and "shown." or "hidden."))
-        or (option.label .. " tasks " .. (checked and "shown." or "hidden.")))
-    end
-    local function toggleAvailableFilter(option)
-      local settings = read.Settings()
-      local filters = type(settings) == "table" and settings.taskListAvailableFilters
-      if type(filters) ~= "table" then
-        SetStatus("Available-quest display filters are unavailable.")
-        return
-      end
-      local shown = filters[option.id] == false
-      filters[option.id] = shown
-      if windows.frame and type(windows.frame.Render) == "function" then
-        windows.frame.Render()
-      end
-      if ToDo._taskListMode == true
-        and type(ToDo.AutoTrackTaskListTop) == "function" then
-        ToDo.AutoTrackTaskListTop()
-      end
-      refresh(2)
-      SetStatus(option.label .. " available quests " .. (shown and "shown." or "hidden."))
-    end
-    local function toggleItemSourceFilter(option)
-      local settings = read.Settings()
-      if type(settings) ~= "table" then
-        SetStatus("Task List item-source display filters are unavailable.")
-        return
-      end
-      local filters = ToDo.RouteSettings.NormalizeQuestObjectiveSources(
-        settings.taskListItemSourceFilters)
-      filters[option.id] = not filters[option.id]
-      settings.taskListItemSourceFilters = filters
-      if windows.frame and type(windows.frame.Render) == "function" then
-        windows.frame.Render()
-      end
-      refresh(2)
-      SetStatus(option.label .. " item sources "
-        .. (filters[option.id] and "shown." or "hidden."))
-    end
-    local function toggleRecalculateTravel()
-      local settings = read.Settings()
-      if type(settings) ~= "table" then
-        SetStatus("Task List travel-recalculation settings are unavailable.")
-        return
-      end
-      settings.taskListRecalculateTravelAfterMovement =
-        settings.taskListRecalculateTravelAfterMovement ~= true
-      if settings.taskListRecalculateTravelAfterMovement then
-        if type(ToDo.CheckTaskListMovementResort) == "function" then
-          ToDo.CheckTaskListMovementResort(true)
-        end
-      elseif type(ToDo.StopTaskListMovementResortCheck) == "function" then
-        ToDo.StopTaskListMovementResortCheck()
-      end
-      if windows.frame and type(windows.frame.Render) == "function" then
-        windows.frame.Render()
-      end
-      refresh(1)
-      SetStatus("Automatic travel recalculation after movement "
-        .. (settings.taskListRecalculateTravelAfterMovement
-          and "enabled." or "disabled."))
-    end
-
-    local function openExplorerWindow(method, unavailableMessage)
-      local explorer = ToDo.TaskExplorer
-      local open = type(explorer) == "table" and explorer[method]
-      if type(open) == "function" then
-        open()
-      else
-        SetStatus(unavailableMessage)
-      end
-    end
-
-    if type(UIDropDownMenu_Initialize) == "function" then
-      UIDropDownMenu_Initialize(dropdown, function(_, level, menuList)
-        level = level or 1
-        if level == 1 then
-          for _, submenu in ipairs({
-              { label = "Filter", id = "filter" },
-              { label = "Sort", id = "sort" },
-            }) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = submenu.label
-            info.hasArrow = true
-            info.menuList = submenu.id
-            info.notCheckable = true
-            UIDropDownMenu_AddButton(info, level)
-          end
-          local importInfo = UIDropDownMenu_CreateInfo()
-          importInfo.text = "Import baked order..."
-          importInfo.notCheckable = true
-          importInfo.func = openTaskOrderImportDialog
-          UIDropDownMenu_AddButton(importInfo, level)
-          for _, option in ipairs({
-              { label = "Zone Guide", method = "OpenZonePrep",
-                unavailableMessage = "Zone Guide window is unavailable." },
-              { label = "Abandon Quests", method = "OpenAbandons",
-                unavailableMessage = "Abandon window is unavailable." },
-            }) do
-            local method = option.method
-            local unavailableMessage = option.unavailableMessage
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = option.label
-            info.notCheckable = true
-            info.func = function()
-              openExplorerWindow(method, unavailableMessage)
-            end
-            UIDropDownMenu_AddButton(info, level)
-          end
-          local info = UIDropDownMenu_CreateInfo()
-          info.text = "Recalculate on run"
-          info.isNotRadio = true
-          info.keepShownOnClick = true
-          info.tooltipTitle = "Recalculate on run"
-          info.tooltipText = "After moving 20 yards, recalculate travel estimates to tasks using the loaded task list. The selected sorter determines whether rows reorder; By level reorders tasks within the same level by travel time, while Current route plan and baked orders keep their order."
-          info.tooltipOnButton = true
-          info.checked = function()
-            local settings = read.Settings()
-            return type(settings) == "table"
-              and settings.taskListRecalculateTravelAfterMovement == true
-          end
-          info.func = toggleRecalculateTravel
-          UIDropDownMenu_AddButton(info, level)
-        elseif menuList == "filter" then
-          for _, option in ipairs(availableFilters) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = "Available: " .. option.label
-            info.isNotRadio = true
-            info.keepShownOnClick = true
-            info.checked = function()
-              local settings = read.Settings()
-              local filters = type(settings) == "table"
-                and settings.taskListAvailableFilters
-              return type(filters) == "table" and filters[option.id] ~= false
-            end
-            info.func = function()
-              toggleAvailableFilter(option)
-            end
-            UIDropDownMenu_AddButton(info, level)
-          end
-          for _, option in ipairs(taskFilters) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = option.id == "nearestHideOtherOptions"
-              and option.label or "Task: " .. option.label
-            info.isNotRadio = true
-            info.keepShownOnClick = true
-            info.checked = function()
-              local settings = read.Settings()
-              if option.id == "taskListThisZoneOnly" then
-                return settings.taskListThisZoneOnly == true
-              elseif option.id == "taskListOnlyReadyZones" then
-                return settings.taskListOnlyReadyZones == true
-              end
-              return settings[option.id] == false
-            end
-            info.func = function(_, _, _, checked)
-              toggleTaskFilter(option, checked)
-            end
-            UIDropDownMenu_AddButton(info, level)
-          end
-          for _, option in ipairs(itemSourceModes) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = "Item source: " .. option.label
-            info.isNotRadio = true
-            info.keepShownOnClick = true
-            info.checked = function()
-              local settings = read.Settings()
-              local filters = type(settings) == "table"
-                and ToDo.RouteSettings.NormalizeQuestObjectiveSources(
-                  settings.taskListItemSourceFilters)
-              return filters and filters[option.id] == true
-            end
-            info.func = function()
-              toggleItemSourceFilter(option)
-            end
-            UIDropDownMenu_AddButton(info, level)
-          end
-        elseif menuList == "sort" then
-          for _, mode in ipairs(sortModes()) do
-            local modeID = mode.id
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = mode.label
-            info.value = modeID
-            info.tooltipTitle = mode.label
-            info.tooltipText = mode.description
-            info.tooltipOnButton = true
-            info.func = function()
-              local changed, reason
-              if type(SetTaskListOrdering) == "function" then
-                changed, reason = SetTaskListOrdering(modeID)
-              else
-                changed, reason = false, "Ordering is unavailable."
-              end
-              if changed == false then
-                SetStatus(tostring(reason))
-              else
-                dropdown:SetSelection(modeID)
-              end
-            end
-            info.checked = dropdown.selectedValue == modeID
-            UIDropDownMenu_AddButton(info, level)
-          end
-        end
-      end)
-    end
-    function dropdown:SetSelection(value)
-      self.selectedValue = value
-      for _, mode in ipairs(sortModes()) do
-        if mode.id == value then
-          self.selectedLabel = mode.label
-          break
-        end
-      end
-      if type(UIDropDownMenu_SetText) == "function" then
-        UIDropDownMenu_SetText(self, "Options")
-      end
-    end
-    local settings = read.Settings()
-    dropdown:SetSelection(ToDo.RouteSettings.NormalizeTaskListOrdering(
-      type(settings) == "table" and settings.taskListOrdering or nil))
-    return dropdown
-  end
-
-  local function CreateTaskListGroupingControls(parent)
-    local modes = ToDo.RouteSettings.TaskListGroupModes
-    local button = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-    button:SetSize(72, 22)
-    button:SetText("Groups")
-    local panel = CreateFrame("Frame", nil, parent)
-    panel:SetSize(252, 100)
-    panel:SetPoint("TOPRIGHT", button, "BOTTOMRIGHT", 0, -2)
-    panel.bg = panel:CreateTexture(nil, "BACKGROUND")
-    panel.bg:SetAllPoints(panel)
-    panel.bg:SetColorTexture(0.06, 0.07, 0.09, 0.98)
-    panel:Hide()
-
-    local rowsByID = {}
-    for _, mode in ipairs(modes) do
-      local row = CreateFrame("Frame", nil, panel)
-      row:SetSize(240, 26)
-      row.toggle = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-      row.toggle:SetSize(136, 22)
-      row.toggle:SetPoint("LEFT", row, "LEFT", 0, 0)
-      row.up = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-      row.up:SetSize(40, 22)
-      row.up:SetPoint("LEFT", row.toggle, "RIGHT", 4, 0)
-      row.down = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-      row.down:SetSize(48, 22)
-      row.down:SetPoint("LEFT", row.up, "RIGHT", 4, 0)
-      rowsByID[mode.id] = row
-    end
-    panel.rowsByID = rowsByID
-
-    local function Refresh()
-      local db = read.Settings()
-      if type(db) ~= "table" then
-        SetStatus("Planner settings are unavailable.")
-        return false
-      end
-      local order = ToDo.RouteSettings.NormalizeTaskListGroupOrder(db.taskListGroupOrder)
-      local groupBy = ToDo.RouteSettings.NormalizeTaskListGroupBy(db.taskListGroupBy)
-      db.taskListGroupOrder = order
-      db.taskListGroupBy = groupBy
-      for position, modeID in ipairs(order) do
-        local mode
-        for _, candidate in ipairs(modes) do
-          if candidate.id == modeID then mode = candidate; break end
-        end
-        local row = rowsByID[modeID]
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", panel, "TOPLEFT", 6, -6 - (position - 1) * 29)
-        row.toggle:SetText((groupBy[modeID] and "[x] " or "[ ] ") .. mode.label)
-        row.up:SetText("Up")
-        row.down:SetText("Down")
-        if position == 1 then row.up:Disable() else row.up:Enable() end
-        if position == #order then row.down:Disable() else row.down:Enable() end
-      end
-      return true
-    end
-
-    local function UpdateDisplayStatus(modeID, enabled)
-      local modeLabel = modeID
-      for _, mode in ipairs(modes) do
-        if mode.id == modeID then modeLabel = mode.label; break end
-      end
-      if enabled then
-        SetStatus("Grouping by " .. modeLabel .. " enabled.")
-      else
-        SetStatus("Grouping by " .. modeLabel .. " disabled.")
-      end
-    end
-
-    for _, mode in ipairs(modes) do
-      local modeID = mode.id
-      local row = rowsByID[modeID]
-      row.toggle:SetScript("OnClick", function()
-        local db = read.Settings()
-        if type(db) ~= "table" then
-          SetStatus("Planner settings are unavailable.")
-          return
-        end
-        local groupBy = ToDo.RouteSettings.NormalizeTaskListGroupBy(db.taskListGroupBy)
-        groupBy[modeID] = not groupBy[modeID]
-        db.taskListGroupBy = groupBy
-        if windows.frame and type(windows.frame.Render) == "function" then
-          windows.frame.Render()
-        end
-        Refresh()
-        UpdateDisplayStatus(modeID, groupBy[modeID])
-      end)
-      local function Move(delta)
-        local db = read.Settings()
-        if type(db) ~= "table" then
-          SetStatus("Planner settings are unavailable.")
-          return
-        end
-        local order = ToDo.RouteSettings.NormalizeTaskListGroupOrder(db.taskListGroupOrder)
-        local position
-        for index, candidate in ipairs(order) do
-          if candidate == modeID then position = index; break end
-        end
-        local target = position and (position + delta)
-        if not target or target < 1 or target > #order then return end
-        order[position], order[target] = order[target], order[position]
-        db.taskListGroupOrder = order
-        if windows.frame and type(windows.frame.Render) == "function" then
-          windows.frame.Render()
-        end
-        Refresh()
-        SetStatus("Task List group order updated.")
-      end
-      row.up:SetScript("OnClick", function() Move(-1) end)
-      row.down:SetScript("OnClick", function() Move(1) end)
-    end
-
-    button:SetScript("OnClick", function()
-      if panel:IsShown() then
-        panel:Hide()
-      elseif Refresh() then
-        panel:Show()
-      end
-    end)
-    button:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-      GameTooltip:AddLine("Group Task List rows by category", 1, 1, 1, true)
-      GameTooltip:AddLine(
-        "Enable groups and use Up/Down to change their nesting. Path keeps its route order.",
-        0.8, 0.82, 0.84, true)
-      GameTooltip:Show()
-    end)
-    button:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    return button, panel, Refresh
-  end
 
   local function AppendVisibleTaskDetails(lines, details)
     for _, detail in ipairs(details or {}) do
@@ -765,6 +190,25 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
   local function UpdateHeader()
     if not windows.frame then return end
+    if type(read.IsTaskListMode) == "function" and read.IsTaskListMode() == true then
+      local counts, reason
+      if type(read.TaskListQuestProgress) == "function" then
+        counts, reason = read.TaskListQuestProgress()
+      end
+      if type(counts) == "table" and Number(counts.completed)
+        and Number(counts.total) and counts.completed >= 0
+        and counts.total >= counts.completed then
+        local percent = counts.total > 0
+          and math.floor(counts.completed * 100 / counts.total + 0.5) or 0
+        windows.frame.progress:SetText(string.format(
+          "Quests complete: %d/%d (%d%%)",
+          counts.completed, counts.total, percent))
+      else
+        windows.frame.progress:SetText("Quest completion unavailable: "
+          .. tostring(reason or "Task List quest data is not ready."))
+      end
+      return
+    end
     local objectiveIDs, turnInIDs, reason, partial, excluded, excludedDungeons, dungeonUnknown,
       pvpUnclassified = SelectedQuestIDs()
     windows.frame.progress:SetText(objectiveIDs
@@ -793,9 +237,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     if type(step) ~= "table" then return false end
     local questTask = step.kind == "availableQuest" or step.kind == "objective"
       or step.kind == "turnin"
+    local recipeTask = type(ToDo.RecipeWorkflowKinds) == "table"
+      and ToDo.RecipeWorkflowKinds[step.kind] == true
     local itemID = questTask
       and (tonumber(step.questID) or tonumber(step.plannedForAvailableQuestID))
       or step.kind == "classSkill" and tonumber(step.spellID)
+      or recipeTask and tonumber(step.recipeID)
     return Number(itemID) and itemID > 0 and itemID == math.floor(itemID)
   end
 
@@ -821,97 +268,33 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   TaskListZoneContext = function()
-    local ports = ToDo.Ports
-    local game = type(ports) == "table" and type(ports.Get) == "function"
-      and ports.Get("wow") or nil
-    local mapAPI = type(game) == "table" and game.C_Map
-    local mapID
-    if type(mapAPI) == "table" and type(mapAPI.GetBestMapForUnit) == "function" then
-      local ok, value = pcall(mapAPI.GetBestMapForUnit, "player")
-      if ok then mapID = tonumber(value) end
-    end
-    local zoneName
-    if type(game) == "table" and type(game.GetZoneText) == "function" then
-      local ok, value = pcall(game.GetZoneText)
-      if ok and type(value) == "string" and value ~= "" then zoneName = value end
-    end
-    if not zoneName and mapID and type(mapAPI) == "table"
-      and type(mapAPI.GetMapInfo) == "function" then
-      local ok, info = pcall(mapAPI.GetMapInfo, mapID)
-      if ok and type(info) == "table" and type(info.name) == "string"
-        and info.name ~= "" then
-        zoneName = info.name
-      end
-    end
-    if not mapID and not zoneName then return nil end
-    return { mapID = mapID, name = zoneName }
+    local navigation = ToDo.Navigation
+    return type(navigation) == "table"
+      and type(navigation.TaskListZoneContext) == "function"
+      and navigation.TaskListZoneContext(ToDo) or nil
   end
-
-  local function zoneNamesMatch(first, second)
-    if type(first) ~= "string" or type(second) ~= "string" then return false end
-    first = first:lower():match("^%s*(.-)%s*$")
-    second = second:lower():match("^%s*(.-)%s*$")
-    return first ~= "" and first == second
-  end
-
-  local function TaskCanBeCompletedInZone(step, zone)
-    if type(step) ~= "table" or type(zone) ~= "table" then return false end
-    local seenPoints = {}
-    local function pointMatches(point)
-      if type(point) ~= "table" or seenPoints[point] then return false end
-      seenPoints[point] = true
-      if type(point.point) == "table" then point = point.point end
-      local pointZone = point.zone or point.mapID
-      local pointMapID = tonumber(pointZone)
-      if pointMapID and zone.mapID and pointMapID == zone.mapID then return true end
-      if type(pointZone) == "string" and zone.name
-        and zoneNamesMatch(pointZone, zone.name) then
-        return true
-      end
-      if pointMapID and zone.name then
-        local routeAnalysis = ToDo.RouteAnalysis
-        if type(routeAnalysis) == "table"
-          and type(routeAnalysis.TaskZoneName) == "function" then
-          local ok, name = pcall(routeAnalysis.TaskZoneName, { zone = pointMapID })
-          if ok and zoneNamesMatch(name, zone.name) then return true end
-        end
-      end
-      return false
-    end
-    local function anyPointMatches(points)
-      for _, point in ipairs(type(points) == "table" and points or {}) do
-        if pointMatches(point) then return true end
-      end
-      return false
-    end
-    if pointMatches(step.point) then return true end
-    return anyPointMatches(step.points)
-      or anyPointMatches(step.routeCandidates)
-      or anyPointMatches(step.locations)
-  end
-
-  local function TaskPassesZoneFilter(step, enabled, zone)
-    return not enabled or IsFutureTask(step) or TaskCanBeCompletedInZone(step, zone)
-  end
-
   TaskListReadyZoneIDs = function()
-    local snapshotService = ToDo.RoutePlannerInputSnapshot
-    local snapshot = type(snapshotService) == "table"
-      and type(snapshotService.Get) == "function"
-      and snapshotService.Get() or nil
-    local explorer = ToDo.TaskExplorer
-    if type(explorer) ~= "table" or type(explorer.GetReadyZoneIDs) ~= "function" then
+    local navigation = ToDo.Navigation
+    if type(navigation) ~= "table"
+      or type(navigation.TaskListReadyZoneIDs) ~= "function" then
       return nil, "Zone readiness data is unavailable."
     end
-    return explorer.GetReadyZoneIDs(snapshot)
+    return navigation.TaskListReadyZoneIDs(ToDo)
   end
-
+  local function TaskPassesZoneFilter(step, enabled, zone)
+    local navigation = ToDo.Navigation
+    return type(navigation) == "table"
+      and type(navigation.TaskListStepPassesZoneFilter) == "function"
+      and navigation.TaskListStepPassesZoneFilter(step, enabled, zone, ToDo)
+      or not enabled or IsFutureTask(step)
+  end
   local function TaskPassesReadyZoneFilter(step, enabled, readyZones)
     if not enabled then return true end
-    local explorer = ToDo.TaskExplorer
-    return type(explorer) == "table"
-      and type(explorer.IsPlannerTaskInReadyZone) == "function"
-      and explorer.IsPlannerTaskInReadyZone(step, readyZones) == true
+    local navigation = ToDo.Navigation
+    return type(navigation) == "table"
+      and type(navigation.TaskListStepPassesReadyZoneFilter) == "function"
+      and navigation.TaskListStepPassesReadyZoneFilter(
+        step, true, readyZones, ToDo)
   end
 
   local function IgnoreTask(step, report)
@@ -923,21 +306,28 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       report("This task cannot be ignored.")
       return
     end
+    local recipeTask = type(ToDo.RecipeWorkflowKinds) == "table"
+      and ToDo.RecipeWorkflowKinds[step.kind] == true
     local added, reason
-    if step.kind ~= "classSkill" then
+    if step.kind == "classSkill" then
+      added, reason = ToDo.AvailableQuest.AddClassSkillBlacklist(
+        step.spellID, step.questTitle)
+    elseif recipeTask then
+      added, reason = ToDo.RecipeBlacklist.AddBlacklist(step.recipeID,
+        step.recipeName or step.questTitle or step.title)
+    else
       local questID = tonumber(step.questID)
         or tonumber(step.plannedForAvailableQuestID)
       added, reason = ToDo.AvailableQuest.AddBlacklist(
         questID, step.questTitle)
-    else
-      added, reason = ToDo.AvailableQuest.AddClassSkillBlacklist(
-        step.spellID, step.questTitle)
     end
     local taskListMode = type(read.IsTaskListMode) == "function"
       and read.IsTaskListMode() == true
     local destination = taskListMode and "the task list." or "the route."
-    report(added and ((step.kind == "classSkill" and "Class skill" or "Quest")
-      .. " blacklisted and removed from " .. destination) or tostring(reason))
+    local ignoredType = step.kind == "classSkill" and "Class skill"
+      or recipeTask and "Recipe" or "Quest"
+    report(added and (ignoredType .. " blacklisted and removed from " .. destination)
+      or tostring(reason))
   end
 
   ToDo.TaskContextMenu = ToDo.TaskContextMenu or {}
@@ -952,8 +342,11 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       return false
     end
     MenuUtil.CreateContextMenu(owner, function(_, root)
-      root:CreateButton(step.kind == "classSkill"
-        and "Blacklist class skill" or "Blacklist quest", function()
+      local recipeTask = type(ToDo.RecipeWorkflowKinds) == "table"
+        and ToDo.RecipeWorkflowKinds[step.kind] == true
+      local label = step.kind == "classSkill" and "Blacklist class skill"
+        or recipeTask and "Blacklist recipe" or "Blacklist quest"
+      root:CreateButton(label, function()
           IgnoreTask(step, report)
         end)
       for _, alternative in ipairs(type(step.exclusiveAlternatives) == "table"
@@ -994,21 +387,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
     local navigation = ToDo.Navigation
     local toggled, manual, message = false, nil, nil
-    if type(row.manualSourceOption) == "table"
-      and type(navigation) == "table"
-      and type(navigation.ToggleSourceOption) == "function" then
-      toggled, manual, message = navigation.ToggleSourceOption(
-        route[index], index, row.manualSourceOption, row.manualSourceStepIndex)
-    elseif type(navigation) == "table" and type(navigation.ToggleTask) == "function" then
+    if type(navigation) == "table" and type(navigation.ToggleTask) == "function" then
       toggled, manual, message = navigation.ToggleTask(row.step, index)
     end
     if not toggled then
       SetStatus(tostring(message or "Navigation could not be updated."))
       return
     end
-    local manualTarget = type(row.manualSourceOption) == "table"
-      and (row.manualSourceOption.title or row.manualSourceOption.category)
-      or row.step.questTitle or "task"
+    local manualTarget = row.step.questTitle or "task"
     SetStatus(manual
       and ("Manually tracking " .. tostring(manualTarget) .. ". "
         .. tostring(message or ""))
@@ -1082,10 +468,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return tonumber(TaskListField(step, "estimatedTotalSeconds"))
   end
 
-  local function PickupTaskEstimate(step, questXPByID)
+  local function PickupTaskEstimate(step, questXPByID, includeXP)
     local totalSeconds = TaskListEstimateSeconds(step)
     local time = Number(totalSeconds) and totalSeconds >= 0
       and DurationText(totalSeconds) or nil
+    local estimate = time and ("~" .. time) or "Time n/a"
+    if not includeXP then return estimate end
     local xp = tonumber(step.projectedXP)
     local questID = tonumber(step.questID)
     local questXP = questXPByID and questID and questXPByID[questID]
@@ -1094,7 +482,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       or Number(questXP) and questXP >= 0
         and ("Quest XP: " .. tostring(math.floor(questXP + 0.5)))
       or "XP n/a"
-    return (time and ("~" .. time) or "Time n/a") .. " · " .. xpText
+    return estimate .. " · " .. xpText
   end
 
   local function RouteTaskLocation(step)
@@ -1125,25 +513,166 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   local function RouteTaskLabels(step)
-    return ToDo.RouteOrdering.TaskLabels(step, RouteTaskLocation(step))
+    local taskListOrdering = CurrentTaskListOrdering()
+    local title, subtitle =
+      ToDo.RouteTaskPresentation.TaskLabels(
+        step, RouteTaskLocation(step), taskListOrdering ~= nil)
+    if taskListOrdering == "zonePlan" then
+      local rank = type(step) == "table"
+        and TaskListField(step, "_taskListZonePlanRank")
+      local displayRank = Number(rank) and rank >= 1 and rank <= 2147483647
+        and rank == math.floor(rank) and rank
+      title = displayRank
+        and string.format("[#%d] %s", displayRank, title)
+        or "[unranked] " .. title
+    end
+    return title, subtitle
   end
 
   local function RouteTaskObjectiveLabels(step)
-    return ToDo.RouteOrdering.TaskObjectiveLabels(step, RouteTaskLocation(step))
+    return ToDo.RouteTaskPresentation.TaskObjectiveLabels(step, RouteTaskLocation(step))
   end
 
-  local routeMap = { pins = {}, enabled = false }
+  local routeMap = { pins = {}, arrows = {}, enabledAreas = {} }
+
+  local function NormalizeZonePlanName(value)
+    if type(value) ~= "string" then return nil end
+    local normalized = value:lower():gsub("%s+", " ")
+      :gsub("^%s+", ""):gsub("%s+$", "")
+    return normalized ~= "" and normalized or nil
+  end
+
+  local function ZonePlanProfileForAreaKey(areaKey)
+    if type(areaKey) ~= "string" then return nil end
+    local profiles = ToDo.ZonePlanProfiles
+    if type(profiles) ~= "table" then return nil end
+    local kind, value = areaKey:match("^([^:]+):(.+)$")
+    if kind == "map" then
+      local profile = profiles.byMapID and profiles.byMapID[value]
+      if profile then return profile end
+      local dungeonName = profiles.byDungeonMapID
+        and profiles.byDungeonMapID[value]
+      local normalized = NormalizeZonePlanName(dungeonName)
+      return normalized and profiles.byDungeonName
+        and profiles.byDungeonName[normalized]
+    elseif kind == "dungeon" then
+      local normalized = NormalizeZonePlanName(value)
+      return normalized and profiles.byDungeonName
+        and profiles.byDungeonName[normalized]
+    elseif kind == "name" then
+      local normalized = NormalizeZonePlanName(value)
+      local mapID = normalized and profiles.byMapName
+        and profiles.byMapName[normalized]
+      return mapID and profiles.byMapID and profiles.byMapID[tostring(mapID)]
+    end
+  end
+
+  local function IsZonePlanOrderingActive()
+    local settings = read.Settings()
+    return type(settings) == "table"
+      and ToDo.RouteSettings.NormalizeTaskListOrdering(
+        settings.taskListOrdering) == "zonePlan"
+  end
+
+  local function RouteMapAreaKeys()
+    local areaKeys = {}
+    for areaKey, enabled in pairs(routeMap.enabledAreas) do
+      local profile = enabled and ZonePlanProfileForAreaKey(areaKey)
+      if type(profile) == "table" and type(profile.planSteps) == "table"
+        and #profile.planSteps > 0 then
+        areaKeys[#areaKeys + 1] = areaKey
+      end
+    end
+    table.sort(areaKeys)
+    return areaKeys
+  end
+
+  local function HideRouteMapVisuals()
+    for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+    for _, arrow in ipairs(routeMap.arrows) do
+      arrow.line:Hide()
+      arrow.left:Hide()
+      arrow.right:Hide()
+    end
+    if routeMap.overlay then routeMap.overlay:Hide() end
+  end
+
+  local function NewRouteMapLine(overlay)
+    local line = overlay:CreateTexture(nil, "ARTWORK")
+    line:SetTexture("Interface\\Buttons\\WHITE8X8")
+    line:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.9)
+    return line
+  end
+
+  local function PlaceRouteMapLine(line, x1, y1, x2, y2, thickness)
+    local dx, dy = x2 - x1, y2 - y1
+    local length = math.sqrt(dx * dx + dy * dy)
+    if length < 1 then
+      line:Hide()
+      return
+    end
+    local angle
+    if dx > 0 then
+      angle = math.atan(dy / dx)
+    elseif dx < 0 then
+      angle = math.atan(dy / dx) + math.pi
+    else
+      angle = dy >= 0 and math.pi / 2 or -math.pi / 2
+    end
+    line:SetSize(length, thickness)
+    line:ClearAllPoints()
+    line:SetPoint("CENTER", routeMap.overlay, "TOPLEFT",
+      (x1 + x2) / 2, (y1 + y2) / 2)
+    line:SetRotation(angle)
+    line:Show()
+  end
+
+  local function DrawRouteMapArrow(used, from, to)
+    local arrow = routeMap.arrows[used]
+    if not arrow then
+      arrow = {
+        line = NewRouteMapLine(routeMap.overlay),
+        left = NewRouteMapLine(routeMap.overlay),
+        right = NewRouteMapLine(routeMap.overlay),
+      }
+      routeMap.arrows[used] = arrow
+    end
+    local dx, dy = to.x - from.x, to.y - from.y
+    local length = math.sqrt(dx * dx + dy * dy)
+    if length < 1 then
+      arrow.line:Hide()
+      arrow.left:Hide()
+      arrow.right:Hide()
+      return
+    end
+    local ux, uy = dx / length, dy / length
+    local arrowLength = math.min(10, length * 0.45)
+    local arrowWidth = arrowLength * 0.65
+    local baseX, baseY = to.x - arrowLength * ux, to.y - arrowLength * uy
+    local perpendicularX, perpendicularY = -uy * arrowWidth, ux * arrowWidth
+    PlaceRouteMapLine(arrow.line, from.x, from.y, to.x, to.y, 2)
+    PlaceRouteMapLine(arrow.left, to.x, to.y,
+      baseX + perpendicularX, baseY + perpendicularY, 2)
+    PlaceRouteMapLine(arrow.right, to.x, to.y,
+      baseX - perpendicularX, baseY - perpendicularY, 2)
+  end
 
   local function DrawRouteMap()
     if ToDo.Ports.InCombat() then return end
+    local areaKeys = RouteMapAreaKeys()
+    if not IsZonePlanOrderingActive() or #areaKeys == 0 then
+      HideRouteMapVisuals()
+      routeMap.cache = nil
+      return
+    end
     local mapwise = ToDo.Ports.Get("mapwise")
     local map = type(mapwise) == "table" and mapwise.Map
     local projector = type(mapwise) == "table" and mapwise.RouteUI
     local view = type(map) == "table" and map.view
-    if not routeMap.enabled or not view
-      or not map.canvas or not projector
+    if not view or not map.canvas or not projector
       or type(projector.Projection) ~= "function" then
-      for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+      HideRouteMapVisuals()
+      routeMap.cache = nil
       return
     end
     if not routeMap.overlay then
@@ -1174,137 +703,180 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     overlay:SetFrameLevel(view:GetFrameLevel() + 4)
     overlay:Show()
     if not map.rect then
-      for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+      HideRouteMapVisuals()
+      routeMap.overlay:Show()
       routeMap.cache = nil
       return
     end
     local width, height, scale = map.canvas:GetWidth(), map.canvas:GetHeight(), map.scale
     if not Number(width) or not Number(height) or width <= 0 or height <= 0
       or not Number(scale) or scale <= 0 then
-      for _, pin in ipairs(routeMap.pins) do pin:Hide() end
+      HideRouteMapVisuals()
       routeMap.cache = nil
       return
     end
+    local signature = table.concat(areaKeys, "|")
     local cache = routeMap.cache
     local paper = mapwise.PaperAtlas and mapwise.PaperAtlas.state
     local seamless = mapwise.Seamless and mapwise.Seamless.state
-    local steps = DisplaySteps()
-    if cache and not routeMap.dirty then
-      if #steps ~= #cache.steps then
-        routeMap.dirty = true
-      else
-        for index, step in ipairs(steps) do
-          local previous = cache.steps[index]
-          local taskPoint = TaskListField(step, "point")
-          local point = type(taskPoint) == "table" and taskPoint or nil
-          if previous.step ~= step or previous.point ~= taskPoint
-            or previous.satisfied ~= step.objectiveSatisfied
-            or previous.x ~= (point and point.x) or previous.y ~= (point and point.y)
-            or previous.c ~= (point and point.c) then
-            routeMap.dirty = true
-            break
-          end
-        end
-      end
-    end
     if cache and not routeMap.dirty and cache.signature == map.signature
       and cache.rect == map.rect and cache.width == width and cache.height == height
       and cache.scale == scale and cache.active == map.active and cache.paper == paper
-      and cache.seamless == seamless and cache.highlight == routeMap.highlight
-      and cache.projection == projector.Projection then return end
+      and cache.seamless == seamless and cache.areaKeys == signature
+      and cache.highlightStep == routeMap.highlightStep
+      and cache.highlightAreaKey == routeMap.highlightAreaKey
+      and cache.profiles == ToDo.ZonePlanProfiles
+      and cache.projection == projector.Projection then
+      return cache.unprojectedCount
+    end
     routeMap.dirty = false
     routeMap.cache = {
       signature = map.signature, rect = map.rect, width = width, height = height,
       scale = scale, active = map.active, paper = paper, seamless = seamless,
-      highlight = routeMap.highlight, projection = projector.Projection,
-      steps = {},
+      areaKeys = signature, highlightStep = routeMap.highlightStep,
+      highlightAreaKey = routeMap.highlightAreaKey,
+      profiles = ToDo.ZonePlanProfiles, projection = projector.Projection,
     }
-    local used, unprojected, cells = 0, 0, {}
+    local usedPins, usedArrows, unprojected, cells = 0, 0, 0, {}
     local rect = map.rect
-    for index, step in ipairs(steps) do
-      local taskPoint = TaskListField(step, "point")
-      local point = type(taskPoint) == "table" and taskPoint or nil
-      routeMap.cache.steps[index] = {
-        step = step, point = taskPoint, satisfied = step.objectiveSatisfied,
-        x = point and point.x, y = point and point.y, c = point and point.c,
-      }
-      if step.objectiveSatisfied ~= true and HasWorldPoint(taskPoint) then
-        local x, y = projector:Projection(taskPoint)
-        if not Number(x) or not Number(y) then unprojected = unprojected + 1 end
-        if Number(x) and Number(y) and x >= rect[1] and x <= rect[3]
-          and y >= rect[2] and y <= rect[4] then
-          used = used + 1
-          local pin = routeMap.pins[used]
-          if not pin then
-            pin = CreateFrame("Button", nil, overlay)
-            pin:SetSize(24, 24)
-            pin.bg = pin:CreateTexture(nil, "BACKGROUND")
-            pin.bg:SetAllPoints()
-            pin.bg:SetTexture("Interface\\Buttons\\UI-Quickslot2")
-            pin.glow = pin:CreateTexture(nil, "OVERLAY")
-            pin.glow:SetSize(42, 42)
-            pin.glow:SetPoint("CENTER")
-            pin.glow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
-            pin.label = pin:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            pin.label:SetAllPoints()
-            pin.label:SetJustifyH("CENTER")
-            pin:SetScript("OnEnter", function(self)
-              GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-              local title, subtitle = RouteTaskLabels(self.step)
-              GameTooltip:AddLine(tostring(self.index) .. ". " .. title, 1, 1, 1, true)
-              GameTooltip:AddLine(subtitle, 0.75, 0.8, 0.82, true)
-              GameTooltip:Show()
-            end)
-            pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
-            routeMap.pins[used] = pin
+    for _, areaKey in ipairs(areaKeys) do
+      local profile = ZonePlanProfileForAreaKey(areaKey)
+      local planSteps = profile and profile.planSteps or {}
+      local highlightRank
+      if routeMap.highlightStep
+        and (not routeMap.highlightAreaKey
+          or routeMap.highlightAreaKey == areaKey) then
+        highlightRank = ToDo.TaskListOrdering.ZonePlanRankForTask(
+          routeMap.highlightStep, profile.actions)
+      end
+      local projected = {}
+      for position, planStep in ipairs(planSteps) do
+        local rank = position
+        local point = {
+          c = planStep[4],
+          x = planStep[5],
+          y = planStep[6],
+        }
+        if not HasWorldPoint(point) then
+          unprojected = unprojected + 1
+        else
+          local x, y = projector:Projection(point)
+          if not Number(x) or not Number(y) then
+            unprojected = unprojected + 1
+          elseif x >= rect[1] and x <= rect[3]
+            and y >= rect[2] and y <= rect[4] then
+            local cell = math.floor(x * width * scale / 24) .. ":"
+              .. math.floor(y * height * scale / 24)
+            local count = cells[cell] or 0
+            cells[cell] = count + 1
+            local angle = count * 2.399963
+            local radius = count == 0 and 0 or 25 * math.sqrt(count)
+            local screenX = x * width * scale + radius * math.cos(angle)
+            local screenY = -y * height * scale + radius * math.sin(angle)
+            projected[position] = { rank = rank, x = screenX, y = screenY }
+            usedPins = usedPins + 1
+            local pin = routeMap.pins[usedPins]
+            if not pin then
+              pin = CreateFrame("Button", nil, overlay)
+              pin:SetSize(24, 24)
+              pin.bg = pin:CreateTexture(nil, "BACKGROUND")
+              pin.bg:SetAllPoints()
+              pin.bg:SetTexture("Interface\\Buttons\\UI-Quickslot2")
+              pin.glow = pin:CreateTexture(nil, "OVERLAY")
+              pin.glow:SetSize(42, 42)
+              pin.glow:SetPoint("CENTER")
+              pin.glow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+              pin.label = pin:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+              pin.label:SetAllPoints()
+              pin.label:SetJustifyH("CENTER")
+              pin:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                local step = self.step
+                local questID = tostring(step[3])
+                local title = self.profile.questTitles
+                  and self.profile.questTitles[questID] or "Quest " .. questID
+                GameTooltip:AddLine(tostring(self.index) .. ". " .. title,
+                  1, 1, 1, true)
+                GameTooltip:AddLine(
+                  tostring(step[2] or "task") .. " · " .. tostring(self.profileName),
+                  0.75, 0.8, 0.82, true)
+                GameTooltip:Show()
+              end)
+              pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
+              routeMap.pins[usedPins] = pin
+            end
+            pin.index, pin.step = rank, planStep
+            pin.areaKey, pin.profile = areaKey, profile
+            pin.profileName = profile.name
+            pin.label:SetText(tostring(rank))
+            pin.label:SetTextColor(rank == highlightRank and 1 or 0.93,
+              rank == highlightRank and 0.8 or 0.94,
+              rank == highlightRank and 0.2 or 0.95)
+            pin.glow:SetShown(rank == highlightRank)
+            pin:SetScale(1 / scale)
+            pin:ClearAllPoints()
+            pin:SetPoint("CENTER", overlay, "TOPLEFT", screenX, screenY)
+            pin:Show()
           end
-          pin.index, pin.step = index, step
-          pin.label:SetText(tostring(index))
-          pin.label:SetTextColor(index == routeMap.highlight and 1 or 0.93,
-            index == routeMap.highlight and 0.8 or 0.94,
-            index == routeMap.highlight and 0.2 or 0.95)
-          pin.glow:SetShown(index == routeMap.highlight)
-          local cell = math.floor(x * width * scale / 24) .. ":" .. math.floor(y * height * scale / 24)
-          local count = cells[cell] or 0
-          cells[cell] = count + 1
-          local angle = count * 2.399963
-          local radius = count == 0 and 0 or 25 * math.sqrt(count)
-          local s = 1 / scale
-          pin:SetScale(s)
-          pin:ClearAllPoints()
-          pin:SetPoint("CENTER", overlay, "TOPLEFT",
-            x * width / s + radius * math.cos(angle),
-            -y * height / s + radius * math.sin(angle))
-          pin:Show()
+        end
+      end
+      for position = 1, #planSteps - 1 do
+        local from, to = projected[position], projected[position + 1]
+        if from and to and to.rank == from.rank + 1 then
+          usedArrows = usedArrows + 1
+          DrawRouteMapArrow(usedArrows, from, to)
         end
       end
     end
-    for index = used + 1, #routeMap.pins do routeMap.pins[index]:Hide() end
+    for index = usedPins + 1, #routeMap.pins do routeMap.pins[index]:Hide() end
+    for index = usedArrows + 1, #routeMap.arrows do
+      local arrow = routeMap.arrows[index]
+      arrow.line:Hide()
+      arrow.left:Hide()
+      arrow.right:Hide()
+    end
     routeMap.cache.unprojected = unprojected > 0
+    routeMap.cache.unprojectedCount = unprojected
     return unprojected
   end
 
-  local function HighlightRouteMap(index)
-    routeMap.highlight = index
-    if routeMap.enabled then DrawRouteMap() end
+  local function HighlightRouteMap(step)
+    routeMap.highlightStep = type(step) == "table" and step or nil
+    routeMap.highlightAreaKey = routeMap.highlightStep
+      and ToDo.TaskListOrdering.ZonePlanAreaKeyForTask(routeMap.highlightStep)
+    routeMap.cache = nil
+    if #RouteMapAreaKeys() > 0 then DrawRouteMap() end
   end
 
-  local function ToggleRouteMap()
+  local function ToggleZonePlanMap(areaKey)
     if ToDo.Ports.InCombat() then
-      SetStatus("Change the route map after combat.")
+      SetStatus("Change the zone plan map after combat.")
       return
     end
-    if routeMap.enabled and WorldMapFrame and WorldMapFrame:IsShown() then
-      routeMap.enabled = false
+    if not IsZonePlanOrderingActive() then
+      SetStatus("Zone plan maps are available only in Zone plan ordering.")
+      return
+    end
+    if type(areaKey) ~= "string" then
+      SetStatus("This zone has no map-plan identity.")
+      return
+    end
+    local profile = ZonePlanProfileForAreaKey(areaKey)
+    if type(profile) ~= "table" or type(profile.planSteps) ~= "table" then
+      SetStatus("Static map-plan data is unavailable for this zone.")
+      return
+    end
+    if routeMap.enabledAreas[areaKey] then
+      routeMap.enabledAreas[areaKey] = nil
       routeMap.cache = nil
-      if routeMap.overlay then routeMap.overlay:Hide() end
-      SetStatus("Route map overlay disabled.")
+      DrawRouteMap()
+      SetStatus("Removed " .. tostring(profile.name) .. " from the zone-plan map.")
       return
     end
     local mapwise = ToDo.Ports.Get("mapwise")
     if type(mapwise) ~= "table" or type(mapwise.RouteUI) ~= "table"
       or type(mapwise.RouteUI.Projection) ~= "function" then
-      SetStatus("Route map requires MapWise with route projection support.")
+      SetStatus("Zone plan maps require MapWise with route projection support.")
       return
     end
     if not WorldMapFrame or not WorldMapFrame:IsShown() then
@@ -1326,24 +898,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       SetStatus("MapWise's map view is not ready; open the world map and try again.")
       return
     end
-    routeMap.enabled = true
+    routeMap.enabledAreas[areaKey] = true
     routeMap.cache = nil
-    local missing = 0
-    for _, step in ipairs(DisplaySteps()) do
-      if step.objectiveSatisfied ~= true
-        and not HasWorldPoint(TaskListField(step, "point")) then
-        missing = missing + 1
-      end
-    end
     local unprojected = DrawRouteMap()
-    local message = "Route map enabled."
-    if missing > 0 then
-      message = message .. string.format(" %d tasks have no world location.", missing)
-    end
+    local message = tostring(profile.name) .. " zone plan added to the map."
     if unprojected == nil then
       message = message .. " Map coordinates are not ready yet."
     elseif unprojected > 0 then
-      message = message .. string.format(" %d locations cannot be projected on this map.", unprojected)
+      message = message .. string.format(
+        " %d plan locations cannot be projected on this map.", unprojected)
     end
     SetStatus(message)
   end
@@ -1358,9 +921,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     return membership[questID]
   end
 
-  local function RouteTaskEstimate(step, questXPByID)
+  local function RouteTaskEstimate(step, questXPByID, includeXP)
     if step.kind == "availableQuest" then
-      return PickupTaskEstimate(step, questXPByID)
+      return PickupTaskEstimate(step, questXPByID, includeXP)
     end
     local taskListOrdering = CurrentTaskListOrdering()
     local totalSeconds = TaskListEstimateSeconds(step, taskListOrdering)
@@ -1386,6 +949,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local duration = Number(totalSeconds) and totalSeconds >= 0
       and DurationText(totalSeconds) or nil
     local estimate = duration and ("~" .. duration) or "Time n/a"
+    if not includeXP then return estimate end
     local xp = tonumber(step.projectedXP)
     if Number(xp) and xp >= 0 then
       estimate = estimate .. " · " .. tostring(math.floor(xp + 0.5)) .. " XP"
@@ -1411,10 +975,16 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     local questID = tonumber(step.questID)
-    local reward = questXPByID and questID and questXPByID[questID]
+    local reward = tonumber(step.projectedXP)
+    local rewardLabel = "Projected XP"
+    if not Number(reward) or reward < 0 then
+      reward = questXPByID and questID and questXPByID[questID]
+      rewardLabel = "Quest XP"
+    end
     if Number(reward) and reward >= 0 then
       reward = math.floor(reward + 0.5)
       estimate.reward = reward
+      estimate.rewardLabel = rewardLabel
       if Number(seconds) and seconds > 0 then
         estimate.rewardPerHour = reward * 3600 / seconds
       end
@@ -1442,10 +1012,19 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     SetColor(card.detail, MUTED)
     card.title = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     card.title:SetPoint("LEFT", card.icon, "RIGHT", 5, 0)
-    card.title:SetPoint("RIGHT", card.detail, "LEFT", -6, 0)
+    card.title:SetPoint("RIGHT", card, "RIGHT", -7, 0)
     card.title:SetJustifyH("LEFT")
     card.title:SetWordWrap(false)
     return card
+  end
+
+  local function InsertQuestLink(questID)
+    local inserted, reason = ToDo.QuestOpening.InsertLink(questID)
+    SetStatus(inserted and "Inserted quest link into chat." or reason)
+  end
+
+  local function ShiftKeyDown()
+    return type(IsShiftKeyDown) == "function" and IsShiftKeyDown() == true
   end
 
   local function NewTaskRow(parent)
@@ -1457,12 +1036,17 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       if button == "RightButton" then
         ToDo.TaskContextMenu.Open(self, self.step)
       elseif button == "LeftButton" then
+        local questID = ToDo.QuestOpening.QuestIDForStep(self.step)
+        if ShiftKeyDown() and questID then
+          InsertQuestLink(questID)
+          return
+        end
         FocusTaskRow(self)
       end
     end)
     row:SetScript("OnEnter", function(self)
       self.hover:Show()
-      HighlightRouteMap(self.stepIndex)
+      HighlightRouteMap(self.step)
       ToDo.QuestOpening.ShowStepTooltip(self, self.step, self.questTooltipEstimate)
     end)
     row:SetScript("OnLeave", function(self)
@@ -1517,6 +1101,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         return
       end
       local questID = ToDo.QuestOpening.QuestIDForStep(step)
+      if button == "LeftButton" and ShiftKeyDown() then
+        if not questID then
+          SetStatus("This task has no related quest.")
+          return
+        end
+        InsertQuestLink(questID)
+        return
+      end
       if not questID then
         SetStatus("This task has no related quest.")
         return
@@ -1537,6 +1129,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       GameTooltip:AddLine("Open related quest", 1, 1, 1)
       if questID then
         GameTooltip:AddLine("Quest #" .. tostring(questID), 0.75, 0.8, 0.82, true)
+        GameTooltip:AddLine(
+          "Shift-click to add its link to chat. The quest must be in your log.",
+          0.7, 0.78, 0.72, true)
       else
         GameTooltip:AddLine("No quest is associated with this task.", 0.75, 0.8, 0.82, true)
       end
@@ -1593,6 +1188,26 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     row.label:SetPoint("RIGHT", row, "RIGHT", -4, 0)
     row.label:SetJustifyH("LEFT")
     SetColor(row.label, ACCENT)
+    row.mapButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    row.mapButton:SetSize(60, 18)
+    row.mapButton:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+    row.mapButton:SetText("MAP")
+    row.mapButton:SetScript("OnClick", function(self)
+      ToggleZonePlanMap(self.zonePlanAreaKey)
+    end)
+    row.mapButton:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      if self.zonePlanAvailable then
+        GameTooltip:AddLine("Toggle this zone's complete static plan on MapWise",
+          1, 1, 1, true)
+      else
+        GameTooltip:AddLine("No generated static map plan is available for this zone",
+          1, 1, 1, true)
+      end
+      GameTooltip:Show()
+    end)
+    row.mapButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row.mapButton:Hide()
     row.line = row:CreateTexture(nil, "BACKGROUND")
     row.line:SetHeight(1)
     row.line:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 0)
@@ -1602,6 +1217,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   local SOURCE_CARD_HEIGHT, SOURCE_CARD_GAP, SOURCE_CARD_INDENT = 22, 2, 47
+  local SOURCE_OPTION_TOGGLE_HEIGHT, SOURCE_OPTION_TOGGLE_GAP = 16, 2
 
   local function NavigateToSourceCard(card)
     local entry = card.entry
@@ -1688,6 +1304,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   local function NewSourceOptionRow(parent)
     local row = CreateFrame("Frame", nil, parent)
     row.cards = {}
+    row.toggleButton = CreateFrame("Button", nil, row)
+    row.toggleText = row.toggleButton:CreateFontString(
+      nil, "OVERLAY", "GameFontHighlightSmall")
+    row.toggleText:SetAllPoints()
+    row.toggleText:SetJustifyH("LEFT")
+    row.toggleButton:SetScript("OnClick", function(button)
+      local sourceRow = button:GetParent()
+      local frame = windows.frame
+      local key = sourceRow.expansionKey
+      if not frame or type(key) ~= "string" then return end
+      frame.sourceOptionsExpanded = frame.sourceOptionsExpanded or {}
+      frame.sourceOptionsExpanded[key] = sourceRow.expanded ~= true
+      if type(frame.Render) == "function" then frame.Render() end
+    end)
     return row
   end
 
@@ -1704,7 +1334,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end)
     row:SetScript("OnEnter", function(self)
-      HighlightRouteMap(self.stepIndex)
+      HighlightRouteMap(self.step)
       ToDo.QuestOpening.ShowStepTooltip(self, self.step)
     end)
     row:SetScript("OnLeave", function()
@@ -2184,6 +1814,13 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         ToDo.TaskContextMenu.Open(self, self.step)
         return
       end
+      if button == "LeftButton" and ShiftKeyDown() then
+        local questID = ToDo.QuestOpening.QuestIDForStep(self.step)
+        if questID then
+          InsertQuestLink(questID)
+          return
+        end
+      end
       if self.taskDisabled then
         SetStatus(IsFutureTask(self.step)
           and "This task is not available yet; complete its prerequisite first."
@@ -2223,7 +1860,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       row.estimate:Hide()
     else
       row.estimate:SetPoint("RIGHT", row, "RIGHT", actionButtonTextOffset, 0)
-      row.estimate:SetText(RouteTaskEstimate(step, layout.questXPByID))
+      row.estimate:SetText(RouteTaskEstimate(
+        step, layout.questXPByID, not taskListMode))
       SetColor(row.estimate, MUTED)
       row.estimate:Show()
     end
@@ -2315,10 +1953,19 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     card.icon:SetTexture(TaskSourceIcon(step)
       or "Interface\\Icons\\INV_Misc_QuestionMark")
     card.title:SetText(objectiveTitle)
-    card.detail:SetText(objectiveDetail)
     SetColor(card.title, future and MUTED or complete and OUTCOME_COLORS.good
       or manualSelected and MANUAL_TARGET_COLOR or TEXT)
-    SetColor(card.detail, MUTED)
+    card.title:ClearAllPoints()
+    card.title:SetPoint("LEFT", card.icon, "RIGHT", 5, 0)
+    if taskListMode then
+      card.title:SetPoint("RIGHT", card, "RIGHT", -7, 0)
+      card.detail:Hide()
+    else
+      card.title:SetPoint("RIGHT", card.detail, "LEFT", -6, 0)
+      card.detail:SetText(objectiveDetail)
+      SetColor(card.detail, MUTED)
+      card.detail:Show()
+    end
     card.bg:SetColorTexture(future and 0.05 or complete and 0.06 or active and 0.08 or 0.06,
       future and 0.07 or complete and 0.14 or active and 0.13 or 0.08,
       future and 0.09 or complete and 0.08 or active and 0.15 or 0.1,
@@ -2436,6 +2083,26 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local indent = math.max(0, tonumber(item.depth) or 0) * 10
     zoneRow:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", indent, -y)
     zoneRow:SetSize(math.max(160, routeLayout.width - indent), 18)
+    zoneRow.label:ClearAllPoints()
+    zoneRow.label:SetPoint("LEFT", zoneRow, "LEFT", 4, 0)
+    local showMapButton = IsZonePlanOrderingActive()
+      and type(item.zonePlanAreaKey) == "string"
+    if showMapButton then
+      local profile = ZonePlanProfileForAreaKey(item.zonePlanAreaKey)
+      zoneRow.mapButton.zonePlanAreaKey = item.zonePlanAreaKey
+      zoneRow.mapButton.zonePlanAvailable = type(profile) == "table"
+        and type(profile.planSteps) == "table" and #profile.planSteps > 0
+      zoneRow.mapButton:SetEnabled(zoneRow.mapButton.zonePlanAvailable)
+      zoneRow.mapButton:SetText(routeMap.enabledAreas[item.zonePlanAreaKey]
+        and "MAP ON" or "MAP")
+      zoneRow.mapButton:Show()
+      zoneRow.label:SetPoint("RIGHT", zoneRow.mapButton, "LEFT", -4, 0)
+    else
+      zoneRow.mapButton.zonePlanAreaKey = nil
+      zoneRow.mapButton.zonePlanAvailable = false
+      zoneRow.mapButton:Hide()
+      zoneRow.label:SetPoint("RIGHT", zoneRow, "RIGHT", -4, 0)
+    end
     zoneRow.label:SetText(item.displayStep.name)
     zoneRow:Show()
     return 18
@@ -2463,24 +2130,38 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
       options = alternatives
     end
-    local entries = ToDo.RouteOrdering.ItemSourceOptionCards(
-      options or {}, item.step.itemSourceItemID)
+    local otherOptionCount = type(options) == "table" and #options or 0
+    local expanded = item.expanded == true
+    local entries = expanded and ToDo.RouteOrdering.ItemSourceOptionCards(
+      options or {}, item.step.itemSourceItemID) or {}
     used.sourceOptions = used.sourceOptions + 1
     local row = AcquireRow(routeSourceOptionRows, used.sourceOptions, NewSourceOptionRow)
     row.step = item.step
     row.stepIndex = item.index
+    row.expansionKey = item.key
+    row.expanded = expanded
     local depth = tonumber(item.depth)
     local indent = depth and depth > 0 and (28 + (depth - 1) * 14) or 0
     row:ClearAllPoints()
     row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", indent, -y)
     row:SetWidth(math.max(160, routeLayout.width - indent))
+    row.toggleButton:ClearAllPoints()
+    row.toggleButton:SetPoint("TOPLEFT", row, "TOPLEFT", SOURCE_CARD_INDENT, 0)
+    row.toggleButton:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+    row.toggleButton:SetHeight(SOURCE_OPTION_TOGGLE_HEIGHT)
+    row.toggleText:SetText(expanded and "- Hide alternatives"
+      or string.format("+ %d other%s", otherOptionCount,
+        otherOptionCount == 1 and "" or "s"))
+    SetColor(row.toggleText, ACCENT)
+    row.toggleButton:Show()
     for index, entry in ipairs(entries) do
       local card = row.cards[index] or NewSourceOptionCard(row)
       row.cards[index] = card
       card.entry = entry
       card:ClearAllPoints()
       card:SetPoint("TOPLEFT", row, "TOPLEFT", SOURCE_CARD_INDENT,
-        -(index - 1) * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP))
+        -(SOURCE_OPTION_TOGGLE_HEIGHT + SOURCE_OPTION_TOGGLE_GAP
+          + (index - 1) * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP)))
       card:SetPoint("RIGHT", row, "RIGHT", -6, 0)
       card.icon:SetTexture(entry.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
       card.badge:SetText(entry.badge)
@@ -2501,10 +2182,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       card:Show()
     end
     for index = #entries + 1, #row.cards do row.cards[index]:Hide() end
-    local height = #entries == 0 and 0
+    local cardsHeight = #entries == 0 and 0
       or #entries * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP) - SOURCE_CARD_GAP
-    row:SetHeight(math.max(1, height))
-    row:SetShown(#entries > 0)
+    local height = SOURCE_OPTION_TOGGLE_HEIGHT
+    if expanded then
+      height = height + SOURCE_OPTION_TOGGLE_GAP + cardsHeight
+    end
+    row:SetHeight(height)
+    row:SetShown(otherOptionCount > 0)
     return height
   end
 
@@ -2592,7 +2277,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   local function BuildTaskListHierarchy(routeSteps, visibleSteps, groupQuests, groupModes,
-      ordering)
+      ordering, currentZone)
     local hierarchy = {}
     if not groupQuests then
       local routeKeyIndices, childrenByParent, parentByIndex = {}, {}, {}
@@ -2638,6 +2323,17 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       return hierarchy
     end
 
+    local groupTasksIndividually =
+      ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
+    local function groupingUnitKey(index, step)
+      if groupTasksIndividually then
+        return "task:" .. tostring(index)
+      end
+      local questID = tonumber(step.questID)
+      return questID and ("quest:" .. tostring(questID))
+        or ("task:" .. tostring(index))
+    end
+
     local routeKeyIndices, parentByIndex, childrenByIndex = {}, {}, {}
     for index, step in ipairs(routeSteps or {}) do
       if type(step.routeKey) == "string" then
@@ -2670,10 +2366,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
 
     if groupQuests and type(groupModes) == "table" and #groupModes > 0 then
-      local groupModeLabels = {}
-      for _, mode in ipairs(ToDo.RouteSettings.TaskListGroupModes) do
-        groupModeLabels[mode.id] = mode.label
+      if ordering == "zonePlan" then
+        for index, mode in ipairs(groupModes) do
+          if mode.id == "zone" and index > 1 then
+            table.remove(groupModes, index)
+            table.insert(groupModes, 1, mode)
+            break
+          end
+        end
       end
+      local groupModeLabels = {
+        zone = "Zone",
+        requiredLevel = "Level",
+        status = "Status",
+      }
       local zoneLabelsByID = {}
       local dungeonNamesByRouteKey = {}
       for _, routeStep in ipairs(routeSteps or {}) do
@@ -2690,10 +2396,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             and routeOrdering.DungeonNameForTask(step, dungeonNamesByRouteKey)
           if type(dungeonName) == "string" and dungeonName ~= "" then
             local label = "Dungeon: " .. dungeonName
+            local normalizedName = dungeonName:lower():gsub("%s+", " ")
+              :gsub("^%s+", ""):gsub("%s+$", "")
             return {
-              key = "dungeon:" .. string.lower(dungeonName),
+              key = "dungeon:" .. normalizedName,
               label = label,
-              sortValue = string.lower(label),
+              sortValue = normalizedName,
             }
           end
           local taskPoint = TaskListField(step, "point")
@@ -2715,10 +2423,12 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             return { key = "map:" .. id, label = label, sortValue = string.lower(label) }
           end
           if type(zone) == "string" and zone ~= "" then
+            local normalizedName = zone:lower():gsub("%s+", " ")
+              :gsub("^%s+", ""):gsub("%s+$", "")
             return {
-              key = "name:" .. string.lower(zone),
+              key = "name:" .. normalizedName,
               label = zone,
-              sortValue = string.lower(zone),
+              sortValue = normalizedName,
             }
           end
           return { key = "unknown", label = "Unknown zone", sortValue = "unknown zone" }
@@ -2752,15 +2462,62 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         end
         error("Unsupported Task List group: " .. tostring(modeID))
       end
+      local function normalizedZoneName(value)
+        if type(value) ~= "string" then return "" end
+        return value:lower():gsub("%s+", " ")
+          :gsub("^%s+", ""):gsub("%s+$", "")
+      end
+      local currentZoneKey, currentZoneName
+      if type(currentZone) == "table" then
+        currentZoneName = normalizedZoneName(currentZone.name)
+        if currentZone.isDungeonInstance == true and currentZoneName ~= "" then
+          currentZoneKey = "dungeon:" .. currentZoneName
+        elseif tonumber(currentZone.mapID) then
+          currentZoneKey = "map:" .. tostring(tonumber(currentZone.mapID))
+        elseif currentZoneName ~= "" then
+          currentZoneKey = "name:" .. currentZoneName
+        end
+      end
+      local zonePlanMedianLevels = ordering == "zonePlan"
+        and ToDo.TaskListOrdering.ZonePlanAreaMedianLevels() or {}
+      local zoneMinimumLevels = {}
+      for index, step in ipairs(routeSteps or {}) do
+        if visibleSteps[index] == true and not IsCompletedTask(step) then
+          local value = groupingValue("zone", step)
+          local level = tonumber(step.questLevel)
+            or type(step.details) == "table" and tonumber(step.details.questLevel)
+          if Number(level) and level > 0 then
+            local minimum = zoneMinimumLevels[value.key]
+            if not minimum or level < minimum then
+              zoneMinimumLevels[value.key] = level
+            end
+          end
+        end
+      end
+      local function zoneGroupValue(value)
+        if ordering ~= "zonePlan" then return value end
+        local minimumLevel = zoneMinimumLevels[value.key]
+        value.minimumQuestLevel = minimumLevel
+        value.medianQuestLevel = zonePlanMedianLevels[value.key]
+        value.isCurrentZone = value.key == currentZoneKey
+          or currentZoneName ~= "" and normalizedZoneName(value.label) == currentZoneName
+        value.label = value.label .. " · Min quest level "
+          .. (minimumLevel and string.format("%g", minimumLevel) or "?")
+        return value
+      end
       local function groupPath(step)
         local parts, keys = {}, {}
         for _, mode in ipairs(groupModes) do
           local value = groupingValue(mode.id, step)
+          if mode.id == "zone" then value = zoneGroupValue(value) end
           parts[#parts + 1] = {
             modeID = mode.id,
             key = value.key,
             label = value.label,
             sortValue = value.sortValue,
+            minimumQuestLevel = value.minimumQuestLevel,
+            medianQuestLevel = value.medianQuestLevel,
+            isCurrentZone = value.isCurrentZone,
           }
           keys[#keys + 1] = mode.id .. ":" .. tostring(#value.key) .. ":" .. value.key
         end
@@ -2769,9 +2526,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
       local unitsByKey, units = {}, {}
       local function getUnit(index, step)
-        local questID = tonumber(step.questID)
-        local key = questID and ("quest:" .. tostring(questID))
-          or ("task:" .. tostring(index))
+        local key = groupingUnitKey(index, step)
         local unit = unitsByKey[key]
         if not unit then
           unit = { firstIndex = index, roots = {} }
@@ -2797,9 +2552,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         if #unit.roots == 0 then
           for index, step in ipairs(routeSteps or {}) do
             if visibleSteps[index] == true then
-              local questID = tonumber(step.questID)
-              local key = questID and ("quest:" .. tostring(questID))
-                or ("task:" .. tostring(index))
+              local key = groupingUnitKey(index, step)
               if unitsByKey[key] == unit then
                 addRoot(unit, index)
                 break
@@ -2864,6 +2617,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
       local function sortChildren(children)
         table.sort(children, function(first, second)
+          if first.modeID == "zone" and ordering == "zonePlan" then
+            if first.value.isCurrentZone ~= second.value.isCurrentZone then
+              return first.value.isCurrentZone == true
+            end
+            local firstMedian = first.value.medianQuestLevel or math.huge
+            local secondMedian = second.value.medianQuestLevel or math.huge
+            if firstMedian ~= secondMedian then
+              return firstMedian < secondMedian
+            end
+            if first.value.sortValue ~= second.value.sortValue then
+              return first.value.sortValue < second.value.sortValue
+            end
+            return first.value.key < second.value.key
+          end
           if first.modeID == "zone"
             and ToDo.RouteSettings.IsTravelTaskListOrdering(ordering)
             and first.nearestRankIndex ~= second.nearestRankIndex then
@@ -2896,7 +2663,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           local previousCount = #hierarchy
           appendGroupedBranch(root.index, root.depth, localVisited, displayVisited)
           if firstNode and #hierarchy > previousCount then
-            hierarchy[previousCount + 1].displayEntryStart = true
+            if not groupTasksIndividually then
+              hierarchy[previousCount + 1].displayEntryStart = true
+            end
             firstNode = false
           end
         end
@@ -2909,6 +2678,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             groupHeader = true,
             groupDepth = node.depth,
             label = groupModeLabels[node.modeID] .. ": " .. node.value.label,
+            zonePlanAreaKey = node.modeID == "zone"
+              and node.value.key or nil,
           }
         end
         if #node.children > 0 then
@@ -2943,9 +2714,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       local groupsByKey, groups = {}, {}
       for index, step in ipairs(routeSteps or {}) do
         if visibleSteps[index] == true then
-          local questID = tonumber(step.questID)
-          local groupKey = questID and ("quest:" .. tostring(questID))
-            or ("task:" .. tostring(index))
+          local groupKey = groupingUnitKey(index, step)
           local group = groupsByKey[groupKey]
           if not group then
             group = { firstIndex = index, rankIndex = nil }
@@ -3017,23 +2786,36 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local sourceRouteSteps = DisplaySteps()
     local routeSteps = sourceRouteSteps
     local visibleTaskSteps
-    local thisZoneOnly = taskListMode and db and db.taskListThisZoneOnly == true
-    local taskListZone = thisZoneOnly and TaskListZoneContext() or nil
+    local taskListZone = taskListMode and TaskListZoneContext() or nil
+    local navigation = ToDo.Navigation
+    if taskListMode and type(navigation) == "table"
+      and type(navigation.TaskListLowestLevelQuestIDs) == "function" then
+      navigation.TaskListLowestLevelQuestIDs(db, true)
+    end
+    local thisZoneOnly = taskListMode and db
+      and (db.taskListThisZoneOnly == true
+        or type(navigation) == "table"
+          and type(navigation.IsTaskListZoneFilterEnabled) == "function"
+          and navigation.IsTaskListZoneFilterEnabled(db, taskListZone))
     local onlyReadyZones = taskListMode and db
       and db.taskListOnlyReadyZones == true
     local readyZoneIDs, readyZoneError
     if onlyReadyZones then
       readyZoneIDs, readyZoneError = TaskListReadyZoneIDs()
     end
-    local availableQuestCategoriesByID = {}
-    for _, step in ipairs(sourceRouteSteps) do
-      if type(step) == "table" and step.kind == "availableQuest" then
-        local questID = tonumber(step.questID)
-        if questID then
-          availableQuestCategoriesByID[questID] = step.availableQuestCategories
+    local unmappedGroups = read.Unmapped()
+    local unmappedCategoryTasks = {}
+    for _, group in ipairs(type(unmappedGroups) == "table" and unmappedGroups or {}) do
+      for _, item in ipairs(type(group) == "table" and group.items or {}) do
+        if type(item) == "table" and type(item.task) == "table" then
+          unmappedCategoryTasks[#unmappedCategoryTasks + 1] = item.task
         end
       end
     end
+    local availableQuestCategoriesByID = navigation
+      and type(navigation.TaskListAvailableQuestCategoriesByID) == "function"
+      and navigation.TaskListAvailableQuestCategoriesByID(
+        sourceRouteSteps, ToDo._taskListSourceTasks, unmappedCategoryTasks) or {}
     local function availableQuestTypeVisible(step)
       if type(step) ~= "table" then return true end
       local settings = ToDo.RouteSettings
@@ -3074,17 +2856,19 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           local routeKey = type(task) == "table" and task.routeKey
           if type(task) == "table" and IsCompletedTask(task)
             and not isHiddenAlternative(task)
+            and not navigation.IsTaskListRecipeHidden(task, db)
+            and ToDo.Navigation.IsTaskInLowestLevelQuestFilter(task, db)
             and availableQuestTypeVisible(task)
             and TaskPassesZoneFilter(task, thisZoneOnly, taskListZone)
             and TaskPassesReadyZoneFilter(task, onlyReadyZones, readyZoneIDs)
             and not (hideFuture and IsFutureTask(task))
             and not seenSourceTasks[task]
             and not (routeKey and seenRouteKeys[routeKey]) then
-            local routeOrdering = ToDo.RouteOrdering
+            local taskListOrdering = ToDo.TaskListOrdering
             local insertAt
-            if type(routeOrdering) == "table"
-              and type(routeOrdering.InsertCompletedTaskListRow) == "function" then
-              insertAt = routeOrdering.InsertCompletedTaskListRow(
+            if type(taskListOrdering) == "table"
+              and type(taskListOrdering.InsertCompletedTaskListRow) == "function" then
+              insertAt = taskListOrdering.InsertCompletedTaskListRow(
                 routeSteps, task, sourceIndex)
             else
               insertAt = #routeSteps + 1
@@ -3098,14 +2882,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     local activeStepIndex = read.ActiveStep()
-    local unmappedGroups = read.Unmapped()
     if taskListMode and type(unmappedGroups) == "table" then
       local filteredGroups = {}
       for _, group in ipairs(unmappedGroups) do
         if type(group) == "table" and type(group.items) == "table" then
           local filteredItems = {}
           for _, item in ipairs(group.items) do
-            if availableQuestTypeVisible(item.task)
+            if not navigation.IsTaskListRecipeHidden(item.task, db)
+              and ToDo.Navigation.IsTaskInLowestLevelQuestFilter(item.task, db)
+              and availableQuestTypeVisible(item.task)
               and TaskPassesZoneFilter(item.task, thisZoneOnly, taskListZone)
               and TaskPassesReadyZoneFilter(
                 item.task, onlyReadyZones, readyZoneIDs) then
@@ -3170,7 +2955,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
     end
     local unmappedAfterRouteKey, visibleUnmappedGroups =
-      ToDo.RouteOrdering.PartitionUnmappedRows(unmappedGroups, routeSteps)
+      ToDo.TaskListOrdering.PartitionUnmappedRows(unmappedGroups, routeSteps)
     local displaySteps = ToDo.RouteOrdering.BuildDisplaySteps(routeSteps,
       routeTravelLegsByStep, unmappedAfterRouteKey, taskListMode and {
         visibleSteps = visibleTaskSteps,
@@ -3183,7 +2968,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     local routeHeadingText, routeEstimateText
     if not taskListMode then
       routeHeadingText, routeEstimateText =
-        ToDo.RouteOrdering.FormatRouteHeader(routeSteps, displayTaskCount)
+        ToDo.RouteTaskPresentation.FormatRouteHeader(routeSteps, displayTaskCount)
     end
     windows.frame.routeEstimate:ClearAllPoints()
     local routeHeaderOffset = -78
@@ -3200,32 +2985,17 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       windows.frame.taskListOptions:SetSelection(
         db and db.taskListOrdering or "nearest")
       windows.frame.taskListOptions:ClearAllPoints()
-      windows.frame.taskListGroupingButton:ClearAllPoints()
       if taskListMode then
-        local pathOrdering =
-          ToDo.RouteSettings.NormalizeTaskListOrdering(
-            db and db.taskListOrdering) == "path"
         if taskListControlsInTitle then
           windows.frame.taskListOptions:SetPoint(
-            "RIGHT", windows.frame.routeMapButton, "LEFT", -2, 0)
+            "RIGHT", windows.frame.materialsButton, "LEFT", -2, 0)
         else
           windows.frame.taskListOptions:SetPoint(
             "TOPRIGHT", windows.frame, "TOPRIGHT", -4, routeHeaderOffset - 1)
         end
-        windows.frame.taskListGroupingButton:SetPoint(
-          "RIGHT", windows.frame.taskListOptions, "LEFT", -2, 0)
         windows.frame.taskListOptions:Show()
-        windows.frame.taskListGroupingButton:Show()
-        if pathOrdering then
-          windows.frame.taskListGroupingButton:Disable()
-          windows.frame.taskListGroupingPanel:Hide()
-        else
-          windows.frame.taskListGroupingButton:Enable()
-        end
       else
         windows.frame.taskListOptions:Hide()
-        windows.frame.taskListGroupingButton:Hide()
-        windows.frame.taskListGroupingPanel:Hide()
       end
     end
     windows.frame.routeHeading:ClearAllPoints()
@@ -3300,7 +3070,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           or "Build a route to see its tasks here."))
       y = 42
     end
-    local function RenderTaskSection(section, groups, label, manualTracking)
+    local function RenderTaskSection(section, groups, label)
       local count = 0
       local showUnplanned = false
       for _, group in ipairs(groups) do
@@ -3363,21 +3133,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             step.unmappedSource = group.title
             step.unmappedTitle = item.title
             row.step = step
-            row.stepIndex = manualTracking and item.index or nil
-            row.manualSourceOption = manualTracking and item.sourceOption or nil
-            row.manualSourceStepIndex =
-              manualTracking and item.sourceStepIndex or nil
-            row.taskDisabled = manualTracking
-              and (IsFutureTask(step) or IsCompletedTask(step)) or nil
+            row.stepIndex = nil
+            row.taskDisabled = nil
             row:ClearAllPoints()
-            local depth = manualTracking and math.max(0, tonumber(item.depth) or 0) or 0
-            local indent = 8 + depth * 14
+            local indent = 8
             row:SetPoint("TOPLEFT", windows.frame.content, "TOPLEFT", indent, -y)
             local rowWidth = math.max(160, width - indent)
             row:SetWidth(rowWidth)
             row.estimate:Hide()
-            local questButtonVisible = (not manualTracking or depth == 0)
-              and
+            local questButtonVisible =
               IsCurrentQuestTask(step, currentQuestMembership)
             row.questButton:SetEnabled(true)
             row.questButton:ClearAllPoints()
@@ -3401,19 +3165,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             row.title:SetHeight(18)
             row.title:SetText(tostring(item.title or step.title
               or step.objectiveText or step.questTitle or "Unmapped task"))
-            local selected
-            if manualTracking then
-              if type(item.sourceOption) == "table" then
-                selected = type(ToDo.Navigation.IsManualSourceSelected) == "function"
-                  and ToDo.Navigation.IsManualSourceSelected(step,
-                    item.sourceOption.category, item.sourceStepIndex)
-              else
-                selected = type(ToDo.Navigation.IsManualTaskSelected) == "function"
-                  and ToDo.Navigation.IsManualTaskSelected(step)
-              end
-            end
-            SetColor(row.title, selected and MANUAL_TARGET_COLOR or TEXT)
-            row.manualMarker:SetShown(selected == true)
+            SetColor(row.title, TEXT)
+            row.manualMarker:Hide()
             local titleHeight = math.max(18, Number(row.title:GetStringHeight())
               and row.title:GetStringHeight() or 0)
             row.detail:ClearAllPoints()
@@ -3421,18 +3174,15 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             row.detail:SetPoint("RIGHT", row, "RIGHT", -8, 0)
             SetColor(row.detail, MUTED)
             row.detail:SetHeight(14)
-            row.detail:SetText(manualTracking
-              and tostring(item.detail or "Part of the tracked task breakdown.")
-              or ("Why: " .. tostring(item.reason
-                or "No route mapping was provided.")))
+            row.detail:SetText("Why: " .. tostring(item.reason
+              or "No route mapping was provided."))
             row.detail:Show()
             local detailHeight = math.max(14, Number(row.detail:GetStringHeight())
               and row.detail:GetStringHeight() or 0)
             row.detail:SetHeight(detailHeight)
             local rowHeight = math.max(52, 31 + titleHeight + detailHeight)
             row:SetSize(rowWidth, rowHeight)
-            row.bg:SetColorTexture(selected and 0.18 or 0.07,
-              selected and 0.09 or 0.09, selected and 0.02 or 0.12, 0.72)
+            row.bg:SetColorTexture(0.07, 0.09, 0.12, 0.72)
             row:Show()
             y = y + rowHeight + 4
           end
@@ -3447,114 +3197,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
         for _, groupHeader in ipairs(section.groupHeaders) do groupHeader:Hide() end
         for _, row in ipairs(section.rows) do row:Hide() end
       end
-    end
-    local function BuildManualTrackingGroup()
-      if not taskListMode then return nil end
-      local navigation = ToDo.Navigation
-      local selectedIndex = type(navigation) == "table"
-        and navigation.FindStepIndex(navigation.manualRouteKey, routeSteps)
-      if not selectedIndex then return nil end
-
-      local routeKeyIndices, childrenByParent = {}, {}
-      for index, step in ipairs(routeSteps) do
-        if type(step.routeKey) == "string" then
-          routeKeyIndices[step.routeKey] = index
-        end
-      end
-      for index, step in ipairs(routeSteps) do
-        local parentIndex = type(step.parentRouteKey) == "string"
-          and routeKeyIndices[step.parentRouteKey]
-        if parentIndex and parentIndex ~= index then
-          local children = childrenByParent[parentIndex]
-          if not children then
-            children = {}
-            childrenByParent[parentIndex] = children
-          end
-          children[#children + 1] = index
-        end
-      end
-
-      local rootIndex, visitedParents = selectedIndex, {}
-      while not visitedParents[rootIndex] do
-        visitedParents[rootIndex] = true
-        local parentKey = routeSteps[rootIndex].parentRouteKey
-        local parentIndex = type(parentKey) == "string"
-          and routeKeyIndices[parentKey]
-        if not parentIndex then break end
-        rootIndex = parentIndex
-      end
-
-      local items, visited = {}, {}
-      local function appendSourceOptions(index, depth, step)
-        local edges = DisplayTaskEdges()
-        local settings = read.Settings()
-        local options = type(edges) == "table"
-          and type(edges.sourceOptions) == "table"
-          and edges.sourceOptions[index]
-        if (step.recipeAcquisition ~= true and
-            (type(settings) ~= "table" or settings.nearestHideOtherOptions ~= false))
-          or type(options) ~= "table" or #options == 0 then return end
-        local cards = ToDo.RouteOrdering.ItemSourceOptionCards(
-          options, step.itemSourceItemID)
-        for _, card in ipairs(cards) do
-          local branchLabel = card.planned and "Current plan: " or "OR: "
-          items[#items + 1] = {
-            task = step,
-            index = index,
-            depth = depth,
-            title = branchLabel .. tostring(card.title),
-            detail = card.detail,
-            icon = card.icon,
-            sourceOption = card,
-          }
-          for sourceStepIndex, sourceStep in ipairs(card.steps or {}) do
-            local label = sourceStep.label or sourceStep.category or "Subtask"
-            local count = tonumber(sourceStep.count)
-            if count and count > 1 then
-              label = label .. " x" .. tostring(count)
-            end
-            items[#items + 1] = {
-              task = step,
-              index = index,
-              depth = depth + 1,
-              title = "AND: " .. tostring(label),
-              detail = card.title,
-              icon = card.icon,
-              sourceOption = card,
-              sourceStepIndex = sourceStepIndex,
-            }
-          end
-        end
-      end
-      local function appendTask(index, depth)
-        if visited[index] then return end
-        visited[index] = true
-        local step = routeSteps[index]
-        local title, detail
-        if index == rootIndex then
-          title, detail = RouteTaskLabels(step)
-        else
-          title, detail = RouteTaskObjectiveLabels(step)
-        end
-        items[#items + 1] = {
-          task = step,
-          index = index,
-          depth = depth,
-          title = title,
-          detail = detail,
-          icon = TaskSourceIcon(step),
-        }
-        appendSourceOptions(index, depth + 1, step)
-        for _, childIndex in ipairs(childrenByParent[index] or {}) do
-          appendTask(childIndex, depth + 1)
-        end
-      end
-      appendTask(rootIndex, 0)
-      local root = routeSteps[rootIndex]
-      return {
-        title = tostring(root.questTitle or root.title or "Tracked task"),
-        items = items,
-      }
     end
     local abandonItems = {}
     for _, abandon in ipairs(type(routeSteps.recommendedAbandons) == "table"
@@ -3572,10 +3214,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       "RECOMMENDED ABANDONS")
     RenderTaskSection(windows.frame.unmappedSection, visibleUnmappedGroups,
       "NEW AND UNMAPPED TASKS")
-    local manualTrackingGroup = BuildManualTrackingGroup()
-    RenderTaskSection(windows.frame.manualTrackingSection,
-      manualTrackingGroup and { manualTrackingGroup } or {},
-      "MANUAL TRACKING", true)
     local startGapText, startGapLines
     local startGapStepIndex = activeStepIndex
     if not startGapStepIndex
@@ -3634,7 +3272,8 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
     local function addItem(item, defaultHeight)
       item.y = y
-      item.height = item.key and measuredRouteItemHeights[item.key] or defaultHeight
+      item.height = item.kind == "sourceOptions" and defaultHeight
+        or item.key and measuredRouteItemHeights[item.key] or defaultHeight
       items[#items + 1] = item
       y = y + item.height + 4
     end
@@ -3642,6 +3281,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       if type(step) ~= "table" then return nil end
       local questID = tonumber(step.questID)
       return questID and tostring(questID) or nil
+    end
+    local function addSourceOptionsItem(step, index, stepKey, depth, options)
+      local count = VisibleOtherOptionCount(options, db, step)
+      if count <= 0 then return end
+      local key = "sourceOptions:" .. stepKey
+      local expanded = windows.frame.sourceOptionsExpanded
+        and windows.frame.sourceOptionsExpanded[key] == true
+      local height = SOURCE_OPTION_TOGGLE_HEIGHT
+      if expanded then
+        height = height + SOURCE_OPTION_TOGGLE_GAP
+          + count * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP) - SOURCE_CARD_GAP
+      end
+      addItem({ kind = "sourceOptions", key = key, step = step,
+        index = index, depth = depth, expanded = expanded }, height)
     end
     if taskListMode then
       local taskDisplaysByIndex, zoneDisplaysByIndex, followUpsByIndex = {}, {}, {}
@@ -3658,23 +3311,17 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       end
       local ordering = ToDo.RouteSettings.NormalizeTaskListOrdering(
         db and db.taskListOrdering)
-      local groupModes, groupModesByID = {}, {}
-      for _, mode in ipairs(ToDo.RouteSettings.TaskListGroupModes) do
-        groupModesByID[mode.id] = mode
-      end
-      if ordering ~= "path" then
-        local groupBy = ToDo.RouteSettings.NormalizeTaskListGroupBy(
-          db and db.taskListGroupBy)
-        for _, modeID in ipairs(ToDo.RouteSettings.NormalizeTaskListGroupOrder(
-          db and db.taskListGroupOrder)) do
-          if groupBy[modeID] then
-            groupModes[#groupModes + 1] = groupModesByID[modeID]
-          end
+      local hierarchy = BuildTaskListHierarchy(
+        routeSteps, visibleTaskSteps, ordering ~= "path", nil, ordering,
+        taskListZone)
+      local displayEdges = DisplayTaskEdges()
+      local zonePlanDungeonNamesByRouteKey = {}
+      for _, step in ipairs(routeSteps) do
+        if step.kind == "dungeonEntry" and type(step.routeKey) == "string"
+          and type(step.dungeonName) == "string" then
+          zonePlanDungeonNamesByRouteKey[step.routeKey] = step.dungeonName
         end
       end
-      local hierarchy = BuildTaskListHierarchy(
-        routeSteps, visibleTaskSteps, ordering ~= "path", groupModes, ordering)
-      local displayEdges = DisplayTaskEdges()
       local previousTaskQuestKey, currentZone
       for position, node in ipairs(hierarchy) do
         if node.groupHeader then
@@ -3682,6 +3329,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
             kind = "zone",
             displayStep = { name = node.label },
             depth = node.groupDepth,
+            zonePlanAreaKey = node.zonePlanAreaKey,
           }, 18)
           previousTaskQuestKey = nil
         else
@@ -3689,12 +3337,14 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           local index, step = node.index, routeSteps[node.index]
           local stepKey = tostring(step.routeKey or index)
           if node.depth == 0 and not node.breakdown then
-            if #groupModes == 0 then
-              local zone = zoneDisplaysByIndex[index]
-              if zone and zone.name ~= currentZone then
-                addItem({ kind = "zone", displayStep = zone }, 18)
-                currentZone = zone.name
-              end
+            local zone = zoneDisplaysByIndex[index]
+            if zone and zone.name ~= currentZone then
+              local zonePlanAreaKey =
+                ToDo.TaskListOrdering.ZonePlanAreaKeyForTask(
+                  step, zonePlanDungeonNamesByRouteKey)
+              addItem({ kind = "zone", displayStep = zone,
+                zonePlanAreaKey = zonePlanAreaKey }, 18)
+              currentZone = zone.name
             end
             local taskDisplayStep = taskDisplaysByIndex[index]
             if type(taskDisplayStep) ~= "table" then
@@ -3715,13 +3365,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           end
           local sourceOptions = displayEdges and displayEdges.sourceOptions
             and displayEdges.sourceOptions[index]
-          local otherOptionCount = VisibleOtherOptionCount(sourceOptions, db, step)
-          if otherOptionCount > 0 then
-            addItem({ kind = "sourceOptions", key = "sourceOptions:" .. stepKey,
-              step = step, index = index, depth = node.depth },
-              otherOptionCount * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP)
-                - SOURCE_CARD_GAP)
-          end
+          addSourceOptionsItem(step, index, stepKey, node.depth, sourceOptions)
           local nextNode = hierarchy[position + 1]
           local hasVisibleChildren = nextNode and not nextNode.groupHeader
             and nextNode.depth > node.depth
@@ -3761,13 +3405,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
           local displayEdges = DisplayTaskEdges()
           local sourceOptions = displayEdges and displayEdges.sourceOptions
             and displayEdges.sourceOptions[index]
-          local otherOptionCount = VisibleOtherOptionCount(sourceOptions, db, step)
-          if otherOptionCount > 0 then
-            addItem({ kind = "sourceOptions", key = "sourceOptions:" .. stepKey,
-              step = step, index = index },
-              otherOptionCount * (SOURCE_CARD_HEIGHT + SOURCE_CARD_GAP)
-                - SOURCE_CARD_GAP)
-          end
+          addSourceOptionsItem(step, index, stepKey, nil, sourceOptions)
           local followUpCount = 0
           while displaySteps[displayStepIndex]
             and displaySteps[displayStepIndex].type == "unmappedTask"
@@ -3807,7 +3445,7 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     }
     local routeMapStartedAt = NowMilliseconds()
     LayoutVisibleRouteItems()
-    if routeMap.enabled then
+    if routeMap.overlay or next(routeMap.enabledAreas) then
       routeMap.dirty = true
       DrawRouteMap()
     end
@@ -3830,6 +3468,20 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
   end
 
   local function CreateWindow()
+    local taskListControls = CreatePlannerTaskListControls(windows, read, {
+      Number = Number,
+      SetColor = SetColor,
+      ACCENT = ACCENT,
+      MUTED = MUTED,
+      SetStatus = SetStatus,
+      SetTaskListOrdering = SetTaskListOrdering,
+      TaskListZoneContext = TaskListZoneContext,
+      TaskListReadyZoneIDs = TaskListReadyZoneIDs,
+      SetTaskListReadyZoneWarning = function(value)
+        taskListReadyZoneWarning = value
+      end,
+      CreateBackdrop = CreateBackdrop,
+    })
     local routeSteps = read.Route()
     local activeStepIndex = read.ActiveStep()
     local template = type(BackdropTemplateMixin) == "table" and "BackdropTemplate" or nil
@@ -3890,17 +3542,23 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
       GameTooltip:Show()
     end)
     windows.frame.settingsButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    windows.frame.routeMapButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
-    windows.frame.routeMapButton:SetSize(50, 22)
-    windows.frame.routeMapButton:SetPoint("RIGHT", windows.frame.settingsButton, "LEFT", -2, 0)
-    windows.frame.routeMapButton:SetText("Map")
-    windows.frame.routeMapButton:SetScript("OnClick", ToggleRouteMap)
-    windows.frame.routeMapButton:SetScript("OnEnter", function(self)
+    windows.frame.materialsButton = CreateFrame("Button", nil, windows.frame.header, "UIPanelButtonTemplate")
+    windows.frame.materialsButton:SetSize(68, 22)
+    windows.frame.materialsButton:SetPoint("RIGHT", windows.frame.settingsButton, "LEFT", -2, 0)
+    windows.frame.materialsButton:SetText("Materials")
+    windows.frame.materialsButton:SetScript("OnClick", function()
+      if ToDo.MaterialAdvisor and type(ToDo.MaterialAdvisor.Toggle) == "function" then
+        ToDo.MaterialAdvisor.Toggle()
+      elseif type(ToDo.LogDiagnostic) == "function" then
+        ToDo.LogDiagnostic("Materials advisor", "The Materials window is unavailable.")
+      end
+    end)
+    windows.frame.materialsButton:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-      GameTooltip:AddLine("Toggle numbered route on the MapWise world map", 1, 1, 1, true)
+      GameTooltip:AddLine("Open the Blacksmithing Materials advisor", 1, 1, 1, true)
       GameTooltip:Show()
     end)
-    windows.frame.routeMapButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    windows.frame.materialsButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
     windows.frame.progress = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.progress:SetPoint("TOPLEFT", windows.frame.header, "BOTTOMLEFT", 10, -6)
     windows.frame.progress:SetPoint("RIGHT", windows.frame.header, "BOTTOMRIGHT", -10, -6)
@@ -3912,16 +3570,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     windows.frame.routeEstimate = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.routeEstimate:SetJustifyH("RIGHT")
     SetColor(windows.frame.routeEstimate, ACCENT)
-    windows.frame.taskListOptions = CreateTaskListOptionsDropdown(windows.frame)
+    windows.frame.taskListOptions = taskListControls.CreateOptionsDropdown(windows.frame)
     windows.frame.taskListOptions:SetPoint("TOPRIGHT", windows.frame, "TOPRIGHT", -4, -66)
     windows.frame.taskListOptions:Hide()
-    windows.frame.taskListGroupingButton,
-      windows.frame.taskListGroupingPanel,
-      windows.frame.RefreshTaskListGroupingControls =
-        CreateTaskListGroupingControls(windows.frame)
-    windows.frame.taskListGroupingButton:SetPoint(
-      "RIGHT", windows.frame.taskListOptions, "LEFT", -2, 0)
-    windows.frame.taskListGroupingButton:Hide()
 
     windows.frame.findInput = CreateFrame("EditBox", nil, windows.frame, "InputBoxTemplate")
     windows.frame.findInput:SetSize(120, 20)
@@ -3994,8 +3645,6 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
     end
     windows.frame.abandonSection = NewTaskSection(sectionStates.abandons)
     windows.frame.unmappedSection = NewTaskSection(sectionStates.unmapped)
-    windows.frame.manualTrackingSection =
-      NewTaskSection(sectionStates.manualTracking)
     windows.frame.status = windows.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     windows.frame.status:SetPoint("BOTTOMLEFT", windows.frame, "BOTTOMLEFT", 14, 10)
     windows.frame.status:SetPoint("RIGHT", windows.frame, "RIGHT", -14, 0)
@@ -4121,9 +3770,9 @@ ToDo.AttachPlannerWindows = function(windows, read, actions)
 
     windows.settingsFrame.routeDisplayToggles = {}
     local routeDisplayOptions = {
-      { id = "blizzardWaypoint", label = "Blizzard", help = "Set the Blizzard user waypoint at the place to walk to now (the boarding flight master, dock, or tram when transport is needed, otherwise the task)       and supertrack it. While a MapWise route is active, MapWise keeps this waypoint on the same destination rather than its path checkpoints.", x = 12, width = 70 },
-      { id = "mapWiseRoute", label = "MapWise", help = "Ask MapWise for a walking route to the place to walk to now (the boarding flight master, dock, or tram when transport is needed, otherwise the task). ToDo Tracker clears only the MapWise route it created.", x = 104, width = 70 },
-      { id = "tomTomArrow", label = "TomTom", help = "Point a temporary TomTom arrow straight at the place to walk to now: the boarding flight master, dock, or tram when transport is needed, otherwise the task. It is removed when this option is turned off or the route changes.", x = 196, width = 70 },
+      { id = "blizzardWaypoint", label = "Blizzard", help = "Set and supertrack the Blizzard waypoint at the next walking target: the next flight master, dock, or tram station when transport is needed, otherwise the task location. It remains separate from MapWise's full-route destination.", x = 12, width = 70 },
+      { id = "mapWiseRoute", label = "MapWise", help = "Ask MapWise to route to the task's actual objective using mixed mode, including available flight, train, and other transport legs. ToDo Tracker clears only the MapWise route it created.", x = 104, width = 70 },
+      { id = "tomTomArrow", label = "TomTom", help = "Point a temporary TomTom arrow straight at the next walking target: the next flight master, dock, or tram station when transport is needed, otherwise the task location. It is removed when this option is turned off or the route changes.", x = 196, width = 70 },
     }
     for _, option in ipairs(routeDisplayOptions) do
       local displayID, displayLabel, displayHelp = option.id, option.label, option.help

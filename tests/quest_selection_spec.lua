@@ -126,7 +126,7 @@ return function(Harness, loadAddonChunk)
     Harness.assertEqual(2, #turnIns)
   end)
 
-  Harness.test("planner quest-log selection ignores source, blacklist, dungeon, and book filters", function()
+  Harness.test("planner quest-log selection ignores source filters but honors quest blacklist", function()
     local objectives, turnIns = select({
       { id = 94246, complete = false },
       { id = 94247, complete = true },
@@ -141,8 +141,8 @@ return function(Harness, loadAddonChunk)
       pvpStatus = function() return false end,
     })
 
-    Harness.assertEqual(1, #objectives)
-    Harness.assertEqual(94246, objectives[1])
+    Harness.assertEqual(0, #objectives,
+      "blacklisted active quests are excluded even when source filters are bypassed")
     Harness.assertEqual(1, #turnIns)
     Harness.assertEqual(94247, turnIns[1])
   end)

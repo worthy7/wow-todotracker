@@ -7,6 +7,186 @@ local function stopCount(data)
   return string.format("%d stops", #data.stops)
 end
 
+local function finiteNumber(value)
+  return type(value) == "number" and value == value
+    and value ~= math.huge and value ~= -math.huge
+end
+
+local function questieDungeonZone(point)
+  if type(point) ~= "table" or point.questieDungeonEntrance ~= true then return end
+  local dungeonID = tonumber(point.questieDungeonID)
+  local dungeonName = point.questieDungeonName
+  if not finiteNumber(dungeonID) or dungeonID <= 0
+    or type(dungeonName) ~= "string" or dungeonName == "" then
+    return
+  end
+  local dungeonKey = point.dungeonKey
+  if type(dungeonKey) ~= "string" or dungeonKey == "" then
+    dungeonKey = "questie:" .. tostring(dungeonID)
+  end
+  return "dungeon:" .. dungeonKey, dungeonName
+end
+
+local function mapZoneID(rawZone, taskZoneName)
+  local numericZone = tonumber(rawZone)
+  if finiteNumber(numericZone) and numericZone >= 0
+    and numericZone == math.floor(numericZone) then
+    local zoneName = type(taskZoneName) == "function"
+      and taskZoneName({ zone = numericZone }) or nil
+    return tostring(numericZone),
+      type(zoneName) == "string" and zoneName ~= "" and zoneName
+        or tostring(rawZone)
+  end
+  if type(rawZone) == "string" and rawZone ~= "" then
+    return "name:" .. rawZone, rawZone
+  end
+end
+
+function Inputs.GetTaskZones(task, taskZoneName)
+  local taskZones = {}
+  local taskRegionKey, taskRegionName
+  if type(task) == "table" then
+    local region = task.dungeonRegion
+    taskRegionKey = task.dungeonRegionKey
+    taskRegionName = task.dungeonName
+    if type(region) == "table" then
+      taskRegionKey = taskRegionKey or region.regionKey or region.routeKey
+      taskRegionName = taskRegionName or region.dungeonName or region.name
+    end
+    if type(taskRegionKey) == "string" and taskRegionKey ~= ""
+      and type(taskRegionName) == "string" and taskRegionName ~= "" then
+      taskZones[taskRegionKey] = taskRegionName
+      return taskZones
+    end
+  end
+
+  local function addCandidates(candidates)
+    for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+      local point = type(candidate) == "table" and candidate.point or candidate
+      if type(point) == "table" then
+        local region = point.dungeonRegion
+        local regionKey = point.dungeonRegionKey
+          or type(region) == "table" and (region.regionKey or region.routeKey)
+          or taskRegionKey
+        local regionName = point.dungeonName
+          or type(region) == "table" and (region.dungeonName or region.name)
+          or taskRegionName
+        if type(regionKey) ~= "string" or regionKey == ""
+          or type(regionName) ~= "string" or regionName == "" then
+          regionKey, regionName = questieDungeonZone(point)
+        end
+        local zoneID, zoneName
+        if type(regionKey) == "string" and regionKey ~= ""
+          and type(regionName) == "string" and regionName ~= "" then
+          zoneID, zoneName = regionKey, regionName
+        else
+          zoneID, zoneName = mapZoneID(point.mapID or point.zone, taskZoneName)
+        end
+        if zoneID and not taskZones[zoneID] then
+          taskZones[zoneID] = zoneName
+        end
+      end
+    end
+  end
+
+  if type(task) == "table" then
+    addCandidates(task.routeCandidates)
+    if next(taskZones) == nil then addCandidates(task.points) end
+    if next(taskZones) == nil and task.point then
+      addCandidates({ task.point })
+    end
+    if next(taskZones) == nil then
+      local zoneID, zoneName = mapZoneID(task.locationRegionID, taskZoneName)
+      if zoneID then taskZones[zoneID] = zoneName end
+    end
+  end
+  return taskZones
+end
+
+local function candidateInZone(candidate, task, zoneID, taskZoneName)
+  local point = type(candidate) == "table" and candidate.point or candidate
+  if type(point) ~= "table" then return false end
+  local zones = Inputs.GetTaskZones({
+    dungeonRegion = task.dungeonRegion,
+    dungeonRegionKey = task.dungeonRegionKey,
+    dungeonName = task.dungeonName,
+    locationRegionID = task.locationRegionID,
+    points = { point },
+  }, taskZoneName)
+  return zones[zoneID] == true or zones[zoneID] ~= nil
+end
+
+local function filterCandidates(candidates, task, zoneID, taskZoneName)
+  local filtered = {}
+  for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
+    if candidateInZone(candidate, task, zoneID, taskZoneName) then
+      filtered[#filtered + 1] = candidate
+    end
+  end
+  return filtered
+end
+
+function Inputs.FilterTasksByZone(tasks, zoneID, taskZoneName)
+  if zoneID == nil or zoneID == "all" then
+    return tasks, { excludedTaskCount = 0, unlocatedTaskCount = 0 }
+  end
+  zoneID = tostring(zoneID)
+  local filtered = {}
+  local stats = { excludedTaskCount = 0, unlocatedTaskCount = 0 }
+  for _, task in ipairs(type(tasks) == "table" and tasks or {}) do
+    if type(task) == "table" then
+      local zones = Inputs.GetTaskZones(task, taskZoneName)
+      if zones[zoneID] then
+        local copy = {}
+        for key, value in pairs(task) do copy[key] = value end
+        copy.points = filterCandidates(task.points, task, zoneID, taskZoneName)
+        copy.routeCandidates = filterCandidates(
+          task.routeCandidates, task, zoneID, taskZoneName)
+        copy.questStartPoints = filterCandidates(
+          task.questStartPoints, task, zoneID, taskZoneName)
+        if task.point and candidateInZone(task.point, task, zoneID, taskZoneName) then
+          copy.point = task.point
+        else
+          copy.point = nil
+        end
+        filtered[#filtered + 1] = copy
+      else
+        stats.excludedTaskCount = stats.excludedTaskCount + 1
+        if next(zones) == nil then
+          stats.unlocatedTaskCount = stats.unlocatedTaskCount + 1
+        end
+      end
+    end
+  end
+  return filtered, stats
+end
+
+function Inputs.FilterUnmappedRowsByZone(rows, zoneID, taskZoneName)
+  if zoneID == nil or zoneID == "all" then
+    return rows, { excludedTaskCount = 0, unlocatedTaskCount = 0 }
+  end
+  zoneID = tostring(zoneID)
+  local filtered = {}
+  local stats = { excludedTaskCount = 0, unlocatedTaskCount = 0 }
+  for _, row in ipairs(type(rows) == "table" and rows or {}) do
+    local task = type(row) == "table" and row.task
+    if type(task) ~= "table" then
+      filtered[#filtered + 1] = row
+    else
+      local zones = Inputs.GetTaskZones(task, taskZoneName)
+      if zones[zoneID] or next(zones) == nil then
+        filtered[#filtered + 1] = row
+        if next(zones) == nil then
+          stats.unlocatedTaskCount = stats.unlocatedTaskCount + 1
+        end
+      else
+        stats.excludedTaskCount = stats.excludedTaskCount + 1
+      end
+    end
+  end
+  return filtered, stats
+end
+
 local function futureStageSource(stop)
   if stop.futureQuestStage == true
     or stop.kind == "availableQuest" or stop.handInOnly == true then

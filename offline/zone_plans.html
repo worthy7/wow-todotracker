@@ -1,0 +1,697 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zone Plans</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px/1.45 "Segoe UI", sans-serif;
+      background: #10151b;
+      color: #e6edf3;
+    }
+    body { margin: 0 auto; max-width: 1440px; padding: 24px; }
+    h1, h2, h3 { line-height: 1.2; }
+    h1 { margin: 6px 0; }
+    h2 { margin-top: 0; }
+    p { color: #b7c3cf; }
+    a { color: #9ecbff; }
+    section {
+      background: #18212b;
+      border: 1px solid #344250;
+      border-radius: 8px;
+      margin: 16px 0;
+      padding: 16px;
+    }
+    .toolbar, .plan-card-heading, .step-row {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .muted, .status { color: #b7c3cf; }
+    .status { margin: 14px 0; }
+    .status.error { color: #ff9a9a; }
+    .status.success { color: #8fe0a1; }
+    .notice {
+      background: #202b35;
+      border-left: 4px solid #e6b450;
+      border-radius: 4px;
+      color: #e9d8ae;
+      margin: 12px 0;
+      padding: 10px 12px;
+    }
+    .toolbar { justify-content: space-between; margin-bottom: 12px; }
+    .toolbar label { display: grid; flex: 1 1 280px; gap: 5px; }
+    input {
+      box-sizing: border-box;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      background: #111820;
+      color: #e6edf3;
+      font: inherit;
+      padding: 9px 10px;
+      width: 100%;
+    }
+    .plan-groups { display: grid; gap: 20px; }
+    .plan-grid {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    }
+    .plan-card {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 7px;
+      color: inherit;
+      display: block;
+      padding: 12px;
+      text-decoration: none;
+    }
+    .plan-card:hover, .plan-card:focus-visible {
+      border-color: #9ecbff;
+      outline: none;
+    }
+    .plan-card-heading { justify-content: space-between; }
+    .plan-card h3 { margin: 0; }
+    .area-tag, .action-tag {
+      border: 1px solid #536474;
+      border-radius: 999px;
+      color: #c9d6e2;
+      display: inline-block;
+      font-size: .82rem;
+      padding: 2px 8px;
+    }
+    .plan-card p { margin: 8px 0 0; }
+    .summary-grid {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      margin: 16px 0;
+    }
+    .summary-card {
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .summary-card span { color: #b7c3cf; display: block; }
+    .summary-card strong { display: block; font-size: 1.15rem; margin-top: 3px; }
+    .steps { display: grid; gap: 8px; list-style: none; margin: 12px 0; padding: 0; }
+    .step {
+      align-items: start;
+      background: #111820;
+      border: 1px solid #344250;
+      border-radius: 6px;
+      display: grid;
+      gap: 12px;
+      grid-template-columns: 48px minmax(0, 1fr);
+      padding: 11px;
+    }
+    .step-rank {
+      color: #9ecbff;
+      font-size: 1.1rem;
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+      padding-top: 2px;
+    }
+    .step-row { gap: 8px; }
+    .step-title { font-weight: 600; overflow-wrap: anywhere; }
+    .step-meta { color: #aab8c5; font-size: .9rem; margin: 5px 0 0; }
+    .route-map-controls, .route-map-legend {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0;
+    }
+    .route-map-controls button {
+      background: #111820;
+      border: 1px solid #536474;
+      border-radius: 5px;
+      color: #e6edf3;
+      cursor: pointer;
+      font: inherit;
+      padding: 6px 10px;
+    }
+    .route-map-controls button:hover,
+    .route-map-controls button:focus-visible { border-color: #9ecbff; }
+    .route-map-canvas {
+      background: #101820;
+      border: 1px solid #293744;
+      border-radius: 5px;
+      cursor: grab;
+      display: block;
+      height: clamp(320px, 42vw, 520px);
+      touch-action: none;
+      width: 100%;
+    }
+    .route-map-canvas:active { cursor: grabbing; }
+    .route-map-legend { color: #b7c3cf; }
+    .route-map-key { align-items: center; display: inline-flex; gap: 6px; }
+    .route-map-swatch {
+      background: var(--key-color);
+      border-radius: 50%;
+      display: inline-block;
+      height: 10px;
+      width: 10px;
+    }
+    .route-map-wrapper { position: relative; }
+    .route-map-hover {
+      background: rgba(16, 24, 32, .94);
+      border: 1px solid #536474;
+      border-radius: 5px;
+      color: #e6edf3;
+      max-height: calc(100% - 32px);
+      max-width: calc(100% - 32px);
+      overflow-y: auto;
+      padding: 7px 10px;
+      pointer-events: none;
+      position: absolute;
+      right: 10px;
+      top: 10px;
+      white-space: pre-line;
+    }
+    details { margin-top: 16px; }
+    details p { margin-bottom: 0; }
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .step { gap: 8px; grid-template-columns: 36px minmax(0, 1fr); }
+      .plan-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media print {
+      :root { color-scheme: light; background: white; color: black; }
+      body { max-width: none; padding: 0; }
+      section, .plan-card, .step, .summary-card { background: white; color: black; }
+      #overview, .notice { display: none !important; }
+      p, .muted, .status, .step-meta { color: #333; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="page-title">Zone Plans</h1>
+    <p>Browse the published best-found route for each independent zone or dungeon.</p>
+    <p class="notice">CP-SAT and branch-and-bound publish improving routes and can prove optimality. RoutingModel supplies heuristic routes without an optimality proof. Time-limited or interrupted searches remain best-found, not proven optimal. Routes have a free start and no return leg; these are static catalog plans, not a character-specific quest schedule.</p>
+    <div id="status" class="status" role="status" aria-live="polite">Loading static zone plans...</div>
+  </header>
+
+  <main id="app" hidden>
+    <section id="overview" hidden>
+      <h2>All area plans</h2>
+      <p id="overview-summary" class="muted"></p>
+      <div class="toolbar">
+        <label for="plan-search">Find a zone or dungeon
+          <input id="plan-search" type="search" autocomplete="off">
+        </label>
+      </div>
+      <div id="plan-groups" class="plan-groups"></div>
+    </section>
+
+    <section id="detail" hidden>
+      <p><a href="./zone_plans.html">All area plans</a></p>
+      <h2 id="plan-name"></h2>
+      <p id="plan-description" class="muted"></p>
+      <div id="plan-summary" class="summary-grid"></div>
+      <p class="notice">The starting and ending point is a synthetic area center because the player's entry point is unknown. Walking estimates do not include quest activity time.</p>
+      <div class="route-map-panel" aria-labelledby="zone-map-heading">
+        <h3 id="zone-map-heading">Ordered route map</h3>
+        <div class="route-map-controls" aria-label="Route map controls">
+          <button id="zone-map-fit" type="button">Fit area</button>
+          <button id="zone-map-zoom-out" type="button">Zoom out</button>
+          <button id="zone-map-zoom-in" type="button">Zoom in</button>
+        </div>
+        <div class="route-map-wrapper">
+          <canvas id="zone-map-canvas" class="route-map-canvas"
+            role="img" aria-label="Map of ordered quest actions and route direction arrows"></canvas>
+          <div id="zone-map-hover" class="route-map-hover" role="status"
+            aria-live="polite" hidden></div>
+        </div>
+        <p id="zone-map-status" class="muted" role="status" aria-live="polite">
+          Loading map geometry...
+        </p>
+        <div class="route-map-legend" aria-label="Route action legend">
+          <span class="route-map-key"><i class="route-map-swatch" style="--key-color:#ffd166"></i>Pickup</span>
+          <span class="route-map-key"><i class="route-map-swatch" style="--key-color:#e8a1ff"></i>Objective</span>
+          <span class="route-map-key"><i class="route-map-swatch" style="--key-color:#ff9955"></i>Hand-in</span>
+        </div>
+      </div>
+      <h3>Ordered task breakdown</h3>
+      <ol id="plan-steps" class="steps"></ol>
+      <p id="dungeon-note" class="muted" hidden></p>
+      <details>
+        <summary>Planning assumptions</summary>
+        <ul id="assumptions"></ul>
+      </details>
+    </section>
+  </main>
+
+  <script src="./route_map.js"></script>
+  <script>
+    const status = document.getElementById("status");
+    const app = document.getElementById("app");
+    const overview = document.getElementById("overview");
+    const detail = document.getElementById("detail");
+    const planGroups = document.getElementById("plan-groups");
+    const search = document.getElementById("plan-search");
+    const numberFormat = new Intl.NumberFormat();
+    const zoneMapCanvas = document.getElementById("zone-map-canvas");
+    const zoneMapContext = zoneMapCanvas.getContext("2d");
+    const zoneMapStatus = document.getElementById("zone-map-status");
+    const zoneMapHover = document.getElementById("zone-map-hover");
+    let zoneMapData = null;
+    let zoneMapLoad = null;
+    let zoneMapError = null;
+    let selectedPlan = null;
+    let zoneMapView = null;
+    let zoneMapMarkers = [];
+    const zoneMapMarkerRadius = 3;
+    const zoneMapHoverRadius = 10;
+    let zoneMapDrag = null;
+    let zoneMapDrawPending = false;
+
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function formatDuration(seconds) {
+      if (!Number.isFinite(seconds)) return "Not available";
+      const total = Math.max(0, Math.round(seconds));
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const remainingSeconds = total % 60;
+      if (hours) return `${hours}h ${minutes}m`;
+      if (minutes) return `${minutes}m ${remainingSeconds}s`;
+      return `${remainingSeconds}s`;
+    }
+
+    function metric(label, value) {
+      const card = element("div", undefined, "summary-card");
+      card.append(element("span", label), element("strong", value));
+      return card;
+    }
+
+    function renderPlanCard(plan) {
+      const link = element("a", undefined, "plan-card");
+      link.href = `./zone_plans.html?plan=${encodeURIComponent(plan.id)}`;
+      const heading = element("div", undefined, "plan-card-heading");
+      heading.append(
+        element("h3", plan.name),
+        element("span", plan.areaType === "zone" ? "Zone" : "Dungeon", "area-tag"),
+      );
+      link.append(heading);
+      link.append(element(
+        "p",
+        `${numberFormat.format(plan.steps.length)} actions · `
+          + `${formatDuration(plan.estimatedWalkingSeconds)} estimated walking`,
+      ));
+      return link;
+    }
+
+    function renderOverview(data) {
+      detail.hidden = true;
+      overview.hidden = false;
+      document.getElementById("page-title").textContent = "Zone Plans";
+      document.title = "Zone Plans";
+      const plans = data.zones;
+      document.getElementById("overview-summary").textContent =
+        `${numberFormat.format(plans.length)} area plans · `
+        + `${numberFormat.format(plans.reduce((sum, plan) => sum + plan.steps.length, 0))} ordered actions`;
+      const drawGroups = () => {
+        planGroups.replaceChildren();
+        const query = search.value.trim().toLocaleLowerCase();
+        const groups = [
+          ["Zones", plans.filter(plan => plan.areaType === "zone")],
+          ["Dungeons", plans.filter(plan => plan.areaType === "dungeon")],
+        ];
+        let visibleCount = 0;
+        for (const [title, members] of groups) {
+          const visible = members.filter(plan => plan.name.toLocaleLowerCase().includes(query));
+          if (!visible.length) continue;
+          visibleCount += visible.length;
+          const section = element("section", undefined, "plan-group");
+          section.append(element("h3", title));
+          const grid = element("div", undefined, "plan-grid");
+          for (const plan of visible) grid.append(renderPlanCard(plan));
+          section.append(grid);
+          planGroups.append(section);
+        }
+        if (!visibleCount) {
+          planGroups.append(element("p", "No zone or dungeon plans match that search.", "muted"));
+        }
+      };
+      search.addEventListener("input", drawGroups);
+      drawGroups();
+      app.hidden = false;
+      status.textContent = "Choose an area to open its ordered task breakdown.";
+      status.className = "status success";
+    }
+
+    function actionLabel(step) {
+      if (step.actionKind === "pickup") return "Pick up quest";
+      if (step.actionKind === "turnin") return "Turn in quest";
+      if (step.actionKind === "objective") {
+        const prefix = `quest-objective:${step.questID}:`;
+        const reference = step.identity.startsWith(prefix)
+          ? step.identity.slice(prefix.length)
+          : "";
+        return reference ? `Objective · ${reference}` : "Objective";
+      }
+      return `Action · ${step.actionKind}`;
+    }
+
+    function scheduleZoneMapDraw() {
+      if (zoneMapDrawPending) return;
+      zoneMapDrawPending = true;
+      requestAnimationFrame(() => {
+        zoneMapDrawPending = false;
+        drawZoneMap();
+      });
+    }
+
+    function focusZoneMap(plan, width, height) {
+      const maps = zoneMapData.maps;
+      let selectedMap = null;
+      let selectedBoundary = null;
+      if (plan.mapID !== undefined && plan.mapID !== null) {
+        for (const map of maps) {
+          const boundary = (map.boundaries || []).find(item =>
+            String(item.mapID) === String(plan.mapID));
+          if (!boundary) continue;
+          selectedMap = map;
+          selectedBoundary = boundary;
+          break;
+        }
+      }
+
+      const points = plan.steps.map(step => step.point).filter(point =>
+        point && Number.isFinite(point.c)
+          && Number.isFinite(point.x) && Number.isFinite(point.y));
+      if (!selectedMap) {
+        const mapCounts = new Map();
+        for (const point of points) {
+          const map = maps.find(candidate => ToDoRouteMap.normalized(point, candidate));
+          if (map) mapCounts.set(map, (mapCounts.get(map) || 0) + 1);
+        }
+        selectedMap = [...mapCounts.entries()]
+          .sort((left, right) => right[1] - left[1])[0]?.[0] || null;
+      }
+      if (!selectedMap) return null;
+
+      let bounds = selectedBoundary && Array.isArray(selectedBoundary.points)
+        ? selectedBoundary.points.map(point => ({
+          west: Number(point[0]), north: Number(point[1]),
+        }))
+        : [];
+      if (!bounds.length) {
+        bounds = points.map(point => ToDoRouteMap.normalized(point, selectedMap))
+          .filter(Boolean);
+      }
+      const fit = ToDoRouteMap.fitNormalized(
+        selectedMap, bounds, width, height,
+      );
+      if (!fit) return null;
+      return {
+        continent: String(selectedMap.continent),
+        highlightBoundaryID: selectedBoundary?.mapID ?? null,
+        ...fit,
+      };
+    }
+
+    function fitZoneMap() {
+      if (!selectedPlan || !zoneMapData) return;
+      const width = Math.max(1, zoneMapCanvas.clientWidth);
+      const height = Math.max(1, zoneMapCanvas.clientHeight);
+      zoneMapView = focusZoneMap(selectedPlan, width, height);
+      if (!zoneMapView) {
+        zoneMapStatus.textContent =
+          "No usable map geometry or action coordinates are available for this plan.";
+        scheduleZoneMapDraw();
+        return;
+      }
+      scheduleZoneMapDraw();
+    }
+
+    function drawZoneMap() {
+      if (detail.hidden || !selectedPlan) return;
+      const width = Math.max(1, zoneMapCanvas.clientWidth);
+      const height = Math.max(1, zoneMapCanvas.clientHeight);
+      const ratio = window.devicePixelRatio || 1;
+      if (zoneMapCanvas.width !== Math.round(width * ratio)
+        || zoneMapCanvas.height !== Math.round(height * ratio)) {
+        zoneMapCanvas.width = Math.round(width * ratio);
+        zoneMapCanvas.height = Math.round(height * ratio);
+      }
+      zoneMapContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+      zoneMapContext.clearRect(0, 0, width, height);
+      zoneMapMarkers = [];
+      if (!zoneMapData) {
+        zoneMapStatus.textContent = zoneMapError || "Loading map geometry...";
+        return;
+      }
+      if (!zoneMapView) {
+        zoneMapStatus.textContent =
+          "No usable map geometry or action coordinates are available for this plan.";
+        return;
+      }
+
+      const view = ToDoRouteMap.createView(
+        zoneMapData.maps, zoneMapView.continent, width, height,
+        zoneMapView.zoom, zoneMapView.panX, zoneMapView.panY,
+      );
+      if (!view) {
+        zoneMapStatus.textContent = "Map geometry is unavailable for this area.";
+        return;
+      }
+      view.drawBackground(zoneMapContext, {
+        highlightBoundaryID: zoneMapView.highlightBoundaryID,
+      });
+      const steps = selectedPlan.steps.map(step => ({
+        ...step,
+        kind: step.actionKind,
+        routeIndex: step.rank - 1,
+      }));
+      const result = view.drawPath(zoneMapContext, steps, {
+        color: "rgba(69,255,150,.7)",
+        lineWidth: 2,
+        radius: zoneMapMarkerRadius,
+        markerColor: step => ToDoRouteMap.taskStyle(step).color,
+      });
+      zoneMapContext.setLineDash([]);
+      zoneMapMarkers = result.markers;
+      const notShown = Math.max(
+        0, steps.length - result.markers.length - result.missing,
+      );
+      zoneMapStatus.textContent =
+        `${result.markers.length} of ${steps.length} ordered actions shown. `
+        + "Arrows show visit order; straight connectors are not walking paths."
+        + (result.missing ? ` ${result.missing} lack coordinates.` : "")
+        + (notShown ? ` ${notShown} are outside this map view.` : "");
+    }
+
+    async function loadZoneMapGeometry() {
+      if (zoneMapData) return;
+      if (zoneMapLoad) return zoneMapLoad;
+      zoneMapError = null;
+      zoneMapLoad = (async () => {
+        try {
+          const response = await fetch("./data/world-geometry.json");
+          const result = await response.json();
+          if (!response.ok) {
+            throw new Error(result.error || `Map request failed (${response.status}).`);
+          }
+          if (result.schemaVersion !== 1 || result.status !== "ready"
+            || !Array.isArray(result.maps)) {
+            throw new Error("The static world-geometry data is incomplete.");
+          }
+          zoneMapData = result;
+          fitZoneMap();
+        } catch (error) {
+          zoneMapError = `Could not load map geometry: ${error.message}`;
+          zoneMapStatus.textContent = zoneMapError;
+        } finally {
+          zoneMapLoad = null;
+        }
+      })();
+      return zoneMapLoad;
+    }
+
+    function updateZoneMapHover(event) {
+      if (event.pointerType === "touch") return;
+      const bounds = zoneMapCanvas.getBoundingClientRect();
+      const x = event.clientX - bounds.left;
+      const y = event.clientY - bounds.top;
+      let marker = null;
+      let nearestDistance = Infinity;
+      for (const candidate of zoneMapMarkers) {
+        const distance = Math.hypot(candidate.x - x, candidate.y - y);
+        if (distance < nearestDistance) {
+          marker = candidate;
+          nearestDistance = distance;
+        }
+      }
+      if (!marker || nearestDistance > zoneMapHoverRadius) {
+        zoneMapHover.hidden = true;
+        return;
+      }
+      const locationMarkers = zoneMapMarkers.filter(candidate =>
+        Math.hypot(candidate.x - marker.x, candidate.y - marker.y)
+          <= zoneMapMarkerRadius * 2);
+      const tasks = locationMarkers.map(({ step, index }) =>
+        `Step ${index + 1} · ${step.questTitle} · `
+        + `${actionLabel(step)} · Quest ID ${step.questID}`);
+      zoneMapHover.textContent = tasks.length > 1
+        ? `Tasks at this location\n${tasks.join("\n")}`
+        : tasks[0];
+      zoneMapHover.hidden = false;
+    }
+
+    function zoomZoneMap(nextZoom, x, y) {
+      if (!zoneMapView) return;
+      const width = Math.max(1, zoneMapCanvas.clientWidth);
+      const height = Math.max(1, zoneMapCanvas.clientHeight);
+      const centerX = x ?? width / 2;
+      const centerY = y ?? height / 2;
+      const next = Math.max(1, Math.min(100, nextZoom));
+      const factor = next / zoneMapView.zoom;
+      zoneMapView.panX = centerX - width / 2
+        - (centerX - width / 2 - zoneMapView.panX) * factor;
+      zoneMapView.panY = centerY - height / 2
+        - (centerY - height / 2 - zoneMapView.panY) * factor;
+      zoneMapView.zoom = next;
+      scheduleZoneMapDraw();
+    }
+
+    function renderDetail(data, plan) {
+      selectedPlan = plan;
+      overview.hidden = true;
+      detail.hidden = false;
+      document.title = `${plan.name} · Best-found Zone Plan`;
+      document.getElementById("page-title").textContent = "Best-found Zone Plan";
+      document.getElementById("plan-name").textContent = plan.name;
+      document.getElementById("plan-description").textContent =
+        `${plan.areaType === "zone" ? "Zone" : "Dungeon"} · `
+        + `${numberFormat.format(plan.steps.length)} ordered actions across `
+        + `${new Set(plan.steps.map(step => step.questID)).size} quests`;
+      const summary = document.getElementById("plan-summary");
+      summary.replaceChildren(
+        metric("Ordered actions", numberFormat.format(plan.steps.length)),
+        metric("Best-found walking", formatDuration(plan.estimatedWalkingSeconds)),
+        metric("Initial route walking", formatDuration(plan.seedWalkingSeconds)),
+      );
+      const steps = document.getElementById("plan-steps");
+      steps.replaceChildren();
+      for (const step of plan.steps) {
+        const row = element("li", undefined, "step");
+        row.append(element("span", String(step.rank).padStart(2, "0"), "step-rank"));
+        const body = element("div");
+        const action = element("span", actionLabel(step), "action-tag");
+        const title = element("strong", step.questTitle, "step-title");
+        const heading = element("div", undefined, "step-row");
+        heading.append(action, title);
+        body.append(heading);
+        body.append(element("p", `Quest ID ${step.questID}`, "step-meta"));
+        row.append(body);
+        steps.append(row);
+      }
+      const dungeonNote = document.getElementById("dungeon-note");
+      dungeonNote.hidden = plan.areaType !== "dungeon";
+      dungeonNote.textContent = plan.areaType === "dungeon"
+        ? data.assumptions.dungeonLocations
+        : "";
+      const assumptions = document.getElementById("assumptions");
+      assumptions.replaceChildren();
+      for (const [name, value] of Object.entries(data.assumptions)) {
+        assumptions.append(element("li", `${name}: ${value}`));
+      }
+      app.hidden = false;
+      status.textContent = data.assumptions.optimality;
+      status.className = "status";
+      zoneMapHover.hidden = true;
+      if (zoneMapData) fitZoneMap();
+      else {
+        zoneMapStatus.textContent = zoneMapError || "Loading map geometry...";
+        scheduleZoneMapDraw();
+        void loadZoneMapGeometry();
+      }
+    }
+
+    async function loadPlans() {
+      try {
+        const response = await fetch("./data/zone-plans.json");
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (data.schemaVersion !== 1 || !Array.isArray(data.zones)) {
+          throw new Error("The static zone-plan data is incomplete.");
+        }
+        const selectedID = new URLSearchParams(location.search).get("plan");
+        if (!selectedID) {
+          renderOverview(data);
+          return;
+        }
+        const selected = data.zones.find(plan => plan.id === selectedID);
+        if (!selected) {
+          throw new Error(`No generated zone plan matches "${selectedID}".`);
+        }
+        renderDetail(data, selected);
+      } catch (error) {
+        status.textContent = `${error.message} Build the static viewer with offline\\build_zone_plan_site.ps1.`;
+        status.className = "status error";
+      }
+    }
+
+    loadPlans();
+    document.getElementById("zone-map-fit").addEventListener("click", fitZoneMap);
+    document.getElementById("zone-map-zoom-out").addEventListener("click", () => {
+      if (zoneMapView) zoomZoneMap(zoneMapView.zoom * 0.8);
+    });
+    document.getElementById("zone-map-zoom-in").addEventListener("click", () => {
+      if (zoneMapView) zoomZoneMap(zoneMapView.zoom * 1.25);
+    });
+    zoneMapCanvas.addEventListener("wheel", event => {
+      event.preventDefault();
+      if (!zoneMapView) return;
+      const bounds = zoneMapCanvas.getBoundingClientRect();
+      zoomZoneMap(
+        zoneMapView.zoom * (event.deltaY < 0 ? 1.25 : 0.8),
+        event.clientX - bounds.left,
+        event.clientY - bounds.top,
+      );
+    }, { passive: false });
+    zoneMapCanvas.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || !zoneMapView) return;
+      zoneMapHover.hidden = true;
+      zoneMapDrag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+      zoneMapCanvas.setPointerCapture(event.pointerId);
+    });
+    zoneMapCanvas.addEventListener("pointermove", event => {
+      if (zoneMapDrag?.pointerId === event.pointerId) {
+        zoneMapView.panX += event.clientX - zoneMapDrag.x;
+        zoneMapView.panY += event.clientY - zoneMapDrag.y;
+        zoneMapDrag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+        scheduleZoneMapDraw();
+        return;
+      }
+      updateZoneMapHover(event);
+    });
+    zoneMapCanvas.addEventListener("pointerup", event => {
+      if (zoneMapDrag?.pointerId !== event.pointerId) return;
+      zoneMapDrag = null;
+      if (zoneMapCanvas.hasPointerCapture(event.pointerId)) {
+        zoneMapCanvas.releasePointerCapture(event.pointerId);
+      }
+    });
+    zoneMapCanvas.addEventListener("pointercancel", () => { zoneMapDrag = null; });
+    zoneMapCanvas.addEventListener("pointerleave", () => {
+      if (!zoneMapDrag) zoneMapHover.hidden = true;
+    });
+    window.addEventListener("resize", () => {
+      if (!detail.hidden) fitZoneMap();
+    });
+  </script>
+</body>
+</html>

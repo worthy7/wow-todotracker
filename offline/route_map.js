@@ -2,14 +2,16 @@
   "use strict";
 
   function taskStyle(task) {
-    switch (task?.kind) {
-      case "availableQuest": return { label: "Pickup", color: "#ffd166" };
+    const kind = task?.kind || task?.actionKind;
+    switch (kind) {
+      case "availableQuest":
+      case "pickup": return { label: "Pickup", color: "#ffd166" };
       case "objective": return { label: "Objective", color: "#e8a1ff" };
       case "turnin": return { label: "Hand-in", color: "#ff9955" };
       case "dungeonEntry": return { label: "Dungeon entry", color: "#b7c8dc" };
       case "flightPath": return { label: "Flight path", color: "#b7c8dc" };
       case "classSkill": return { label: "Class skill", color: "#b7c8dc" };
-      default: return { label: task?.kind || "Other task", color: "#b7c8dc" };
+      default: return { label: kind || "Other task", color: "#b7c8dc" };
     }
   }
 
@@ -33,6 +35,33 @@
     if (!Number.isFinite(west) || !Number.isFinite(north)
       || west < 0 || west > 1 || north < 0 || north > 1) return null;
     return { west, north };
+  }
+
+  function fitNormalized(map, points, width, height, padding = 24) {
+    if (!map || !Array.isArray(points) || !points.length
+      || !Number.isFinite(map.aspect) || map.aspect <= 0
+      || !Number.isFinite(width) || !Number.isFinite(height)) return null;
+    const valid = points.filter(point => Number.isFinite(point?.west)
+      && Number.isFinite(point?.north));
+    if (!valid.length) return null;
+    const westMin = Math.min(...valid.map(point => point.west));
+    const westMax = Math.max(...valid.map(point => point.west));
+    const northMin = Math.min(...valid.map(point => point.north));
+    const northMax = Math.max(...valid.map(point => point.north));
+    const westSpan = Math.max(0.015, westMax - westMin);
+    const northSpan = Math.max(0.015, northMax - northMin);
+    const mapWidth = Math.max(1,
+      Math.min(width - 20, (height - 20) * map.aspect));
+    const mapHeight = mapWidth / map.aspect;
+    const zoom = Math.min(100, Math.max(1, Math.min(
+      (width - padding * 2) / (mapWidth * westSpan),
+      (height - padding * 2) / (mapHeight * northSpan),
+    )));
+    return {
+      zoom,
+      panX: (0.5 - (westMin + westMax) / 2) * mapWidth * zoom,
+      panY: (0.5 - (northMin + northMax) / 2) * mapHeight * zoom,
+    };
   }
 
   function createView(maps, selected, width, height, zoom = 1, panX = 0, panY = 0) {
@@ -81,22 +110,24 @@
       return null;
     }
 
-    function drawBackground(context) {
+    function drawBackground(context, options = {}) {
       for (const panel of panels) {
         const { map, left, top, width: mapWidth, height: mapHeight } = panel;
         context.fillStyle = "#1d3841";
         context.fillRect(left, top, mapWidth, mapHeight);
         for (const boundary of map.boundaries || []) {
+          const focused = options.highlightBoundaryID != null
+            && String(boundary.mapID) === String(options.highlightBoundaryID);
           context.beginPath();
           (boundary.points || []).forEach((point, index) => {
             const x = left + point[0] * mapWidth, y = top + point[1] * mapHeight;
             if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
           });
           context.closePath();
-          context.fillStyle = "#375040";
+          context.fillStyle = focused ? "#665a34" : "#375040";
           context.fill();
-          context.strokeStyle = "#63806a";
-          context.lineWidth = 1;
+          context.strokeStyle = focused ? "#f0d27a" : "#63806a";
+          context.lineWidth = focused ? 2 : 1;
           context.stroke();
         }
         context.fillStyle = "#e6edf5";
@@ -170,5 +201,7 @@
     return { visibleMaps, panels, position, drawBackground, drawPath };
   }
 
-  global.ToDoRouteMap = { createView, mapLabel, normalized, taskStyle };
+  global.ToDoRouteMap = {
+    createView, fitNormalized, mapLabel, normalized, taskStyle,
+  };
 })(window);

@@ -3,7 +3,7 @@
 --
 -- Usage:
 --   lua offline\dump_route_data.lua [output.json] [minLevel] [maxLevel]
---     [includeUnknown] [includePvP]
+--     [includeUnknown] [includePvP] [useSharedQuestPlan]
 --
 -- The default output is offline\route_data.json. Boolean arguments are
 -- "true" or "false"; omitted values default to false.
@@ -14,7 +14,8 @@ local jsonOutput = dofile(offlineDir .. "\\json_output.lua")
 
 local function usage()
   io.write("Usage: lua offline\\dump_route_data.lua [output.json] ")
-  io.write("[minLevel] [maxLevel] [includeUnknown] [includePvP]\n")
+  io.write("[minLevel] [maxLevel] [includeUnknown] [includePvP] ")
+  io.write("[useSharedQuestPlan]\n")
 end
 
 local function booleanArgument(value, name)
@@ -67,7 +68,7 @@ if outputPath == "--help" or outputPath == "-h" then
   usage()
   return
 end
-if arg[6] then error("Unexpected argument: " .. tostring(arg[6]), 0) end
+if arg[7] then error("Unexpected argument: " .. tostring(arg[7]), 0) end
 
 local minLevel = numberArgument(arg[2], "minLevel", 1)
 local maxLevel = numberArgument(arg[3], "maxLevel", 60)
@@ -76,14 +77,12 @@ if minLevel < 0 or maxLevel < minLevel then
 end
 local includeUnknown = booleanArgument(arg[4], "includeUnknown")
 local includePvP = booleanArgument(arg[5], "includePvP")
+local useSharedQuestPlan =
+  booleanArgument(arg[6], "useSharedQuestPlan")
 
 local runtime = service.NewRuntime()
-local states = service.LoadNamedStates()
-local seedState = states.lvl1human
-if type(seedState) ~= "string" then
-  error("The named lvl1human state is required to initialize the offline catalog.", 0)
-end
-local catalog = runtime:get_world_catalog(minLevel, maxLevel, includeUnknown, includePvP)
+local catalog = runtime:get_world_catalog(
+  minLevel, maxLevel, includeUnknown, includePvP, nil, useSharedQuestPlan)
 local geometry = runtime:get_world_geometry()
 local transport, transportError = runtime:get_world_transport()
 if not transport then error(transportError, 0) end
@@ -127,15 +126,18 @@ local export = {
     maxQuestLevel = maxLevel,
     includeUnknown = includeUnknown,
     includePvP = includePvP,
+    sharedQuestPlan = useSharedQuestPlan,
   },
   maps = geometry,
   transport = transport,
   questLogCapacity = catalog.questLogCapacity,
   tasks = catalog.tasks,
+  zoneNames = catalog.zoneNames,
   travelPaths = catalog.travelPaths,
   sourceInfo = catalog.sourceInfo,
   questChains = catalog.questChains,
   chains = catalog.chains,
+  questPrerequisites = catalog.questPrerequisites,
   statistics = {
     taskCount = #catalog.tasks,
     mapCount = #geometry,

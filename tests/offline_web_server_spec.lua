@@ -13,8 +13,38 @@ return function(Harness)
       [ADDON_DIR .. "\\offline\\ortools_rolling_route_job.json"] =
         '{"job":"ortools-rolling"}',
     }
+    local progressPath = ADDON_DIR .. "\\offline\\zone_plan_progress.json"
+    local staticDataBodies = {
+      [ADDON_DIR .. "\\site\\data\\zone-plans.json"] =
+        '{"schemaVersion":1,"profile":"independent-zone-plan-v3",'
+        .. '"assumptions":{"optimality":"Best incumbent; optimality not proven.",'
+        .. '"dungeonLocations":"Dungeon coordinates are entrance proxies."},'
+        .. '"zones":[{"id":"map:13","areaType":"zone","name":"Durotar",'
+        .. '"steps":[{"rank":1,"actionKind":"pickup","questID":100,'
+        .. '"questTitle":"Break Their Will","point":{"c":1,"x":123,"y":456}}]}]}',
+      [ADDON_DIR .. "\\site\\data\\world-geometry.json"] =
+        '{"schemaVersion":1,"status":"ready","maps":[]}',
+    }
+    local progressBody = '{"status":"RUNNING","zones":{},'
+      .. '"events":[{"type":"improvement","areaName":"Durotar"}]}'
+    local progressReads = 0
     local openedRouteJobs = {}
     io.open = function(path, mode)
+      if path == progressPath then
+        progressReads = progressReads + 1
+        if progressReads > 1 then return nil, "No such file" end
+        return {
+          read = function() return progressBody end,
+          close = function() end,
+        }
+      end
+      local staticBody = staticDataBodies[path]
+      if staticBody then
+        return {
+          read = function() return staticBody end,
+          close = function() end,
+        }
+      end
       local body = routeJobBodies[path]
       if body then
         openedRouteJobs[#openedRouteJobs + 1] = path
@@ -77,6 +107,18 @@ return function(Harness)
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
       clientFor("GET /api/quest-route?profile=unknown HTTP/1.1\r\n"
         .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /zone_plans.html HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /data/zone-plans.json HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /data/world-geometry.json HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /zone_plan_progress.html HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /api/zone-plan-progress HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
+      clientFor("GET /api/zone-plan-progress HTTP/1.1\r\n"
+        .. "Host: 127.0.0.1:8765\r\n\r\n"),
     }
     local accepted = 0
     local listener = {
@@ -128,6 +170,33 @@ return function(Harness)
       openedRouteJobs[2])
     Harness.assertEqual(ADDON_DIR .. "\\offline\\ortools_rolling_route_job.json",
       openedRouteJobs[3])
+    Harness.assertStringContains(responses[12], "HTTP/1.1 200 OK")
+    Harness.assertStringContains(responses[12], "Loading static zone plans")
+    Harness.assertEqual(nil,
+      responses[12]:find("Live optimizer progress", 1, true),
+      "the static plans page must not contain live optimizer progress")
+    Harness.assertStringContains(responses[13], "HTTP/1.1 200 OK")
+    Harness.assertStringContains(responses[13], "Content-Type: application/json")
+    local zonePlanBody = responses[13]:match("\r\n\r\n(.*)") or ""
+    local zonePlanData = require("json").decode(zonePlanBody)
+    Harness.assertEqual("independent-zone-plan-v3", zonePlanData.profile)
+    Harness.assertTrue(require("json").util.IsArray(zonePlanData.zones))
+    Harness.assertEqual("Durotar", zonePlanData.zones[1].name)
+    Harness.assertTrue(require("json").util.IsArray(zonePlanData.zones[1].steps))
+    Harness.assertStringContains(responses[14], '"status":"ready"')
+    Harness.assertStringContains(responses[15], "HTTP/1.1 200 OK")
+    Harness.assertStringContains(responses[15], "Local-only status")
+    Harness.assertStringContains(responses[16], "HTTP/1.1 200 OK")
+    local progressResponseBody = responses[16]:match("\r\n\r\n(.*)") or ""
+    local progressData = require("json").decode(progressResponseBody)
+    Harness.assertEqual("RUNNING", progressData.status)
+    Harness.assertTrue(require("json").util.IsArray(progressData.events))
+    Harness.assertEqual("Durotar", progressData.events[1].areaName)
+    Harness.assertStringContains(responses[17], "HTTP/1.1 200 OK")
+    local idleBody = responses[17]:match("\r\n\r\n(.*)") or ""
+    local idleData = require("json").decode(idleBody)
+    Harness.assertEqual("IDLE", idleData.status)
+    Harness.assertStringContains(idleData.message, "No such file")
   end)
 
   Harness.test("Lua web server streams world map responses in bounded chunks", function()

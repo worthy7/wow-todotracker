@@ -431,6 +431,7 @@ local function initializeMasterData()
   })
   local questieDir = ADDON_DIR .. "\\..\\Questie"
   loadChunk(questieDir .. "\\Modules\\Expansions.lua", "Questie", {}, questiePolicyEnvironment)
+  questiePolicyModules.LibQuestieDB = libQuestieDB
   questiePolicyModules.QuestieDB = { private = {} }
   questiePolicyModules.l10n = function(text) return text end
   questiePolicyModules.TitanReforgedQuestTags = {}
@@ -1072,7 +1073,7 @@ end
 local runtime = {}
 
 function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP,
-    geometryOnly, state)
+    geometryOnly, state, useSharedQuestPlan)
   if not masterInitialized then
     setClient(FakeWoWClient.new())
     applyClientOverrides()
@@ -1083,7 +1084,7 @@ function runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP,
     runtime.worldCatalog = dofile(ADDON_DIR .. "\\offline\\world_catalog.lua")(ToDo, mapwise)
   end
   return runtime.worldCatalog(minLevel, maxLevel, includeUnknown, includePvP,
-    geometryOnly, state)
+    geometryOnly, state, useSharedQuestPlan)
 end
 
 function runtime.WorldGeometry()

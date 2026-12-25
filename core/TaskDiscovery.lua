@@ -48,6 +48,14 @@ local function lookup(values, id)
   return value
 end
 
+local function isBlacklistedQuest(goal, questID)
+  if type(goal) == "table" and goal.blacklisted == true then return true end
+  local availableQuest = ToDo.AvailableQuest
+  return type(availableQuest) == "table"
+    and type(availableQuest.IsBlacklisted) == "function"
+    and availableQuest.IsBlacklisted(questID) == true
+end
+
 local function locationSummaries(records)
   local result = {}
   for _, record in ipairs(type(records) == "table" and records or {}) do
@@ -164,20 +172,19 @@ local function buildGoalSnapshot(sources, filters, snapshot)
   for _, goal in ipairs(snapshot.goals) do
     local questID = tonumber(goal.questID or goal.id)
     local completed = questID and lookup(snapshot.player.completedQuests, questID) == true
-    if questID and not completed then
+    if questID and not completed and not isBlacklistedQuest(goal, questID) then
       local record = type(goal.record) == "table" and goal.record or {}
       local id = "quest:" .. tostring(questID)
       local currentlyAvailable = goal.active == true
         or lookup(snapshot.available, questID) == true
-      local status = goal.blacklisted == true and "blacklisted"
-        or goal.active and (goal.turnIn and "readyToTurnIn" or "active")
+      local status = goal.active and (goal.turnIn and "readyToTurnIn" or "active")
         or currentlyAvailable and "available" or "notCurrentlyAvailable"
       goals[#goals + 1] = {
         id = id,
         kind = "quest",
         title = goal.title or record.name or ("Quest #" .. tostring(questID)),
         status = status,
-        selectable = goal.blacklisted ~= true,
+        selectable = true,
         details = {
           questID = questID,
           questLevel = tonumber(record.level or record.questLevel),
@@ -216,19 +223,23 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
   for _, goal in ipairs(snapshot.goals) do
     local questID = tonumber(goal.questID or goal.id)
     local completed = questID and lookup(playerState.completedQuests, questID) == true
-    if questID and not completed
+    if questID and not completed and not isBlacklistedQuest(goal, questID)
       and (goal.active == true or lookup(snapshot.available, questID) == true) then
       currentGoals[#currentGoals + 1] = goal
       currentGoalByID[questID] = goal
     end
   end
 
-  if type(sources.reconcileQuestGoals) ~= "function" then
-    return nil, "Quest task reconciliation is unavailable."
-  end
-  local reconciled, reconcileError = sources.reconcileQuestGoals(currentGoals)
-  if type(reconciled) ~= "table" then
-    return nil, reconcileError or "Could not reconcile currently available quests."
+  local reconciled = {}
+  if #currentGoals > 0 then
+    if type(sources.reconcileQuestGoals) ~= "function" then
+      return nil, "Quest task reconciliation is unavailable."
+    end
+    local reconciledGoals, reconcileError = sources.reconcileQuestGoals(currentGoals)
+    if type(reconciledGoals) ~= "table" then
+      return nil, reconcileError or "Could not reconcile currently available quests."
+    end
+    reconciled = reconciledGoals
   end
 
   for _, quest in ipairs(reconciled) do
@@ -299,7 +310,6 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
       end
     end
 
-    local blacklisted = quest.selectable == false
     local questLevel = tonumber(type(goal) == "table" and goal.record
       and (goal.record.level or goal.record.questLevel))
     local requiredLevel = tonumber(type(goal) == "table" and goal.record
@@ -324,8 +334,8 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
           title = "Turn in: " .. quest.title,
           questTitle = quest.title,
           questID = questID,
-          status = blacklisted and "blacklisted" or "available",
-          selectable = not blacklisted,
+          status = "available",
+          selectable = true,
           details = details,
           action = {
             kind = "turnin",
@@ -350,8 +360,8 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
               title = task.title,
               questTitle = task.questTitle,
               questID = questID,
-              status = blacklisted and "blacklisted" or "available",
-              selectable = not blacklisted,
+              status = "available",
+              selectable = true,
               details = details,
               action = task,
             }
@@ -365,8 +375,8 @@ function Discovery.GetAvailableTasks(sources, filterOverrides, goalIDs)
         title = "Accept: " .. quest.title,
         questTitle = quest.title,
         questID = questID,
-        status = blacklisted and "blacklisted" or "available",
-        selectable = not blacklisted,
+        status = "available",
+        selectable = true,
         details = details,
         action = {
           kind = "availableQuest",

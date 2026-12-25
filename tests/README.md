@@ -65,9 +65,12 @@ last estimate origin. It uses the current task snapshot and travel model; it
 does not recollect task data. Checks stop when movement stops, and the next
 threshold is measured from the latest estimate origin. The selected sorter
 determines whether refreshed estimates reorder the rows: By level preserves
-level tiers but reorders same-level tasks by current travel time;
-**Current route plan** keeps its route order, and baked profiles keep their
-imported order.
+level priority and reorders same-level tasks by current travel time, while
+respecting prerequisites such as a pre-quest objective before its pickup;
+**Current route plan** keeps its route order, **Zone plan** uses the generated
+static order for each task's area, and baked profiles keep their imported order.
+With **Options > Recalculate on run** enabled, the Zone plan stays in profile
+order while current travel estimates can still refresh for navigation.
 
 The optional **Options > Navigation > Auto-target** setting runs the normal
 navigation action when a Nearest sort changes the first task. It is off by
@@ -82,16 +85,53 @@ Imported baked orders are also sort-only: they match their task IDs against
 loaded live rows and hide unmatched tasks. Manually verify the import dialog
 and Sort menu in WoW; automated tests cover profile validation and ordering,
 not interface layout or interaction.
+Zone plans are generated offline and are also sort-only. They never add task
+rows; each displayed zone uses its own profile, unmatched live tasks stay
+visible after planned actions in that zone, and live prerequisite edges remain
+enforced. After rebuilding
+`game\ZonePlanProfiles.lua`, reload the addon and manually confirm that
+**Options > Sort > Zone plan** changes task ordering for the current zone,
+keeps that zone first, then orders other zones by their precomputed median
+quest level (ascending, ties by zone name). Areas without median data,
+such as dungeons, follow zones with known medians. Within each area, actions
+follow their own profile; unmatched tasks remain visible after ranked actions.
+Verify it reorders after entering another zone and selects the dungeon profile
+while inside a supported dungeon. Confirm task titles show their profile rank or
+`[unranked]` in this mode, and verify that a task with candidate locations can
+still be navigated to. Rebuild the route while Zone plan is selected and
+confirm the sort and rank labels remain active.
+Also manually verify that MAP switches appear only in Zone plan mode, toggle
+independently per zone, show the full static action order with arrows on the
+MapWise map, and remove only the selected zone's overlay when switched off.
+After generating profiles, run `offline\build_zone_plan_site.ps1`. In the
+offline web app, open `/zone_plans.html`, check that the index separates zones
+from dungeons, and open a detail page to verify the numbered pickup, objective,
+and turn-in breakdown and best-found (not proven optimal) label. Hover an
+overlapping map marker and confirm its tooltip lists every action shown at that
+location. The static page should load its plan and map JSON without calling the
+planner API.
+While `offline\build_zone_plans.ps1` is running, open
+`/zone_plan_progress.html` and verify that area search times and recent
+improvement costs update from `/api/zone-plan-progress`; the heartbeat should
+continue during quiet searches and become stale if the builder stops
+unexpectedly. The progress view is local-only and is not part of the static
+site.
 Use **Clear route** on the Route tab to remove the current plan and its
 navigation markers without changing saved route settings.
 When player position and planner context are available, the Task List builds
 its travel model in the background for every ordering so navigation can choose
-transport boarding points independently of row order. The selected sorter
-alone controls row order. Switching from path-based
+transport boarding points independently of row order. Travel-based sorters keep
+each objective as its own display unit instead of pulling same-quest objectives
+together; optional category groups use each task's own zone, level, and status.
+Time-to-complete sorters remain quest-level. Switching from path-based
 ordering to a travel-time ordering reuses the already-loaded model and planner
 snapshot without recollecting task sources. A manual distance re-estimate or
 enabled movement update can also build the model on demand without recollecting
 task sources or changing the route order.
+The Task List header's quest completion record counts WoW-reported completed
+quest IDs plus unique quest IDs in the loaded tasks and unmapped rows; it is not
+a percentage of every quest in the game. Manually verify it updates after
+accepting and turning in a quest without requiring a full task reload.
 
 The route coroutine regression `goal search keeps the previous route when no
 result is found` exercises the user sequence through the normal Task List
@@ -135,6 +175,19 @@ does not explain time spent in those stages.
 
 ## Manual interface checks
 
+In WoW, verify that two objectives from one quest with different nearest
+locations remain independently ordered in Nearest and Fastest objective
+completion modes. Confirm the Groups control is no longer present and that
+sorting and filtering remain available in the Task List.
+In Task List, confirm objective cards use the full left-aligned text area
+without right-side source/target details, and that hovering still shows the
+target name and location source.
+Shift-click a task card and a quest group header in Task Explorer: with chat
+closed, a chat draft should open with the quest link; with chat already active,
+the link should be inserted at the cursor. Confirm neither action sends the
+message. A quest that is not in the quest log should report that its link is
+unavailable.
+
 Do not treat mock-frame or browser automation as acceptance for human-visible
 interface behavior. Layout, rendering, labels, click/scroll behavior, and
 other presentation changes require a person to inspect the actual browser or
@@ -146,11 +199,26 @@ tasks require a rebuild. Also confirm selecting **Current
 route plan** in the Task List consumes the latest plan without starting another
 search. Keep automated tests focused on the underlying state, data, and
 planning behavior consumed by the interface.
+In WoW, confirm the draggable Target Macro HUD lists the same exact names as
+the bound macro in nearest-first order and shows each target's quest title
+(or quest ID when no title is available). These annotations are HUD-only; the
+macro remains executable target commands. Confirm it reports names omitted by
+the macro length limit, can be hidden and reopened with
+`/todotracker targethud`, and restores its position and visibility after a UI
+reload.
+When manually pinning a Task List objective, verify Questie's map and minimap
+show each spawn location for that objective. Clicking the pinned task again
+should return to automatic tracking and remove only ToDoTracker's markers;
+Questie's unrelated manual notes should remain.
 Also inspect **Options > Zone Prep** in WoW: it should show one selected zone
 at a time, include an unlearned vendor recipe for an active profession when its
 recipe data has been captured, and stop showing that reminder after the recipe
-is learned. In the main Task List, verify that **Learn Profession: Recipe** is
-future work while its item is outside the bags, and that the **Future** filter
+is learned. If knowledge is captured by opening a profession window after the
+Task List is loaded, verify the learned recipe reminder disappears without a
+reload. In the Task List, verify **Options > Filter > Task: Recipes** hides and
+restores recipe workflow rows without hiding quest craft alternatives or
+removing recipe data. Also verify that **Learn Profession: Recipe** is future
+work while its item is outside the bags, and that the **Future** filter
 hides/shows it consistently with future quest stages. A currently available
 acquisition step should remain visible while learning is future. In the bank,
 a bank-retrieval step replaces external sources; otherwise, mapped vendor
@@ -161,6 +229,30 @@ across bags/bank updates the rows without reloading unrelated sources. Using
 the item should complete the workflow after the observed learned-recipe event.
 Confirm the local learning step has zero travel in **Nearest** ordering without
 creating a waypoint.
+In Zone Prep, also verify quest work is grouped into **Come here from
+elsewhere** (with the preceding/pickup zone), **Complete entirely here**
+(pickup, objectives, and hand-in only when all known quest work is local), and
+**Leave for objectives/hand-in** (with the destination zone). Recipes should
+remain in their separate section. For a multi-zone chain, confirm an earlier
+objective is shown as the source for a later local hand-in, not as work to do
+after that hand-in. After blacklisting a quest, verify its pickup, objectives,
+and hand-in disappear from all Zone Prep sections. On a red zone, confirm the
+incoming section is a flat list of pickup/objective/hand-in actions, each with
+its source location and progress/status, without repeating downstream
+quest-chain steps. Confirm the Zone Guide opens wider and can be resized for
+long task labels. For a precollectible objective that precedes an external
+pickup (such as quest 81955), confirm that later pickup is not shown as a
+before-arrival task for the objective zone. A zone should be gray/complete only
+when the loaded snapshot includes completed single-zone quest work and no
+unfinished quest work remains there; a zone absent from the snapshot should
+not be inferred complete. Verify Stormwind, Ironforge, Darnassus, Orgrimmar,
+Undercity, and Thunder Bluff appear as neutral **HUB** locations, with local
+pickups/turn-ins separated from outbound work grouped by destination. Hubs
+should not be treated as ready destinations by the **Only ready zones** filter.
+Check the current planning ceiling: higher-level tasks should be labeled
+**Later** and must not make an otherwise ready destination red; a location
+with only later quest work should be labeled **LATER**. A dungeon outing should
+remain red while its loaded in-window required pickup steps are incomplete.
 Hover a recipe task and confirm it shows both its recipe ID and its recipe-item
 ID; the latter is the item identifier to search in QuestieDB.
 Also inspect the Task Explorer **Shopping** tab: an external recipe acquisition
@@ -257,12 +349,20 @@ objective/turn-in source is collected and repositioned; it does not reload
 available quests or unrelated task sources.
 The Task List Options > Filter regression verifies that Completed, Future,
 available-quest categories, and Other options only change visibility and
-rerender; they do not collect or reorder tasks. Future prerequisite tasks are
+rerender; they do not collect or reorder tasks. The recipe-workflow visibility
+regression verifies the Recipes setting hides recipe tasks without hiding quest
+craft alternatives, and that the setting is excluded from planner-input
+comparison. Future prerequisite tasks are
 included in the task-list snapshot before the filters are applied only when
 their prerequisite can still be completed; branches locked by a completed or
 active exclusive quest, and breadcrumbs whose target is active or completed,
 are excluded. This does not duplicate stages already present through an
-available quest chain.
+available quest chain. Accepting a cached future quest also refreshes local
+prerequisite-blocker estimates, so the Future filter does not use stale event
+state.
+The pre-quest collection regression also checks that a dependent pickup is
+classified as Future in By level ordering until bag progress satisfies its
+required objective.
 Bag-progress coverage verifies that obtaining a crafted quest item retires its
 optional craft and reagent rows, including with Completed visibility enabled,
 and that losing the item restores the chain. Quest-objective progress coverage
@@ -692,7 +792,7 @@ otherwise QuestieDB supplies the entrance under a `questie:<dungeonID>` key.
 Pickups work the same way when the starter, or the mob dropping the starter
 item, is inside a dungeon (for example The Unsent Letter, 373, from VanCleef):
 the pickup itself carries the region metadata and is grouped/planned as dungeon
-work. Route headers and Task List zone grouping label the tasks as
+work. Route headers and Zone plan Task List sections label the tasks as
 `Dungeon: <name>`; the entrance remains only a travel anchor.
 Quest 704 also exercises acceptance with both objective and hand-in sources
 enabled: it must produce one hand-in at Prospector Ironband, without a
@@ -1376,9 +1476,11 @@ The browser, Lua runtime, and usage instructions live in
   and turn-in tasks, using the modern quest-details API with a quest-log
   selection fallback.
 - Secure route targeting keeps current-task names first and includes eligible
-  nearby mob and quest-NPC spawn identities from the next 10 tasks. Tests cover
-  the 400-yard boundary, alternate spawns, unavailable or blocked tasks,
-  object and dungeon-entrance exclusions, the macro limit, and combat deferral.
+  nearby mob and quest-NPC spawn identities from loaded tasks. Mob objectives
+  use individual QuestieDB spawn points rather than broader tracker-area
+  markers. Tests cover the 400-yard boundary, alternate spawns, unavailable or
+  blocked tasks, object and dungeon-entrance exclusions, the macro limit, and
+  combat deferral.
 - Local world-point conversion, player location, distance, and walking-time
   estimates use WoW APIs and ToDo's route model; MapWise coordinate conversion
   is not used. MapWise route data remains available for transport edges.

@@ -1479,23 +1479,21 @@ local function questDungeonEntrancePoints(_, questID)
   return points, nil, table.concat(details, " ")
 end
 
-local function trackerObjectivePoints(api, questID, objectiveIndex, label)
-  if type(ToDo.WorldContext) ~= "table"
-    or type(ToDo.WorldContext.World) ~= "function" then
-    return {}, "ToDo Tracker cannot convert Questie tracker locations."
-  end
+local function trackerObjective(questID, objectiveIndex)
   local loader = port("questie")
   if type(loader) ~= "table" or type(loader.ImportModule) ~= "function" then
-    return {}, "Questie's tracker data is unavailable."
+    return nil, "Questie's tracker data is unavailable."
   end
   local trackerData = loader:ImportModule("TrackerData")
-  if type(trackerData) ~= "table" then return {}, "Questie's tracker data is unavailable." end
+  if type(trackerData) ~= "table" then
+    return nil, "Questie's tracker data is unavailable."
+  end
   local quest = type(trackerData.GetQuest) == "function" and trackerData.GetQuest(questID)
   if type(quest) ~= "table" and type(trackerData.RefreshQuest) == "function" then
     quest = trackerData.RefreshQuest(questID)
   end
   if type(quest) ~= "table" or type(quest.Objectives) ~= "table" then
-    return {}, "Questie's tracker has no current objective data for this quest."
+    return nil, "Questie's tracker has no current objective data for this quest."
   end
 
   local nativeIndex = tonumber(objectiveIndex)
@@ -1510,8 +1508,20 @@ local function trackerObjectivePoints(api, questID, objectiveIndex, label)
     objective = objective or quest.Objectives[nativeIndex]
   end
   if type(objective) ~= "table" then
-    return {}, "Questie's tracker has no objective at the matching quest-log index."
+    return nil, "Questie's tracker has no objective at the matching quest-log index."
   end
+  return objective, nil, quest
+end
+
+local function trackerObjectivePoints(api, questID, objectiveIndex, label)
+  if type(ToDo.WorldContext) ~= "table"
+    or type(ToDo.WorldContext.World) ~= "function" then
+    return {}, "ToDo Tracker cannot convert Questie tracker locations."
+  end
+  local loader = port("questie")
+  local objective, objectiveError, quest =
+    trackerObjective(questID, objectiveIndex)
+  if type(objective) ~= "table" then return {}, objectiveError end
   if objective.Completed == true then
     return {}, "Questie's tracker reports this objective as complete."
   end
@@ -1566,8 +1576,10 @@ local function trackerObjectivePoints(api, questID, objectiveIndex, label)
     end
     local mapID = mapIDFor(areaID)
     if number(mapID) and mapID > 0 and x >= 0 and x <= 100 and y >= 0 and y <= 100 then
-      local point = worldPoint(mapID, x / 100, y / 100, name or label)
+      local targetName = type(name) == "string" and name ~= "" and name or nil
+      local point = worldPoint(mapID, x / 100, y / 100, targetName or label)
       if point then
+        if targetName then point.targetName = targetName end
         addUniquePoint(points, seen, point)
         return true
       end
@@ -2825,6 +2837,7 @@ Q.IsPrecollectableItem = function(itemID)
   if not number(itemID) then return false end
   return itemCanBePrecollected(questieDB(), itemID)
 end
+Q.TrackerObjective = trackerObjective
 Q.TrackerObjectivePoints = trackerObjectivePoints
 Q.QuestExtraObjectivePoints = questExtraObjectivePoints
 Q.QuestDungeonEntrancePoints = questDungeonEntrancePoints

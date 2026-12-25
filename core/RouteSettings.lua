@@ -90,6 +90,12 @@ local TASK_LIST_ORDERING_MODES = {
       .. "never starts a search or reloads tasks; build or rebuild the plan separately.",
   },
   {
+    id = "zonePlan",
+    label = "Zone plan",
+    description = "Orders live tasks using the static optimized plan for each task's area. "
+      .. "Unmatched live tasks remain visible after planned tasks in that area.",
+  },
+  {
     id = "time",
     label = "Time to complete",
     description = "Orders by estimated time remaining to finish each quest, including travel and estimated "
@@ -106,12 +112,6 @@ local BAKED_ORDER_HEADER = "TDT-ORDER-V1"
 local BAKED_ORDER_MAX_PROFILES = 20
 local BAKED_ORDER_MAX_KEYS = 10000
 local BAKED_ORDER_ID_PATTERN = "^[a-z0-9][a-z0-9-]*$"
-local TASK_LIST_GROUP_MODES = {
-  { id = "zone", label = "Zone" },
-  { id = "requiredLevel", label = "Level" },
-  { id = "status", label = "Status" },
-}
-local DEFAULT_TASK_LIST_GROUP_ORDER = { "zone", "requiredLevel", "status" }
 local READY_QUEST_DELAY_PENALTY_MODES = {
   { id = 0, label = "Off" },
   { id = 0.1, label = "10%" },
@@ -164,6 +164,15 @@ function Settings.NormalizeQuestObjectiveSources(value)
     selected[mode.id] = legacy[mode.id] == true
   end
   return selected
+end
+
+function Settings.NormalizeRouteZoneScope(value)
+  if type(value) == "number" and value == value and value ~= math.huge
+    and value ~= -math.huge and value == math.floor(value) and value >= 0 then
+    value = tostring(value)
+  end
+  if type(value) ~= "string" or not value:match("%S") then return "all" end
+  return value
 end
 
 function Settings.QuestObjectiveSourceCategories(value)
@@ -319,7 +328,6 @@ Settings.SearchOrderModes = SEARCH_ORDER_MODES
 Settings.QuestPickupWindowModes = QUEST_PICKUP_WINDOW_MODES
 Settings.SearchEffortModes = SEARCH_EFFORT_MODES
 Settings.TaskListOrderingModes = TASK_LIST_ORDERING_MODES
-Settings.TaskListGroupModes = TASK_LIST_GROUP_MODES
 Settings.ReadyQuestDelayPenaltyModes = READY_QUEST_DELAY_PENALTY_MODES
 Settings.ImprovementModes = IMPROVEMENT_MODES
 Settings.MobDifficultyModes = MOB_DIFFICULTY_MODES
@@ -593,37 +601,6 @@ function Settings.IsGenericHumanStarterProfile(profileID)
   return profileID == Settings.OFFLINE_HUMAN_STARTER_PROFILE
 end
 
-function Settings.NormalizeTaskListGroupOrder(value)
-  local order, seen = {}, {}
-  if type(value) == "table" then
-    for _, id in ipairs(value) do
-      for _, mode in ipairs(TASK_LIST_GROUP_MODES) do
-        if id == mode.id and not seen[id] then
-          order[#order + 1] = id
-          seen[id] = true
-          break
-        end
-      end
-    end
-  end
-  for _, id in ipairs(DEFAULT_TASK_LIST_GROUP_ORDER) do
-    if not seen[id] then
-      order[#order + 1] = id
-      seen[id] = true
-    end
-  end
-  return order
-end
-
-function Settings.NormalizeTaskListGroupBy(value)
-  local groupBy = type(value) == "table" and value or {}
-  local normalized = {}
-  for _, mode in ipairs(TASK_LIST_GROUP_MODES) do
-    normalized[mode.id] = groupBy[mode.id] == true
-  end
-  return normalized
-end
-
 function Settings.NormalizeReadyQuestDelayPenaltyWeight(value)
   value = tonumber(value)
   for _, mode in ipairs(READY_QUEST_DELAY_PENALTY_MODES) do
@@ -837,6 +814,8 @@ function Settings.NormalizeInPlace(db)
     and db.availableQuestBlacklist or {}
   db.classSkillBlacklist = type(db.classSkillBlacklist) == "table"
     and db.classSkillBlacklist or {}
+  db.recipeBlacklist = type(db.recipeBlacklist) == "table"
+    and db.recipeBlacklist or {}
   db.exclusiveQuestChoices = type(db.exclusiveQuestChoices) == "table"
     and db.exclusiveQuestChoices or {}
   local legacyGoalPlan = type(db.goalPlan) == "table" and db.goalPlan or {}
@@ -912,6 +891,7 @@ function Settings.NormalizeInPlace(db)
   end
   db.routeQuestItemSources = Settings.NormalizeQuestObjectiveSources(
     db.routeQuestItemSources or legacyItemSources)
+  db.routeZoneScope = Settings.NormalizeRouteZoneScope(db.routeZoneScope)
   db.taskListItemSourceFilters = Settings.NormalizeQuestObjectiveSources(
     db.taskListItemSourceFilters or legacyItemSources)
   db.questObjectiveSources = nil
@@ -925,18 +905,24 @@ function Settings.NormalizeInPlace(db)
   db.questPickupWindowLevels =
     Settings.NormalizeQuestPickupWindowLevels(db.questPickupWindowLevels)
   db.taskListOrdering = Settings.NormalizeTaskListOrdering(db.taskListOrdering)
-  db.taskListGroupOrder = Settings.NormalizeTaskListGroupOrder(db.taskListGroupOrder)
-  db.taskListGroupBy = Settings.NormalizeTaskListGroupBy(db.taskListGroupBy)
+  db.taskListGroupOrder = nil
+  db.taskListGroupBy = nil
   if type(db.nearestHideCompleted) ~= "boolean" then db.nearestHideCompleted = true end
   if type(db.nearestHideFuture) ~= "boolean" then db.nearestHideFuture = true end
   if type(db.nearestHideOtherOptions) ~= "boolean" then
     db.nearestHideOtherOptions = true
+  end
+  if type(db.taskListHideRecipes) ~= "boolean" then
+    db.taskListHideRecipes = false
   end
   if type(db.taskListThisZoneOnly) ~= "boolean" then
     db.taskListThisZoneOnly = false
   end
   if type(db.taskListOnlyReadyZones) ~= "boolean" then
     db.taskListOnlyReadyZones = false
+  end
+  if type(db.taskListLowest40Levels) ~= "boolean" then
+    db.taskListLowest40Levels = false
   end
   if type(db.taskListEstimateActivityTime) ~= "boolean" then
     db.taskListEstimateActivityTime = true

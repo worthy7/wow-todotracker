@@ -257,10 +257,13 @@ function Runtime:_requireIdle()
   end
 end
 
-function Runtime:get_world_catalog(minLevel, maxLevel, includeUnknown, includePvP, state)
+function Runtime:get_world_catalog(
+    minLevel, maxLevel, includeUnknown, includePvP, state, useSharedQuestPlan)
   self:_requireIdle()
   self:_ensureEnvironment()
-  return self._runtime.WorldCatalog(minLevel, maxLevel, includeUnknown, includePvP, false, state)
+  return self._runtime.WorldCatalog(
+    minLevel, maxLevel, includeUnknown, includePvP, false, state,
+    useSharedQuestPlan)
 end
 
 function Runtime:get_world_geometry()

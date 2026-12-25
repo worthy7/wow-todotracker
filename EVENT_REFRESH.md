@@ -321,10 +321,12 @@ source evaluation.
   the confirmed quest and loaded quests whose availability depends on it, using
   cached relationships (prerequisites, parent/chain, exclusive, breadcrumb,
   and availability-enable/disable references). It drops that turn-in's
-  completed dependency from affected rows, activates preloaded Future pickups
-  now marked available, and removes affected actionable pickups now marked
-  unavailable. Existing Future rows remain visible as Future; unrelated rows
-  are unchanged. `exclusiveTo` follows its stored direction.
+  completed dependency from affected rows, updates the prepared planner and
+  loaded Task List snapshots, activates preloaded Future pickups now marked
+  available, and removes affected actionable pickups now marked unavailable.
+  Unrelated Future rows remain Future. Existing row order is preserved; an
+  activated pickup missing from the ordered steps is appended. `exclusiveTo`
+  follows its stored direction.
   A newly eligible pickup absent from the loaded rows is reported and requires
   an explicit task reload.
 - **Reorder:** No. The Task List preserves its current row order after the
@@ -534,6 +536,27 @@ signals this client emits.
   marked stale. Otherwise the capture updates saved state only.
 - **Reorder:** Not directly; only after a reload finds changed tasks. Each
   capture logs a "Recipe capture" diagnostic.
+
+### The Blacksmithing Materials window refreshes
+
+- **Detect:** While the window is open, `BAG_UPDATE_DELAYED`,
+  `BANKFRAME_OPENED`, `BANKFRAME_CLOSED`, `PLAYERBANKSLOTS_CHANGED`,
+  `TRADE_SKILL_SHOW`, `TRADE_SKILL_LIST_UPDATE`, `NEW_RECIPE_LEARNED`,
+  `GET_ITEM_INFO_RECEIVED`, and `AUCTION_HOUSE_CLOSED` are coalesced into a
+  short delayed refresh. Closing the window marks its data dirty; opening it or
+  pressing **Refresh** captures current inputs.
+- **Source state:** bag counts come from the character bag snapshot; bank
+  counts come only from the last saved per-character bank snapshot; recipes and
+  learned state come from the captured recipe catalog; AH estimates come from
+  Auctionator. Rows are limited to stocked items appearing as reagents in the
+  captured Blacksmithing catalog. A missing bank snapshot disables sale and
+  craft estimates until the bank is opened. Per-item plan reserves are entered
+  manually and saved per character.
+- **Recollect / reorder:** This is an independent, read-only advisor. It does
+  not refresh task sources, reorder the Task List, rebuild the route, or modify
+  OneForAll's skill-up plan. Craft estimates use the 5% AH cut and compare
+  against the estimated direct-sale value of the required materials; they are
+  not guaranteed prices or profit.
 
 ### Questie dynamically hides an event vendor
 

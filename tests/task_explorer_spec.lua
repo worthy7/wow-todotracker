@@ -6,8 +6,186 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   loadAddonChunk("TaskLocation.lua", ToDo)
   loadAddonChunk("TaskWorkBreakdown.lua", ToDo)
   loadAddonChunk("TaskDiscovery.lua", ToDo)
+  if type(ToDo.RouteInputs) ~= "table" then
+    loadAddonChunk("RouteInputs.lua", ToDo)
+  end
+  if type(ToDo.RouteTaskPresentation) ~= "table" then
+    loadAddonChunk("RouteTaskPresentation.lua", ToDo)
+  end
   loadAddonChunk("TaskExplorer.lua", ToDo)
   loadAddonChunk("TaskActionSimulator.lua", ToDo)
+
+  Harness.test("Task Explorer exposes recipe vendor tasks to Task List callers", function()
+    local recipeTasks = ToDo.TaskExplorerRecipes
+    local original = recipeTasks.GetRecipeVendorTasks
+    local snapshot, bagItems, expectedTasks, expectedData = {}, {}, {}, {}
+    local calledWith
+    recipeTasks.GetRecipeVendorTasks = function(receivedSnapshot, receivedBagItems)
+      calledWith = { receivedSnapshot, receivedBagItems }
+      return expectedTasks, "recipe warning", expectedData
+    end
+    local ok, tasks, warning, data = pcall(
+      ToDo.TaskExplorer.GetRecipeVendorTasks, snapshot, bagItems)
+    recipeTasks.GetRecipeVendorTasks = original
+
+    Harness.assertTrue(ok, tostring(tasks))
+    Harness.assertEqual(snapshot, calledWith[1])
+    Harness.assertEqual(bagItems, calledWith[2])
+    Harness.assertEqual(expectedTasks, tasks)
+    Harness.assertEqual("recipe warning", warning)
+    Harness.assertEqual(expectedData, data)
+  end)
+
+  Harness.test("quest chain info reports position and successor objective zones", function()
+    local presentation = ToDo.RouteTaskPresentation
+    local oldCatalog, oldRouteAnalysis = ToDo.MasterDataCatalog, ToDo.RouteAnalysis
+    local oldTaskListSourceTasks = ToDo._taskListSourceTasks
+    local planLookups = {}
+    local provider = {
+      records = {
+        [10] = { id = 10, name = "First", nextQuestInChain = 11 },
+        [11] = {
+          id = 11, name = "Middle", preQuestSingle = { 10 }, nextQuestInChain = 12,
+        },
+        [12] = { id = 12, name = "Final", preQuestSingle = { 11 } },
+        [20] = { id = 20, name = "Solo" },
+      },
+    }
+    function provider:GetQuest(questID) return self.records[questID] end
+    ToDo.MasterDataCatalog = {
+      GetQuestAvailabilityProvider = function() return provider end,
+      GetQuestTaskData = function(questID)
+        planLookups[#planLookups + 1] = questID
+        return {
+          goals = {
+            { points = { { zone = 100 }, { zone = 200 } } },
+          },
+        }
+      end,
+    }
+    ToDo.RouteAnalysis = {
+      TaskZoneName = function(point)
+        return ({
+          [100] = "Westfall",
+          [200] = "Redridge",
+          [300] = "Searing Gorge",
+        })[tonumber(point.zone)]
+      end,
+    }
+
+    local ok, result = pcall(function()
+      local info = presentation.GetQuestChainInfo({ questID = 11 }, {})
+      Harness.assertEqual(2, info.index)
+      Harness.assertEqual(3, info.length)
+      Harness.assertEqual(12, info.nextQuestID)
+      Harness.assertEqual(2, #info.nextObjectiveZones)
+      Harness.assertEqual("Redridge", info.nextObjectiveZones[1])
+      Harness.assertEqual("Westfall", info.nextObjectiveZones[2])
+      Harness.assertEqual(1, #planLookups)
+      Harness.assertEqual(12, planLookups[1],
+        "successor objective data is loaded when absent from the task list")
+
+      ToDo._taskListSourceTasks = {
+        { kind = "objective", questID = 12, points = { { zone = 300 } } },
+      }
+      info = presentation.GetQuestChainInfo({ questID = 11 })
+      Harness.assertEqual(1, #info.nextObjectiveZones)
+      Harness.assertEqual("Searing Gorge", info.nextObjectiveZones[1])
+      Harness.assertEqual(1, #planLookups,
+        "objective locations in the Task List snapshot take precedence")
+
+      info = presentation.GetQuestChainInfo({ questID = 12 }, {})
+      Harness.assertEqual(3, info.index)
+      Harness.assertEqual(3, info.length)
+      Harness.assertTrue(info.complete)
+      Harness.assertNil(info.nextQuestID)
+
+      info = presentation.GetQuestChainInfo({ questID = 20 }, {})
+      Harness.assertEqual(1, info.index)
+      Harness.assertEqual(1, info.length)
+      Harness.assertTrue(info.complete)
+      Harness.assertNil(info.nextQuestID)
+    end)
+
+    ToDo.MasterDataCatalog, ToDo.RouteAnalysis = oldCatalog, oldRouteAnalysis
+    ToDo._taskListSourceTasks = oldTaskListSourceTasks
+    Harness.assertTrue(ok, tostring(result))
+  end)
+
+  Harness.test("Task Explorer ready-zone filtering updates with new planner snapshots", function()
+    local plannerRows = ToDo.TaskExplorerPlannerRows
+    local originalBuildZonePrepRows = plannerRows.BuildZonePrepRows
+    plannerRows.BuildZonePrepRows = function(snapshot)
+      return {}, snapshot.zoneOptions
+    end
+    local ok, err = pcall(function()
+      Harness.assertTrue(type(ToDo.TaskExplorer.GetReadyZoneIDs) == "function",
+        "Task Explorer exposes ready-zone IDs to Task List filtering")
+      Harness.assertTrue(
+        type(ToDo.TaskExplorer.IsPlannerTaskInReadyZone) == "function",
+        "Task Explorer exposes the ready-zone task predicate")
+
+      local firstSnapshot = {
+        zoneOptions = { { id = "101", status = "ready" } },
+      }
+      local firstReadyZones = ToDo.TaskExplorer.GetReadyZoneIDs(firstSnapshot)
+      Harness.assertTrue(firstReadyZones["101"])
+      Harness.assertNil(firstReadyZones["102"])
+
+      local updatedSnapshot = {
+        zoneOptions = {
+          { id = "101", status = "notReady" },
+          { id = "102", status = "ready" },
+        },
+      }
+      local updatedReadyZones = ToDo.TaskExplorer.GetReadyZoneIDs(updatedSnapshot)
+      Harness.assertNil(updatedReadyZones["101"])
+      Harness.assertTrue(updatedReadyZones["102"])
+      Harness.assertTrue(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
+        point = { zone = "102" },
+      }, updatedReadyZones))
+    end)
+    plannerRows.BuildZonePrepRows = originalBuildZonePrepRows
+    if not ok then error(err, 0) end
+  end)
+
+  Harness.test("Zone Guide next stop chooses the least-time actionable task", function()
+    local steps = {
+      {
+        kind = "objective", questID = 1, routeKey = "blocked",
+        point = { c = 0, x = 1, y = 1 },
+        estimatedTravelSeconds = 30, estimatedTotalSeconds = 45,
+        nearestBlocked = true,
+      },
+      {
+        kind = "objective", questID = 2, routeKey = "longer",
+        point = { c = 0, x = 2, y = 2 },
+        estimatedTravelSeconds = 180, estimatedTotalSeconds = 300,
+      },
+      {
+        kind = "objective", questID = 3, routeKey = "quick",
+        point = { c = 0, x = 3, y = 3 },
+        estimatedTravelSeconds = 240, estimatedTotalSeconds = 270,
+      },
+      {
+        kind = "objective", questID = 4, routeKey = "future",
+        point = { c = 0, x = 4, y = 4 },
+        estimatedTravelSeconds = 10, estimatedTotalSeconds = 20,
+        futureUntilAccepted = true,
+      },
+    }
+
+    local recommendation =
+      ToDo.TaskExplorerPlannerRows.SelectNextStop(steps, "nearest")
+    Harness.assertEqual(steps[3], recommendation.task,
+      "the fastest travel-plus-work task is preferred")
+    Harness.assertEqual(240, recommendation.travelSeconds)
+
+    recommendation =
+      ToDo.TaskExplorerPlannerRows.SelectNextStop(steps, "travel")
+    Harness.assertEqual(steps[2], recommendation.task,
+      "Nearest sorting compares travel time only")
+  end)
 
   Harness.test("pre-build abandon suggestions use nearby loaded tasks and known zero progress", function()
     if not ToDo.RouteSettings then loadAddonChunk("RouteSettings.lua", ToDo) end
@@ -61,7 +239,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
           points = { { c = 0, x = -1, y = 0 } } },
       },
     }
-    local candidates, warning = ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot)
+    local candidates, warning = ToDo.TaskExplorerPlannerRows.PrebuildAbandonRecommendations(snapshot)
     Harness.assertNil(warning)
     Harness.assertEqual(1, #candidates)
     Harness.assertEqual(1, candidates[1].questID)
@@ -73,10 +251,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("objective", candidates[1].nearbyTaskKind)
     Harness.assertEqual("Giver", candidates[1].starter)
     snapshot.planningContext.settings.nearbyTaskRadiusYards = 199
-    Harness.assertEqual(0, #ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot),
+    Harness.assertEqual(0, #ToDo.TaskExplorerPlannerRows.PrebuildAbandonRecommendations(snapshot),
       "the configured distance is inclusive and must not be exceeded")
     snapshot.planningContext.allTasksTarget = false
-    Harness.assertEqual(0, #ToDo.TaskExplorer.PrebuildAbandonRecommendations(snapshot))
+    Harness.assertEqual(0, #ToDo.TaskExplorerPlannerRows.PrebuildAbandonRecommendations(snapshot))
     ToDo.QuestieSources = original
   end)
 
@@ -119,7 +297,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     end
     local ok, err = pcall(function()
       local _, recommendations, warning =
-        ToDo.TaskExplorer.ProjectRecommendedAbandons(snapshot)
+        ToDo.TaskExplorerPlannerRows.ProjectRecommendedAbandons(snapshot)
       Harness.assertEqual(1, #recommendations)
       Harness.assertEqual(2, recommendations[1].questID,
         "quest 1 is withheld because its nearby supporting quest 2 is also suggested")
@@ -134,7 +312,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     if not ok then error(err) end
   end)
 
-  Harness.test("Task Explorer Zone Guide averages planner snapshot quest levels", function()
+  Harness.test("Task Explorer Zone Guide uses the minimum unfinished zone-work level", function()
     local pickup = {
       routeKey = "quest:92461:pickup",
       kind = "availableQuest",
@@ -202,43 +380,407 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       questLevel = 12,
       routeCandidates = { { zone = 102, c = 0, x = 0.8, y = 0.9 } },
     }
+    local activeLocalObjective = {
+      routeKey = "quest:104:objective",
+      kind = "objective",
+      questID = 104,
+      details = { questLevel = 20 },
+      objectiveText = "Finish an accepted local quest",
+      points = { { zone = 102, c = 0, x = 0.9, y = 0.1 } },
+    }
+    local completedLocalObjective = {
+      routeKey = "quest:105:objective",
+      kind = "objective",
+      questID = 105,
+      questLevel = 5,
+      objectiveText = "Already completed",
+      objectiveSatisfied = true,
+      points = { { zone = 102, c = 0, x = 0.95, y = 0.1 } },
+    }
     local plannerTasks = {
       pickup, objective, turnin, localPickup, localObjective, turninOnly,
-      unknownLevel, availableHere,
+      unknownLevel, availableHere, activeLocalObjective, completedLocalObjective,
     }
-    local rows, zones = ToDo.TaskExplorer.BuildZonePrepRows({
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
       taskListSeedTasks = plannerTasks,
       tasks = plannerTasks,
       planningContext = {
         availableQuestProjection = {
           availability = { excluded = { [92461] = "pre_quest_chain" } },
         },
-        goalState = { activeQuests = {} },
+        goalState = { activeQuests = { [101] = true } },
       },
     }, function(point)
       return "Zone " .. tostring(point.zone)
     end)
 
-    Harness.assertEqual(2, #rows,
-      "only incoming pickups and objectives remain, without local-only or hand-in rows")
-    Harness.assertEqual(1, #zones)
-    Harness.assertEqual("102", zones[1].id)
-    Harness.assertEqual("notReady", zones[1].status)
-    Harness.assertEqual(1, zones[1].pendingCount)
-    Harness.assertEqual("|cffff7777", zones[1].colorCode)
-    Harness.assertEqual(6.5, zones[1].averageQuestLevel,
-      "only distinct available quests in this zone contribute to its level")
-    Harness.assertEqual("Cross-zone chain", zones[1].pendingPickups[1].questTitle)
-    Harness.assertEqual("Zone 101", zones[1].pendingPickups[1].pickupZones)
-    local zone102 = {}
+    Harness.assertEqual(8, #rows,
+      "incoming, local-complete, and leave-zone quest work is grouped")
+    Harness.assertEqual(2, #zones)
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual("ready", zonesByID["101"].status)
+    Harness.assertEqual(16, zonesByID["101"].minimumQuestLevel)
+    Harness.assertEqual("notReady", zonesByID["102"].status,
+      "an outside pickup blocks zone work even when its level is higher")
+    Harness.assertEqual(1, zonesByID["102"].pendingCount)
+    Harness.assertEqual(16, zonesByID["102"].pendingPickups[1].pickupLevel)
+    Harness.assertEqual(5, zonesByID["102"].localQuestCount,
+      "distinct quests with local-only pickup, objective, or hand-in work count once")
+    Harness.assertEqual(12, zonesByID["102"].minimumQuestLevel,
+      "the minimum includes local pickups, objectives, and hand-ins")
+    Harness.assertEqual(1, #zonesByID["102"].pendingPickups)
+    local phasesByZone, phasesByQuest, handInRows = {}, {}, 0
     for _, row in ipairs(rows) do
-      Harness.assertEqual("Blocked · prerequisites", row.statusText)
-      Harness.assertEqual(92461, row.questID)
-      if row.zoneID == "102" then zone102[row.phase] = row end
+      phasesByZone[row.zoneID] = phasesByZone[row.zoneID] or {}
+      phasesByZone[row.zoneID][row.phase] = true
+      phasesByQuest[row.questID] = phasesByQuest[row.questID] or {}
+      phasesByQuest[row.questID][row.phase] =
+        (phasesByQuest[row.questID][row.phase] or 0) + 1
+      if row.questID == 92461 and row.zoneID == "102" then
+        Harness.assertEqual("Blocked · prerequisites", row.statusText)
+        Harness.assertEqual("Zone 101", row.sourceZones)
+      end
+      if row.taskKind == "turnin" then handInRows = handInRows + 1 end
     end
-    Harness.assertTrue(zone102["Pick up before arrival"] ~= nil)
-    Harness.assertTrue(zone102["Do here"] ~= nil)
-    Harness.assertNil(zone102["Turn in here"])
+    Harness.assertTrue(phasesByZone["102"]["Come here from elsewhere"])
+    Harness.assertTrue(phasesByZone["102"]["Complete here"])
+    Harness.assertTrue(phasesByZone["101"]["Leave this zone"])
+    Harness.assertEqual(2, phasesByQuest[100]["Complete here"],
+      "a local quest includes its pickup and objective")
+    Harness.assertEqual(1, phasesByQuest[92461]["Come here from elsewhere"])
+    Harness.assertEqual(2, phasesByQuest[92461]["Leave this zone"],
+      "the source zone shows both the objective and hand-in destinations")
+    Harness.assertEqual(2, handInRows)
+  end)
+
+  Harness.test("Task Explorer Zone Guide omits blacklisted quests from snapshots", function()
+    local blacklistToDo = {}
+    for _, fileName in ipairs({
+      "IntegrationPorts.lua",
+      "ActionState.lua",
+      "QuestSelection.lua",
+      "RouteEventPolicy.lua",
+      "RouteBuildLifecycle.lua",
+      "RouteRefreshCoordinator.lua",
+      "QuestieSources.lua",
+      "RouteActionConfirmation.lua",
+    }) do
+      loadAddonChunk(fileName, blacklistToDo)
+    end
+    local game = fixtures.FakeWoWClient.new()
+    game.SlashCmdList = {}
+    blacklistToDo.Ports.Reset()
+    blacklistToDo.Ports.Set("wow", game)
+    loadAddonChunk("FlowUpPlanner.lua", blacklistToDo)
+    loadAddonChunk("TaskExplorerRecipes.lua", blacklistToDo)
+    loadAddonChunk("TaskExplorerPlannerRows.lua", blacklistToDo)
+    local settings = blacklistToDo.RouteAnalysis.InitializeSavedVariables({})
+    local blacklisted, blacklistError =
+      blacklistToDo.AvailableQuest.AddBlacklist(93004, "Blacklisted quest")
+    Harness.assertTrue(blacklisted, blacklistError)
+    local snapshotSettings = settings
+    blacklistToDo.RouteAnalysis.InitializeSavedVariables({})
+
+    local tasks = {
+      {
+        routeKey = "quest:93004:pickup",
+        kind = "availableQuest",
+        questID = 93004,
+        questTitle = "Blacklisted quest",
+        routeCandidates = { { zone = 201 } },
+      },
+      {
+        routeKey = "quest:93004:objective",
+        kind = "objective",
+        questID = 93004,
+        questTitle = "Blacklisted quest",
+        objectiveText = "Blacklisted work",
+        points = { { zone = 201 } },
+      },
+      {
+        routeKey = "quest:93005:pickup",
+        kind = "availableQuest",
+        questID = 93005,
+        questTitle = "Kept quest",
+        routeCandidates = { { zone = 202 } },
+      },
+      {
+        routeKey = "quest:93005:objective",
+        kind = "objective",
+        questID = 93005,
+        questTitle = "Kept quest",
+        objectiveText = "Kept work",
+        points = { { zone = 202 } },
+      },
+    }
+    local ok, rows, zones = pcall(
+      blacklistToDo.TaskExplorerPlannerRows.BuildZonePrepRows, {
+        taskListSeedTasks = tasks,
+        tasks = tasks,
+        planningContext = {
+          goalState = { activeQuests = {} },
+          settings = snapshotSettings,
+        },
+      }, function(point)
+        return "Zone " .. tostring(point.zone)
+      end, {
+        recipes = {},
+        knownRecipes = {},
+        professions = {},
+        items = {},
+        vendorPointsByItem = {},
+      })
+
+    Harness.assertTrue(ok, tostring(rows))
+    Harness.assertEqual(2, #rows,
+      "only the unblacklisted quest contributes Zone Guide tasks")
+    Harness.assertEqual(1, #zones,
+      "a zone containing only blacklisted work is omitted")
+    Harness.assertEqual("202", zones[1].id)
+    for _, row in ipairs(rows) do
+      Harness.assertEqual(93005, row.questID)
+    end
+  end)
+
+  Harness.test("Task Explorer Zone Guide follows quest steps across zones", function()
+    local pickup = {
+      routeKey = "quest:93002:pickup",
+      kind = "availableQuest",
+      questID = 93002,
+      questTitle = "Three-zone journey",
+      routeCandidates = { { zone = 101 } },
+    }
+    local objective = {
+      routeKey = "quest:93002:objective",
+      kind = "objective",
+      questID = 93002,
+      questTitle = "Three-zone journey",
+      objectiveText = "Complete the objective",
+      requiredStopKeys = { "quest:93002:pickup" },
+      points = { { zone = 102 } },
+    }
+    local turnin = {
+      routeKey = "quest:93002:turnin",
+      kind = "turnin",
+      questID = 93002,
+      questTitle = "Three-zone journey",
+      requiredStopKeys = { "quest:93002:objective" },
+      points = { { zone = 103 } },
+    }
+    local localTasks = {
+      {
+        routeKey = "quest:93003:pickup",
+        kind = "availableQuest",
+        questID = 93003,
+        questTitle = "Local journey",
+        routeCandidates = { { zone = 104 } },
+      },
+      {
+        routeKey = "quest:93003:objective",
+        kind = "objective",
+        questID = 93003,
+        questTitle = "Local journey",
+        objectiveText = "Complete locally",
+        requiredStopKeys = { "quest:93003:pickup" },
+        points = { { zone = 104 } },
+      },
+      {
+        routeKey = "quest:93003:turnin",
+        kind = "turnin",
+        questID = 93003,
+        questTitle = "Local journey",
+        requiredStopKeys = { "quest:93003:objective" },
+        points = { { zone = 104 } },
+      },
+    }
+    local tasks = { pickup, objective, turnin }
+    for _, task in ipairs(localTasks) do tasks[#tasks + 1] = task end
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = tasks,
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end)
+
+    local incomingByZone, outgoingByZone, completeCount = {}, {}, 0
+    for _, row in ipairs(rows) do
+      if row.questID == 93002 then
+        if row.phase == "Come here from elsewhere" then
+          incomingByZone[row.zoneID] = row.sourceZones
+        elseif row.phase == "Leave this zone" then
+          outgoingByZone[row.zoneID] = outgoingByZone[row.zoneID] or {}
+          outgoingByZone[row.zoneID][row.destinationZones] = true
+        end
+      elseif row.questID == 93003 and row.phase == "Complete here" then
+        completeCount = completeCount + 1
+      end
+    end
+    Harness.assertEqual("Zone 101", incomingByZone["102"])
+    Harness.assertEqual("Zone 102", incomingByZone["103"],
+      "the hand-in is reached from the preceding objective, not the original pickup")
+    Harness.assertTrue(outgoingByZone["101"]["Zone 102"])
+    Harness.assertTrue(outgoingByZone["102"]["Zone 103"])
+    Harness.assertNil(outgoingByZone["103"],
+      "a prior objective is not presented as a trip after the hand-in")
+    Harness.assertEqual(3, completeCount,
+      "pickup, objective, and hand-in are grouped when the full journey is local")
+
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual("notReady", zonesByID["102"].status)
+    local objectiveBlocker = zonesByID["102"].pendingPickups[1]
+    Harness.assertEqual("Pick up Three-zone journey",
+      objectiveBlocker.currentStep.label)
+    Harness.assertEqual("Available", objectiveBlocker.currentStep.statusText)
+    Harness.assertEqual("Three-zone journey: Complete the objective",
+      objectiveBlocker.journeyPaths[1][1].label)
+    Harness.assertEqual("Zone 102", objectiveBlocker.journeyPaths[1][1].zoneName)
+
+    local handInBlocker = zonesByID["103"].pendingPickups[1]
+    Harness.assertEqual("Pick up Three-zone journey",
+      handInBlocker.currentStep.label)
+    Harness.assertEqual("objective", handInBlocker.journeyPaths[1][1].taskKind)
+    Harness.assertEqual("Zone 102", handInBlocker.journeyPaths[1][1].zoneName)
+    Harness.assertEqual("turnin", handInBlocker.journeyPaths[1][2].taskKind)
+    Harness.assertEqual("Zone 103", handInBlocker.journeyPaths[1][2].zoneName)
+  end)
+
+  Harness.test("Task Explorer Zone Guide ignores a pickup that follows local precollect work", function()
+    local pickup = {
+      routeKey = "quest:93008:pickup",
+      kind = "availableQuest",
+      questID = 93008,
+      questTitle = "Precollect before pickup",
+      requiredStopKeys = { "quest:93008:objective" },
+      routeCandidates = { { zone = 201 } },
+    }
+    local objective = {
+      routeKey = "quest:93008:objective",
+      kind = "objective",
+      questID = 93008,
+      questTitle = "Precollect before pickup",
+      objectiveText = "Collect the book",
+      objectiveItemID = 220352,
+      preQuestCollectible = true,
+      points = { { zone = 202 } },
+    }
+    local turnin = {
+      routeKey = "quest:93008:turnin",
+      kind = "turnin",
+      questID = 93008,
+      questTitle = "Precollect before pickup",
+      requiredStopKeys = { objective.routeKey, pickup.routeKey },
+      points = { { zone = 201 } },
+    }
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = { pickup, objective, turnin },
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end)
+
+    local zonesByID, incomingRow, hasOutboundHandIn = {}, nil, false
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    for _, row in ipairs(rows) do
+      if row.questID == 93008 and row.zoneID == "202" then
+        if row.phase == "Come here from elsewhere" then incomingRow = row end
+        if row.phase == "Leave this zone" and row.taskKind == "turnin" then
+          hasOutboundHandIn = true
+        end
+      end
+    end
+    Harness.assertNil(incomingRow,
+      "the later Stormwind pickup is not a prerequisite for entering the objective zone")
+    Harness.assertEqual("ready", zonesByID["202"].status)
+    Harness.assertEqual(0, zonesByID["202"].pendingCount)
+    Harness.assertTrue(hasOutboundHandIn,
+      "the hand-in remains represented as work after the local objective")
+  end)
+
+  Harness.test("Task Explorer Zone Guide marks only known completed quest zones complete", function()
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = {
+        {
+          routeKey = "quest:93006:objective",
+          kind = "objective",
+          questID = 93006,
+          questTitle = "Completed zone work",
+          objectiveSatisfied = true,
+          points = { { zone = 108 } },
+        },
+        {
+          routeKey = "quest:93007:objective",
+          kind = "objective",
+          questID = 93007,
+          questTitle = "Remaining zone work",
+          points = { { zone = 109 } },
+        },
+        {
+          routeKey = "quest:93008:objective",
+          kind = "objective",
+          questID = 93008,
+          questTitle = "Completed work in the same zone",
+          objectiveSatisfied = true,
+          points = { { zone = 109 } },
+        },
+      },
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, {
+      recipes = {},
+      knownRecipes = {},
+      professions = {},
+      items = {},
+      vendorPointsByItem = {},
+    })
+
+    Harness.assertEqual(1, #rows)
+    Harness.assertEqual("109", rows[1].zoneID)
+    Harness.assertEqual(2, #zones)
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual("complete", zonesByID["108"].status)
+    Harness.assertEqual("|cffaaaaaa", zonesByID["108"].colorCode)
+    Harness.assertEqual("ready", zonesByID["109"].status,
+      "unfinished work takes precedence over a completed task in the same zone")
+    local readyZoneIDs = ToDo.TaskExplorerPlannerRows.ReadyZoneIDsFromZones(zones)
+    Harness.assertNil(readyZoneIDs["108"])
+    Harness.assertTrue(readyZoneIDs["109"])
+  end)
+
+  Harness.test("Task Explorer Zone Guide includes hand-in-only zones", function()
+    local turnin = {
+      routeKey = "quest:93001:turnin",
+      kind = "turnin",
+      questID = 93001,
+      questTitle = "Return the sealed letter",
+      questLevel = 25,
+      points = { { zone = 203, c = 0, x = 0.4, y = 0.5 } },
+    }
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = { turnin },
+      planningContext = { goalState = { activeQuests = { [93001] = true } } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, {
+      recipes = {},
+      knownRecipes = {},
+      professions = {},
+      items = {},
+      vendorPointsByItem = {},
+    })
+
+    Harness.assertEqual(1, #rows)
+    Harness.assertEqual("Complete here", rows[1].phase)
+    Harness.assertEqual("Turn in: Return the sealed letter", rows[1].quest)
+    Harness.assertEqual(1, #zones)
+    Harness.assertEqual("203", zones[1].id)
+    Harness.assertEqual("ready", zones[1].status)
+    Harness.assertEqual(0, zones[1].pendingCount)
+    Harness.assertEqual(1, zones[1].localQuestCount)
+    Harness.assertEqual(25, zones[1].minimumQuestLevel)
   end)
 
   Harness.test("static Questie zone levels include each resolved zone once and reuse the cache", function()
@@ -329,21 +871,663 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     if not ok then error(err, 0) end
   end)
 
-  Harness.test("Task Explorer Zone Guide sorts ready zones before pickup-blocked zones", function()
-    local pickup = {
-      routeKey = "quest:92500:pickup",
+  Harness.test("Task Explorer Zone Guide blocks zones with required external pickups", function()
+    local tasks = {}
+    local function addQuest(
+        questID, pickupLevel, workLevel, workZoneID, pickupTaskLevel, workTaskLevel,
+        localPickupOption)
+      local pickupZones = { { zone = 101 } }
+      if localPickupOption then
+        pickupZones[#pickupZones + 1] = { zone = workZoneID }
+      end
+      tasks[#tasks + 1] = {
+        routeKey = "quest:" .. questID .. ":pickup",
+        kind = "availableQuest",
+        questID = questID,
+        questTitle = "Quest " .. questID,
+        questLevel = pickupLevel,
+        taskLevel = pickupTaskLevel,
+        routeCandidates = pickupZones,
+      }
+      tasks[#tasks + 1] = {
+        routeKey = "quest:" .. questID .. ":objective",
+        kind = "objective",
+        questID = questID,
+        questTitle = "Quest " .. questID,
+        objectiveText = "Complete the objective",
+        questLevel = workLevel,
+        taskLevel = workTaskLevel,
+        points = { { zone = workZoneID } },
+      }
+    end
+    addQuest(92500, 20, 30, 102, 50, 40)
+    addQuest(92501, 30, 30, 103, 1, 40)
+    addQuest(92502, 60, 30, 104, 1, 40)
+    addQuest(92503, nil, nil, 105, 20, 30)
+    addQuest(92504, nil, 30, 106, nil, nil)
+    addQuest(92505, 30, 40, 103, nil, nil, true)
+    addQuest(92506, 30, 30, 107, nil, nil, true)
+    tasks[#tasks + 1] = {
+      routeKey = "quest:92506:turnin",
+      kind = "turnin",
+      questID = 92506,
+      questTitle = "Quest 92506",
+      questLevel = 30,
+      points = { { zone = 107 } },
+    }
+
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = tasks,
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, {
+      recipes = {},
+      knownRecipes = {},
+      professions = {},
+      items = {},
+      vendorPointsByItem = {},
+    })
+
+    Harness.assertEqual(7, #zones)
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual("notReady", zonesByID["102"].status)
+    Harness.assertEqual(30, zonesByID["102"].minimumQuestLevel)
+    Harness.assertEqual(1, zonesByID["102"].pendingCount)
+    Harness.assertEqual(20, zonesByID["102"].pendingPickups[1].pickupLevel)
+    Harness.assertEqual(30, zonesByID["102"].pendingPickups[1].zoneLevel)
+    Harness.assertEqual("notReady", zonesByID["103"].status,
+      "equal-level outside pickups block zone-specific work")
+    Harness.assertEqual(30, zonesByID["103"].minimumQuestLevel)
+    Harness.assertEqual(1, zonesByID["103"].pendingCount)
+    Harness.assertEqual(30, zonesByID["103"].pendingPickups[1].pickupLevel)
+    Harness.assertEqual("notReady", zonesByID["104"].status,
+      "higher-level outside pickups also block zone-specific work")
+    Harness.assertEqual(1, zonesByID["104"].pendingCount)
+    Harness.assertEqual("notReady", zonesByID["105"].status,
+      "task-level fallback still identifies an outside pickup")
+    Harness.assertEqual(30, zonesByID["105"].minimumQuestLevel)
+    Harness.assertEqual(1, zonesByID["105"].pendingCount)
+    Harness.assertEqual("notReady", zonesByID["106"].status,
+      "unknown pickup levels do not prevent an outside pickup from blocking")
+    Harness.assertEqual(30, zonesByID["106"].minimumQuestLevel)
+    Harness.assertEqual(1, zonesByID["106"].pendingCount)
+    Harness.assertEqual("ready", zonesByID["107"].status,
+      "a local pickup option does not block its zone")
+    Harness.assertEqual(0, zonesByID["107"].pendingCount)
+    Harness.assertEqual("ready", zonesByID["101"].status,
+      "the source zone is included for its outgoing objective work")
+    for _, row in ipairs(rows) do
+      Harness.assertFalse(row.questID == 92505
+        and row.phase == "Come here from elsewhere",
+        "a local pickup alternative is not shown as a required outside pickup")
+      Harness.assertFalse(row.questID == 92506
+        and row.phase == "Come here from elsewhere",
+        "a local pickup does not create a before-arrival row")
+    end
+
+    local readyZoneIDs = ToDo.TaskExplorerPlannerRows.ReadyZoneIDsFromZones(zones)
+    Harness.assertTrue(readyZoneIDs["107"])
+    Harness.assertNil(readyZoneIDs["102"])
+    Harness.assertNil(readyZoneIDs["103"])
+    Harness.assertNil(readyZoneIDs["104"])
+    Harness.assertNil(readyZoneIDs["105"])
+    Harness.assertNil(readyZoneIDs["106"])
+    Harness.assertEqual("101", zones[1].id)
+    Harness.assertEqual("107", zones[2].id)
+    Harness.assertEqual("notReady", zones[3].status,
+      "ready zones sort before not-ready zones")
+    Harness.assertTrue(ToDo.TaskExplorerPlannerRows.IsPlannerTaskInReadyZone({
+      routeCandidates = { { point = { mapID = 107 } } },
+    }, readyZoneIDs, function(point)
+      return "Zone " .. tostring(point.zone)
+    end))
+    Harness.assertFalse(ToDo.TaskExplorerPlannerRows.IsPlannerTaskInReadyZone({
+      point = { zone = "102" },
+      routeCandidates = { { point = { zone = "107" } } },
+    }, readyZoneIDs, function(point)
+      return "Zone " .. tostring(point.zone)
+    end), "a ready alternative must not pass a row located in a NOT READY zone")
+    Harness.assertFalse(ToDo.TaskExplorerPlannerRows.IsPlannerTaskInReadyZone({
+      kind = "objective",
+    }, readyZoneIDs))
+  end)
+
+  Harness.test("Task Explorer Zone Guide considers required pickups at any level", function()
+    local prerequisitePickup = {
+      routeKey = "quest-accept:92520",
       kind = "availableQuest",
-      questID = 92500,
-      questTitle = "Cross-zone chain",
-      routeCandidates = { { zone = 101, c = 0, x = 0.2, y = 0.3 } },
+      questID = 92520,
+      questTitle = "Lower-level prerequisite",
+      questLevel = 20,
+      routeCandidates = { { zone = 101 } },
+    }
+    local prerequisiteObjective = {
+      routeKey = "quest-objective:92520:1",
+      kind = "objective",
+      questID = 92520,
+      questTitle = "Lower-level prerequisite",
+      questLevel = 20,
+      requiredStopKeys = { "quest-accept:92520" },
+      points = { { zone = 101 } },
+    }
+    local prerequisiteTurnin = {
+      routeKey = "quest-turnin:92520",
+      kind = "turnin",
+      questID = 92520,
+      questTitle = "Lower-level prerequisite",
+      questLevel = 20,
+      requiredStopKeys = { "quest-objective:92520:1" },
+      points = { { zone = 101 } },
+    }
+    local zonePickup = {
+      routeKey = "quest-accept:92530",
+      kind = "availableQuest",
+      questID = 92530,
+      questTitle = "Level-30 zone quest",
+      questLevel = 30,
+      requiredStopKeys = { "quest-turnin:92520" },
+      routeCandidates = { { zone = 101 } },
+    }
+    local zoneObjective = {
+      routeKey = "quest-objective:92530:1",
+      kind = "objective",
+      questID = 92530,
+      questTitle = "Level-30 zone quest",
+      questLevel = 30,
+      requiredStopKeys = { "quest-accept:92530" },
+      points = { { zone = 102 } },
+    }
+    local _, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = {
+        prerequisitePickup, prerequisiteObjective, prerequisiteTurnin,
+        zonePickup, zoneObjective,
+      },
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, {
+      recipes = {},
+      knownRecipes = {},
+      professions = {},
+      items = {},
+      vendorPointsByItem = {},
+    })
+
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual(2, #zones)
+    Harness.assertEqual("ready", zonesByID["101"].status,
+      "the prerequisite pickup is local to this zone")
+    Harness.assertEqual("notReady", zonesByID["102"].status,
+      "required pickups outside the zone block regardless of level")
+    Harness.assertEqual(30, zonesByID["102"].minimumQuestLevel)
+    Harness.assertEqual(2, zonesByID["102"].pendingCount)
+    local pickupLevels = {}
+    for _, pickup in ipairs(zonesByID["102"].pendingPickups) do
+      pickupLevels[pickup.pickupLevel] = true
+    end
+    Harness.assertTrue(pickupLevels[20], "the earlier lower-level prerequisite is shown")
+    Harness.assertTrue(pickupLevels[30], "the zone quest's own pickup is also shown")
+  end)
+
+  Harness.test("Zone Guide traverses shared prerequisite chains without path explosion", function()
+    local tasks = {
+      {
+        routeKey = "target:objective",
+        kind = "objective",
+        questID = 94000,
+        questTitle = "Target quest",
+        questLevel = 40,
+        requiredStopKeys = { "dependency:1:1", "dependency:1:2" },
+        points = { { zone = 202 } },
+      },
+      {
+        routeKey = "pickup:94001",
+        kind = "availableQuest",
+        questID = 94001,
+        questTitle = "First prerequisite",
+        routeCandidates = { { zone = 201 } },
+      },
+      {
+        routeKey = "pickup:94002",
+        kind = "availableQuest",
+        questID = 94002,
+        questTitle = "Second prerequisite",
+        routeCandidates = { { zone = 201 } },
+      },
+    }
+
+    for level = 1, 8 do
+      for branch = 1, 2 do
+        local dependencies
+        if level == 8 then
+          dependencies = { "pickup:94001", "pickup:94002" }
+        else
+          dependencies = {
+            "dependency:" .. tostring(level + 1) .. ":1",
+            "dependency:" .. tostring(level + 1) .. ":2",
+          }
+        end
+        tasks[#tasks + 1] = {
+          routeKey = "dependency:" .. tostring(level) .. ":" .. tostring(branch),
+          kind = "prerequisite",
+          requiredStopKeys = dependencies,
+        }
+      end
+    end
+
+    local _, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = tasks,
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end, {
+      recipes = {},
+      knownRecipes = {},
+      professions = {},
+      items = {},
+      vendorPointsByItem = {},
+    })
+    local targetZone
+    for _, zone in ipairs(zones) do
+      if zone.id == "202" then targetZone = zone; break end
+    end
+    Harness.assertNotNil(targetZone)
+    Harness.assertEqual(2, targetZone.pendingCount)
+    for _, pickup in ipairs(targetZone.pendingPickups) do
+      Harness.assertEqual(1, #pickup.journeyPaths,
+        "one representative chain is retained for each pickup")
+      local path = pickup.journeyPaths[1]
+      Harness.assertEqual("target:objective", path[#path].routeKey,
+        "the representative chain leads to the target task")
+    end
+  end)
+
+  Harness.test("Zone Guide separates data-driven hubs from current and later outings", function()
+    local cityPickup = {
+      routeKey = "quest:95200:pickup",
+      kind = "availableQuest",
+      questID = 95200,
+      questTitle = "City pickup",
+      questLevel = 20,
+      routeCandidates = { { zone = 1453 } },
+    }
+    local cityObjective = {
+      routeKey = "quest:95200:objective",
+      kind = "objective",
+      questID = 95200,
+      questTitle = "City pickup",
+      questLevel = 25,
+      objectiveText = "Work in the field",
+      requiredStopKeys = { cityPickup.routeKey },
+      points = { { zone = 102 } },
+    }
+    local localPickup = {
+      routeKey = "quest:95201:pickup",
+      kind = "availableQuest",
+      questID = 95201,
+      questTitle = "Current-level local quest",
+      questLevel = 20,
+      routeCandidates = { { zone = 103 } },
+    }
+    local localObjective = {
+      routeKey = "quest:95201:objective",
+      kind = "objective",
+      questID = 95201,
+      questTitle = "Current-level local quest",
+      questLevel = 25,
+      objectiveText = "Complete it here",
+      requiredStopKeys = { localPickup.routeKey },
+      points = { { zone = 103 } },
+    }
+    local laterPickup = {
+      routeKey = "quest:95202:pickup",
+      kind = "availableQuest",
+      questID = 95202,
+      questTitle = "Later field quest",
+      questLevel = 40,
+      routeCandidates = { { zone = 1453 } },
+    }
+    local laterObjective = {
+      routeKey = "quest:95202:objective",
+      kind = "objective",
+      questID = 95202,
+      questTitle = "Later field quest",
+      questLevel = 45,
+      objectiveText = "Return when higher level",
+      requiredStopKeys = { laterPickup.routeKey },
+      points = { { zone = 103 } },
+    }
+    local laterOnlyPickup = {
+      routeKey = "quest:95203:pickup",
+      kind = "availableQuest",
+      questID = 95203,
+      questTitle = "Later-only zone quest",
+      questLevel = 40,
+      routeCandidates = { { zone = 1453 } },
+    }
+    local laterOnlyObjective = {
+      routeKey = "quest:95203:objective",
+      kind = "objective",
+      questID = 95203,
+      questTitle = "Later-only zone quest",
+      questLevel = 45,
+      objectiveText = "Complete at a higher level",
+      requiredStopKeys = { laterOnlyPickup.routeKey },
+      points = { { zone = 104 } },
+    }
+    local cityTurnin = {
+      routeKey = "quest:95204:turnin",
+      kind = "turnin",
+      questID = 95204,
+      questTitle = "Return to the capital",
+      questLevel = 25,
+      points = { { zone = 1453 } },
+    }
+    local highSpreadPickup = {
+      routeKey = "quest:95205:pickup",
+      kind = "availableQuest",
+      questID = 95205,
+      questTitle = "High-spread, low-median zone",
+      questLevel = 10,
+      routeCandidates = { { zone = 1420 } },
+    }
+    local highSpreadObjective = {
+      routeKey = "quest:95205:objective",
+      kind = "objective",
+      questID = 95205,
+      questTitle = "High-spread, low-median zone",
+      questLevel = 10,
+      objectiveText = "Complete the local objective",
+      requiredStopKeys = { highSpreadPickup.routeKey },
+      points = { { zone = 1420 } },
+    }
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = {
+        cityPickup, cityObjective, localPickup, localObjective,
+        laterPickup, laterObjective, laterOnlyPickup, laterOnlyObjective,
+        cityTurnin, highSpreadPickup, highSpreadObjective,
+      },
+      planningContext = {
+        planningMaxQuestLevel = 30,
+        goalState = { level = 25, activeQuests = {} },
+      },
+    }, function(point)
+      return point.zone == 1453 and "Stormwind City"
+        or "Zone " .. tostring(point.zone)
+    end, {
+      recipes = {},
+      knownRecipes = {},
+      professions = {},
+      items = {},
+      vendorPointsByItem = {},
+    })
+
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual("hub", zonesByID["1453"].status)
+    Harness.assertEqual(30, zonesByID["1453"].medianQuestLevel)
+    Harness.assertEqual(11, zonesByID["1420"].medianQuestLevel)
+    Harness.assertNil(zonesByID["102"].medianQuestLevel,
+      "zones without baked quest-level data keep their level unknown")
+    Harness.assertEqual(3, zonesByID["1453"].hubPickupCount)
+    Harness.assertEqual(1, zonesByID["1453"].hubTurninCount)
+    Harness.assertEqual(3, zonesByID["1453"].outboundDestinationCount)
+    Harness.assertTrue(zonesByID["1420"].status ~= "hub",
+      "high dispersion alone does not classify a low-median zone as a hub")
+    Harness.assertEqual("notReady", zonesByID["102"].status,
+      "an in-window outing still requires its linked outside pickup")
+    Harness.assertEqual("ready", zonesByID["103"].status,
+      "a later-level pickup does not block current-level work")
+    Harness.assertEqual(1, zonesByID["103"].laterCount)
+    Harness.assertEqual("later", zonesByID["104"].status,
+      "a destination with no in-window work is labeled later")
+    Harness.assertEqual(1, zonesByID["104"].laterCount)
+
+    local hubPickups, hubTurnins, cityOutings, laterRows = 0, 0, {}, 0
+    for _, row in ipairs(rows) do
+      if row.zoneID == "1453" and row.phase == "Hub stops" then
+        if row.taskKind == "availableQuest" then hubPickups = hubPickups + 1 end
+        if row.taskKind == "turnin" then hubTurnins = hubTurnins + 1 end
+      elseif row.zoneID == "1453" and row.phase == "Leave this zone" then
+        cityOutings[row.destinationZones] = true
+      end
+      if row.questID == 95202 and row.zoneID == "103" then
+        Harness.assertTrue(row.later)
+        Harness.assertEqual("Later · above current planning window", row.statusText)
+        laterRows = laterRows + 1
+      end
+    end
+    Harness.assertEqual(3, hubPickups)
+    Harness.assertEqual(1, hubTurnins)
+    Harness.assertEqual(3, (function()
+      local count = 0
+      for _ in pairs(cityOutings) do count = count + 1 end
+      return count
+    end)(), "outbound city tasks are grouped by destination")
+    Harness.assertTrue(laterRows > 0, "later work remains visible in its destination")
+
+    local readyZones = ToDo.TaskExplorerPlannerRows.ReadyZoneIDsFromZones(zones)
+    Harness.assertNil(readyZones["1453"], "a hub is not a ready outing destination")
+    Harness.assertTrue(readyZones["103"])
+    Harness.assertNil(readyZones["104"], "later-only work is not current-ready")
+  end)
+
+  Harness.test("Task Explorer Zone Guide ignores multi-zone objective alternatives for readiness", function()
+    local pickup = {
+      routeKey = "quest:92501:pickup",
+      kind = "availableQuest",
+      questID = 92501,
+      questLevel = 10,
+      questTitle = "Choose a route",
+      plannedForAvailableQuestID = 92501,
+      routeCandidates = { { zone = 101 } },
     }
     local objective = {
-      routeKey = "quest:92500:objective",
+      routeKey = "quest:92501:objective",
       kind = "objective",
-      questID = 92500,
-      questTitle = "Cross-zone chain",
-      objectiveText = "Complete the objective",
-      points = { { zone = 102, c = 0, x = 0.4, y = 0.5 } },
+      questID = 92501,
+      questLevel = 30,
+      questTitle = "Choose a route",
+      objectiveText = "Complete the objective in either zone",
+      plannedForAvailableQuestID = 92501,
+      routeCandidates = { { zone = 102 }, { zone = 103 } },
+    }
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = { pickup, objective },
+      planningContext = {
+        availableQuestProjection = {
+          availability = { excluded = { [92501] = "pre_quest_chain" } },
+        },
+        goalState = { activeQuests = {} },
+      },
+    }, function(point)
+      return "Zone " .. tostring(point.zone)
+    end)
+
+    Harness.assertEqual(3, #rows,
+      "multi-zone objective choices remain visible in the guide")
+    Harness.assertEqual(3, #zones)
+    for _, zone in ipairs(zones) do
+      Harness.assertTrue(zone.id == "101" or zone.id == "102" or zone.id == "103")
+      Harness.assertEqual("ready", zone.status)
+      Harness.assertEqual(0, zone.pendingCount)
+    end
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual(10, zonesByID["101"].minimumQuestLevel,
+      "the pickup source zone retains its quest level")
+    Harness.assertNil(zonesByID["102"].minimumQuestLevel)
+    Harness.assertNil(zonesByID["103"].minimumQuestLevel)
+  end)
+
+  Harness.test("Task Explorer Zone Guide groups dungeon work by dungeon region", function()
+    local region = {
+      regionKey = "dungeon:zulfarak",
+      dungeonKey = "zulfarak",
+      dungeonName = "Zul'Farrak",
+      entrancePoints = { { zone = "Tanaris", c = 0, x = 10, y = 20 } },
+    }
+    local pickup = {
+      routeKey = "dungeon-quest:pickup",
+      kind = "availableQuest",
+      questID = 7401,
+      questTitle = "A dungeon expedition",
+      questLevel = 45,
+      routeCandidates = {
+        { mapID = 1454, zone = 1454, c = 0, x = 5, y = 15 },
+      },
+    }
+    local objective = {
+      routeKey = "dungeon-quest:objective",
+      kind = "objective",
+      questID = 7401,
+      questTitle = "A dungeon expedition",
+      objectiveText = "Defeat the dungeon boss",
+      dungeonRegion = region,
+      dungeonRegionKey = region.regionKey,
+      dungeonName = region.dungeonName,
+      routeCandidates = {
+        {
+          zone = "Tanaris",
+          c = 0,
+          x = 10,
+          y = 20,
+          dungeonRegionKey = region.regionKey,
+          dungeonName = region.dungeonName,
+        },
+      },
+    }
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = { pickup, objective },
+      planningContext = { goalState = { activeQuests = {} } },
+    }, function(point)
+      return point.zone == 1454 and "Orgrimmar"
+        or tostring(point.zone)
+    end, {})
+
+    Harness.assertEqual(2, #zones)
+    local zonesByID = {}
+    for _, zone in ipairs(zones) do zonesByID[zone.id] = zone end
+    Harness.assertEqual(region.regionKey, zonesByID[region.regionKey].id)
+    Harness.assertEqual(region.dungeonName, zonesByID[region.regionKey].name)
+    Harness.assertEqual("notReady", zonesByID[region.regionKey].status,
+      "an outside pickup blocks even when destination work has no known level")
+    Harness.assertNil(zonesByID[region.regionKey].minimumQuestLevel)
+    Harness.assertEqual(1, zonesByID[region.regionKey].pendingCount)
+    Harness.assertEqual(3, #rows,
+      "the capital pickup appears in its hub stops section")
+    local phases = {}
+    for _, row in ipairs(rows) do
+      phases[row.phase] = row
+    end
+    Harness.assertNotNil(phases["Hub stops"])
+    Harness.assertEqual("hub", zonesByID["1454"].status)
+    Harness.assertNotNil(phases["Come here from elsewhere"])
+    Harness.assertEqual("Orgrimmar",
+      phases["Come here from elsewhere"].pickupZones)
+    Harness.assertNotNil(phases["Leave this zone"])
+    Harness.assertEqual(region.regionKey, phases["Come here from elsewhere"].zoneID)
+    Harness.assertEqual("1454", phases["Leave this zone"].zoneID)
+  end)
+
+  Harness.test("Task Explorer Zone Guide includes local-only dungeon work", function()
+    local dungeonTask = {
+      routeKey = "kroldok-quest:pickup",
+      kind = "availableQuest",
+      questID = 94980,
+      questTitle = "Krol'dok Moulding",
+      questLevel = 53,
+      routeCandidates = {
+        {
+          point = {
+            mapID = 1446,
+            zone = "Riverglades",
+            questieDungeonEntrance = true,
+            questieDungeonID = 2041,
+            questieDungeonName = "Krol'dok Stronghold",
+          },
+        },
+      },
+    }
+    local outdoorTask = {
+      routeKey = "outdoor-quest:pickup",
+      kind = "availableQuest",
+      questID = 94982,
+      questTitle = "A local outdoor quest",
+      questLevel = 52,
+      routeCandidates = { { point = { mapID = 1446, zone = "Riverglades" } } },
+    }
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = { dungeonTask, outdoorTask },
+      planningContext = { goalState = { activeQuests = {} } },
+    }, nil, {})
+
+    Harness.assertEqual(0, #rows,
+      "pickup-only quests have no quest journey work to show")
+    Harness.assertEqual(1, #zones,
+      "local-only outdoor zones do not become guide entries")
+    Harness.assertEqual("dungeon:questie:2041", zones[1].id)
+    Harness.assertEqual("Krol'dok Stronghold", zones[1].name)
+    Harness.assertEqual("ready", zones[1].status)
+    Harness.assertEqual(1, zones[1].localQuestCount)
+    Harness.assertEqual(53, zones[1].minimumQuestLevel)
+  end)
+
+  Harness.test("Task Explorer Zone Guide does not block on a local gated quest alone", function()
+    local regionKey = "dungeon:rfd"
+    local function futureTask(kind, routeKey)
+      return {
+        routeKey = routeKey,
+        kind = kind,
+        questID = 93604,
+        questTitle = "Agamaggan's Blood",
+        questLevel = 46,
+        futureQuestStage = true,
+        futureUntilAccepted = true,
+        dungeonRegionKey = regionKey,
+        dungeonName = "Razorfen Downs",
+        routeCandidates = {
+          {
+            point = {
+              mapID = 2652,
+              zone = "Razorfen Downs",
+              dungeonRegionKey = regionKey,
+              dungeonName = "Razorfen Downs",
+            },
+          },
+        },
+      }
+    end
+    local pickup = futureTask("availableQuest", "rfd-future:pickup")
+    local objective = futureTask("objective", "rfd-future:objective")
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
+      taskListSeedTasks = { pickup, objective },
+      planningContext = {
+        availableQuestProjection = {
+          availability = { excluded = { [93604] = "pre_quest_single" } },
+        },
+        goalState = { activeQuests = {} },
+      },
+    }, nil, {})
+
+    Harness.assertEqual(2, #rows,
+      "a local gated quest shows its pickup and objective in the local section")
+    Harness.assertEqual(1, #zones)
+    Harness.assertEqual(regionKey, zones[1].id)
+    Harness.assertEqual("ready", zones[1].status)
+    Harness.assertEqual(46, zones[1].minimumQuestLevel)
+    Harness.assertEqual(0, zones[1].pendingCount)
+    Harness.assertTrue(
+      ToDo.TaskExplorerPlannerRows.ReadyZoneIDsFromZones(zones)[regionKey])
+  end)
+
+  Harness.test("Task Explorer omits blacklisted recipes from generated tasks and reminders", function()
+    local oldRecipeBlacklist = ToDo.RecipeBlacklist
+    local vendorPoints = {
+      { mapID = 1434, c = 0, x = 100, y = 200, targetName = "Vharr" },
     }
     local recipeData = {
       recipes = {
@@ -357,44 +1541,26 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       knownRecipes = {},
       professions = { Blacksmithing = { skillLine = 164, name = "Blacksmithing" } },
       items = { { itemID = 12164, name = "Plans: Massive Iron Axe" } },
-      vendorPointsByItem = {
-        [12164] = {
-          { mapID = 103, targetName = "Vendor A" },
-          { mapID = 104, targetName = "Vendor B" },
-        },
-      },
+      vendorPointsByItem = { [12164] = vendorPoints },
+      itemSourcesByItem = { [12164] = { vendorPoints = vendorPoints } },
     }
-    local _, zones = ToDo.TaskExplorer.BuildZonePrepRows({
-      taskListSeedTasks = { pickup, objective },
-      planningContext = { goalState = { activeQuests = {} } },
-    }, function(point)
-      return "Zone " .. tostring(point.zone)
-    end, recipeData)
 
-    Harness.assertEqual(3, #zones)
-    Harness.assertEqual("103", zones[1].id)
-    Harness.assertEqual("ready", zones[1].status)
-    Harness.assertEqual(1, zones[1].averageQuestLevel,
-      "vendor-only zones default to level 1")
-    Harness.assertEqual("104", zones[2].id)
-    Harness.assertEqual("ready", zones[2].status)
-    Harness.assertEqual("102", zones[3].id)
-    Harness.assertEqual("notReady", zones[3].status)
-    local readyZoneIDs = ToDo.TaskExplorer.ReadyZoneIDsFromZones(zones)
-    Harness.assertTrue(readyZoneIDs["103"])
-    Harness.assertTrue(readyZoneIDs["104"])
-    Harness.assertNil(readyZoneIDs["102"])
-    Harness.assertTrue(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
-      routeCandidates = { { point = { mapID = 103 } } },
-    }, readyZoneIDs, function(point)
-      return "Zone " .. tostring(point.zone)
-    end))
-    Harness.assertFalse(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
-      point = { zone = "102" },
-    }, readyZoneIDs))
-    Harness.assertFalse(ToDo.TaskExplorer.IsPlannerTaskInReadyZone({
-      kind = "objective",
-    }, readyZoneIDs))
+    local ok, failure = pcall(function()
+      ToDo.RecipeBlacklist = {
+        IsBlacklisted = function(recipeID) return tonumber(recipeID) == 3498 end,
+      }
+      local rows = ToDo.TaskExplorerRecipes.BuildRecipeVendorRows(recipeData)
+      local goalRows = ToDo.TaskExplorerRecipes.BuildRecipeGoalRows(recipeData)
+      local tasks = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
+      Harness.assertEqual(0, #rows,
+        "blacklisted recipes must not create Zone Prep reminders")
+      Harness.assertEqual(1, #goalRows,
+        "blacklisted recipes must not be offered as Task Explorer goals")
+      Harness.assertEqual(0, #tasks,
+        "blacklisted recipes must be excluded before workflow tasks are generated")
+    end)
+    ToDo.RecipeBlacklist = oldRecipeBlacklist
+    Harness.assertTrue(ok, tostring(failure))
   end)
 
   Harness.test("Task Explorer Zone Prep lists unlearned vendor recipes by zone", function()
@@ -438,7 +1604,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
         },
       },
     }
-    local rows, zones = ToDo.TaskExplorer.BuildZonePrepRows({
+    local rows, zones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
       tasks = {},
       planningContext = { goalState = { activeQuests = {} } },
     }, function(point)
@@ -454,11 +1620,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual(1, #zones)
     Harness.assertEqual("1434", zones[1].id)
     Harness.assertEqual("ready", zones[1].status)
+    Harness.assertNil(zones[1].minimumQuestLevel,
+      "recipe-only zones do not affect quest-zone levels")
     Harness.assertEqual(0, zones[1].pendingCount)
     Harness.assertTrue(type(zones[1].colorCode) == "string")
     Harness.assertStringContains(zones[1].label, "Ready")
 
-    local reminderTasks = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local reminderTasks = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(2, #reminderTasks)
     local learnTask, acquireTask = reminderTasks[1], reminderTasks[2]
     Harness.assertEqual("recipeLearn", learnTask.kind)
@@ -498,14 +1666,14 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       acquireTask.shoppingCandidates[1].itemSourceCategory)
     Harness.assertFalse(acquireTask.progressText:find("not in bags", 1, true) ~= nil)
     local shoppingRows =
-      ToDo.TaskExplorer.BuildRecipeShoppingRows(reminderTasks)
+      ToDo.TaskExplorerRecipes.BuildRecipeShoppingRows(reminderTasks)
     Harness.assertEqual(1, #shoppingRows,
       "Auction House purchases appear in a separate shopping list")
     Harness.assertEqual(12164, shoppingRows[1].itemID)
     Harness.assertEqual("Plans: Massive Iron Axe", shoppingRows[1].itemName)
     Harness.assertEqual("Massive Iron Axe", shoppingRows[1].requirements)
     Harness.assertEqual(1, #shoppingRows[1].shoppingCandidates)
-    local carriedRecipeTasks = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+    local carriedRecipeTasks = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(
       recipeData, nil, { [12164] = 1 })
     Harness.assertEqual(1, #carriedRecipeTasks,
       "items already in bags leave only the learn goal")
@@ -527,10 +1695,10 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "the learn goal remains incomplete until recipe knowledge is confirmed")
     Harness.assertStringContains(carriedRecipeTasks[1].progressText, "Use")
     Harness.assertEqual(0,
-      #ToDo.TaskExplorer.BuildRecipeShoppingRows(carriedRecipeTasks),
+      #ToDo.TaskExplorerRecipes.BuildRecipeShoppingRows(carriedRecipeTasks),
       "items already in bags are not listed for purchase")
 
-    local bankedRecipeTasks = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+    local bankedRecipeTasks = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(
       recipeData, nil, nil, { [12164] = 1 })
     Harness.assertEqual(2, #bankedRecipeTasks)
     Harness.assertEqual("bank", bankedRecipeTasks[1].recipeResolution)
@@ -545,7 +1713,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(bankedRecipeTasks[2].recipeAcquireFromBank)
     Harness.assertEqual(0, #bankedRecipeTasks[2].itemSourceDisplayCandidates,
       "banked items do not offer external acquisition choices")
-    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeShoppingRows(bankedRecipeTasks),
+    Harness.assertEqual(0, #ToDo.TaskExplorerRecipes.BuildRecipeShoppingRows(bankedRecipeTasks),
       "bank retrieval does not create an Auction House shopping entry")
 
     local routeablePoints = recipeData.vendorPointsByItem[12164]
@@ -555,7 +1723,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       { mapID = 1434, targetName = "Vharr" },
     }
     local unrouteableTasks, locationWarning =
-      ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+      ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(2, #unrouteableTasks)
     Harness.assertNil(unrouteableTasks[2].point)
     Harness.assertFalse(unrouteableTasks[2].noLocation,
@@ -567,13 +1735,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     recipeData.itemSourcesByItem[12164] = routeableSources
 
     recipeData.knownRecipes[3498] = true
-    local learnedRows, learnedZones = ToDo.TaskExplorer.BuildZonePrepRows({
+    local learnedRows, learnedZones = ToDo.TaskExplorerPlannerRows.BuildZonePrepRows({
       tasks = {},
       planningContext = { goalState = { activeQuests = {} } },
     }, nil, recipeData)
     Harness.assertEqual(0, #learnedRows, "known recipes do not produce reminders")
     Harness.assertEqual(0, #learnedZones)
-    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData),
+    Harness.assertEqual(0, #ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData),
       "known recipes do not produce Task List reminders")
   end)
 
@@ -654,15 +1822,15 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       selectedRecipeIDs = { 9001 },
     }
 
-    local selected = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local selected = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(2, #selected,
       "an explicit recipe goal selection excludes other known recipes")
     Harness.assertEqual(9001, selected[1].recipeID)
-    local selectedRows = ToDo.TaskExplorer.BuildRecipeVendorRows(recipeData)
+    local selectedRows = ToDo.TaskExplorerRecipes.BuildRecipeVendorRows(recipeData)
     Harness.assertEqual(1, #selectedRows,
       "the Zone Guide and Task List use the same selected recipe goals")
     Harness.assertEqual(9001, selectedRows[1].recipeID)
-    local goalRows = ToDo.TaskExplorer.BuildRecipeGoalRows(recipeData)
+    local goalRows = ToDo.TaskExplorerRecipes.BuildRecipeGoalRows(recipeData)
     Harness.assertEqual(3, #goalRows)
     Harness.assertEqual("early", goalRows[1].recipeGoalAction)
     Harness.assertTrue(goalRows[2].selected)
@@ -670,7 +1838,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertFalse(goalRows[3].selected)
 
     recipeData.selectedRecipeIDs = { 9002 }
-    local gated = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local gated = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(1, #gated,
       "a future recipe remains visible as a goal but is not acquired below its skill gate")
     Harness.assertEqual("future", gated[1].status)
@@ -678,13 +1846,13 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("unknown", gated[1].location.kind)
 
     recipeData.allowEarlyRecipeAcquisition = true
-    local early = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local early = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(2, #early,
       "the explicit early-acquisition option bypasses only the acquisition skill gate")
 
     recipeData.selectedRecipeIDs = { 9001 }
     recipeData.allowEarlyRecipeAcquisition = false
-    local unaffordable = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local unaffordable = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(2, #unaffordable)
     Harness.assertEqual("blocked", unaffordable[2].status)
     Harness.assertEqual("money", unaffordable[2].blockedBy)
@@ -692,17 +1860,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       "an unaffordable vendor is not presented as a route destination")
 
     recipeData.playerMoneyCopper = 100
-    local affordable = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local affordable = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(2, #affordable)
     Harness.assertEqual("available", affordable[2].status)
     Harness.assertEqual(1, #affordable[2].routeCandidates)
 
     recipeData.selectedRecipeIDs = {}
-    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData),
+    Harness.assertEqual(0, #ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData),
       "an empty explicit selection means no recipe goals")
     recipeData.selectedRecipeIDs = nil
     recipeData.allowEarlyRecipeAcquisition = true
-    Harness.assertEqual(4, #ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData),
+    Harness.assertEqual(4, #ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData),
       "an absent selection retains the all-unlearned-recipes behavior")
   end)
 
@@ -774,7 +1942,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       return matching
     end
 
-    local unavailable = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local unavailable = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     Harness.assertEqual(4, #unavailable)
     for _, recipeID in ipairs({ 21143, 21144 }) do
       local tasks = tasksFor(unavailable, recipeID)
@@ -787,11 +1955,11 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       Harness.assertEqual(0, #tasks[2].routeCandidates)
       Harness.assertEqual("unknown", tasks[2].location.kind)
     end
-    Harness.assertEqual(0, #ToDo.TaskExplorer.BuildRecipeVendorRows(recipeData),
+    Harness.assertEqual(0, #ToDo.TaskExplorerRecipes.BuildRecipeVendorRows(recipeData),
       "the Zone Guide omits vendors Questie currently marks unavailable")
 
     recipeData.eventUnavailableVendorNPCIDs = {}
-    local available = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local available = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     for _, recipeID in ipairs({ 21143, 21144 }) do
       local tasks = tasksFor(available, recipeID)
       Harness.assertEqual("future", tasks[1].status,
@@ -799,17 +1967,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       Harness.assertEqual("available", tasks[2].status)
       Harness.assertEqual(2, #tasks[2].routeCandidates)
     end
-    Harness.assertTrue(#ToDo.TaskExplorer.BuildRecipeVendorRows(recipeData) > 0)
+    Harness.assertTrue(#ToDo.TaskExplorerRecipes.BuildRecipeVendorRows(recipeData) > 0)
 
     recipeData.eventUnavailableVendorNPCIDs = { [13420] = true }
-    local oneVendorBlocked = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local oneVendorBlocked = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     local gingerbreadTasks = tasksFor(oneVendorBlocked, 21143)
     Harness.assertEqual("available", gingerbreadTasks[2].status,
       "a remaining vendor source keeps the recipe obtainable")
     Harness.assertEqual(1, #gingerbreadTasks[2].routeCandidates)
     Harness.assertEqual(13435, gingerbreadTasks[2].routeCandidates[1].vendorNPCID)
 
-    local carried = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+    local carried = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(
       recipeData, nil, { [17200] = 1 })
     local carriedTasks = tasksFor(carried, 21143)
     Harness.assertEqual(1, #carriedTasks,
@@ -817,7 +1985,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("available", carriedTasks[1].status)
     Harness.assertStringContains(carriedTasks[1].progressText, "Use")
 
-    local banked = ToDo.TaskExplorer.BuildRecipeVendorTasks(
+    local banked = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(
       recipeData, nil, nil, { [17200] = 1 })
     local bankedTasks = tasksFor(banked, 21143)
     Harness.assertEqual("bank", bankedTasks[1].recipeResolution)
@@ -834,17 +2002,17 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     }
     recipeData.eventUnavailableVendorNPCIDs = eventUnavailableVendorNPCIDs
     local auctionHouseAlternative =
-      ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+      ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     local auctionHouseTasks = tasksFor(auctionHouseAlternative, 21143)
     Harness.assertEqual("available", auctionHouseTasks[2].status,
       "an Auction House alternative remains valid when vendors are event-hidden")
     Harness.assertEqual(0, #auctionHouseTasks[2].routeCandidates)
     Harness.assertEqual(1, #auctionHouseTasks[2].shoppingCandidates)
     Harness.assertEqual(1,
-      #ToDo.TaskExplorer.BuildRecipeShoppingRows(auctionHouseAlternative))
+      #ToDo.TaskExplorerRecipes.BuildRecipeShoppingRows(auctionHouseAlternative))
 
     recipeData.eventUnavailableVendorNPCIDs = nil
-    local unknownEventPolicy = ToDo.TaskExplorer.BuildRecipeVendorTasks(recipeData)
+    local unknownEventPolicy = ToDo.TaskExplorerRecipes.BuildRecipeVendorTasks(recipeData)
     local unknownTasks = tasksFor(unknownEventPolicy, 21144)
     Harness.assertEqual("available", unknownTasks[2].status,
       "unknown Questie event data does not falsely mark a source unavailable")
@@ -852,7 +2020,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
   end)
 
   Harness.test("recipe goals expose the early acquisition policy", function()
-    local rows = ToDo.TaskExplorer.BuildRecipeGoalRows({
+    local rows = ToDo.TaskExplorerRecipes.BuildRecipeGoalRows({
       recipes = {},
       items = {},
       allowEarlyRecipeAcquisition = false,
@@ -863,7 +2031,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertEqual("Allow", rows[1].recipeGoalActionLabel)
     Harness.assertEqual("early", rows[1].recipeGoalAction)
 
-    local enabledRows = ToDo.TaskExplorer.BuildRecipeGoalRows({
+    local enabledRows = ToDo.TaskExplorerRecipes.BuildRecipeGoalRows({
       recipes = {},
       items = {},
       allowEarlyRecipeAcquisition = true,
@@ -890,12 +2058,12 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     end
     ToDo.TaskExplorer.Refresh = function() end
     local ok, failure = pcall(function()
-      Harness.assertTrue(ToDo.TaskExplorer.ChangeRecipeGoalSelection(nil, "early"))
+      Harness.assertTrue(ToDo.TaskExplorerRecipes.ChangeRecipeGoalSelection(nil, "early"))
       Harness.assertTrue(settings.allowEarlyRecipeAcquisition)
       Harness.assertTrue(refreshed,
         "changing the gate must re-resolve recipe workflows")
       refreshed = false
-      Harness.assertTrue(ToDo.TaskExplorer.ChangeRecipeGoalSelection(nil, "early"))
+      Harness.assertTrue(ToDo.TaskExplorerRecipes.ChangeRecipeGoalSelection(nil, "early"))
       Harness.assertFalse(settings.allowEarlyRecipeAcquisition)
       Harness.assertTrue(refreshed)
     end)
@@ -1690,6 +2858,48 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertNil(byID[12], "global taxi/map catalogs must not add rows")
   end)
 
+  Harness.test("Task Explorer flight profile projection uses captured master nodes", function()
+    local flightToDo = {}
+    loadAddonChunk("IntegrationPorts.lua", flightToDo)
+    local game = fixtures.FakeWoWClient.new()
+    game.Enum = game.Enum or {}
+    game.Enum.FlightPathState = {
+      Current = 0,
+      Reachable = 1,
+      Unreachable = 2,
+    }
+    flightToDo.Ports.Set("wow", game)
+    loadAddonChunk("TaskExplorerFlight.lua", flightToDo)
+
+    local profile = {
+      nodes = {
+        ["99"] = { status = "discovered", source = "mapWise" },
+      },
+      continents = {
+        ["1414"] = {
+          masters = {
+            ["500"] = {
+              states = { ["10"] = 0, ["11"] = 2 },
+              nodes = {
+                ["10"] = { name = "Current path" },
+                ["11"] = { name = "Unreachable path" },
+              },
+            },
+          },
+        },
+      },
+    }
+    local rows, byContinent = flightToDo.TaskExplorerFlight.GetDisplayData(profile, {})
+    local byID = {}
+    for _, row in ipairs(rows) do byID[row.id] = row end
+
+    Harness.assertEqual(2, #rows)
+    Harness.assertEqual("discovered", byID[10].status)
+    Harness.assertEqual("notDiscovered", byID[11].status)
+    Harness.assertNil(byID[99], "saved catalog-only nodes must not be shown")
+    Harness.assertEqual(2, #byContinent[1414])
+  end)
+
   Harness.test("Task Explorer API probes log map ancestry, children, and taxi rows", function()
     local probeToDo = {}
     loadAddonChunk("IntegrationPorts.lua", probeToDo)
@@ -2435,8 +3645,8 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       if created.shown and created.text == "No eligible nearby quests found." then noneShown = true end
     end
     Harness.assertTrue(noneShown, "an empty evaluation is explained in the recommendations")
-    local previousRecommendations = flightToDo.TaskExplorer.ProjectRecommendedAbandons
-    flightToDo.TaskExplorer.ProjectRecommendedAbandons = function()
+    local previousRecommendations = flightToDo.TaskExplorerPlannerRows.ProjectRecommendedAbandons
+    flightToDo.TaskExplorerPlannerRows.ProjectRecommendedAbandons = function()
       return nil, nil, "Quest starter locations are unavailable."
     end
     Harness.assertTrue(flightToDo.TaskExplorer.UsePlannerInputSnapshot(recommendationSnapshot))
@@ -2448,7 +3658,7 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
       end
     end
     Harness.assertTrue(errorShown, "evaluation failures are visible in the recommendation section")
-    flightToDo.TaskExplorer.ProjectRecommendedAbandons = previousRecommendations
+    flightToDo.TaskExplorerPlannerRows.ProjectRecommendedAbandons = previousRecommendations
     taskExplorerWindow.scroll:SetVerticalScroll(0)
     flightToDo.QuestieSources = previousSources
     flightToDo.GoalQuestDiscovery.ProjectAbandons = previousProjectAbandons
@@ -3067,6 +4277,48 @@ return function(Harness, fixtures, ToDo, loadAddonChunk)
     Harness.assertTrue(state.captureAvailability.bagItems)
     Harness.assertTrue(state.captureWarning:find(
       "The player is not in a detected instance.", 1, true) ~= nil)
+  end)
+
+  Harness.test("task discovery omits blacklisted quests before reconciliation", function()
+    local reconcileCalls = 0
+    local sources = {
+      captureProjection = function()
+        return {}, {
+          level = 10,
+          activeQuests = { [9001] = true },
+          completedQuests = {},
+          questObjectives = {},
+        }, { available = { [9001] = true } }
+      end,
+      getQuestGoals = function()
+        return {
+          {
+            id = 9001,
+            questID = 9001,
+            title = "Ignored quest",
+            active = true,
+            blacklisted = true,
+            record = { name = "Ignored quest" },
+          },
+        }, {}
+      end,
+      reconcileQuestGoals = function()
+        reconcileCalls = reconcileCalls + 1
+        return {}
+      end,
+    }
+
+    local goalSnapshot, goalError =
+      ToDo.TaskDiscovery.GetAvailableGoals(sources, { classSkills = false })
+    Harness.assertTrue(type(goalSnapshot) == "table", goalError)
+    Harness.assertEqual(0, #goalSnapshot.goals)
+
+    local taskSnapshot, taskError =
+      ToDo.TaskDiscovery.GetAvailableTasks(sources, { classSkills = false })
+    Harness.assertTrue(type(taskSnapshot) == "table", taskError)
+    Harness.assertEqual(0, #taskSnapshot.tasks)
+    Harness.assertEqual(0, reconcileCalls,
+      "blacklisted quests must not have their stages reconciled or loaded")
   end)
 
   Harness.test("task discovery reconciles only current filtered simulation quests", function()

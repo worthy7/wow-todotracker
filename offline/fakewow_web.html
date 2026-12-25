@@ -438,6 +438,8 @@
     <p><a href="/world_map.html">Open the offline world quest map</a></p>
     <p><a href="/quest_route.html">Open the saved Northshire quest route</a></p>
     <p><a href="/quest_route.html?profile=human-starter-1-5">Open the Human starter route (levels 1-5)</a></p>
+    <p><a href="/zone_plans.html">Open best-found zone plan routes</a></p>
+    <p><a href="/zone_plan_progress.html">Open local zone-plan optimizer progress</a></p>
     <p>Choose a starting state, inspect the actions available there, and optionally build a full plan from that same simulated state.</p>
     <p class="muted">Route optimization uses GoalPlanner. Optional tree capture applies the diagnostic expansion limit below and may return an unproven result. Without it, the search has no diagnostic expansion limit, but other limitations can prevent an optimality proof. All changes stay in FakeWoW and never affect the live WoW character.</p>
     <div id="status" class="status" role="status">Loading state templates...</div>
@@ -465,7 +467,7 @@
 
   <section id="zone-guide">
     <h2>Zone Guide prototype</h2>
-    <p class="muted">A read-only zone view built from a saved character snapshot and the world quest catalog. It does not change the route planner. Catalog hints use shared character-specific quest eligibility and exclude opposing-faction direct givers. Catalog links do not prove a quest is currently actionable or required.</p>
+    <p class="muted">A read-only zone view built from a saved character snapshot and the world quest catalog. It does not change the route planner. Catalog hints use shared character-specific eligibility, including required profession skills, and exclude opposing-faction direct givers. Catalog links do not prove a quest is currently actionable or required.</p>
     <div class="zone-guide-controls">
       <label for="zone-guide-state">Saved character state
         <select id="zone-guide-state" disabled></select>
@@ -1307,7 +1309,8 @@
       const rows = [];
       const eligibleQuestIDs = zoneGuideEligibleQuestIDs(worldData);
       normalizeArray(worldData?.tasks).forEach((task) => {
-        if (!eligibleQuestIDs.has(String(task.questID))) return;
+        const questID = String(task.questID);
+        if (!eligibleQuestIDs.has(questID)) return;
         normalizeArray(task.points).forEach((point) => {
           if (!Array.isArray(point) || point.length < 8) return;
           const source = point[7] || "";

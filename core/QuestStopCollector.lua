@@ -824,6 +824,11 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
     end
     return false
   end
+  local function ResolveObjectiveDungeonRegion(questID, points, questRegion)
+    if type(points) ~= "table" or #points == 0 then return questRegion end
+    if not HasDungeonPoint(points) then return nil end
+    return questRegion or ResolveDungeonRegion(questID, points)
+  end
   local function ApplyDungeonRegion(stop, region)
     if type(stop) ~= "table" or type(region) ~= "table" then return end
     stop.dungeonRegion = region
@@ -1119,10 +1124,8 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 "Using the WoW client quest-map marker as a final location fallback."
             end
           end
-          local objectiveDungeonRegion = dungeonRegion
-          if not objectiveDungeonRegion and HasDungeonPoint(points) then
-            objectiveDungeonRegion = ResolveDungeonRegion(questID, points)
-          end
+          local objectiveDungeonRegion =
+            ResolveObjectiveDungeonRegion(questID, points, dungeonRegion)
           local craftOnly = #points == 0 and #crafts > 0
           local stations = craftOnly and craftStationPoints(crafts) or nil
           local hasCraftStation = stations and #stations > 0
@@ -1149,8 +1152,9 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
                 "Objective location unavailable, and no quest hand-in location is available to assume."
             end
           end
-          if not objectiveDungeonRegion and HasDungeonPoint(points) then
-            objectiveDungeonRegion = ResolveDungeonRegion(questID, points)
+          if not objectiveDungeonRegion then
+            objectiveDungeonRegion =
+              ResolveObjectiveDungeonRegion(questID, points, dungeonRegion)
           end
           if #points > 0 and objectiveDungeonRegion then
             objectiveDetails[#objectiveDetails + 1] = "This objective is inside "
@@ -1182,6 +1186,28 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             end
             matchedObjectives[objectiveIndex] = true
           elseif #points > 0 or craftOnly or heldOnly then
+            local mobTargetPoints, mobTargetPointSeen = {}, {}
+            local function addMobTargetPoints(candidates)
+              for _, point in ipairs(type(candidates) == "table" and candidates or {}) do
+                if type(point) == "table" and point.locationEntityType == "enemy" then
+                  local key = table.concat({
+                    tostring(point.c or ""), tostring(point.x or ""),
+                    tostring(point.y or ""), tostring(point.recordID or ""),
+                    tostring(point.targetName or point.name or ""),
+                  }, ":")
+                  if not mobTargetPointSeen[key] then
+                    mobTargetPointSeen[key] = true
+                    mobTargetPoints[#mobTargetPoints + 1] = point
+                  end
+                end
+              end
+            end
+            if goal.kind == "item" then
+              if itemSourceEnabled("farming") then addMobTargetPoints(points) end
+            else
+              addMobTargetPoints(catalogPoints)
+              addMobTargetPoints(points)
+            end
             local objectiveStop = {
               kind = "objective",
               questID = questID,
@@ -1204,6 +1230,7 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               itemSourceDetailsByCategory = itemSourceDetailsByCategory,
               itemSourceItemID = itemSourceDetailsByCategory and tonumber(goal.id) or nil,
               dungeonRegion = objectiveDungeonRegion,
+              mobTargetPoints = #mobTargetPoints > 0 and mobTargetPoints or nil,
               routeCandidates = points,
               points = craftOnly and stations or cluster(points),
               objectiveRouteIdentity = "goal:" .. tostring(goalIndex),
@@ -1366,10 +1393,8 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
               end
             end
             if objectiveIndex and not targetSatisfied then
-              local objectiveDungeonRegion = dungeonRegion
-              if not objectiveDungeonRegion and HasDungeonPoint({ target.point }) then
-                objectiveDungeonRegion = ResolveDungeonRegion(questID, { target.point })
-              end
+              local objectiveDungeonRegion =
+                ResolveObjectiveDungeonRegion(questID, { target.point }, dungeonRegion)
               local label, progressText = QuestObjectiveRules.Details(objective, target.label)
               local objectiveDataIndex = tonumber(objective.index) or objectiveIndex
               local objectiveData = type(questieObjectiveData) == "table"
@@ -1472,10 +1497,8 @@ function Collector.Collect(objectiveIDs, turnInIDs, sources, options)
             trackerPoints = {}
             assumedQuestHandIn = appendQuestHandInPoints(plan, trackerPoints)
           end
-          local objectiveDungeonRegion = dungeonRegion
-          if not objectiveDungeonRegion and HasDungeonPoint(trackerPoints) then
-            objectiveDungeonRegion = ResolveDungeonRegion(questID, trackerPoints)
-          end
+          local objectiveDungeonRegion =
+            ResolveObjectiveDungeonRegion(questID, trackerPoints, dungeonRegion)
           if #(trackerPoints or {}) > 0 then
             local objectiveStop = {
               kind = "objective",

@@ -97,24 +97,37 @@ function TravelTimeModel.ValidateStops(stops, origin, travelTime, options)
     end
     return false
   end
-  local function reachable(group)
-    for _, stop in ipairs(group.alternatives) do
-      if stop.noLocation == true then return true end
-      if options.fixedPoints and HasWorldPoint(stop.point) then
-        if canReach(stop.point) then return true end
-      else
-        if canReach(stop.point) then return true end
-        for _, point in ipairs(type(stop.points) == "table" and stop.points or {}) do
-          if canReach(point) then return true end
-        end
-      end
+  local function reachableStop(stop)
+    if stop.noLocation == true then return true end
+    if options.fixedPoints and HasWorldPoint(stop.point) then
+      if canReach(stop.point) then return true, stop.point end
+      return false
+    end
+    if canReach(stop.point) then return true, stop.point end
+    for _, point in ipairs(type(stop.points) == "table" and stop.points or {}) do
+      if canReach(point) then return true, point end
     end
     return false
+  end
+  local function projectFlightPath(stop)
+    if stop.kind ~= "flightPath" then return end
+    local id = tonumber(stop.flightPathID or stop.nodeID)
+    if not id or id <= 0 or id ~= math.floor(id) then return end
+    state.knownFlightPaths[id] = true
+    state.flightPathStatuses[id] = "discovered"
   end
   local missing = {}
   for _, group in ipairs(groups) do
     if options.checkpoint then options.checkpoint() end
-    if not reachable(group) then
+    local groupReachable = false
+    for _, stop in ipairs(group.alternatives) do
+      local stopReachable, reachablePoint = reachableStop(stop)
+      if stopReachable then
+        groupReachable = true
+        if reachablePoint then projectFlightPath(stop) end
+      end
+    end
+    if not groupReachable then
       local stop = group.stop
       local title = stop.questTitle or stop.name or stop.objectiveText or stop.routeKey or stop.kind or "Task"
       if stop.questID then title = title .. " (quest #" .. tostring(stop.questID) .. ")" end

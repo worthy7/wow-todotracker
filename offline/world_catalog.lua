@@ -55,6 +55,90 @@ return function(addon, mapwise)
     return graph
   end
 
+  local function questPrerequisiteData(tasks, database)
+    local taskQuestIDs = {}
+    for _, task in ipairs(tasks) do
+      local questID = tonumber(task.questID)
+      if questID and questID > 0 and questID == math.floor(questID) then
+        taskQuestIDs[questID] = true
+      end
+    end
+
+    local function addQuestID(result, seen, value)
+      local questID = tonumber(value)
+      if not questID or questID == 0 or questID ~= math.floor(questID) then
+        return
+      end
+      questID = math.abs(questID)
+      if not seen[questID] then
+        seen[questID] = true
+        result[#result + 1] = questID
+      end
+    end
+
+    local result, chainPredecessors = {}, {}
+    for questID in pairs(taskQuestIDs) do
+      local single, seenSingle = {}, {}
+      for _, prerequisiteID in pairs(
+          lib.Quest.Get(questID, "preQuestSingle") or {}) do
+        addQuestID(single, seenSingle, prerequisiteID)
+      end
+      table.sort(single)
+
+      local groups = {}
+      for _, rawPrerequisiteID in pairs(
+          lib.Quest.Get(questID, "preQuestGroup") or {}) do
+        local numericID = tonumber(rawPrerequisiteID)
+        if numericID and numericID ~= 0
+          and numericID == math.floor(numericID) then
+          local candidates, seenCandidates = {}, {}
+          addQuestID(candidates, seenCandidates, numericID)
+          if numericID > 0 then
+            local prerequisite = database.GetQuest(math.abs(numericID))
+            for _, alternativeID in pairs(
+                type(prerequisite) == "table"
+                  and prerequisite.exclusiveTo or {}) do
+              addQuestID(candidates, seenCandidates, alternativeID)
+            end
+          end
+          table.sort(candidates)
+          if #candidates > 0 then groups[#groups + 1] = candidates end
+        end
+      end
+      table.sort(groups, function(left, right)
+        if #left ~= #right then return #left < #right end
+        for index = 1, #left do
+          if left[index] ~= right[index] then
+            return left[index] < right[index]
+          end
+        end
+        return false
+      end)
+
+      local nextQuestID = tonumber(lib.Quest.Get(questID, "nextQuestInChain"))
+      if nextQuestID and nextQuestID > 0
+        and nextQuestID == math.floor(nextQuestID)
+        and nextQuestID ~= questID
+        and taskQuestIDs[nextQuestID] then
+        chainPredecessors[nextQuestID] =
+          chainPredecessors[nextQuestID] or {}
+        chainPredecessors[nextQuestID][#chainPredecessors[nextQuestID] + 1] =
+          questID
+      end
+
+      result[tostring(questID)] = {
+        preQuestSingle = single,
+        preQuestGroups = groups,
+        chainPredecessors = {},
+      }
+    end
+    for questID, predecessors in pairs(chainPredecessors) do
+      table.sort(predecessors)
+      result[tostring(questID)].chainPredecessors = predecessors
+    end
+    return result
+  end
+
   local function projectMap(mapID, x, y)
     local set, box = native:Box(mapID)
     local world = boxes[set] and boxes[set][0]
@@ -365,7 +449,8 @@ return function(addon, mapwise)
     return nil, "No single-continent walking itinerary with mapped locations."
   end
 
-  return function(minLevel, maxLevel, includeUnknown, includePvP, geometryOnly, state)
+  return function(minLevel, maxLevel, includeUnknown, includePvP, geometryOnly, state,
+      useSharedQuestPlan)
     if geometryOnly then
       local geometry = {}
       for _, map in ipairs(maps) do
@@ -646,6 +731,8 @@ return function(addon, mapwise)
         local actionKey = "objective:" .. tostring(goal.objectiveIndex or index)
         add(quest, "objective", goal.label or "Quest objective", records, actionKey)
         if #tasks >= objectiveTask then
+          tasks[#tasks].routeIdentity = "goal:" .. tostring(index)
+          tasks[#tasks].objectiveIndex = tonumber(goal.objectiveIndex)
           local activityKind = goal.kind == "item" and "collect"
             or goal.kind == "npc" and "kill"
           if activityKind then
@@ -676,7 +763,7 @@ return function(addon, mapwise)
       end
     end
     local function addQuest(id, quest)
-      if state ~= nil then
+      if state ~= nil or useSharedQuestPlan == true then
         addSharedQuestPlan(id, quest)
         return
       end
@@ -954,7 +1041,9 @@ return function(addon, mapwise)
       local availability = assert(addon.QuestAvailability
         and addon.QuestAvailability.FromPorts,
         "Quest availability is unavailable.")
-      local result = availability():EvaluatePotential(state)
+      local result = availability():EvaluatePotential(state, {
+        enforceRequiredSkill = true,
+      })
       eligibleQuestIDs = {}
       local seen = {}
       for _, task in ipairs(tasks) do
@@ -966,9 +1055,11 @@ return function(addon, mapwise)
       end
       table.sort(eligibleQuestIDs)
     end
+    local questPrerequisites = questPrerequisiteData(tasks, database)
     return { maps = maps, tasks = tasks, missing = missing, travelPaths = travelPaths,
       sourceInfo = sourceInfo, excluded = excluded, questChains = questChains,
       chains = chains, questLogCapacity = questLogCapacity, zoneNames = zoneNames,
-      eligibleQuestIDs = eligibleQuestIDs }
+      eligibleQuestIDs = eligibleQuestIDs,
+      questPrerequisites = questPrerequisites }
   end
 end

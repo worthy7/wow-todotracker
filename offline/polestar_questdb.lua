@@ -19,9 +19,11 @@ return function(addonDir)
     L = setmetatable({}, { __index = function(_, key) return key end }),
     RegisterDefaults = noop,
     RegisterCommand = noop,
+    RegisterEvent = noop,
     Debug = noop,
     Fire = noop,
     Get = function() return true end,
+    On = noop,
   }
   local environment = setmetatable({ Polestar = ns }, { __index = _G })
   local function load(path, addonName)

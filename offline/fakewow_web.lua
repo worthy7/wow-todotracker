@@ -1,5 +1,6 @@
 local source = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("/", "\\")
 local offlineDir = source:match("^(.*)\\[^\\]+$") or "offline"
+local repositoryRoot = offlineDir:match("^(.*)\\offline$") or offlineDir .. "\\.."
 local api = dofile(offlineDir .. "\\fakewow_web_api.lua")
 local socket = require("socket")
 local json = require("json")
@@ -12,6 +13,11 @@ local INDEX_PATH = offlineDir .. "\\fakewow_web.html"
 local VISUALIZER_PATH = offlineDir .. "\\optimizer_visualizer.html"
 local WORLD_MAP_PATH = offlineDir .. "\\world_map.html"
 local QUEST_ROUTE_PATH = offlineDir .. "\\quest_route.html"
+local ZONE_PLANS_PATH = offlineDir .. "\\zone_plans.html"
+local ZONE_PLAN_PROGRESS_PAGE_PATH =
+  offlineDir .. "\\zone_plan_progress.html"
+local ZONE_PLAN_PROGRESS_PATH = offlineDir .. "\\zone_plan_progress.json"
+local SITE_DATA_DIR = repositoryRoot .. "\\site\\data"
 local QUEST_ROUTE_JOB_PATH = offlineDir .. "\\quest_route_job.json"
 local HUMAN_STARTER_ROUTE_JOB_PATH =
   offlineDir .. "\\human_starter_1_5_job.json"
@@ -235,6 +241,47 @@ local function readQuestRoutePage()
   return body
 end
 
+local function readZonePlansPage()
+  local file, openError = io.open(ZONE_PLANS_PATH, "rb")
+  if not file then error("Could not read the zone-plans page: "
+    .. tostring(openError), 0) end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
+local function readZonePlanProgressPage()
+  local file, openError = io.open(ZONE_PLAN_PROGRESS_PAGE_PATH, "rb")
+  if not file then error("Could not read the zone-plan progress page: "
+    .. tostring(openError), 0) end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
+local function readStaticSiteData(fileName)
+  local file, openError = io.open(SITE_DATA_DIR .. "\\" .. fileName, "rb")
+  if not file then return nil, openError end
+  local body = file:read("*a")
+  file:close()
+  return body
+end
+
+local function zonePlanProgressData()
+  local file, openError = io.open(ZONE_PLAN_PROGRESS_PATH, "rb")
+  if not file then return nil, openError end
+  local body = file:read("*a")
+  file:close()
+  local ok, progress = pcall(json.decode, body)
+  if not ok or type(progress) ~= "table"
+    or type(progress.zones) ~= "table"
+    or type(progress.events) ~= "table"
+  then
+    error("Zone-plan progress file has an invalid structure.", 0)
+  end
+  return progress
+end
+
 local function handle(client, port)
   client:settimeout(20)
   local request, requestError, requestStatus = readRequest(client)
@@ -265,6 +312,54 @@ local function handle(client, port)
       local ok, body = pcall(readQuestRoutePage)
       if not ok then return send(client, 500, { error = tostring(body) }) end
       return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/zone_plans.html" then
+      local ok, body = pcall(readZonePlansPage)
+      if not ok then return send(client, 500, { error = tostring(body) }) end
+      return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/zone_plan_progress.html" then
+      local ok, body = pcall(readZonePlanProgressPage)
+      if not ok then return send(client, 500, { error = tostring(body) }) end
+      return send(client, 200, body, "text/html; charset=utf-8")
+    elseif path == "/data/zone-plans.json" then
+      local body, openError = readStaticSiteData("zone-plans.json")
+      if not body then
+        return send(client, 404, {
+          error = "Static zone-plan data is unavailable. Run "
+            .. "offline\\build_zone_plan_site.ps1: " .. tostring(openError),
+        }, "application/json; charset=utf-8")
+      end
+      return send(client, 200, body, "application/json; charset=utf-8")
+    elseif path == "/data/world-geometry.json" then
+      local body, openError = readStaticSiteData("world-geometry.json")
+      if not body then
+        return send(client, 404, {
+          error = "Static world geometry is unavailable. Run "
+            .. "offline\\build_zone_plan_site.ps1: " .. tostring(openError),
+        }, "application/json; charset=utf-8")
+      end
+      return send(client, 200, body, "application/json; charset=utf-8")
+    elseif path == "/api/zone-plan-progress" then
+      local ok, result, openError = pcall(zonePlanProgressData)
+      if not ok then
+        return send(client, 500, {
+          error = "Could not read zone-plan progress: " .. tostring(result),
+        })
+      end
+      if not result then
+        return send(client, 200, {
+          schemaVersion = 1,
+          status = "IDLE",
+          message = "Progress feed unavailable: " .. tostring(openError),
+          elapsedSeconds = 0,
+          parallelZones = 0,
+          totalZones = 0,
+          provenZones = 0,
+          activeZones = 0,
+          zones = {},
+          events = {},
+        })
+      end
+      return send(client, 200, result)
     elseif path == "/api/quest-route" then
       local profileRequested = request.target:match("[?&]profile=") ~= nil
       local profile = request.target:match("[?&]profile=([^&]*)")
